@@ -75,6 +75,18 @@ export class QemuProcess extends EventEmitter {
 
   async start(opts: QemuOptions): Promise<void> {
     if (this.stopping) throw new Error("QEMU is stopping");
+    // Hard resolution FIRST: qemuBinaryPath()/firmwareDir() throw when the
+    // staged build is missing, and that error (with build instructions) must
+    // surface before anything else — transport allocation, the WHPX probe
+    // (which would log a misleading "whpx (unavailable)" when the binary is
+    // simply absent), or argument building. There is deliberately no $PATH
+    // fallback — a system QEMU of unknown version must never end up running
+    // a ValenceBox guest.
+    const binPath = qemuBinaryPath(opts.guestProfile.arch);
+    const fwDir = firmwareDir();
+    console.log(`[qemu] binary: ${binPath}`);
+    console.log(`[qemu] firmware: ${fwDir}`);
+
     this.startedAt = Date.now();
     this.serialTransport = await allocSerialTransport(opts.tmpDir);
     this.qmpTransport = await allocQmpTransport(opts.tmpDir);
@@ -90,18 +102,8 @@ export class QemuProcess extends EventEmitter {
     if (hw.hint) console.log(`[qemu] ${hw.hint}`);
     this.emit("accel", hw);
 
-    // Hard resolution BEFORE buildArgs(): qemuBinaryPath()/firmwareDir()
-    // throw when the staged build is missing, and the binary-missing error
-    // (with build instructions) must be the one the user sees. There is
-    // deliberately no $PATH fallback — a system QEMU of unknown version
-    // must never end up running a ValenceBox guest.
-    const binPath = qemuBinaryPath(opts.guestProfile.arch);
-    const fwDir = firmwareDir();
-    console.log(`[qemu] binary: ${binPath}`);
-    console.log(`[qemu] firmware: ${fwDir}`);
     const args = this.buildArgs(opts, fwDir);
     console.log(`[qemu] machine: ${this.machineType}`);
-    this.logBinaryIdentity(binPath);
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     if (process.platform === "darwin") {
@@ -110,6 +112,7 @@ export class QemuProcess extends EventEmitter {
         spawnEnv.DYLD_LIBRARY_PATH = [libDir, spawnEnv.DYLD_LIBRARY_PATH].filter(Boolean).join(":");
       }
     }
+    this.logBinaryIdentity(binPath, spawnEnv);
 
     this.proc = spawn(binPath, args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -459,9 +462,10 @@ export class QemuProcess extends EventEmitter {
    * is a warning, not a boot failure: the binary is authoritative, the
    * manifest is provenance.
    */
-  private logBinaryIdentity(binPath: string): void {
+  private logBinaryIdentity(binPath: string, env?: NodeJS.ProcessEnv): void {
     try {
-      const res = spawnSync(binPath, ["--version"], { timeout: 5000, windowsHide: true });
+      // Same env as the real spawn (DYLD_LIBRARY_PATH for bundled dylibs).
+      const res = spawnSync(binPath, ["--version"], { timeout: 5000, windowsHide: true, env });
       // spawnSync reports exec failures (EACCES, ETIMEDOUT, missing loader)
       // on res.error rather than throwing.
       if (res.error) {

@@ -71,7 +71,11 @@ Write-Output "==> using MSYS2 at $msysRoot"
 
 function Invoke-Msys([string]$script, [string]$label) {
     Write-Output "==> $label"
-    & $bash -lc $script
+    # .gitattributes forces CRLF on *.ps1 in Windows checkouts, and here-
+    # strings preserve those literal \r bytes — MSYS2 bash would choke
+    # ("set: pipefail\r: invalid option name"). Normalize to LF before
+    # handing the script to bash.
+    & $bash -lc $script.Replace("`r`n", "`n")
     if ($LASTEXITCODE -ne 0) { throw "MSYS step failed (exit $LASTEXITCODE): $label" }
 }
 
@@ -178,10 +182,15 @@ out="$(cygpath -u "$VB_OUT_DIR")"
 cd "$src/build"
 cp qemu-system-x86_64.exe qemu-img.exe "$out/"
 # Copy every UCRT64 DLL the binaries resolve at runtime (ldd follows the
-# same loader search order the exe will use).
+# same loader search order the exe will use). Plain if-block: `cp -n` warns
+# (coreutils 9.3+) or fails (9.2) on existing files, and a trailing
+# `[ -f ... ] && cp` would make the piped while-subshell exit 1 under
+# set -o pipefail when the last ldd line names a missing file.
 for exe in qemu-system-x86_64.exe qemu-img.exe; do
     ldd "$exe" | awk '/\/ucrt64\// {print $3}' | while read -r dll; do
-        [ -f "$dll" ] && cp -n "$dll" "$out/"
+        if [ -f "$dll" ] && [ ! -e "$out/$(basename "$dll")" ]; then
+            cp "$dll" "$out/"
+        fi
     done
 done
 for f in bios-256k.bin bios-microvm.bin vgabios-stdvga.bin \

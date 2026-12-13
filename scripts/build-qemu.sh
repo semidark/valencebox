@@ -421,7 +421,7 @@ build_darwin() {
     # The entitlement plist is checked into the repo at sandbox/resources/qemu/.
     echo "  signing..."
     local entitlements
-    entitlements="$(cd "$(dirname "$0")/../sandbox/resources/qemu" && pwd)/hvf-entitlement.plist"
+    entitlements="${SCRIPT_DIR}/../sandbox/resources/qemu/hvf-entitlement.plist"
     for bin in "${out_dir}"/qemu-system-* "${out_dir}/qemu-img"; do
         [ -f "$bin" ] || continue
         if [ "$(basename "$bin")" = "qemu-system-aarch64" ] || [ "$(basename "$bin")" = "qemu-system-aarch64-unsigned" ]; then
