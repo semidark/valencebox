@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as fsp from "fs/promises";
 import { EventEmitter } from "events";
-import { qemuBinaryPath, firmwareDir, qemuPlatformDir, allocSerialTransport, allocQmpTransport, allocPtyTransport, allocMuxTransport, VmTransport } from "./asset-paths";
+import { qemuBinaryPath, firmwareDir, qemuPlatformDir, qemuManifest, allocSerialTransport, allocQmpTransport, allocPtyTransport, allocMuxTransport, VmTransport } from "./asset-paths";
 import { QmpClient } from "./qmp";
 import { GuestProfile } from "./guest-profile";
 import { PortForward } from "../config";
@@ -91,18 +91,15 @@ export class QemuProcess extends EventEmitter {
     this.emit("accel", hw);
 
     const args = this.buildArgs(opts);
+    // Hard resolution: qemuBinaryPath()/firmwareDir() throw when the staged
+    // build is missing. There is deliberately no $PATH fallback — a system
+    // QEMU of unknown version must never end up running a ValenceBox guest.
     const binPath = qemuBinaryPath(opts.guestProfile.arch);
     const fwDir = firmwareDir();
     console.log(`[qemu] binary: ${binPath}`);
-    console.log(`[qemu] firmware: ${fwDir || "(none, using QEMU built-in search path)"}`);
+    console.log(`[qemu] firmware: ${fwDir}`);
     console.log(`[qemu] machine: ${this.machineType}`);
-
-    // If binPath contains a path separator, it's a path — verify it exists.
-    // If it's just a name (bare executable, no separator), let the OS resolve via $PATH.
-    const isPath = binPath.includes("/") || (process.platform === "win32" && binPath.includes("\\"));
-    if (isPath && !fs.existsSync(binPath)) {
-      throw new Error(`QEMU binary not found at ${binPath}`);
-    }
+    this.logBinaryIdentity(binPath);
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     if (process.platform === "darwin") {
@@ -264,8 +261,7 @@ export class QemuProcess extends EventEmitter {
       : `tcp:127.0.0.1:${serialTr.local},server,nowait`;
     args.push("-serial", serialArg);
 
-    const fwDir = firmwareDir();
-    if (fwDir) args.push("-L", fwDir);
+    args.push("-L", firmwareDir());
 
     // Delegate pure-argument construction to the static method (testable)
     args.push(...QemuProcess.buildArgs(opts, machineType, resolvedAccel, this.ptyTransport, this.muxTransport));
@@ -452,6 +448,28 @@ export class QemuProcess extends EventEmitter {
       return (res.error as any)?.code === "ETIMEDOUT" || res.status === 0;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Log the resolved binary's version and cross-check it against the staged
+   * MANIFEST.json emitted by the build scripts. Mismatch or missing manifest
+   * is a warning, not a boot failure: the binary is authoritative, the
+   * manifest is provenance.
+   */
+  private logBinaryIdentity(binPath: string): void {
+    try {
+      const res = spawnSync(binPath, ["--version"], { timeout: 5000, windowsHide: true });
+      const first = (res.stdout?.toString("utf8") ?? "").split("\n")[0]?.trim();
+      if (first) console.log(`[qemu] version: ${first}`);
+      const manifest = qemuManifest();
+      if (!manifest) {
+        console.warn("[qemu] WARNING: no MANIFEST.json beside the staged binary — build provenance unknown (rebuild with scripts/build-qemu.*)");
+      } else if (first && !first.includes(manifest.qemuVersion)) {
+        console.warn(`[qemu] WARNING: binary version does not match MANIFEST.json (${manifest.qemuVersion}) — stale or mixed resources/qemu/${process.platform}?`);
+      }
+    } catch (e) {
+      console.warn(`[qemu] could not read binary version: ${(e as Error).message}`);
     }
   }
 
