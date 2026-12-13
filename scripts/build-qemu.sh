@@ -21,8 +21,11 @@
 # (or delete build/qemu/ to force a clean build).
 
 set -e
-cd "$(dirname "$0")/.."
+# Resolve the script dir BEFORE cd, so a relative $0 (e.g. `bash
+# ../scripts/build-qemu.sh` from sandbox/) is evaluated against the caller's
+# directory, not the repo root.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "${SCRIPT_DIR}/.."
 
 PINNED_QEMU_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/qemu.version")"
 if [ -n "${QEMU_VERSION:-}" ] && [ "$QEMU_VERSION" != "$PINNED_QEMU_VERSION" ]; then
@@ -37,15 +40,14 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 BUILD_DIR="build/qemu"
 RESOURCE_DIR="sandbox/resources/qemu"
 
-# Default target list follows the host arch (the guest arch follows the host
-# in guest-profile.ts); macOS builds both because Apple Silicon uses aarch64
-# and Intel Macs use x86_64 guests.
+# Default target list matches what selectGuest() can auto-select: x86_64 on
+# every host (Linux ARM64 still runs x86_64 guests until selectGuest learns
+# about Linux ARM hosts). The darwin recipe builds both targets because
+# Apple Silicon uses the aarch64 guest. Set TARGET_LIST explicitly to stage
+# qemu-system-aarch64 for an explicitly configured aarch64 guest.
 TARGET_LIST_EXPLICIT="${TARGET_LIST:-}"
 if [ -z "${TARGET_LIST:-}" ]; then
-    case "$(uname -m)" in
-        aarch64|arm64) TARGET_LIST="aarch64-softmmu" ;;
-        *)             TARGET_LIST="x86_64-softmmu" ;;
-    esac
+    TARGET_LIST="x86_64-softmmu"
 fi
 
 TARGET="${1:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
@@ -148,6 +150,16 @@ install_bin() {
     cp "${src}" "${RESOURCE_DIR}/${platform}/${name}"
     chmod 755 "${RESOURCE_DIR}/${platform}/${name}"
     echo "=> ${RESOURCE_DIR}/${platform}/${name} ($(du -h "${RESOURCE_DIR}/${platform}/${name}" | cut -f1))"
+}
+
+clean_stage() {
+    # Remove previously staged files before staging a new build, so stale
+    # binaries or firmware from an older version/target-set can never leak
+    # into the new MANIFEST.json or pc-bios/.
+    local dir="${RESOURCE_DIR}/$1"
+    mkdir -p "${dir}"
+    rm -rf "${dir}/pc-bios" "${dir}/lib"
+    rm -f "${dir}"/qemu-system-* "${dir}/qemu-img" "${dir}/MANIFEST.json"
 }
 
 build_linux() {
@@ -265,7 +277,8 @@ DOCKERFILE
     docker cp valencebox-qemu-extract:/kvmvapic.bin "${tmpd}/pc-bios/" 2>/dev/null || true
     docker rm valencebox-qemu-extract >/dev/null
 
-    # Verify all extracted binaries are statically linked
+    # Stage into a clean directory, then verify static linkage
+    clean_stage linux
     for _bin in "${tmpd}"/qemu-system-* "${tmpd}/qemu-img"; do
         [ -f "$_bin" ] || continue
         file "$_bin"
@@ -336,8 +349,8 @@ build_darwin() {
     echo "==> building qemu-img"
     make -C "${build_dir}" -j"${jobs}" qemu-img
 
-    # ── Stage output ──
-    mkdir -p "${out_dir}"
+    # ── Stage output (clean: no stale files from previous builds) ──
+    clean_stage darwin
 
     for bin in "${build_dir}"/qemu-system-*; do
         [ -f "$bin" ] || continue

@@ -1,5 +1,6 @@
 #!/usr/bin/env pwsh
-# Build QEMU natively on Windows using the MSYS2 MinGW-w64 toolchain.
+# Build QEMU natively on Windows using the MSYS2 UCRT64 toolchain
+# (mingw-w64-ucrt-x86_64-*; libslirp is only published for ucrt64).
 #
 # This is the Windows counterpart of build-qemu.sh: same pinned source version
 # (scripts/qemu.version), same sha256 pins (scripts/qemu.sha256), same
@@ -83,25 +84,31 @@ if (-not (Test-Path $tarballPath)) {
 }
 Verify-Sha256 $tarballPath $tarball
 
-# ── Toolchain packages ──
-# Sync databases/core first: a fresh winget-installed MSYS2 (or one that has
-# not been updated in a while) has stale/absent package databases and pacman
-# -S would fail with "target not found". Each Invoke-Msys is a fresh bash
-# process, so a core update that asks for a shell restart is satisfied
-# naturally between the two calls.
-Invoke-Msys "pacman -Syu --noconfirm --needed" "refreshing MSYS2 package databases"
+# ── Toolchain packages (UCRT64 environment) ──
+# UCRT64, not MSVCRT mingw64: libslirp is only published for ucrt64/clang
+# environments (mingw-w64-x86_64-libslirp does not exist), and MSYS2's own
+# mingw-w64-qemu package targets ucrt64. The toolchain env must match the
+# library env (MSVCRT and UCRT runtimes do not mix).
+$env:MSYSTEM = "UCRT64"
+# Sync twice (per https://www.msys2.org/docs/ci/): when -Syu upgrades core
+# packages (msys2-runtime/pacman/bash) it upgrades ONLY those and exits,
+# leaving the rest outdated; the second pass completes the upgrade. Each
+# Invoke-Msys is a fresh bash process, satisfying the "restart the shell"
+# requirement between passes.
+Invoke-Msys "pacman --noconfirm --needed -Syuu" "refreshing MSYS2 package databases (pass 1/2)"
+Invoke-Msys "pacman --noconfirm --needed -Syuu" "completing MSYS2 core upgrade (pass 2/2)"
 $packages = @(
     "make",
-    "mingw-w64-x86_64-gcc",
-    "mingw-w64-x86_64-pkgconf",
-    "mingw-w64-x86_64-meson",
-    "mingw-w64-x86_64-ninja",
-    "mingw-w64-x86_64-python",
-    "mingw-w64-x86_64-glib2",
-    "mingw-w64-x86_64-pixman",
-    "mingw-w64-x86_64-zlib",
-    "mingw-w64-x86_64-zstd",
-    "mingw-w64-x86_64-slirp"
+    "mingw-w64-ucrt-x86_64-gcc",
+    "mingw-w64-ucrt-x86_64-pkgconf",
+    "mingw-w64-ucrt-x86_64-meson",
+    "mingw-w64-ucrt-x86_64-ninja",
+    "mingw-w64-ucrt-x86_64-python",
+    "mingw-w64-ucrt-x86_64-glib2",
+    "mingw-w64-ucrt-x86_64-pixman",
+    "mingw-w64-ucrt-x86_64-zlib",
+    "mingw-w64-ucrt-x86_64-zstd",
+    "mingw-w64-ucrt-x86_64-libslirp"
 )
 Invoke-Msys ("pacman -S --needed --noconfirm " + ($packages -join " ")) "installing build dependencies via pacman"
 
@@ -117,11 +124,26 @@ $env:VB_OUT_DIR = $outDir
 
 Invoke-Msys @'
 set -euo pipefail
-export PATH=/mingw64/bin:/usr/bin:/bin
+export PATH=/ucrt64/bin:/usr/bin:/bin
 cd "$(cygpath -u "$VB_BUILD_DIR")"
-if [ ! -d "qemu-$VB_VERSION" ]; then
+if [ ! -f "qemu-$VB_VERSION/configure" ]; then
     echo "==> extracting"
-    tar -xf "$VB_TARBALL"
+    # The tarball contains dangling symlinks (e.g. roms/edk2 X11IncludeHack
+    # -> /opt/X11/include). Without native-symlink support MSYS2 tar emulates
+    # them by copying and exits non-zero on dangling ones. Extract into a
+    # temp dir tolerating that status, verify the tree, then move it into
+    # place — a half-extracted tree must not persist as qemu-$VB_VERSION/.
+    rm -rf "qemu-$VB_VERSION.tmp"
+    mkdir "qemu-$VB_VERSION.tmp"
+    tar -xf "$VB_TARBALL" -C "qemu-$VB_VERSION.tmp" || true
+    if [ ! -f "qemu-$VB_VERSION.tmp/qemu-$VB_VERSION/configure" ]; then
+        echo "ERROR: extraction incomplete (configure missing after tar)" >&2
+        rm -rf "qemu-$VB_VERSION.tmp"
+        exit 1
+    fi
+    rm -rf "qemu-$VB_VERSION"
+    mv "qemu-$VB_VERSION.tmp/qemu-$VB_VERSION" .
+    rmdir "qemu-$VB_VERSION.tmp"
 fi
 cd "qemu-$VB_VERSION"
 rm -rf build
@@ -150,15 +172,15 @@ New-Item -ItemType Directory -Force $outDir, $pcbiosDir | Out-Null
 
 Invoke-Msys @'
 set -euo pipefail
-export PATH=/mingw64/bin:/usr/bin:/bin
+export PATH=/ucrt64/bin:/usr/bin:/bin
 src="$(cygpath -u "$VB_BUILD_DIR")/qemu-$VB_VERSION"
 out="$(cygpath -u "$VB_OUT_DIR")"
 cd "$src/build"
 cp qemu-system-x86_64.exe qemu-img.exe "$out/"
-# Copy every MinGW DLL the binaries resolve at runtime (ldd follows the
+# Copy every UCRT64 DLL the binaries resolve at runtime (ldd follows the
 # same loader search order the exe will use).
 for exe in qemu-system-x86_64.exe qemu-img.exe; do
-    ldd "$exe" | awk '/\/mingw64\// {print $3}' | while read -r dll; do
+    ldd "$exe" | awk '/\/ucrt64\// {print $3}' | while read -r dll; do
         [ -f "$dll" ] && cp -n "$dll" "$out/"
     done
 done

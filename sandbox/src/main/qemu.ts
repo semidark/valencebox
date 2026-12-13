@@ -90,14 +90,16 @@ export class QemuProcess extends EventEmitter {
     if (hw.hint) console.log(`[qemu] ${hw.hint}`);
     this.emit("accel", hw);
 
-    const args = this.buildArgs(opts);
-    // Hard resolution: qemuBinaryPath()/firmwareDir() throw when the staged
-    // build is missing. There is deliberately no $PATH fallback — a system
-    // QEMU of unknown version must never end up running a ValenceBox guest.
+    // Hard resolution BEFORE buildArgs(): qemuBinaryPath()/firmwareDir()
+    // throw when the staged build is missing, and the binary-missing error
+    // (with build instructions) must be the one the user sees. There is
+    // deliberately no $PATH fallback — a system QEMU of unknown version
+    // must never end up running a ValenceBox guest.
     const binPath = qemuBinaryPath(opts.guestProfile.arch);
     const fwDir = firmwareDir();
     console.log(`[qemu] binary: ${binPath}`);
     console.log(`[qemu] firmware: ${fwDir}`);
+    const args = this.buildArgs(opts, fwDir);
     console.log(`[qemu] machine: ${this.machineType}`);
     this.logBinaryIdentity(binPath);
 
@@ -235,7 +237,7 @@ export class QemuProcess extends EventEmitter {
     if (!this.hasExited(proc)) throw new Error("QEMU did not exit after SIGKILL");
   }
 
-  private buildArgs(opts: QemuOptions): string[] {
+  private buildArgs(opts: QemuOptions, fwDir: string): string[] {
     const profile = opts.guestProfile;
     const accels = this.resolveAccels(opts.accel, profile);
     const resolvedAccel = accels[0];
@@ -261,7 +263,7 @@ export class QemuProcess extends EventEmitter {
       : `tcp:127.0.0.1:${serialTr.local},server,nowait`;
     args.push("-serial", serialArg);
 
-    args.push("-L", firmwareDir());
+    args.push("-L", fwDir);
 
     // Delegate pure-argument construction to the static method (testable)
     args.push(...QemuProcess.buildArgs(opts, machineType, resolvedAccel, this.ptyTransport, this.muxTransport));
@@ -460,12 +462,22 @@ export class QemuProcess extends EventEmitter {
   private logBinaryIdentity(binPath: string): void {
     try {
       const res = spawnSync(binPath, ["--version"], { timeout: 5000, windowsHide: true });
+      // spawnSync reports exec failures (EACCES, ETIMEDOUT, missing loader)
+      // on res.error rather than throwing.
+      if (res.error) {
+        console.warn(`[qemu] could not run --version: ${res.error.message}`);
+        return;
+      }
       const first = (res.stdout?.toString("utf8") ?? "").split("\n")[0]?.trim();
-      if (first) console.log(`[qemu] version: ${first}`);
+      if (res.status !== 0 || !first) {
+        console.warn(`[qemu] --version failed (exit ${res.status}) — cannot verify binary provenance`);
+        return;
+      }
+      console.log(`[qemu] version: ${first}`);
       const manifest = qemuManifest();
       if (!manifest) {
         console.warn("[qemu] WARNING: no MANIFEST.json beside the staged binary — build provenance unknown (rebuild with scripts/build-qemu.*)");
-      } else if (first && !first.includes(manifest.qemuVersion)) {
+      } else if (!first.includes(manifest.qemuVersion)) {
         console.warn(`[qemu] WARNING: binary version does not match MANIFEST.json (${manifest.qemuVersion}) — stale or mixed resources/qemu/${process.platform}?`);
       }
     } catch (e) {
