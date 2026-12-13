@@ -128,6 +128,16 @@ itself fails on your platform, **that is a spike result too** — record it and 
 
 ### 5.2 Run the automated gate
 
+**Pre-flight first** (seconds, no VM): the pure-Node suites catch platform issues with sockets,
+paths, and framing before you spend time on the expensive boot test:
+
+```sh
+npm run test:unit && npm run test:egress && npm run test:share
+```
+
+These are expected to pass on every OS. If one fails, capture the output verbatim in your
+report; you may still continue with the boot test, but note it in the matrix.
+
 macOS (Apple Silicon):
 
 ```sh
@@ -193,6 +203,17 @@ Also check the main-process log for the line
   Allow private networks.
 - The test **deletes its scratch dir** (`SCRATCH` env, default OS temp dir). Never point
   `SCRATCH` at anything you care about.
+- **Orphaned QEMU after a hard kill:** Ctrl-C or externally killing the test skips cleanup; the
+  QEMU process keeps running (RAM + the qcow2 stay held) and a later run may fail confusingly.
+  Before each run make sure no stray QEMU is alive: `pgrep -fl qemu-system` (macOS) or
+  `tasklist | findstr qemu` (Windows); kill leftovers before retrying.
+- **Windows ssh "UNPROTECTED PRIVATE KEY FILE":** OpenSSH for Windows refuses `images/vm-debug`
+  if its ACLs are loose (can happen when Git Bash created it). Fix in PowerShell:
+  `icacls sandbox\images\vm-debug /inheritance:r /grant:r "${env:USERNAME}:R"`.
+- **`/workspace` state persists across runs:** the test uses `images/workspace*.qcow2` in place
+  (no overlay), so files accumulate in the guest disk between runs. The sync checks use a unique
+  per-run nonce so this cannot fake a pass, but if guest-side state looks strange, rebuild the
+  image (`./scripts/build-guest.sh --arch …`, Docker cache makes it fast).
 - `npm run images:all` builds both arches; you only need yours.
 
 ## 6. What to report back
@@ -205,6 +226,7 @@ Create `docs/spike-strict-portability/RESULTS-<macos|windows>.md` on this branch
 
    | Check | Result | Notes |
    |---|---|---|
+   | Node pre-flight (unit/egress/share) | pass/fail | |
    | images build (Docker) | pass/fail | |
    | boot to login (`-nic none`) | pass/fail | time taken |
    | only `lo` interface | pass/fail | |

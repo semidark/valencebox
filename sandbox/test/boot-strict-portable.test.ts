@@ -37,6 +37,10 @@ const LOGIN_TIMEOUT = Number(process.env.LOGIN_TIMEOUT ?? 300000);
 // Unison polls every 2s, but the first cycle scans both replicas over davfs
 // (slow on TCG hosts). Give sync generous room.
 const SYNC_TIMEOUT = Number(process.env.SYNC_TIMEOUT ?? 180000);
+// Unique per run: the workspace qcow2 is used in place (no overlay), so
+// leftover files from an earlier run could otherwise satisfy a sync check
+// with stale content even if sync were broken.
+const SYNC_NONCE = `sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 const ARCH_SUFFIX = GUEST_ARCH === "aarch64" ? "-arm64" : "";
 // ssh on Windows wants NUL, POSIX wants /dev/null.
 const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -201,35 +205,37 @@ async function main() {
     if (!syncActive) throw new Error(`workspace-sync did not reach active state within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
     console.log("✓ workspace-sync active (WebDAV over the mux tunnel)");
 
-    // Host→guest sync direction: drop a file in the host workspace, it must
-    // appear in the guest /workspace over the tunnel (unison poll cycle).
-    fs.writeFileSync(path.join(workspaceDir, "host-to-guest.txt"), "hello-from-host\n");
-    const syncDeadline = Date.now() + SYNC_TIMEOUT;
+    // Host→guest sync direction: drop a nonce file in the host workspace, it
+    // must appear in the guest /workspace over the tunnel (unison poll cycle).
+    // Each direction gets its own SYNC_TIMEOUT budget.
+    fs.writeFileSync(path.join(workspaceDir, "host-to-guest.txt"), SYNC_NONCE + "\n");
     let sawHostFile = false;
+    const h2gDeadline = Date.now() + SYNC_TIMEOUT;
     while (!sawHostFile) {
       try {
-        await run("cat /workspace/host-to-guest.txt; echo H2G_DONE", /hello-from-host[\s\S]*H2G_DONE/, 8000);
+        await run("cat /workspace/host-to-guest.txt; echo H2G_DONE", new RegExp(`${SYNC_NONCE}[\\s\\S]*H2G_DONE`), 8000);
         sawHostFile = true;
       } catch {
-        if (Date.now() > syncDeadline) break;
+        if (Date.now() > h2gDeadline) break;
         await sleep(2000);
       }
     }
     if (!sawHostFile) throw new Error(`host file never appeared in guest /workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
     console.log("✓ host→guest sync (file written on host visible in guest)");
 
-    // Guest→host direction.
-    await run("echo hello-from-guest > /workspace/guest-to-host.txt; echo G2H_DONE", /G2H_DONE/, 15000);
+    // Guest→host direction (same nonce, opposite way).
+    await run(`echo ${SYNC_NONCE} > /workspace/guest-to-host.txt; echo G2H_DONE`, /G2H_DONE/, 15000);
     const g2hPath = path.join(workspaceDir, "guest-to-host.txt");
     let sawGuestFile = false;
+    const g2hDeadline = Date.now() + SYNC_TIMEOUT;
     while (!sawGuestFile) {
       try {
-        sawGuestFile = fs.readFileSync(g2hPath, "utf8").includes("hello-from-guest");
+        sawGuestFile = fs.readFileSync(g2hPath, "utf8").includes(SYNC_NONCE);
       } catch {
         /* not synced yet */
       }
       if (!sawGuestFile) {
-        if (Date.now() > syncDeadline) break;
+        if (Date.now() > g2hDeadline) break;
         await sleep(2000);
       }
     }
