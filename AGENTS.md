@@ -59,6 +59,15 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
   future RAM/device-state restore also requires compatible writable-disk state.
 - Target platforms: **Linux + macOS + Windows**; strict mode is verified on
   Linux (microvm/KVM and pc/TCG boot tests) only.
+- **Spike branch note (`spike/strict-net-portability`):** this branch adds a
+  verification spike for strict mode on macOS/Windows: the
+  `VALENCEBOX_FORCE_STRICT=1` env override bypasses the Linux-only platform
+  gate in `main.ts` (app path only), and `npm run test:boot:strict:portable`
+  (`test/boot-strict-portable.test.ts`, parameterized by `GUEST_ARCH`/`ACCEL`)
+  drives strict boot directly. Until `docs/spike-strict-portability/RESULTS-*.md`
+  reports passes, all "strict is Linux-only / falls back to legacy" statements
+  in this file remain the shipped behavior. See
+  `docs/spike-strict-portability/HANDOVER.md` for the spike procedure.
 
 ## Bootstrap
 
@@ -94,6 +103,10 @@ npm start
   no VM), `test:qmp` (frozen QEMU query-status and process stop), and `test:boot`
   (x86-64 serial login, disk layout, service status, fw_cfg share reading,
   and host-guest sync round-trip). QMP tests do not test snapshot save/restore.
+  On this spike branch, `test:boot:strict:portable` additionally runs the full
+  strict-mode gate (tunnel, proxy, tproxy, mux SSH) parameterized by
+  `GUEST_ARCH`/`ACCEL` for macOS/Windows verification (see
+  `docs/spike-strict-portability/HANDOVER.md`).
 - **Existing legacy suite:** `test:ui` uses a stub preload and old renderer
   fields. Requires built renderer assets and Electron/display prerequisites;
   does not verify the live VM lifecycle or production security settings.
@@ -209,7 +222,9 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   `protocol: "udp"` port forwards are rejected at config load (fail-closed).
   `false` selects the legacy SLIRP path (unrestricted guest network — proxy
   env vars only). On platforms where the tunnel is unverified (macOS,
-  Windows) strict falls back to legacy with a warning.
+  Windows) strict falls back to legacy with a warning, unless the spike-branch
+  override `VALENCEBOX_FORCE_STRICT=1` is set (see the spike branch note
+  above).
 - **`egress.upstreamProxy` (host-side chaining):** when set, `EgressProxy`
   dials all upstreams (CONNECT tunnels, plain HTTP forwarding, MITM
   re-encryption) through this corporate proxy via HTTP CONNECT; credentials

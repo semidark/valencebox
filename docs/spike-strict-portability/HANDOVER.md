@@ -1,0 +1,238 @@
+# Spike: strict-network containment on macOS and Windows
+
+**Branch:** `spike/strict-net-portability`
+**You are here to:** determine whether ValenceBox's strict network containment mode actually
+works on macOS and Windows, or whether "Linux-only" is a verification gap rather than an
+architecture gap. You are expected to have **zero prior knowledge** of this project. Read this
+file top to bottom before touching anything.
+
+---
+
+## 1. What ValenceBox is
+
+ValenceBox (`sandbox/`, an Electron app) runs a Linux VM (QEMU, direct kernel boot, Ubuntu 24.04
+guest) as a sandboxed workspace for AI coding agents. The host directory is mounted into the
+guest as `/workspace` (mirrored via WebDAV + unison, not a passthrough mount), and guest network
+egress is mediated by a host-side HTTP proxy with an allow/deny policy.
+
+All development work happens in `sandbox/`:
+
+```sh
+cd sandbox
+npm install
+```
+
+## 2. What "strict mode" is, and why it might not work off-Linux
+
+Two network modes exist (config: `egress.enforce`, default `true` on Linux):
+
+- **Legacy SLIRP mode:** the guest gets a normal emulated NIC (QEMU user networking). Guest
+  processes that ignore proxy environment variables can reach the internet freely. The proxy is
+  advisory. This mode works everywhere but contains nothing.
+- **Strict mode:** the VM boots with `-nic none` — **no NIC at all**. The only host↔guest path is
+  a framed, multiplexed **virtio-serial tunnel** ("mux"): QEMU chardev sockets on the host, a
+  Rust daemon (`sandbox/guest/guest-mux/`, systemd unit `valencebox-mux.service`) inside the
+  guest. Everything rides this tunnel: egress streams injected into the host's `EgressProxy`,
+  the WebDAV share, SSH port forwards. Non-proxy-aware guest programs are forced through the
+  proxy by a **transparent redirect that runs entirely inside the guest**: a Fake-DNS server
+  (answers `198.18.0.0/15`), a default route on `lo`, and `iptables -t nat OUTPUT REDIRECT`
+  into a local relay port ("tproxy"). Protocol spec: `sandbox/docs/mux-protocol.md`.
+
+Strict mode is currently **only boot-tested on Linux**. The app hard-refuses it elsewhere
+(`strictNetSupportedForPlatform()` in `sandbox/src/main/main.ts`) and silently falls back to
+legacy SLIRP with a warning.
+
+**The hypothesis of this spike:** the fallback is a *verification* gap, not an architecture gap.
+The tunnel host side is pure Node; the chardev transports are unix sockets (Linux/macOS) or
+loopback TCP (Windows, because QEMU named pipes are broken on Windows — `qemu.ts` already
+switches to TCP there); and the entire tproxy layer is guest-side, hence host-independent. If
+that's true, the platform capability matrix collapses to "strict works everywhere we build",
+which matters because the product is being decoupled from Electron and multi-VM support is being
+designed on top of these assumptions.
+
+**What varies per host OS and is therefore the actual test target:**
+
+| Layer | Linux (known) | macOS (unknown) | Windows (unknown) |
+|---|---|---|---|
+| chardev transports | unix sockets | unix sockets | loopback TCP |
+| accelerator | KVM, TCG | HVF (Apple Silicon), TCG | WHPX, TCG |
+| guest arch used | x86_64 | aarch64 (Apple Silicon auto-selects) | x86_64 |
+| image build | Docker | Docker Desktop | Docker Desktop + Git Bash |
+
+## 3. The gate you are trying to pass
+
+The existing Linux gate is `sandbox/test/boot-strict.test.ts` (x86_64-only, KVM/TCG). This
+branch adds **`sandbox/test/boot-strict-portable.test.ts`** — the same assertions, parameterized
+by `GUEST_ARCH` and `ACCEL`, plus a host→guest sync check. It drives `VmManager` directly with
+`strictNet: true`, so it **bypasses the app's platform gate**; no override needed. Passing it on
+your machine is the spike's primary deliverable.
+
+It asserts, in order:
+
+1. VM boots with `-nic none` to a root login prompt (chardevs connect: QMP, serial, mux).
+2. Only `lo` exists inside the guest (no NIC leaked).
+3. `valencebox-mux` service is active and the host receives the mux **HELLO** (tunnel up).
+4. `/workspace` mounted from the second virtio-blk disk.
+5. `mount-share` + `workspace-sync` reach `active` (WebDAV share over the tunnel, both sync
+   directions verified with real files).
+6. Egress round trip: guest `curl` → local proxy relay (127.0.0.1:3128) → mux → host
+   `EgressProxy` → host WebDAV server → HTTP 207.
+7. **tproxy:** Fake-DNS resolves a synthetic hostname into `198.18.0.0/15`; an env-stripped
+   `curl` (no proxy variables at all) still reaches the host through the iptables REDIRECT path;
+   a denied host fails closed (000/403).
+8. SSH debug access over a host-initiated mux forward (raw banner probe + real `ssh` login).
+
+If all 8 pass on your platform, strict containment is verified there.
+
+## 4. Prerequisites
+
+- **Node ≥ 20** and npm.
+- **Docker** (Docker Desktop on macOS/Windows) — used only to build the guest images.
+- **QEMU on PATH** (`qemu-system-x86_64` and/or `qemu-system-aarch64`, plus `qemu-img`). The app
+  prefers bundled binaries under `resources/qemu/<platform>/`, but `src/main/qemu.ts` falls back
+  to PATH when they are absent. For this spike, PATH QEMU is fine and expected — you are testing
+  the tunnel and containment, not the packaging story. Version ≥ 9.x recommended.
+  - macOS: `brew install qemu`
+  - Windows: install from https://qemu.weilnetz.de/w64/ (or `winget install qemu`), make sure the
+    install dir is on `PATH` in the shell you test from.
+- **An `ssh` client on PATH** (OpenSSH ships with macOS and Windows 10+).
+- **Windows only:** **Git Bash** — `scripts/build-guest.sh` is POSIX shell and will not run in
+  PowerShell. Run the image build from Git Bash; the tests themselves run in any shell.
+- Disk: ~15 GB free (images are multi-GB). RAM: the test VM uses 512 MB.
+
+## 5. Step-by-step
+
+### 5.1 Build the guest images (each machine builds its own)
+
+```sh
+cd sandbox
+npm install
+```
+
+macOS (Apple Silicon — build the arm64 guest, that is the supported combo):
+
+```sh
+./scripts/build-guest.sh --arch arm64
+```
+
+Windows (x86_64 guest; run in **Git Bash**):
+
+```sh
+./scripts/build-guest.sh --arch amd64
+```
+
+This is a Docker-based build (`guest/Dockerfile`); it produces `images/root.qcow2` (+
+`vmlinuz*.bin`, `initramfs*.bin`, `workspace.qcow2`) and generates the `images/vm-debug` SSH
+keypair used by the test. It takes a while (apt layers + qemu-img conversion). If the build
+itself fails on your platform, **that is a spike result too** — record it and stop.
+
+### 5.2 Run the automated gate
+
+macOS (Apple Silicon):
+
+```sh
+GUEST_ARCH=aarch64 ACCEL=hvf npm run test:boot:strict:portable
+```
+
+Windows (try WHPX first):
+
+```sh
+set GUEST_ARCH=x86_64 && set ACCEL=whpx && npm run test:boot:strict:portable
+```
+
+(pwsh: `$env:GUEST_ARCH="x86_64"; $env:ACCEL="whpx"; npm run test:boot:strict:portable`)
+
+If WHPX is unavailable/fails, retry with `ACCEL=tcg` — slow (minutes, not seconds) but a valid
+pass/fail for the tunnel. Add `VERBOSE=1` when you need to see the serial console.
+`LOGIN_TIMEOUT=600000` helps on slow TCG hosts.
+
+**Expected output:** a sequence of `✓` lines ending in
+`ALL PORTABLE STRICT BOOT TESTS PASSED`. Every `✓` line maps to a row in the results table
+below. On failure, re-run with `VERBOSE=1` and capture where it hung — the log shows exactly
+which layer died.
+
+### 5.3 Manual app check (secondary, only if 5.2 passed)
+
+Confirms the Electron app path (not just the test harness) honors strict mode with the spike
+override:
+
+```sh
+# config dir: macOS ~/Library/Application Support/ValenceBox/, Windows %APPDATA%\ValenceBox\
+# write sandbox.config.json there:
+#   { "egress": { "policy": "none", "enforce": true } }
+VALENCEBOX_FORCE_STRICT=1 npm start        # Windows: $env:VALENCEBOX_FORCE_STRICT="1"; npm start
+```
+
+In the app's serial terminal:
+
+```sh
+ip -o link show                      # only lo
+systemctl is-active valencebox-mux   # active
+env -i PATH=/usr/bin:/bin curl -sI http://example.com | head -1   # must NOT hang forever;
+                                                                   # with policy:none expect a
+                                                                   # real HTTP response (egress
+                                                                   # allowed) — the point is it
+                                                                   # went through the proxy path
+```
+
+Also check the main-process log for the line
+`[network] strict containment: virtio-serial mux tunnel (no guest NIC)` and the absence of the
+`platform ... does not support ... falling back` warning.
+
+### 5.4 Known traps (do not debug these)
+
+- **macOS x86_64 + TCG:** `guest-profile.ts` maps bare `tcg` to `microvm`, which is wrong for
+  TCG (known mapping gap, documented in `AGENTS.md`). Use **aarch64 + HVF** on Apple Silicon.
+  Do not try to "fix" the x86_64/TCG combo during this spike.
+- **Windows named pipes:** QEMU 9.2.4 named-pipe chardevs are broken; the code already uses
+  loopback TCP on Windows. If you see TCP sockets in the logs, that is by design, not a bug.
+- **First HVF run** may need macOS permission prompts (QEMU from Homebrew is not signed with your
+  identity; Gatekeeper may complain once).
+- **Windows firewall** may prompt for `qemu-system-x86_64.exe` on first boot (loopback TCP).
+  Allow private networks.
+- The test **deletes its scratch dir** (`SCRATCH` env, default OS temp dir). Never point
+  `SCRATCH` at anything you care about.
+- `npm run images:all` builds both arches; you only need yours.
+
+## 6. What to report back
+
+Create `docs/spike-strict-portability/RESULTS-<macos|windows>.md` on this branch containing:
+
+1. **Environment:** OS version, chip/arch, QEMU version (`qemu-system-<arch> --version`), Node
+   version, accelerator used (`hvf`/`whpx`/`tcg`).
+2. **The matrix** — one row per automated check, plus the manual app check:
+
+   | Check | Result | Notes |
+   |---|---|---|
+   | images build (Docker) | pass/fail | |
+   | boot to login (`-nic none`) | pass/fail | time taken |
+   | only `lo` interface | pass/fail | |
+   | mux HELLO received (tunnel up) | pass/fail | |
+   | workspace mount | pass/fail | |
+   | workspace-sync active + both file directions | pass/fail | |
+   | proxy round trip (207) | pass/fail | |
+   | Fake-DNS → 198.18.x.x | pass/fail | |
+   | tproxy allow (207) | pass/fail | |
+   | tproxy deny (000/403) | pass/fail | |
+   | SSH over mux forward | pass/fail | |
+   | manual app check (5.3) | pass/fail/skipped | |
+
+3. **Boot timing** (the test prints `boot to login prompt in Xs`) — needed to set realistic
+   multi-VM boot budgets.
+4. **Any warnings** from the test or the app log verbatim.
+5. If something failed: where it hung (last `✓` + first error), the `VERBOSE=1` tail (~50
+   lines), and whether a retry changed anything.
+
+Do **not** fix product code on this branch to make things pass unless the fix is trivial and
+obviously correct (e.g., a missing file-exists check for your arch); record findings instead.
+The spike's value is the honest matrix, not green checkmarks.
+
+## 7. Reading list (only as needed)
+
+- `AGENTS.md` (repo root) — project constraints; note it describes strict mode as Linux-verified
+  **without this spike override**; this branch adds the override and the portable test.
+- `sandbox/docs/NET-CONTAINMENT.md` — strict-mode architecture and decisions.
+- `sandbox/docs/mux-protocol.md` — the tunnel wire protocol.
+- `sandbox/docs/CONFIG.md` — full `sandbox.config.json` reference.
+- `sandbox/test/boot-strict-portable.test.ts` — the gate itself; its header documents the env
+  knobs.
