@@ -33,19 +33,62 @@ export interface VmTransport {
   connectPath: string;
 }
 
-export function qemuBinaryPath(arch?: GuestArch): string {
+function qemuBinaryCandidates(arch?: GuestArch): string[] {
   const binary = arch === "aarch64" ? "qemu-system-aarch64" : "qemu-system-x86_64";
-  const bundled = path.join(qemuPlatformDir(), binary);
-  if (fs.existsSync(bundled)) return bundled;
-  const bundledExe = path.join(qemuPlatformDir(), `${binary}.exe`);
-  if (fs.existsSync(bundledExe)) return bundledExe;
-  return binary;
+  return process.platform === "win32" ? [`${binary}.exe`, binary] : [binary];
+}
+
+/** Non-throwing existence probe (asset selection); use qemuBinaryPath() to resolve. */
+export function qemuBinaryExists(arch?: GuestArch): boolean {
+  return qemuBinaryCandidates(arch).some((name) => fs.existsSync(path.join(qemuPlatformDir(), name)));
+}
+
+export function qemuBinaryPath(arch?: GuestArch): string {
+  // ValenceBox NEVER falls back to a system QEMU (PATH or otherwise): the
+  // built, staged binary is the only QEMU the app may run. Missing binary is
+  // a hard error with build instructions, not a silent degradation.
+  const dir = qemuPlatformDir();
+  for (const name of qemuBinaryCandidates(arch)) {
+    const p = path.join(dir, name);
+    if (fs.existsSync(p)) return p;
+  }
+  const binary = arch === "aarch64" ? "qemu-system-aarch64" : "qemu-system-x86_64";
+  throw new Error(
+    `QEMU binary not found at ${path.join(dir, binary)}.\n` +
+      `ValenceBox does not use a system-installed QEMU. Build it for this platform first:\n` +
+      `  Linux / macOS:  ./scripts/build-qemu.sh\n` +
+      `  Windows:        scripts\\build-qemu.ps1`
+  );
 }
 
 export function firmwareDir(): string {
-  const bundled = path.join(qemuPlatformDir(), "pc-bios");
-  if (fs.existsSync(bundled)) return bundled;
-  return "";
+  const dir = path.join(qemuPlatformDir(), "pc-bios");
+  if (!fs.existsSync(dir)) {
+    throw new Error(
+      `QEMU firmware directory not found at ${dir}.\n` +
+        `Run the QEMU build for this platform first (scripts/build-qemu.sh or scripts/build-qemu.ps1).`
+    );
+  }
+  return dir;
+}
+
+/** Provenance record emitted by the build scripts (MANIFEST.json). */
+export interface QemuBuildManifest {
+  qemuVersion: string;
+  tarballSha256: string;
+  targetList: string;
+  builtAt: string;
+  binaries: Record<string, string>;
+}
+
+/** Read the staged build manifest, or null when absent/unreadable. */
+export function qemuManifest(): QemuBuildManifest | null {
+  try {
+    const raw = fs.readFileSync(path.join(qemuPlatformDir(), "MANIFEST.json"), "utf8");
+    return JSON.parse(raw) as QemuBuildManifest;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -59,6 +102,8 @@ export async function allocSerialTransport(tmpDir: string): Promise<VmTransport>
   if (process.platform === "win32") {
     // Windows: TCP on 127.0.0.1 with random port — named pipes have a
     // chardev read bug in this QEMU build (greeting works, commands don't).
+    // Bug observed on 9.2.4; re-verify named pipes on the pinned 11.1.x
+    // build from a Windows host before removing this workaround.
     const port = await getRandomFreePort();
     return { type: "tcp", local: String(port), connectPath: String(port) };
   }
