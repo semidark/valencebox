@@ -4,6 +4,7 @@
 //   GUEST_ARCH=x86_64|aarch64   (default x86_64)
 //   ACCEL=auto|kvm|hvf|whpx|tcg (default auto — same resolution as the app)
 //   LOGIN_TIMEOUT=<ms>          (default 300000; TCG hosts may need more)
+//   SYNC_TIMEOUT=<ms>           (default 180000; unison first-cycle budget)
 //   SCRATCH=<dir>               (default: OS temp dir; DELETED on cleanup)
 //   VERBOSE=1                   (echo serial console)
 //
@@ -33,6 +34,9 @@ const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "bo
 const ACCEL = process.env.ACCEL ?? "auto";
 const GUEST_ARCH: GuestArch = process.env.GUEST_ARCH === "aarch64" ? "aarch64" : "x86_64";
 const LOGIN_TIMEOUT = Number(process.env.LOGIN_TIMEOUT ?? 300000);
+// Unison polls every 2s, but the first cycle scans both replicas over davfs
+// (slow on TCG hosts). Give sync generous room.
+const SYNC_TIMEOUT = Number(process.env.SYNC_TIMEOUT ?? 180000);
 const ARCH_SUFFIX = GUEST_ARCH === "aarch64" ? "-arm64" : "";
 // ssh on Windows wants NUL, POSIX wants /dev/null.
 const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -142,6 +146,16 @@ async function main() {
       return vm!.waitSerial(expect, timeout, from);
     };
 
+    // Best-effort state dump for sync-failure messages (sentinel split so the
+    // echoed command cannot satisfy anything; we just read the raw tail).
+    const guestSyncDiag = async () => {
+      try {
+        vm!.sendInput("systemctl is-active workspace-sync; tail -n 5 /var/log/unison.log 2>&1; echo DIAG-DONE\n");
+      } catch { /* serial may be wedged */ }
+      await sleep(3000);
+      return "[serial tail]\n" + vm!.serialLog.slice(-600);
+    };
+
     await run("hostname", /sandbox/);
     console.log("✓ hostname set");
 
@@ -174,40 +188,52 @@ async function main() {
 
     // workspace-sync over the tunnel: davfs2 → 127.0.0.1 relay → mux → host share.
     let syncActive = false;
-    for (let i = 0; i < 30 && !syncActive; i++) {
+    const activeDeadline = Date.now() + SYNC_TIMEOUT;
+    while (!syncActive) {
       try {
-        await run("systemctl is-active workspace-sync; echo SYNC_DONE", /[\r\n]active[\r\n][\s\S]*SYNC_DONE/, 3000);
+        await run("systemctl is-active workspace-sync; echo SYNC_DONE", /[\r\n]active[\r\n][\s\S]*SYNC_DONE/, 5000);
         syncActive = true;
       } catch {
+        if (Date.now() > activeDeadline) break;
         await sleep(2000);
       }
     }
-    if (!syncActive) throw new Error("workspace-sync did not reach active state");
+    if (!syncActive) throw new Error(`workspace-sync did not reach active state within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
     console.log("✓ workspace-sync active (WebDAV over the mux tunnel)");
 
     // Host→guest sync direction: drop a file in the host workspace, it must
     // appear in the guest /workspace over the tunnel (unison poll cycle).
     fs.writeFileSync(path.join(workspaceDir, "host-to-guest.txt"), "hello-from-host\n");
+    const syncDeadline = Date.now() + SYNC_TIMEOUT;
     let sawHostFile = false;
-    for (let i = 0; i < 30 && !sawHostFile; i++) {
+    while (!sawHostFile) {
       try {
-        await run("cat /workspace/host-to-guest.txt; echo H2G_DONE", /hello-from-host[\s\S]*H2G_DONE/, 4000);
+        await run("cat /workspace/host-to-guest.txt; echo H2G_DONE", /hello-from-host[\s\S]*H2G_DONE/, 8000);
         sawHostFile = true;
       } catch {
+        if (Date.now() > syncDeadline) break;
         await sleep(2000);
       }
     }
-    if (!sawHostFile) throw new Error("host file never appeared in guest /workspace");
+    if (!sawHostFile) throw new Error(`host file never appeared in guest /workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
     console.log("✓ host→guest sync (file written on host visible in guest)");
 
     // Guest→host direction.
     await run("echo hello-from-guest > /workspace/guest-to-host.txt; echo G2H_DONE", /G2H_DONE/, 15000);
+    const g2hPath = path.join(workspaceDir, "guest-to-host.txt");
     let sawGuestFile = false;
-    for (let i = 0; i < 30 && !sawGuestFile; i++) {
-      sawGuestFile = fs.existsSync(path.join(workspaceDir, "guest-to-host.txt"));
-      if (!sawGuestFile) await sleep(2000);
+    while (!sawGuestFile) {
+      try {
+        sawGuestFile = fs.readFileSync(g2hPath, "utf8").includes("hello-from-guest");
+      } catch {
+        /* not synced yet */
+      }
+      if (!sawGuestFile) {
+        if (Date.now() > syncDeadline) break;
+        await sleep(2000);
+      }
     }
-    if (!sawGuestFile) throw new Error("guest file never appeared on host workspace");
+    if (!sawGuestFile) throw new Error(`guest file never appeared on host workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
     console.log("✓ guest→host sync (file written in guest visible on host)");
 
     // Egress round trip: guest curl → proxy relay → mux → host proxy → share.
@@ -241,7 +267,7 @@ async function main() {
       `-H 'Host: 127.0.0.1:${shareCfg.port}' ` +
       `http://tproxy.valencebox.test:${shareCfg.port}/); echo "TPROXY_ALLOW_$tcode"`;
     const tproxyAllowOut = await run(tproxyAllowCmd, /TPROXY_ALLOW_\d{3}/, 30000);
-    const tAllowCode = tproxyAllowOut.match(/TPROXY_ALLOW_\d{3}/)?.[1];
+    const tAllowCode = tproxyAllowOut.match(/TPROXY_ALLOW_(\d{3})/)?.[1];
     if (tAllowCode !== "207") {
       throw new Error(`transparent PROPFIND (no HTTP_PROXY) returned ${tAllowCode ?? "?"} (expected 207)`);
     }
@@ -255,7 +281,7 @@ async function main() {
       `dcode=$(env -i PATH=/usr/bin:/bin curl -s -o /dev/null -w '%{http_code}' --max-time 5 ` +
       `http://blocked.valencebox.test:${shareCfg.port}/ || true); echo "TPROXY_DENY_$dcode"`;
     const tproxyDenyOut = await run(tproxyDenyCmd, /TPROXY_DENY_\d{3}/, 20000);
-    const tDenyCode = tproxyDenyOut.match(/TPROXY_DENY_\d{3}/)?.[1];
+    const tDenyCode = tproxyDenyOut.match(/TPROXY_DENY_(\d{3})/)?.[1];
     if (tDenyCode !== "000" && tDenyCode !== "403") {
       throw new Error(`transparent denied host returned ${tDenyCode ?? "?"} (expected 000 or 403)`);
     }

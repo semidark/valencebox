@@ -144,7 +144,8 @@ set GUEST_ARCH=x86_64 && set ACCEL=whpx && npm run test:boot:strict:portable
 
 If WHPX is unavailable/fails, retry with `ACCEL=tcg` — slow (minutes, not seconds) but a valid
 pass/fail for the tunnel. Add `VERBOSE=1` when you need to see the serial console.
-`LOGIN_TIMEOUT=600000` helps on slow TCG hosts.
+`LOGIN_TIMEOUT=600000` helps on slow TCG hosts; `SYNC_TIMEOUT` (default 180000 ms) scales the
+unison sync-wait windows.
 
 **Expected output:** a sequence of `✓` lines ending in
 `ALL PORTABLE STRICT BOOT TESTS PASSED`. Every `✓` line maps to a row in the results table
