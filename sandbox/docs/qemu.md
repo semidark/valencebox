@@ -321,14 +321,20 @@ Key details:
 - Current serial, QMP and PTY transports: Unix sockets on Linux/macOS; loopback TCP on Windows
 
 Built binary (`resources/qemu/linux/qemu-system-x86_64`):
-- 86 MB, static-pie linked (musl), ELF x86-64, QEMU 9.2.4
+- ~90 MB, static-pie linked (musl), ELF x86-64; version pinned in
+  `scripts/qemu.version` (currently 11.1.4), provenance recorded in
+  `resources/qemu/linux/MANIFEST.json`
 - Features: KVM, SLIRP, zstd, QMP
+- `qemu-img` is staged alongside (required by the multi-VM overlay plan)
 - Firmware blobs extracted:
   - `bios-microvm.bin` — qboot BIOS (primary machine type)
   - `bios-256k.bin` — SeaBIOS (kept for compatibility/debug)
-  - `linuxboot.bin`, `linuxboot_dma.bin` — option ROMs for direct kernel boot
+  - `linuxboot_dma.bin` — option ROM for direct kernel boot (`linuxboot.bin`
+    was removed upstream in 11.x)
   - `vgabios-stdvga.bin` — VGA BIOS (unused in `-nographic`)
-- Build script: `scripts/build-qemu.sh` — Alpine 3.20 Docker, libslirp 4.8.0 from source
+  - `efi-virtio.rom`, `kvmvapic.bin` — needed for `-machine pc`
+- Build script: `scripts/build-qemu.sh` — Alpine 3.20 Docker, libslirp 4.8.0
+  from source, hash-verified against `scripts/qemu.sha256`
 
 ### Historical pc smoke test (manual, 2026-07-13)
 
