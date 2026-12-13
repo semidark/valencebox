@@ -278,7 +278,9 @@ DOCKERFILE
     fi
 
     local staged_bins
-    staged_bins="$(cd "${RESOURCE_DIR}/linux" && ls qemu-system-* qemu-img 2>/dev/null)"
+    # || true: ls exits non-zero when qemu-img is absent, which under set -e
+    # would abort the script after a successful build, before the manifest.
+    staged_bins="$(cd "${RESOURCE_DIR}/linux" && { ls qemu-system-* qemu-img 2>/dev/null || true; })"
     emit_manifest linux "${TARGET_LIST}" ${staged_bins}
 
     rm -rf "${tmpd}"
@@ -447,7 +449,7 @@ build_darwin() {
     echo "  verified: no Homebrew runtime references"
 
     local staged_bins
-    staged_bins="$(cd "${out_dir}" && ls qemu-system-* qemu-img 2>/dev/null)"
+    staged_bins="$(cd "${out_dir}" && { ls qemu-system-* qemu-img 2>/dev/null || true; })"
     emit_manifest darwin "${TARGET_LIST}" ${staged_bins}
 
     echo "==> darwin build done"

@@ -53,8 +53,9 @@ export function qemuBinaryPath(arch?: GuestArch): string {
     if (fs.existsSync(p)) return p;
   }
   const binary = arch === "aarch64" ? "qemu-system-aarch64" : "qemu-system-x86_64";
+  const expected = path.join(dir, process.platform === "win32" ? `${binary}.exe` : binary);
   throw new Error(
-    `QEMU binary not found at ${path.join(dir, binary)}.\n` +
+    `QEMU binary not found at ${expected}.\n` +
       `ValenceBox does not use a system-installed QEMU. Build it for this platform first:\n` +
       `  Linux / macOS:  ./scripts/build-qemu.sh\n` +
       `  Windows:        scripts\\build-qemu.ps1`

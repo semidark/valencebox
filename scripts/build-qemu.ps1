@@ -6,7 +6,8 @@
 # MANIFEST.json provenance output. ValenceBox never falls back to a
 # system-installed QEMU — this build is the only QEMU the app will use.
 #
-# Prerequisites: MSYS2 (https://www.msys2.org). If not found, install with:
+# Prerequisites: MSYS2 (https://www.msys2.org) and PowerShell 7 (pwsh).
+# If MSYS2 is not found, install with:
 #   winget install MSYS2.MSYS2
 #
 # Output: sandbox/resources/qemu/win32/
@@ -83,6 +84,12 @@ if (-not (Test-Path $tarballPath)) {
 Verify-Sha256 $tarballPath $tarball
 
 # ── Toolchain packages ──
+# Sync databases/core first: a fresh winget-installed MSYS2 (or one that has
+# not been updated in a while) has stale/absent package databases and pacman
+# -S would fail with "target not found". Each Invoke-Msys is a fresh bash
+# process, so a core update that asks for a shell restart is satisfied
+# naturally between the two calls.
+Invoke-Msys "pacman -Syu --noconfirm --needed" "refreshing MSYS2 package databases"
 $packages = @(
     "make",
     "mingw-w64-x86_64-gcc",
@@ -178,6 +185,9 @@ $manifest = [ordered]@{
     binaries     = $binaries
 }
 $manifestPath = Join-Path $outDir "MANIFEST.json"
-$manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+# .NET WriteAllText writes UTF-8 without BOM on every PowerShell version;
+# Set-Content -Encoding utf8 would add a BOM under powershell.exe 5.1, which
+# JSON.parse in qemuManifest() rejects.
+[IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 3))
 Write-Output "==> $manifestPath"
 Write-Output "==> win32 build done"
