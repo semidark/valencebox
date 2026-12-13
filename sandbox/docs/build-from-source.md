@@ -36,17 +36,36 @@ cd valencebox
 
 No submodule init needed — the QEMU rewrite removed the old v86 submodule.
 
-### 2. Build both QEMU system targets
+### 2. Build the QEMU system targets
 
 ```sh
-TARGET_LIST=x86_64-softmmu,aarch64-softmmu bash scripts/build-qemu.sh darwin
+bash scripts/build-qemu.sh darwin
 ```
 
-What the current Darwin branch does:
-- Fetches QEMU 9.2.4 by default (`QEMU_VERSION` can override), with source at
-  `build/qemu/qemu-9.2.4/` and an in-source `build/` directory
-- Uses the supplied `TARGET_LIST`, with `--enable-slirp`, `--enable-zstd`,
-  `--enable-hvf` and headless macOS flags
+ValenceBox **never falls back to a system QEMU** — the staged build is the only
+QEMU the app runs, so this step is mandatory on every platform. The version is
+pinned in `scripts/qemu.version` and the tarball hash in `scripts/qemu.sha256`;
+all three platform recipes read those files and refuse mismatched sources.
+`QEMU_VERSION` is not an override — edit the pin files to change versions.
+
+Per-platform recipes (each OS builds its own binary natively, no cross-compile):
+
+| Platform | Command | Environment |
+|---|---|---|
+| Linux | `bash scripts/build-qemu.sh linux` | Docker (Alpine, static build) |
+| macOS | `bash scripts/build-qemu.sh darwin` | native, Homebrew build deps |
+| Windows | `scripts\build-qemu.ps1` | native, MSYS2 (`winget install MSYS2.MSYS2`) |
+
+Each recipe stages `qemu-system-*`, `qemu-img`, the firmware blobs and a
+`MANIFEST.json` (version, tarball sha256, target list, binary hashes) under
+`sandbox/resources/qemu/<platform>/`. The app logs the binary version at boot
+and cross-checks it against that manifest.
+
+What the Darwin recipe does:
+- Fetches the pinned QEMU source (hash-verified), with source at
+  `build/qemu/qemu-<version>/` and an in-source `build/` directory
+- Defaults to `x86_64-softmmu,aarch64-softmmu` (override with `TARGET_LIST`),
+  with `--enable-slirp`, `--enable-zstd`, `--enable-hvf` and headless macOS flags
 - Builds and stages `qemu-system-x86_64`, `qemu-system-aarch64` and `qemu-img`
   under `sandbox/resources/qemu/darwin/`, using `sysctl -n hw.logicalcpu` jobs
 - Bundles runtime dylibs into `sandbox/resources/qemu/darwin/lib/`, rewriting
@@ -54,9 +73,8 @@ What the current Darwin branch does:
 - Ad-hoc signs the outputs, applying `hvf-entitlement.plist` to the aarch64 binary
 - Copies the script's selected firmware blobs into `pc-bios/`
 
-Without `TARGET_LIST`, the script defaults to **x86_64-softmmu only**, even on
-Apple Silicon. Enabling HVF in a build does not make the app select x86 HVF;
-the macOS resolver uses HVF only for aarch64 on Apple Silicon. Build time depends
+Enabling HVF in a build does not make the app select x86 HVF; the macOS
+resolver uses HVF only for aarch64 on Apple Silicon. Build time depends
 on the machine, cache and downloads.
 
 Verify:
@@ -271,6 +289,7 @@ docker rmi sandbox-guest sandbox-guest-arm64
 
 | Symptom | Likely cause |
 |---|---|
+| `QEMU binary not found at .../resources/qemu/<platform>/...` | No staged QEMU build; run the platform build from step 2 (there is no system-QEMU fallback) |
 | `otool` shows Homebrew runtime dependencies | Dylib bundling failed in step 2; rebuild QEMU (a dylib's own identity path is not a runtime dependency) |
 | QEMU crashes with "no suitable firmware" | Missing `pc-bios/` files in `resources/qemu/darwin/` |
 | `qemu-img` not found | Bundled `qemu-img` missing and none on `$PATH` |
