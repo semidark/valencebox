@@ -1,6 +1,7 @@
 # Spike results: strict-network containment on Windows
 
-**Branch:** `spike/strict-net-portability` @ a718b21
+**Branch:** `spike/strict-net-portability` @ a718b21 (initial gate); re-passed
+after QEMU build unification + build-script fixes @ c22099d
 **Gate:** `npm run test:boot:strict:portable` with `GUEST_ARCH=x86_64 ACCEL=whpx`
 **Outcome:** `ALL PORTABLE STRICT BOOT TESTS PASSED` — strict containment works on Windows.
 The "Linux-only" status is a verification gap, not an architecture gap.
@@ -8,8 +9,11 @@ The "Linux-only" status is a verification gap, not an architecture gap.
 ## 1. Environment
 
 - OS: Windows 11 Pro, 10.0.26200 (build 26200), x86_64 host, Hyper-V hypervisor present
-- QEMU: **bundled** `sandbox/resources/qemu/win32/qemu-system-x86_64.exe`, version 11.0.50
-  (v11.0.0-12631-g54e84cdc7a); firmware dir `resources/qemu/win32/pc-bios`
+- QEMU: initial gate run used the bundled `sandbox/resources/qemu/win32/qemu-system-x86_64.exe`,
+  version 11.0.50 (v11.0.0-12631-g54e84cdc7a) — no provenance, see F8. After the
+  unified build flow was merged, `scripts\build-qemu.ps1` built the pinned **11.1.4**
+  natively (MSYS2 UCRT64) and the gate was re-passed against it (F8 closure).
+  Firmware dir `resources/qemu/win32/pc-bios`
 - Node v26.5.0, npm 11.17.0 (scoop), Git Bash (C:\Program Files\Git), OpenSSH_for_Windows_9.5p2
 - Docker Desktop 29.6.1 (WSL2 backend); WSL distro `Ubuntu` (2)
 - Accelerator: **whpx** (machine `microvm`, resolved automatically); no stray-QEMU or firewall
@@ -30,6 +34,7 @@ The "Linux-only" status is a verification gap, not an architecture gap.
 
 | Check | Result | Notes |
 |---|---|---|
+| QEMU build (`scripts\build-qemu.ps1`, MSYS2 UCRT64) | pass | native build of pinned 11.1.4; `MANIFEST.json` emitted with binary hashes; needed 2 script fixes (git, diffutils) + SAC off — see F8 closure, F9 |
 | Node pre-flight (unit/egress/share) | pass | `test:egress` needed `C:\tmp` to exist — see finding F1 |
 | images build (Docker) | partial | `docker build` + `docker export` pass; host-side steps of `build-guest.sh` fail on Windows — see findings F2–F4. Completed manually in WSL (root) |
 | boot to login (`-nic none`) | pass | **34.5 s** (WHPX, microvm) |
@@ -51,6 +56,10 @@ worked over them without issues.
 
 `✓ boot to login prompt in 34.5s` (WHPX + microvm, 512 MB RAM, cold qcow2).
 Full gate wall time ≈ 2 min including sync round trips.
+
+Re-run against the self-built 11.1.4 (see F8 closure): `✓ boot to login prompt
+in 59.4s` — same hardware and accelerator; not isolated whether the delta is
+cold disk cache or the newer QEMU build. Both well within the gate timeout.
 
 ## 4. Findings
 
@@ -148,6 +157,20 @@ for the shipped artifact. (The runtime no longer falls back to system QEMU at
 all, so the bundled binary is the only thing the app can use — which makes its
 provenance matter more, not less.)
 
+**Closure (same session):** `scripts\build-qemu.ps1` now builds the pinned
+**11.1.4** natively on this host (MSYS2 UCRT64). The staged
+`resources/qemu/win32/MANIFEST.json` reports `qemuVersion: 11.1.4`, the pinned
+tarball sha256, and per-binary sha256; `qemu-system-x86_64.exe --version` and
+`qemu-img --version` both report 11.1.4. Two build-script gaps surfaced and
+were fixed on this branch (both Windows-only, absent in the Linux recipe):
+`git` was not installed (meson fetches the `dtc`/libfdt subproject via
+`wrap-git`; the tarball doesn't bundle it and MSYS2 has no UCRT64 dtc package)
+and `diff` was missing (the qapi-schema tests need it; Linux containers ship
+diffutils). The gate was then re-run against the self-built binary:
+`ALL PORTABLE STRICT BOOT TESTS PASSED` (boot 59.4s, WHPX + microvm). The
+Windows column is now verified against the pinned, provenanced QEMU — F8
+resolved. SAC had to be disabled first (see F9).
+
 ### F9 — Smart App Control blocks the MSYS2 build toolchain; Developer Mode does not disable it
 
 `scripts\build-qemu.ps1` could not get past the pacman dependency step: pacman
@@ -226,6 +249,11 @@ valencebox-mux` → `active`; `curl https://semidark.net` (guest terminal) →
 CONNECT tunnel established on the host proxy, i.e. egress rode the mux tunnel
 into `EgressProxy` as designed. No `platform ... falling back` warning appeared.
 
+*Note:* this check was run against the then-bundled 11.0.50. The automated gate
+was subsequently re-passed against the self-built 11.1.4 (F8 closure) using the
+same `qemu.ts` argument construction the app path uses; the app-path check was
+not repeated against 11.1.4.
+
 ## 6. Conclusion
 
 Strict containment is **verified on Windows x86_64 + WHPX** end to end, including
@@ -235,11 +263,12 @@ Windows as strict-capable once the image-build ergonomics (F2/F3) and the
 Node-26 Electron install issue (F4) are addressed.
 
 **Scope of the findings:** F1–F4 and F7 affect the **Windows developer workflow
-only**. F8 is a release-engineering gap (win32 QEMU provenance/version drift) and
-applies to the shipped artifact; F9 (Smart App Control) is likewise a
-release-engineering requirement — the bundled win32 QEMU must be Authenticode-
-signed or the app must document a SAC-off requirement, because SAC blocks
-unsigned binaries with no per-app bypass. The shipped app bundles QEMU and pre-built guest
+only**. F8 (win32 QEMU provenance/version drift) was a release-engineering gap
+and is now **resolved on this branch**: `scripts\build-qemu.ps1` produces a
+hash-verified 11.1.4 and the gate re-passed against it. F9 (Smart App Control)
+remains a release-engineering requirement — the bundled win32 QEMU must be
+Authenticode-signed or the app must document a SAC-off requirement, because SAC
+blocks unsigned binaries with no per-app bypass. The shipped app bundles QEMU and pre-built guest
 images and requires none of those tools at runtime — no WSL, Docker, Git Bash, or
 `qemu-img` (nothing in the TS source invokes `qemu-img`). The only runtime
 variable is the accelerator: WHPX needs the "Virtual Machine Platform" feature;
