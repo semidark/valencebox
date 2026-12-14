@@ -5,7 +5,9 @@
 //   ACCEL=auto|kvm|hvf|whpx|tcg (default auto — same resolution as the app)
 //   LOGIN_TIMEOUT=<ms>          (default 300000; TCG hosts may need more)
 //   SYNC_TIMEOUT=<ms>           (default 180000; unison first-cycle budget)
-//   SCRATCH=<dir>               (default: OS temp dir; DELETED on cleanup)
+//   SCRATCH=<dir>               (default: OS temp dir; DELETED on cleanup. On
+//                                macOS use a short path like /tmp/vb-spike —
+//                                $TMPDIR busts the 104-byte sun_path limit)
 //   VERBOSE=1                   (echo serial console)
 //
 // Examples:

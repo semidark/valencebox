@@ -96,10 +96,13 @@ If all 8 pass on your platform, strict containment is verified there.
   `qemuBinaryPath()`/`firmwareDir()` throw when the staged build is missing, so
   you must build before running anything. Do not install QEMU from a package
   manager for this spike.
-  - macOS: `TARGET_LIST="aarch64-softmmu,x86_64-softmmu" ./scripts/build-qemu.sh darwin`
-    (the script defaults to `x86_64-softmmu` only; Apple Silicon needs
-    `qemu-system-aarch64`. The script bundles dylibs and ad-hoc signs with the
-    checked-in HVF entitlement.) Homebrew is used only for **build-time** deps
+  - macOS: `bash scripts/build-qemu.sh` (from the repo root; the darwin recipe
+    defaults to `x86_64-softmmu,aarch64-softmmu` so one staged dir serves any Mac —
+    Apple Silicon needs `qemu-system-aarch64`). The script bundles dylibs and
+    ad-hoc signs with the checked-in HVF entitlement, and passes `-Dpvg=disabled`
+    because QEMU 11.1.4's apple-gfx device does not compile against the macOS 27
+    SDK (ParavirtualizedGraphics obsoleted; see RESULTS-macos.md F-M2).
+    Homebrew is used only for **build-time** deps
     (meson, ninja, pkg-config, pixman, glib) — never as a runtime QEMU source.
   - Linux: `./scripts/build-qemu.sh linux` (static build with KVM; includes `qemu-img`).
   - Windows: `scripts\build-qemu.ps1` — native MSYS2 UCRT64 build (needs MSYS2,
@@ -153,8 +156,12 @@ report; you may still continue with the boot test, but note it in the matrix.
 macOS (Apple Silicon):
 
 ```sh
-GUEST_ARCH=aarch64 ACCEL=hvf npm run test:boot:strict:portable
+GUEST_ARCH=aarch64 ACCEL=hvf SCRATCH=/tmp/vb-spike npm run test:boot:strict:portable
 ```
+
+`SCRATCH` **must be a short path on macOS** (e.g. `/tmp/vb-spike`): the default
+`$TMPDIR` (`/var/folders/…/T/`) pushes the serial/mux unix-socket paths past
+macOS's 104-byte `sun_path` limit and QEMU exits immediately (see RESULTS-macos.md F-M1).
 
 Windows (try WHPX first):
 
@@ -199,7 +206,7 @@ env -i PATH=/usr/bin:/bin curl -sI http://example.com | head -1   # must NOT han
 ```
 
 Also check the main-process log for the line
-`[network] strict containment: virtio-serial mux tunnel (no guest NIC)` and the absence of the
+`[network] mode: strict (virtio-serial mux tunnel, no NIC)` and the absence of the
 `platform ... does not support ... falling back` warning.
 
 ### 5.4 Known traps (do not debug these)
@@ -216,7 +223,16 @@ Also check the main-process log for the line
 - **Windows firewall** may prompt for `qemu-system-x86_64.exe` on first boot (loopback TCP).
   Allow private networks.
 - The test **deletes its scratch dir** (`SCRATCH` env, default OS temp dir). Never point
-  `SCRATCH` at anything you care about.
+  `SCRATCH` at anything you care about. On **macOS** the default is unusable: the per-user
+  `$TMPDIR` exceeds the 104-byte unix-socket path limit once `serial.sock` is appended and
+  QEMU dies at startup — always set a short `SCRATCH` like `/tmp/vb-spike`.
+- **Electron install silently no-ops on Node 26** (both OSes): npm's install-script gating
+  blocks electron's postinstall, and after approving it, `install.js` exits 0 without
+  extracting anything (the `extract-zip` promise never settles). The app path (`npm start`)
+  then fails. Workaround: extract the cached zip (`~/Library/Caches/electron/…` or
+  `%LOCALAPPDATA%\electron\Cache\…`) into `node_modules/electron/dist/` and write
+  `path.txt` with the binary's relative path, **no trailing newline**. The automated gate
+  runs under tsx and is unaffected. See RESULTS-macos.md F-M3 / RESULTS-windows.md F4.
 - **Orphaned QEMU after a hard kill:** Ctrl-C or externally killing the test skips cleanup; the
   QEMU process keeps running (RAM + the qcow2 stay held) and a later run may fail confusingly.
   Before each run make sure no stray QEMU is alive: `pgrep -fl qemu-system` (macOS) or

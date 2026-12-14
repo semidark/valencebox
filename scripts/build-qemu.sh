@@ -328,6 +328,10 @@ build_darwin() {
     mkdir -p "${build_dir}"
 
     echo "==> configuring QEMU (${TARGET_LIST}, slirp, zstd, hvf)"
+    # -Dpvg=disabled: QEMU 11.1.4's apple-gfx device (ParavirtualizedGraphics,
+    # macOS-guest GPU passthrough) fails to compile against the macOS 27 SDK
+    # (PGTask_t et al. obsoleted in macOS 27.0). PVG is irrelevant for
+    # ValenceBox's headless Linux guests. See RESULTS-macos.md F-M2.
     (
         cd "${build_dir}"
         ../configure \
@@ -340,7 +344,8 @@ build_darwin() {
             --disable-gcrypt \
             --disable-gnutls \
             --disable-nettle \
-            --disable-werror
+            --disable-werror \
+            -Dpvg=disabled
     )
 
     echo "==> building all system targets (${jobs} jobs)"

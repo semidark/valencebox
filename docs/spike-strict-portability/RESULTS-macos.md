@@ -15,7 +15,7 @@
   `MANIFEST.json` (`qemuVersion: 11.1.4`, `targetList: x86_64-softmmu,aarch64-softmmu`,
   tarball sha256-verified, dylibs bundled, ad-hoc signed with the checked-in
   HVF entitlement — verified via `codesign -d --entitlements`). Build required
-  one local configure flag — see finding **F-M2**.
+  the `-Dpvg=disabled` configure flag — see finding **F-M2**.
 - Guest image: `./scripts/build-guest.sh --arch arm64` (Docker Desktop 29.9.3),
   built fresh on this branch (includes the `valencebox-mux` Rust daemon).
 - Node v26.12.1, npm 11.20.0, OpenSSH system client.
@@ -89,12 +89,12 @@ default on darwin, or shorter subdir names, or `--short tmpdir` in the test.
 Any macOS 27 host building QEMU 11.1.4 natively hits this (`ninja: build
 stopped: subcommand failed` at `libsystem.a.p/hw_display_apple-gfx.m.o`).
 
-Workaround applied locally (uncommitted): added `-Dpvg=disabled` to the darwin
-configure invocation in `scripts/build-qemu.sh`. PVG (`-device pvgsa`/macOS
-guest GPU passthrough) is irrelevant to ValenceBox — guests are headless Linux —
-so disabling it is safe for this product, but the decision belongs upstream or
-in the pinned build recipe (e.g. conditional on SDK ≥ 27, or `-Dpvg=disabled`
-unconditionally for darwin). The built binary was verified: `qemu-system-aarch64
+Workaround applied and **committed on this branch**: `-Dpvg=disabled` added to the
+darwin configure invocation in `scripts/build-qemu.sh` (with an explanatory
+comment). PVG (`-device pvgsa`/macOS guest GPU passthrough) is irrelevant to
+ValenceBox — guests are headless Linux — so disabling it is safe for this
+product, but upstream or a smarter SDK-conditional flag would be the proper
+long-term fix. The built binary was verified: `qemu-system-aarch64
 --version` → 11.1.4, HVF entitlement present, boots both the gate and the app.
 
 ### F-M3 — electron binary install fails on Node 26 (reproduces Windows F4 on darwin)
@@ -200,7 +200,8 @@ provenance gap for darwin).
 macOS is in better shape than Windows for the rework: the image build works
 unmodified (no F2/F3 equivalents) and boot is ~40× faster than the Windows/WHPX
 measurement (0.9 s vs 34.5 s). Release-engineering notes: (a) the darwin QEMU
-build needs the F-M2 `pvg` decision before it is reproducible on macOS 27 SDK
+build now carries `-Dpvg=disabled` (F-M2) and is reproducible on macOS 27 SDK
 hosts; (b) the gate needs the F-M1 short-`SCRATCH` default to work out of the
-box on macOS; (c) F-M3 (electron-on-Node-26) is a developer-workflow issue on
+box on macOS (documented in HANDOVER §5.2, proper fix deferred to the rework);
+(c) F-M3 (electron-on-Node-26) is a developer-workflow issue on
 both OSes, not a runtime one — the shipped app bundles its Electron.
