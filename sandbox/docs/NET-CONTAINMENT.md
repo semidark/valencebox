@@ -134,9 +134,10 @@ Windows and TCG are unmeasured; TCG coverage is required by the M3 gate.
 
 - `egress.enforce?: boolean` — strict mode. Default `true` on Linux (the M3 gate
   passed: strict boot is verified on KVM and TCG). `false` selects the legacy
-  SLIRP path unchanged. On platforms where the tunnel is unverified (macOS,
-  Windows) a requested strict mode falls back to legacy with a warning (see
-  below).
+  SLIRP path unchanged. The tunnel itself is now also boot-verified on macOS and
+  Windows via the portability spike (`docs/spike-strict-portability/RESULTS-*.md`),
+  but the shipped platform gate still falls back to legacy with a warning there
+  (see below) until the rework removes it.
 - `egress.upstreamProxy?: string` — **host-side** proxy chaining for
   corporate networks. `EgressProxy` outbound connections dial through the
   upstream proxy: CONNECT tunnels use HTTP CONNECT to the upstream, while plain
@@ -155,8 +156,11 @@ Windows and TCG are unmeasured; TCG coverage is required by the M3 gate.
   clear message. (Validation runs on the loaded config; it does not rely on
   the silent `JSON.parse` → `{}` fallback for correctness.)
 - Platform gating follows the standing decision: strict requested but the
-  tunnel path unverified on a platform (macOS HVF, Windows) → warning +
-  SLIRP fallback, never a silent strict boot.
+  tunnel path unverified on a platform → warning + SLIRP fallback, never a
+  silent strict boot. The spike gate has since verified the tunnel on macOS
+  HVF and Windows (see `docs/spike-strict-portability/`), so the gate's
+  "unverified" premise no longer holds there; the fallback stays in the
+  shipped code until the rework removes the platform gate.
 
 ## Milestones
 

@@ -61,17 +61,23 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
 - **Snapshots are not implemented.** The legacy `saveSnapshot` IPC handler is
   a no-op. QMP migration/compression is a future proposal, not a working backend;
   future RAM/device-state restore also requires compatible writable-disk state.
-- Target platforms: **Linux + macOS + Windows**; strict mode is verified on
-  Linux (microvm/KVM and pc/TCG boot tests) only.
+- Target platforms: **Linux + macOS + Windows**; strict mode is boot-verified on
+  all three: Linux (microvm/KVM and pc/TCG boot tests), macOS
+  (aarch64/HVF unix-socket transports) and Windows (x86_64/WHPX loopback-TCP
+  transports) via the spike gate — see
+  `docs/spike-strict-portability/RESULTS-macos.md` and `RESULTS-windows.md`.
 - **Spike branch note (`spike/strict-net-portability`):** this branch adds a
   verification spike for strict mode on macOS/Windows: the
   `VALENCEBOX_FORCE_STRICT=1` env override bypasses the Linux-only platform
   gate in `main.ts` (app path only), and `npm run test:boot:strict:portable`
   (`test/boot-strict-portable.test.ts`, parameterized by `GUEST_ARCH`/`ACCEL`)
-  drives strict boot directly. Until `docs/spike-strict-portability/RESULTS-*.md`
-  reports passes, all "strict is Linux-only / falls back to legacy" statements
-  in this file remain the shipped behavior. See
-  `docs/spike-strict-portability/HANDOVER.md` for the spike procedure.
+  drives strict boot directly. **Spike outcome: the gate passes on macOS and
+  Windows** — the tunnel architecture is host-OS-portable and the Linux-only
+  platform gate is a verification artifact, not an architecture limit. The
+  shipped fallback behavior (strict requested on macOS/Windows → legacy SLIRP
+  with a warning) is unchanged on this branch; removing the gate is the rework
+  that this spike gates. See `docs/spike-strict-portability/HANDOVER.md` for
+  the procedure and the RESULTS docs for findings.
 
 ## Bootstrap
 
