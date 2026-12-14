@@ -23,6 +23,8 @@ The "Linux-only" status is a verification gap, not an architecture gap.
   strict-mode guest code on this branch — and had to be rebuilt. The gate
   silently uses whatever is in `images/`, so a stale root image would produce
   confusing mux failures; always rebuild after pulling guest-side changes.
+- Smart App Control was `On` and blocked the MSYS2 toolchain needed by
+  `scripts\build-qemu.ps1`; it had to be toggled off manually — see finding F9.
 
 ## 2. Matrix
 
@@ -146,6 +148,37 @@ for the shipped artifact. (The runtime no longer falls back to system QEMU at
 all, so the bundled binary is the only thing the app can use — which makes its
 provenance matter more, not less.)
 
+### F9 — Smart App Control blocks the MSYS2 build toolchain; Developer Mode does not disable it
+
+`scripts\build-qemu.ps1` could not get past the pacman dependency step: pacman
+reported `GPGME error: Invalid crypto engine` and freshly installed binaries
+(`vercmp.exe`, `gpg.exe`) failed silently with exit status `0xC0E90002`. The
+Code Integrity operational log (events 3077/3033) named the cause: **Smart App
+Control** was blocking unsigned MSYS2 binaries (`gpg.exe` attempting to load
+`msys-sqlite3-0.dll` failed the signing level check). SAC state was `On`
+(`VerifiedAndReputablePolicyState=1`).
+
+The Microsoft SAC FAQ implies Developer Mode turns SAC off ("Your device is
+enterprise-managed or developer-mode has been configured"), but that is a
+heuristic detection ("*if we detect* that you're one of those users") and it did
+**not** fire here: Developer Mode was enabled (`AllowDevelopmentWithoutDevLicense=1`)
+and the machine rebooted, yet SAC remained `On`. The manual toggle — Windows
+Security → App & browser control → Smart App Control settings → **Off** — took
+effect immediately (no reboot), after which `gpg` ran, the pacman keyring
+initialized cleanly, and the build proceeded. Per the same FAQ, recent Windows
+updates (this host: 26H2) allow SAC to be re-enabled afterwards without a clean
+installation, so the historical one-way penalty no longer applies.
+
+**Product-level consequence:** SAC blocks unsigned binaries on end-user
+machines, and the win32 release bundles a self-built, unsigned QEMU
+(`qemu-system-x86_64.exe` + ~120 DLLs). End users with SAC enabled may be
+unable to launch the app at all — the same "not trusted, no valid signature →
+block" rule applies to our staged binaries exactly as it applied to MSYS2's.
+The Windows release therefore needs Authenticode signing of the bundled QEMU
+tree (or an explicitly documented SAC-off requirement). There is no per-app
+allowlist in SAC ("There is currently no way to bypass Smart App Control
+protection for individual apps"), so signing is the only clean answer.
+
 ## 5. Verbatim log tail (gate)
 
 ```
@@ -203,7 +236,10 @@ Node-26 Electron install issue (F4) are addressed.
 
 **Scope of the findings:** F1–F4 and F7 affect the **Windows developer workflow
 only**. F8 is a release-engineering gap (win32 QEMU provenance/version drift) and
-applies to the shipped artifact. The shipped app bundles QEMU and pre-built guest
+applies to the shipped artifact; F9 (Smart App Control) is likewise a
+release-engineering requirement — the bundled win32 QEMU must be Authenticode-
+signed or the app must document a SAC-off requirement, because SAC blocks
+unsigned binaries with no per-app bypass. The shipped app bundles QEMU and pre-built guest
 images and requires none of those tools at runtime — no WSL, Docker, Git Bash, or
 `qemu-img` (nothing in the TS source invokes `qemu-img`). The only runtime
 variable is the accelerator: WHPX needs the "Virtual Machine Platform" feature;
