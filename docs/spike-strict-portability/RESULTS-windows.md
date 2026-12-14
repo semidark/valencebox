@@ -192,15 +192,20 @@ initialized cleanly, and the build proceeded. Per the same FAQ, recent Windows
 updates (this host: 26H2) allow SAC to be re-enabled afterwards without a clean
 installation, so the historical one-way penalty no longer applies.
 
-**Product-level consequence:** SAC blocks unsigned binaries on end-user
-machines, and the win32 release bundles a self-built, unsigned QEMU
-(`qemu-system-x86_64.exe` + ~120 DLLs). End users with SAC enabled may be
-unable to launch the app at all — the same "not trusted, no valid signature →
-block" rule applies to our staged binaries exactly as it applied to MSYS2's.
-The Windows release therefore needs Authenticode signing of the bundled QEMU
-tree (or an explicitly documented SAC-off requirement). There is no per-app
-allowlist in SAC ("There is currently no way to bypass Smart App Control
-protection for individual apps"), so signing is the only clean answer.
+**Product-level consequence (confirmed):** SAC blocks unsigned binaries on
+end-user machines, and the win32 release bundles a self-built, unsigned QEMU
+(`qemu-system-x86_64.exe` + `qemu-img.exe` + 15 UCRT DLLs, all `NotSigned` per
+`Get-AuthenticodeSignature`). This is not hypothetical: after the build, SAC was
+re-enabled on this host and `qemu-system-x86_64.exe` was **blocked on launch** —
+the same "not trusted, no valid signature → block" rule that stopped MSYS2's
+binaries applies verbatim to our staged artifact. (The older bundled 11.0.50
+happened to pass SAC's cloud-reputation check earlier the same day, so the
+outcome is a per-hash lottery with no user-facing allowlist — which is worse
+than a deterministic block, not better.) End users on a SAC-enforcing machine
+therefore cannot launch the app. The Windows release must Authenticode-sign the
+bundled QEMU tree (or ship an explicitly documented SAC-off requirement). There
+is no per-app allowlist in SAC ("There is currently no way to bypass Smart App
+Control protection for individual apps"), so signing is the only clean answer.
 
 ## 5. Verbatim log tail (gate)
 
@@ -266,9 +271,10 @@ Node-26 Electron install issue (F4) are addressed.
 only**. F8 (win32 QEMU provenance/version drift) was a release-engineering gap
 and is now **resolved on this branch**: `scripts\build-qemu.ps1` produces a
 hash-verified 11.1.4 and the gate re-passed against it. F9 (Smart App Control)
-remains a release-engineering requirement — the bundled win32 QEMU must be
-Authenticode-signed or the app must document a SAC-off requirement, because SAC
-blocks unsigned binaries with no per-app bypass. The shipped app bundles QEMU and pre-built guest
+is a **confirmed** release-engineering blocker — re-enabling SAC on this host
+blocked the freshly built unsigned `qemu-system-x86_64.exe` on launch, so the
+bundled win32 QEMU must be Authenticode-signed or the app must document a
+SAC-off requirement; SAC has no per-app bypass. The shipped app bundles QEMU and pre-built guest
 images and requires none of those tools at runtime — no WSL, Docker, Git Bash, or
 `qemu-img` (nothing in the TS source invokes `qemu-img`). The only runtime
 variable is the accelerator: WHPX needs the "Virtual Machine Platform" feature;
