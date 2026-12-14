@@ -88,13 +88,25 @@ If all 8 pass on your platform, strict containment is verified there.
 
 - **Node ≥ 20** and npm.
 - **Docker** (Docker Desktop on macOS/Windows) — used only to build the guest images.
-- **QEMU on PATH** (`qemu-system-x86_64` and/or `qemu-system-aarch64`, plus `qemu-img`). The app
-  prefers bundled binaries under `resources/qemu/<platform>/`, but `src/main/qemu.ts` falls back
-  to PATH when they are absent. For this spike, PATH QEMU is fine and expected — you are testing
-  the tunnel and containment, not the packaging story. Version ≥ 9.x recommended.
-  - macOS: `brew install qemu`
-  - Windows: install from https://qemu.weilnetz.de/w64/ (or `winget install qemu`), make sure the
-    install dir is on `PATH` in the shell you test from.
+- **QEMU built by the shared build flow** — `./scripts/build-qemu.sh` (repo root;
+  `npm run build:qemu` from `sandbox/`) builds the pinned `QEMU_VERSION` from the
+  upstream tarball into `sandbox/resources/qemu/<platform>/` — the same artifacts
+  the product ships, so the spike verifies what you build. Do **not** install QEMU
+  from a package manager for this spike; the PATH fallback in `qemu.ts` is a dev
+  convenience, not the spike procedure.
+  - macOS: `TARGET_LIST="aarch64-softmmu,x86_64-softmmu" ./scripts/build-qemu.sh darwin`
+    (Apple Silicon needs `qemu-system-aarch64`; the script bundles dylibs and ad-hoc
+    signs with the checked-in HVF entitlement). Homebrew is used only for
+    **build-time** deps (meson, ninja, pkg-config, pixman, glib) — never as a
+    runtime QEMU source.
+  - Linux: `./scripts/build-qemu.sh linux` (static build with KVM).
+  - Windows: `build_win32` in the script is currently a **placeholder** (MinGW
+    cross-build not implemented). Whatever binary sits under
+    `resources/qemu/win32/` is what gets tested — record its exact version and
+    provenance in your report.
+  - `qemu-img` (needed by `build-guest.sh`) must come from the same build: the
+    darwin build produces it; the linux build does not yet — note which one you
+    used.
 - **An `ssh` client on PATH** (OpenSSH ships with macOS and Windows 10+).
 - **Windows only:** **Git Bash** — `scripts/build-guest.sh` is POSIX shell and will not run in
   PowerShell. Run the image build from Git Bash; the tests themselves run in any shell.
@@ -197,8 +209,10 @@ Also check the main-process log for the line
   Do not try to "fix" the x86_64/TCG combo during this spike.
 - **Windows named pipes:** QEMU 9.2.4 named-pipe chardevs are broken; the code already uses
   loopback TCP on Windows. If you see TCP sockets in the logs, that is by design, not a bug.
-- **First HVF run** may need macOS permission prompts (QEMU from Homebrew is not signed with your
-  identity; Gatekeeper may complain once).
+- **macOS code signing:** `build-qemu.sh darwin` ad-hoc signs the built binaries
+  (with the HVF entitlement for `qemu-system-aarch64`), so Gatekeeper prompts are
+  not expected. If macOS refuses to launch the binary, re-run the build script —
+  do not "fix" it by approving a Homebrew or downloaded QEMU.
 - **Windows firewall** may prompt for `qemu-system-x86_64.exe` on first boot (loopback TCP).
   Allow private networks.
 - The test **deletes its scratch dir** (`SCRATCH` env, default OS temp dir). Never point

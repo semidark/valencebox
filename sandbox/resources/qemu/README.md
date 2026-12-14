@@ -5,35 +5,29 @@ Each platform directory (`linux/`, `darwin/`, `win32/`) contains
 
 ## Source
 
-### Linux
-
-On Debian/Ubuntu: `apt install qemu-system-x86` and symlink the binary.
-For a portable build, use the QEMU project's own `--enable-static`:
+**All platforms build from the pinned upstream tarball via
+`scripts/build-qemu.sh` (repo root, or `npm run build:qemu` from `sandbox/`).**
+That is the single build-centred flow; do not populate these directories from
+package managers or downloaded binaries. The script pins `QEMU_VERSION`
+(override with `QEMU_VERSION=x.y.z`), builds per-platform recipes into
+`resources/qemu/<platform>/`, bundles the needed firmware blobs, and (on macOS)
+bundles dylibs and ad-hoc codesigns with `hvf-entitlement.plist`.
 
 ```sh
-# From QEMU source tree
-./configure --target-list=x86_64-softmmu --enable-static --enable-kvm
-make -j$(nproc)
+./scripts/build-qemu.sh linux    # static build, KVM enabled
+./scripts/build-qemu.sh darwin   # HVF enabled; set TARGET_LIST to include aarch64-softmmu on Apple Silicon
+./scripts/build-qemu.sh win32    # PLACEHOLDER: MinGW cross-build not implemented yet
 ```
 
-The static binary has no runtime library dependencies and works on any Linux
-kernel ≥ the build host's glibc minimum. It includes KVM support if built with
-`--enable-kvm` (runtime-detected via `/dev/kvm`).
-
-Prebuilt static binaries can be obtained from:
-- https://github.com/marcan/qemu-static (community builds)
-- QEMU release tarballs + `--enable-static`
-
-### macOS
-
-Build from source with `--enable-hvf` or use Homebrew: `brew install qemu`.
-The Homebrew binary has HVF support and is portable as long as its dylib deps
-are bundled.
-
-### Windows
-
-Build from source with `--enable-whpx` or use a prebuilt Windows binary from
-https://qemu.weilnetz.de/ — ensure WHPX acceleration is compiled in.
+- **Linux:** static musl build (Alpine container), `--enable-kvm --enable-slirp`;
+  the script verifies the binaries are statically linked.
+- **macOS:** native build with `--enable-hvf --enable-slirp --enable-zstd`;
+  also produces `qemu-img`. Build-time deps (meson, ninja, pkg-config, pixman,
+  glib) come from Homebrew on the build machine only; the script fails if any
+  Homebrew paths leak into the staged binaries' load commands.
+- **Windows:** not yet implemented in the script (needs a MinGW cross-build with
+  `--enable-whpx`). Until then, whatever is checked in under `win32/` is
+  unversioned by the shared flow — record its provenance wherever it is used.
 
 ## Dev workflow
 

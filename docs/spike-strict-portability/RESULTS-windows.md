@@ -131,6 +131,19 @@ rather than "not a valid exe". Lesson: keep stray executables out of the package
 root; if npm-run bin resolution acts bizarrely, check for same-named files in the
 package directory before suspecting the real binary.
 
+### F8 — bundled win32 QEMU is outside the shared build flow (version drift)
+
+The gate ran against the bundled `resources/qemu/win32/qemu-system-x86_64.exe`,
+which reports **11.0.50 (v11.0.0-12631-g54e84cdc7a)** — a dev-snapshot build.
+`scripts/build-qemu.sh` pins `QEMU_VERSION=9.2.4` and its `build_win32()` is a
+placeholder (MinGW cross-build not implemented), so the shipped-for-Windows
+binary was produced outside the build-centred flow and its provenance is not
+recorded in the repo. Consequences: (a) "same QEMU version on all platforms"
+does not currently hold; (b) this spike verified the tunnel against 11.0.50, not
+against the pinned version. Before treating the Windows column as verified for
+the shipped artifact, implement the win32 cross-build (or otherwise pin and
+document the win32 binary) and re-run the gate on the pinned build.
+
 ## 5. Verbatim log tail (gate)
 
 ```
@@ -187,11 +200,13 @@ Windows as strict-capable once the image-build ergonomics (F2/F3) and the
 Node-26 Electron install issue (F4) are addressed.
 
 **Scope of the findings:** F1–F4 and F7 affect the **Windows developer workflow
-only**. The shipped app bundles QEMU and pre-built guest images and requires none
-of those tools at runtime — no WSL, Docker, Git Bash, or `qemu-img` (nothing in
-the TS source invokes `qemu-img`). The only runtime variable is the accelerator:
-WHPX needs the "Virtual Machine Platform" feature; machines without it fall back
-to TCG (functional, much slower boots). Corollary for release engineering: guest
-images must be built in Linux CI from the release commit — Windows build hosts
-cannot produce them without elevation/dev-mode workarounds (F2), and the boot
-gate will happily pass on stale images (see Setup notes).
+only**. F8 is a release-engineering gap (win32 QEMU provenance/version drift) and
+applies to the shipped artifact. The shipped app bundles QEMU and pre-built guest
+images and requires none of those tools at runtime — no WSL, Docker, Git Bash, or
+`qemu-img` (nothing in the TS source invokes `qemu-img`). The only runtime
+variable is the accelerator: WHPX needs the "Virtual Machine Platform" feature;
+machines without it fall back to TCG (functional, much slower boots). Corollary
+for release engineering: guest images must be built in Linux CI from the release
+commit — Windows build hosts cannot produce them without elevation/dev-mode
+workarounds (F2), and the boot gate will happily pass on stale images (see Setup
+notes).
