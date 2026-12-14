@@ -131,18 +131,20 @@ rather than "not a valid exe". Lesson: keep stray executables out of the package
 root; if npm-run bin resolution acts bizarrely, check for same-named files in the
 package directory before suspecting the real binary.
 
-### F8 — bundled win32 QEMU is outside the shared build flow (version drift)
+### F8 — bundled win32 QEMU predates the unified build flow (no provenance)
 
 The gate ran against the bundled `resources/qemu/win32/qemu-system-x86_64.exe`,
-which reports **11.0.50 (v11.0.0-12631-g54e84cdc7a)** — a dev-snapshot build.
-`scripts/build-qemu.sh` pins `QEMU_VERSION=9.2.4` and its `build_win32()` is a
-placeholder (MinGW cross-build not implemented), so the shipped-for-Windows
-binary was produced outside the build-centred flow and its provenance is not
-recorded in the repo. Consequences: (a) "same QEMU version on all platforms"
-does not currently hold; (b) this spike verified the tunnel against 11.0.50, not
-against the pinned version. Before treating the Windows column as verified for
-the shipped artifact, implement the win32 cross-build (or otherwise pin and
-document the win32 binary) and re-run the gate on the pinned build.
+which reports **11.0.50 (v11.0.0-12631-g54e84cdc7a)** and has **no
+`MANIFEST.json`** — it predates the unified build flow (merged into this branch
+from `feat/qemu-build-unification`: `scripts/qemu.version` pins **11.1.4**,
+hash-verified via `scripts/qemu.sha256`, native win32 build via
+`scripts/build-qemu.ps1` on MSYS2 UCRT64). Consequences: (a) this spike verified
+the tunnel against an unprovenanced 11.0.50 snapshot, not the pinned 11.1.4;
+(b) the Windows column should be re-verified by running `scripts\build-qemu.ps1`
+and re-running the gate against the built binary before treating it as verified
+for the shipped artifact. (The runtime no longer falls back to system QEMU at
+all, so the bundled binary is the only thing the app can use — which makes its
+provenance matter more, not less.)
 
 ## 5. Verbatim log tail (gate)
 

@@ -5,29 +5,32 @@ Each platform directory (`linux/`, `darwin/`, `win32/`) contains
 
 ## Source
 
-**All platforms build from the pinned upstream tarball via
-`scripts/build-qemu.sh` (repo root, or `npm run build:qemu` from `sandbox/`).**
-That is the single build-centred flow; do not populate these directories from
-package managers or downloaded binaries. The script pins `QEMU_VERSION`
-(override with `QEMU_VERSION=x.y.z`), builds per-platform recipes into
-`resources/qemu/<platform>/`, bundles the needed firmware blobs, and (on macOS)
-bundles dylibs and ad-hoc codesigns with `hvf-entitlement.plist`.
+**All platforms build natively from the tarball pinned in `scripts/qemu.version`
+(single source of truth; tarball hashes in `scripts/qemu.sha256`).** That is the
+single build-centred flow; do not populate these directories from package
+managers or downloaded binaries. There is **no system-QEMU fallback**: the app
+throws when a staged build is missing.
 
 ```sh
-./scripts/build-qemu.sh linux    # static build, KVM enabled
-./scripts/build-qemu.sh darwin   # HVF enabled; set TARGET_LIST to include aarch64-softmmu on Apple Silicon
-./scripts/build-qemu.sh win32    # PLACEHOLDER: MinGW cross-build not implemented yet
+./scripts/build-qemu.sh linux    # static build, KVM enabled (Docker container)
+TARGET_LIST="aarch64-softmmu,x86_64-softmmu" ./scripts/build-qemu.sh darwin   # HVF enabled
+scripts\build-qemu.ps1           # Windows: native MSYS2 UCRT64 build
 ```
+
+Each recipe verifies the tarball hash, stages `qemu-system-*` + `qemu-img` +
+firmware into `<platform>/`, and writes `MANIFEST.json` recording the version
+and target list. A directory without `MANIFEST.json` holds unprovenanced
+binaries — rebuild rather than trust them.
 
 - **Linux:** static musl build (Alpine container), `--enable-kvm --enable-slirp`;
   the script verifies the binaries are statically linked.
 - **macOS:** native build with `--enable-hvf --enable-slirp --enable-zstd`;
-  also produces `qemu-img`. Build-time deps (meson, ninja, pkg-config, pixman,
-  glib) come from Homebrew on the build machine only; the script fails if any
-  Homebrew paths leak into the staged binaries' load commands.
-- **Windows:** not yet implemented in the script (needs a MinGW cross-build with
-  `--enable-whpx`). Until then, whatever is checked in under `win32/` is
-  unversioned by the shared flow — record its provenance wherever it is used.
+  bundles dylibs and ad-hoc codesigns with `hvf-entitlement.plist`. Build-time
+  deps (meson, ninja, pkg-config, pixman, glib) come from Homebrew on the build
+  machine only; the script fails if any Homebrew paths leak into the staged
+  binaries' load commands.
+- **Windows:** native build via `scripts/build-qemu.ps1` using the MSYS2 UCRT64
+  toolchain (MSYS2 + PowerShell 7 required; `winget install MSYS2.MSYS2`).
 
 ## Dev workflow
 
