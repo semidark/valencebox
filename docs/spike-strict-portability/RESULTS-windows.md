@@ -47,7 +47,7 @@ The "Linux-only" status is a verification gap, not an architecture gap.
 | tproxy allow (207) | pass | env-stripped curl, iptables OUTPUT REDIRECT path |
 | tproxy deny (000/403) | pass | 000; proxy log: `DENY TPROXY blocked.valencebox.test:49673 host blocked by policy` |
 | SSH over mux forward | pass | banner `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20` + real login |
-| manual app check (5.3) | pass | `VALENCEBOX_FORCE_STRICT=1 npm start`: override line present, strict mode engaged, only `lo` in guest, `valencebox-mux` active, `curl semidark.net` produced `CONNECT semidark.net:443 tunnel established` in the host proxy log (see §5b) |
+| manual app check (5.3) | pass | `VALENCEBOX_FORCE_STRICT=1 npm start`: override line present, strict mode engaged, only `lo` in guest, `valencebox-mux` active, `curl semidark.net` produced `CONNECT semidark.net:443 tunnel established` in the host proxy log (see §5b); re-run against the self-built 11.1.4 — pass (see §5b) |
 
 Chardev transports used loopback TCP (by design on Windows, see HANDOVER §5.4) — the tunnel
 worked over them without issues.
@@ -254,10 +254,26 @@ valencebox-mux` → `active`; `curl https://semidark.net` (guest terminal) →
 CONNECT tunnel established on the host proxy, i.e. egress rode the mux tunnel
 into `EgressProxy` as designed. No `platform ... falling back` warning appeared.
 
-*Note:* this check was run against the then-bundled 11.0.50. The automated gate
-was subsequently re-passed against the self-built 11.1.4 (F8 closure) using the
-same `qemu.ts` argument construction the app path uses; the app-path check was
-not repeated against 11.1.4.
+*Note:* the log above was captured against the then-bundled 11.0.50. The check
+was later **re-run against the self-built 11.1.4** (after the F8 closure) with
+the same result: strict mode engaged, `accel: whpx`, `machine: microvm`,
+`[qemu] version: QEMU emulator version 11.1.4`, QMP handshake 1653 ms, serial
+connected, SSH port-forward listening, clean shutdown (`exit=0`). Two benign
+`host doesn't support requested feature: CPUID…svm [bit 2]` warnings appeared
+(CPUID feature query on a non-AMD host; cosmetic, boot unaffected).
+
+```
+[network] mode: strict (virtio-serial mux tunnel, no NIC)
+[qemu] binary: C:\Users\semidark\src\valencebox\sandbox\resources\qemu\win32\qemu-system-x86_64.exe
+[qemu] accel: whpx
+[qemu] machine: microvm
+[qemu] version: QEMU emulator version 11.1.4
+[qemu] QMP handshake complete (1653ms)
+[port-forwards] SSH debug access listening
+[qemu] serial connected
+...
+[shutdown] finished after 10113ms (exit=0)
+```
 
 ## 6. Conclusion
 
