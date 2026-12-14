@@ -28,8 +28,12 @@ This describes selection logic, not verified boots or guaranteed runtime fallbac
 
 - **Product** is entirely in `sandbox/` (TypeScript/Electron). Root has no
   manifests; `cd sandbox` for all dev work.
-- QEMU is a **bundled binary** under `resources/qemu/<platform>/`, built by
-  `scripts/build-qemu.sh`.
+- QEMU is a **built, bundled binary** under `sandbox/resources/qemu/<platform>/`.
+  Each OS builds its own natively (no cross-compile): `scripts/build-qemu.sh`
+  (Linux via Docker, macOS native) and `scripts/build-qemu.ps1` (Windows via
+  MSYS2). Version is pinned in `scripts/qemu.version`, tarball hashes in
+  `scripts/qemu.sha256`; every recipe verifies them and emits `MANIFEST.json`.
+  **There is no system-QEMU fallback anywhere** — missing build = hard error.
 
 ## Current architecture (QEMU) — summary
 
@@ -72,6 +76,8 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
 ## Bootstrap
 
 ```sh
+# from the repo root
+bash scripts/build-qemu.sh      # QEMU for this platform (mandatory; Windows: scripts\build-qemu.ps1)
 cd sandbox
 npm install
 npm run images:all              # build both x86-64 and arm64 assets (Docker)
@@ -161,7 +167,8 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   cache; never make it the sole source of truth.
 - **Bundle, don't assume.** QEMU binary + firmware blobs + guest images ship
   inside the app; resolve paths via `process.resourcesPath` in production, dev
-  paths otherwise.
+  paths otherwise. `qemuBinaryPath()`/`firmwareDir()` throw when the staged
+  build is missing — QEMU is never resolved via `$PATH`.
 - **Keep the accelerator fallback candidate intact.** Append `tcg,thread=multi`
   last, but do not promise successful fallback: bare-`tcg` mapping and preselected
   CPU/machine arguments can still prevent a working launch.
