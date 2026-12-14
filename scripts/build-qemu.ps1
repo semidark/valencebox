@@ -109,6 +109,9 @@ $packages = @(
     # dtc package (only msys/dtc, built against msys-2.0.dll — not linkable
     # into a bundleable UCRT64 qemu).
     "git",
+    # diffutils: meson requires the `diff` program for the qapi-schema tests;
+    # Linux build containers ship diffutils by default, MSYS2 does not.
+    "diffutils",
     "mingw-w64-ucrt-x86_64-gcc",
     "mingw-w64-ucrt-x86_64-pkgconf",
     "mingw-w64-ucrt-x86_64-meson",
