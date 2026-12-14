@@ -237,7 +237,7 @@ async function startVm() {
   // Resolve guest architecture before checking images (paths differ by arch)
   const guestArch = selectGuest(
     appCfg.guest,
-    (arch) => fs.existsSync(assetPaths.qemuBinaryPath(arch)),
+    (arch) => assetPaths.qemuBinaryExists(arch),
     (arch) => fs.existsSync(assetPaths.rootQcow2Path(arch)),
   );
 

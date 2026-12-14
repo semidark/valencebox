@@ -11,7 +11,8 @@ export interface GuestProfile {
    * SSE4.2/POPCNT/AVX/AVX2, required by X86-64-v2 baseline wheels like
    * numpy >= 2.0), "max" under TCG, and the QEMU default under WHPX:
    * QEMU 9.2.4's accel_uses_host_cpuid() only accepts -cpu host with
-   * KVM or HVF, so WHPX + host fails at startup.
+   * KVM or HVF, so WHPX + host fails at startup. Re-verify on the pinned
+   * 11.1.x build (Windows host required; workaround kept until then).
    * Returns undefined when no explicit -cpu is needed.
    */
   cpuFor(accel: string): string | undefined;
@@ -43,6 +44,7 @@ export function x86_64Profile(
       if (accel === "kvm" || accel === "hvf") return "host";
       // QEMU 9.2.4: -cpu host requires KVM or HVF (accel_uses_host_cpuid()).
       // WHPX keeps the default model rather than failing at startup.
+      // Re-verify this restriction on the pinned 11.1.x build on a Windows host.
       if (accel === "whpx") return undefined;
       return "max";
     },
