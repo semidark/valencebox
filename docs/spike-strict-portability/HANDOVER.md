@@ -6,6 +6,25 @@ works on macOS and Windows, or whether "Linux-only" is a verification gap rather
 architecture gap. You are expected to have **zero prior knowledge** of this project. Read this
 file top to bottom before touching anything.
 
+## 0. Current status
+
+- **Windows: DONE.** Gate passed on x86_64/WHPX against the **self-built pinned
+  QEMU 11.1.4** (`scripts\build-qemu.ps1`, MSYS2 UCRT64), and the §5.3 app-path
+  check re-passed against the same binary. See `RESULTS-windows.md` (findings
+  F1–F9). Two build-script fixes landed on this branch (git + diffutils for the
+  MSYS2 recipe). **F9 is a confirmed release blocker, not spike work:** SAC on
+  end-user machines blocks the unsigned bundled QEMU (reproduced: re-enabling
+  SAC blocked the self-built `qemu-system-x86_64.exe` on launch) → the win32
+  release needs Authenticode signing of the whole staged `resources/qemu/win32/`
+  tree, or a documented SAC-off requirement.
+- **macOS: DONE.** Gate passed on aarch64/HVF against the self-built 11.1.4
+  (boot 0.9s). See `RESULTS-macos.md` (F-M1–M4; darwin recipe needs
+  `-Dpvg=disabled`, already committed).
+- **Linux: REMAINING.** Strict mode was already boot-verified on Linux
+  pre-spike, but that predates the QEMU build unification (pinned 11.1.4 +
+  `MANIFEST.json`). What is left is re-verifying the **build-centred flow** on
+  Linux against the pinned version — exact procedure in §5.5.
+
 ---
 
 ## 1. What ValenceBox is
@@ -222,10 +241,13 @@ Also check the main-process log for the line
   do not "fix" it by approving a Homebrew or downloaded QEMU.
 - **Windows firewall** may prompt for `qemu-system-x86_64.exe` on first boot (loopback TCP).
   Allow private networks.
-- The test **deletes its scratch dir** (`SCRATCH` env, default OS temp dir). Never point
-  `SCRATCH` at anything you care about. On **macOS** the default is unusable: the per-user
-  `$TMPDIR` exceeds the 104-byte unix-socket path limit once `serial.sock` is appended and
-  QEMU dies at startup — always set a short `SCRATCH` like `/tmp/vb-spike`.
+- The test **deletes its scratch dir** (`SCRATCH` env, default OS temp dir)
+  during cleanup — including the `SCRATCH` directory itself, so **re-create it
+  before every re-run** (`mkdir -p "$SCRATCH"`) or omit `SCRATCH` to let the
+  test auto-create a fresh temp dir each time. Never point `SCRATCH` at anything
+  you care about. On **macOS** the default is unusable: the per-user
+  `$TMPDIR` exceeds the 104-byte unix-socket path limit once `serial.sock` is
+  appended and QEMU dies at startup — always set a short `SCRATCH` like `/tmp/vb-spike`.
 - **Electron install silently no-ops on Node 26** (both OSes): npm's install-script gating
   blocks electron's postinstall, and after approving it, `install.js` exits 0 without
   extracting anything (the `extract-zip` promise never settles). The app path (`npm start`)
@@ -246,9 +268,50 @@ Also check the main-process log for the line
   image (`./scripts/build-guest.sh --arch …`, Docker cache makes it fast).
 - `npm run images:all` builds both arches; you only need yours.
 
+### 5.5 Linux re-verification checklist (the remaining spike work)
+
+Linux strict mode passed pre-spike, but with the **old** QEMU staging. The goal
+here is narrower: prove the pinned build-centred flow (identical to what macOS
+and Windows now ship) works on Linux, then re-pass the gate against it.
+
+```sh
+# from the repo root
+bash scripts/build-qemu.sh linux     # Docker-based static build of the pinned
+                                     # version (scripts/qemu.version = 11.1.4),
+                                     # sha256-verified, emits MANIFEST.json
+                                     # verify: sandbox/resources/qemu/linux/MANIFEST.json
+                                     # shows qemuVersion 11.1.4 + binary hashes
+cd sandbox
+npm install
+npm run images:all                   # rebuild guest images after ANY guest-code pull;
+                                     # the gate silently uses stale images/ otherwise
+npm run test:unit && npm run test:egress && npm run test:share   # pre-flight
+ACCEL=kvm SCRATCH=/tmp/vb-spike npm run test:boot:strict:portable  # x86_64 guest
+mkdir -p /tmp/vb-spike               # cleanup deletes SCRATCH entirely — recreate between runs
+ACCEL=kvm npm run test:boot:strict   # the shipped-path suite (Linux reference gate)
+```
+
+Linux-specific notes:
+
+- `test:egress` writes to `/tmp` — present by default (the Windows F1 issue does
+  not apply).
+- For the §5.3 app check: Electron's `chrome-sandbox` helper needs root-owned
+  mode-4755 SUID; on dev machines without it use `npm run start:no-sandbox`.
+  Config dir: `~/.config/ValenceBox/sandbox.config.json`.
+- `pgrep -fl qemu-system` before each run; kill strays (a hard-killed test leaves
+  QEMU holding RAM + the qcow2).
+- Optional completeness: `ACCEL=tcg npm run test:boot:strict` covers the pc/TCG
+  mapping path (slow; minutes).
+
+Record the outcome as a short `RESULTS-linux.md` (environment, MANIFEST
+verification, matrix, boot timing) so the honest matrix spans all three
+platforms against the same pinned QEMU.
+
 ## 6. What to report back
 
-Create `docs/spike-strict-portability/RESULTS-<macos|windows>.md` on this branch containing:
+Create `docs/spike-strict-portability/RESULTS-<macos|windows|linux>.md` on this branch
+containing (macOS and Windows are already written — for the Linux leg, follow the same
+structure):
 
 1. **Environment:** OS version, chip/arch, QEMU version (`qemu-system-<arch> --version`), Node
    version, accelerator used (`hvf`/`whpx`/`tcg`).
