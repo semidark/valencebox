@@ -88,25 +88,25 @@ If all 8 pass on your platform, strict containment is verified there.
 
 - **Node ≥ 20** and npm.
 - **Docker** (Docker Desktop on macOS/Windows) — used only to build the guest images.
-- **QEMU built by the shared build flow** — `./scripts/build-qemu.sh` (repo root;
-  `npm run build:qemu` from `sandbox/`) builds the pinned `QEMU_VERSION` from the
-  upstream tarball into `sandbox/resources/qemu/<platform>/` — the same artifacts
-  the product ships, so the spike verifies what you build. Do **not** install QEMU
-  from a package manager for this spike; the PATH fallback in `qemu.ts` is a dev
-  convenience, not the spike procedure.
+- **QEMU built by the shared build flow** — each OS builds QEMU natively from the
+  tarball pinned in `scripts/qemu.version` (currently **11.1.4**), hash-verified
+  against `scripts/qemu.sha256`. Output lands in
+  `sandbox/resources/qemu/<platform>/` with a `MANIFEST.json` recording version +
+  target list. **There is no system-QEMU fallback anywhere**:
+  `qemuBinaryPath()`/`firmwareDir()` throw when the staged build is missing, so
+  you must build before running anything. Do not install QEMU from a package
+  manager for this spike.
   - macOS: `TARGET_LIST="aarch64-softmmu,x86_64-softmmu" ./scripts/build-qemu.sh darwin`
-    (Apple Silicon needs `qemu-system-aarch64`; the script bundles dylibs and ad-hoc
-    signs with the checked-in HVF entitlement). Homebrew is used only for
-    **build-time** deps (meson, ninja, pkg-config, pixman, glib) — never as a
-    runtime QEMU source.
-  - Linux: `./scripts/build-qemu.sh linux` (static build with KVM).
-  - Windows: `build_win32` in the script is currently a **placeholder** (MinGW
-    cross-build not implemented). Whatever binary sits under
-    `resources/qemu/win32/` is what gets tested — record its exact version and
-    provenance in your report.
-  - `qemu-img` (needed by `build-guest.sh`) must come from the same build: the
-    darwin build produces it; the linux build does not yet — note which one you
-    used.
+    (the script defaults to `x86_64-softmmu` only; Apple Silicon needs
+    `qemu-system-aarch64`. The script bundles dylibs and ad-hoc signs with the
+    checked-in HVF entitlement.) Homebrew is used only for **build-time** deps
+    (meson, ninja, pkg-config, pixman, glib) — never as a runtime QEMU source.
+  - Linux: `./scripts/build-qemu.sh linux` (static build with KVM; includes `qemu-img`).
+  - Windows: `scripts\build-qemu.ps1` — native MSYS2 UCRT64 build (needs MSYS2,
+    `winget install MSYS2.MSYS2`, and PowerShell 7); produces
+    `qemu-system-x86_64.exe`, `qemu-img.exe`, DLLs, and `MANIFEST.json`.
+  - `qemu-img` (needed by `build-guest.sh`) comes from the same build on every
+    platform.
 - **An `ssh` client on PATH** (OpenSSH ships with macOS and Windows 10+).
 - **Windows only:** **Git Bash** — `scripts/build-guest.sh` is POSIX shell and will not run in
   PowerShell. Run the image build from Git Bash; the tests themselves run in any shell.
