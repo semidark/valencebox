@@ -103,6 +103,12 @@ Invoke-Msys "pacman --noconfirm --needed -Syuu" "refreshing MSYS2 package databa
 Invoke-Msys "pacman --noconfirm --needed -Syuu" "completing MSYS2 core upgrade (pass 2/2)"
 $packages = @(
     "make",
+    # git: the release tarball does not bundle the dtc (libfdt) subproject —
+    # Linux builds use system libfdt; here meson must fetch dtc via its
+    # pinned wrap-git (needed for microvm device trees). MSYS2 has no UCRT64
+    # dtc package (only msys/dtc, built against msys-2.0.dll — not linkable
+    # into a bundleable UCRT64 qemu).
+    "git",
     "mingw-w64-ucrt-x86_64-gcc",
     "mingw-w64-ucrt-x86_64-pkgconf",
     "mingw-w64-ucrt-x86_64-meson",
