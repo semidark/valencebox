@@ -18,12 +18,16 @@ file top to bottom before touching anything.
   release needs Authenticode signing of the whole staged `resources/qemu/win32/`
   tree, or a documented SAC-off requirement.
 - **macOS: DONE.** Gate passed on aarch64/HVF against the self-built 11.1.4
-  (boot 0.9s). See `RESULTS-macos.md` (F-M1–M4; darwin recipe needs
+  (boot 0.9s). See `RESULTS-macos.md` (F-M1–M5; darwin recipe needs
   `-Dpvg=disabled`, already committed).
-- **Linux: REMAINING.** Strict mode was already boot-verified on Linux
-  pre-spike, but that predates the QEMU build unification (pinned 11.1.4 +
-  `MANIFEST.json`). What is left is re-verifying the **build-centred flow** on
-  Linux against the pinned version — exact procedure in §5.5.
+- **Linux: DONE.** Re-verification against the pinned build-centred flow
+  passed: `test:boot:strict:portable` (KVM/microvm, boot 3.4s),
+  `test:boot:strict` (KVM and ACCEL=tcg pc-mapping, boot 28.5s), and the §5.3
+  app check — all against the self-built 11.1.4. See `RESULTS-linux.md`
+  (notes L1–L3). The three build-script fixes this branch produced
+  (git + diffutils, `-Dpvg=disabled`) were cherry-picked onto
+  `feat/qemu-build-unification` (PR #8) so the merged main ships the
+  field-verified pipeline. **All three spike legs are complete.**
 
 ---
 
@@ -268,7 +272,7 @@ Also check the main-process log for the line
   image (`./scripts/build-guest.sh --arch …`, Docker cache makes it fast).
 - `npm run images:all` builds both arches; you only need yours.
 
-### 5.5 Linux re-verification checklist (the remaining spike work)
+### 5.5 Linux re-verification checklist (DONE — see RESULTS-linux.md)
 
 Linux strict mode passed pre-spike, but with the **old** QEMU staging. The goal
 here is narrower: prove the pinned build-centred flow (identical to what macOS
