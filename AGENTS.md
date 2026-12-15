@@ -62,22 +62,23 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
   a no-op. QMP migration/compression is a future proposal, not a working backend;
   future RAM/device-state restore also requires compatible writable-disk state.
 - Target platforms: **Linux + macOS + Windows**; strict mode is boot-verified on
-  all three: Linux (microvm/KVM and pc/TCG boot tests), macOS
-  (aarch64/HVF unix-socket transports) and Windows (x86_64/WHPX loopback-TCP
-  transports) via the spike gate — see
-  `docs/spike-strict-portability/RESULTS-macos.md` and `RESULTS-windows.md`.
-- **Spike branch note (`spike/strict-net-portability`):** this branch adds a
-  verification spike for strict mode on macOS/Windows: the
-  `VALENCEBOX_FORCE_STRICT=1` env override bypasses the Linux-only platform
-  gate in `main.ts` (app path only), and `npm run test:boot:strict:portable`
-  (`test/boot-strict-portable.test.ts`, parameterized by `GUEST_ARCH`/`ACCEL`)
-  drives strict boot directly. **Spike outcome: the gate passes on macOS and
-  Windows** — the tunnel architecture is host-OS-portable and the Linux-only
-  platform gate is a verification artifact, not an architecture limit. The
-  shipped fallback behavior (strict requested on macOS/Windows → legacy SLIRP
-  with a warning) is unchanged on this branch; removing the gate is the rework
-  that this spike gates. See `docs/spike-strict-portability/HANDOVER.md` for
-  the procedure and the RESULTS docs for findings.
+  all three: Linux (microvm/KVM and pc/TCG), macOS (aarch64/HVF, unix-socket
+  transports) and Windows (x86_64/WHPX, loopback-TCP transports) — evidence in
+  `docs/spike-strict-portability/` (HANDOVER + RESULTS-linux/macos/windows),
+  all against the self-built pinned QEMU.
+- **Strict-mode portability spike (merged, PR #9):** the tunnel architecture is
+  host-OS-portable; the Linux-only platform gate in `main.ts` is a verification
+  artifact, not an architecture limit. The shipped fallback behavior (strict
+  requested on macOS/Windows → legacy SLIRP with a warning) is still in effect;
+  removing the gate is the follow-up rework this spike gates. Two tools remain
+  on main: `VALENCEBOX_FORCE_STRICT=1` bypasses the gate on the app path
+  (dev/test escape hatch until the gate is removed), and
+  `npm run test:boot:strict:portable` (`test/boot-strict-portable.test.ts`,
+  parameterized by `GUEST_ARCH`/`ACCEL`) drives strict boot on any platform.
+- **win32 release blocker (spike F9):** Smart App Control blocks unsigned
+  self-built QEMU on launch (reproduced). A win32 release needs Authenticode
+  signing of the whole staged `resources/qemu/win32/` tree or a documented
+  SAC-off requirement. See `RESULTS-windows.md`.
 
 ## Bootstrap
 
@@ -115,10 +116,9 @@ npm start
   no VM), `test:qmp` (frozen QEMU query-status and process stop), and `test:boot`
   (x86-64 serial login, disk layout, service status, fw_cfg share reading,
   and host-guest sync round-trip). QMP tests do not test snapshot save/restore.
-  On this spike branch, `test:boot:strict:portable` additionally runs the full
-  strict-mode gate (tunnel, proxy, tproxy, mux SSH) parameterized by
-  `GUEST_ARCH`/`ACCEL` for macOS/Windows verification (see
-  `docs/spike-strict-portability/HANDOVER.md`).
+  `test:boot:strict:portable` runs the full strict-mode gate (tunnel, proxy,
+  tproxy, mux SSH) parameterized by `GUEST_ARCH`/`ACCEL` on any platform (from
+  the portability spike; see `docs/spike-strict-portability/HANDOVER.md`).
 - **Existing legacy suite:** `test:ui` uses a stub preload and old renderer
   fields. Requires built renderer assets and Electron/display prerequisites;
   does not verify the live VM lifecycle or production security settings.
@@ -234,10 +234,10 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   virtio-serial mux tunnel; UDP and ICMP do not exist for the guest and
   `protocol: "udp"` port forwards are rejected at config load (fail-closed).
   `false` selects the legacy SLIRP path (unrestricted guest network — proxy
-  env vars only). On platforms where the tunnel is unverified (macOS,
-  Windows) strict falls back to legacy with a warning, unless the spike-branch
-  override `VALENCEBOX_FORCE_STRICT=1` is set (see the spike branch note
-  above).
+  env vars only). The shipped platform gate still falls back to legacy with a
+  warning on macOS/Windows even though the tunnel is verified there (removing
+  the gate is the follow-up rework), unless `VALENCEBOX_FORCE_STRICT=1` is set
+  (see the spike note above).
 - **`egress.upstreamProxy` (host-side chaining):** when set, `EgressProxy`
   dials all upstreams (CONNECT tunnels, plain HTTP forwarding, MITM
   re-encryption) through this corporate proxy via HTTP CONNECT; credentials
