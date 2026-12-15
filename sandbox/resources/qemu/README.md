@@ -5,35 +5,32 @@ Each platform directory (`linux/`, `darwin/`, `win32/`) contains
 
 ## Source
 
-### Linux
-
-On Debian/Ubuntu: `apt install qemu-system-x86` and symlink the binary.
-For a portable build, use the QEMU project's own `--enable-static`:
+**All platforms build natively from the tarball pinned in `scripts/qemu.version`
+(single source of truth; tarball hashes in `scripts/qemu.sha256`).** That is the
+single build-centred flow; do not populate these directories from package
+managers or downloaded binaries. There is **no system-QEMU fallback**: the app
+throws when a staged build is missing.
 
 ```sh
-# From QEMU source tree
-./configure --target-list=x86_64-softmmu --enable-static --enable-kvm
-make -j$(nproc)
+./scripts/build-qemu.sh linux    # static build, KVM enabled (Docker container)
+TARGET_LIST="aarch64-softmmu,x86_64-softmmu" ./scripts/build-qemu.sh darwin   # HVF enabled
+scripts\build-qemu.ps1           # Windows: native MSYS2 UCRT64 build
 ```
 
-The static binary has no runtime library dependencies and works on any Linux
-kernel ≥ the build host's glibc minimum. It includes KVM support if built with
-`--enable-kvm` (runtime-detected via `/dev/kvm`).
+Each recipe verifies the tarball hash, stages `qemu-system-*` + `qemu-img` +
+firmware into `<platform>/`, and writes `MANIFEST.json` recording the version
+and target list. A directory without `MANIFEST.json` holds unprovenanced
+binaries — rebuild rather than trust them.
 
-Prebuilt static binaries can be obtained from:
-- https://github.com/marcan/qemu-static (community builds)
-- QEMU release tarballs + `--enable-static`
-
-### macOS
-
-Build from source with `--enable-hvf` or use Homebrew: `brew install qemu`.
-The Homebrew binary has HVF support and is portable as long as its dylib deps
-are bundled.
-
-### Windows
-
-Build from source with `--enable-whpx` or use a prebuilt Windows binary from
-https://qemu.weilnetz.de/ — ensure WHPX acceleration is compiled in.
+- **Linux:** static musl build (Alpine container), `--enable-kvm --enable-slirp`;
+  the script verifies the binaries are statically linked.
+- **macOS:** native build with `--enable-hvf --enable-slirp --enable-zstd`;
+  bundles dylibs and ad-hoc codesigns with `hvf-entitlement.plist`. Build-time
+  deps (meson, ninja, pkg-config, pixman, glib) come from Homebrew on the build
+  machine only; the script fails if any Homebrew paths leak into the staged
+  binaries' load commands.
+- **Windows:** native build via `scripts/build-qemu.ps1` using the MSYS2 UCRT64
+  toolchain (MSYS2 + PowerShell 7 required; `winget install MSYS2.MSYS2`).
 
 ## Dev workflow
 

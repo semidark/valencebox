@@ -34,8 +34,20 @@ function loadAppConfig(root: string): SandboxAppConfig {
  * Platforms where the virtio-serial mux tunnel has been verified (boot test
  * on KVM and TCG). On unverified platforms a requested strict mode falls back
  * to legacy SLIRP with a warning — never a silent strict boot.
+ *
+ * SPIKE OVERRIDE (branch spike/strict-net-portability): setting
+ * VALENCEBOX_FORCE_STRICT=1 bypasses this gate so the tunnel can be verified
+ * on macOS/Windows. This is a verification knob for the portability spike —
+ * it asserts nothing about the platform, it only stops the silent fallback.
  */
 function strictNetSupportedForPlatform(): boolean {
+  if (process.env.VALENCEBOX_FORCE_STRICT === "1") {
+    console.warn(
+      `[network] VALENCEBOX_FORCE_STRICT=1 — strict-mode platform gate bypassed on '${process.platform}' ` +
+      "(spike override: platform is UNVERIFIED, no SLIRP fallback).",
+    );
+    return true;
+  }
   return process.platform === "linux";
 }
 
