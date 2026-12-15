@@ -66,6 +66,10 @@ What the Darwin recipe does:
   `build/qemu/qemu-<version>/` and an in-source `build/` directory
 - Defaults to `x86_64-softmmu,aarch64-softmmu` (override with `TARGET_LIST`),
   with `--enable-slirp`, `--enable-zstd`, `--enable-hvf` and headless macOS flags
+- Passes `-Dpvg=disabled`: QEMU 11.1.4's apple-gfx device (macOS-guest GPU
+  passthrough) does not compile against the macOS 27 SDK (ParavirtualizedGraphics
+  obsoleted in 27.0), and PVG is unused by ValenceBox's headless Linux guests
+  (see `docs/spike-strict-portability/RESULTS-macos.md` F-M2)
 - Builds and stages `qemu-system-x86_64`, `qemu-system-aarch64` and `qemu-img`
   under `sandbox/resources/qemu/darwin/`, using `sysctl -n hw.logicalcpu` jobs
 - Bundles runtime dylibs into `sandbox/resources/qemu/darwin/lib/`, rewriting
