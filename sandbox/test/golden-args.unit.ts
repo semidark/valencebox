@@ -100,7 +100,7 @@ testCase("microvm x86_64 KVM", buildOpts(pFull, {
   assert(args[cpuIdx + 1] === "host", "cpu = host under KVM");
 }, "kvm");
 
-// Case 4c: x86_64 under WHPX → no -cpu (QEMU 9.2.4 rejects host under WHPX)
+// Case 4c: x86_64 under WHPX → no -cpu (QEMU 9.2.4 rejects host under WHPX; re-verify on pinned 11.1.x)
 testCase("pc x86_64 WHPX", buildOpts(pFull, {
   kernelCmdline: "console=ttyS0 root=/dev/vda quiet",
 }), "pc", (args) => {

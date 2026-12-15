@@ -1,0 +1,5 @@
+# sha256 pins for QEMU build sources (verified against download.qemu.org /
+# gitlab.freedesktop.org on 2026-12-13). Format: <sha256>  <filename>
+# build-qemu.sh and build-qemu.ps1 refuse mismatched or unpinned tarballs.
+2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458  qemu-11.1.4.tar.xz
+2a98852e65666db313481943e7a1997abff0183bd9bea80caec1b5da89fda28c  libslirp-v4.8.0.tar.gz
