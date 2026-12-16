@@ -45,19 +45,15 @@ async function echoServer(bindHost = "127.0.0.1"): Promise<number> {
   return port;
 }
 
-/** First non-internal IPv4 of this host, or null. */
-function nonLoopbackIPv4(): string | null {
-  const ifs = os.networkInterfaces();
-  for (const list of Object.values(ifs)) {
-    for (const a of list ?? []) {
-      if (a.family === "IPv4" && !a.internal) return a.address;
-    }
-  }
-  return null;
-}
-
-/** Minimal upstream CONNECT proxy: relays to the requested target, counts CONNECTs. */
-async function mockUpstreamProxy(opts: { requireAuth?: string } = {}): Promise<{ port: number; connectCount: () => number; close: () => void }> {
+/**
+ * Minimal upstream CONNECT proxy: relays to the requested target, counts CONNECTs.
+ * With `echo`, it does NOT dial the target — after accepting the CONNECT it
+ * echoes tunnel payload back itself. Spike F-M4: chaining tests must stay on
+ * loopback (managed-macOS application firewalls kill accepted non-loopback
+ * connections to node after the handshake), and loopback targets are always
+ * dialed directly by the proxy, so a dialing upstream would never be chained.
+ */
+async function mockUpstreamProxy(opts: { requireAuth?: string; echo?: boolean } = {}): Promise<{ port: number; connectCount: () => number; close: () => void }> {
   let connects = 0;
   const srv = net.createServer((sock) => {
     let buf = Buffer.alloc(0);
@@ -81,6 +77,15 @@ async function mockUpstreamProxy(opts: { requireAuth?: string } = {}): Promise<{
       }
       connects++;
       const [host, portStr] = m[1].split(":");
+      if (opts.echo) {
+        // Echo mode: no dial-out. Accept the tunnel and bounce payload back.
+        sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        const pending = buf.subarray(idx + 4);
+        if (pending.length > 0) sock.write(pending);
+        sock.on("data", (c: Buffer) => sock.write(c));
+        sock.on("error", () => sock.destroy());
+        return;
+      }
       const upstreamSock = net.createConnection(Number(portStr), host, () => {
         sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         const rest = buf.subarray(idx + 4);
@@ -153,21 +158,21 @@ async function main() {
   }
 
   // ---- 3. Upstream chaining: CONNECT tunneled through upstream with auth ----
+  // Spike F-M4: the echo target used to bind the host's LAN IP so the proxy
+  // would chain it (loopback targets are always dialed directly, never
+  // chained); managed-macOS application firewalls kill accepted non-loopback
+  // connections to node after the handshake. The mock upstream now echoes
+  // inside the tunnel, so the whole test stays on loopback.
   {
-    const hostIp = nonLoopbackIPv4();
-    if (!hostIp) {
-      console.log("skip upstream-chaining e2e (no non-loopback IPv4)");
-    } else {
-    const upstream = await mockUpstreamProxy({ requireAuth: "Basic " + Buffer.from("corp:p@ss").toString("base64") });
+    const upstream = await mockUpstreamProxy({ requireAuth: "Basic " + Buffer.from("corp:p@ss").toString("base64"), echo: true });
     const proxy = new EgressProxy(cfg({
       upstreamProxy: `http://corp:p%40ss@127.0.0.1:${upstream.port}`,
     }));
     await proxy.start();
-    const target = await echoServer(hostIp);
 
     const auth = "Basic " + Buffer.from("valencebox:tok123").toString("base64");
     const s = net.createConnection(proxy.port, "127.0.0.1");
-    s.write(`CONNECT ${hostIp}:${target} HTTP/1.1\r\nHost: ${hostIp}:${target}\r\nProxy-Authorization: ${auth}\r\n\r\n`);
+    s.write(`CONNECT chained.example:4444 HTTP/1.1\r\nHost: chained.example:4444\r\nProxy-Authorization: ${auth}\r\n\r\n`);
     await new Promise<string>((res) => {
       let buf = "";
       s.on("data", (c: Buffer) => { buf += c.toString(); if (buf.includes("200 Connection Established")) res(buf); });
@@ -182,8 +187,7 @@ async function main() {
     s.destroy();
     await proxy.stop();
     upstream.close();
-    console.log("✓ upstream chaining: CONNECT through upstream proxy with auth");
-    }
+    console.log("✓ upstream chaining: CONNECT through upstream proxy with auth (loopback-only, echo mode)");
   }
 
   // ---- 4. Policy checked BEFORE chaining ----

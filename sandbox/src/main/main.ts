@@ -1,6 +1,6 @@
 // Electron main process: owns the HTTP share + egress proxy + VmManager (QEMU),
 // bridges to renderer.
-import { app, BrowserWindow, clipboard, ipcMain, Menu } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from "electron";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -8,8 +8,8 @@ import { VmManager } from "./vm-manager";
 import { HttpShare } from "./http-share";
 import { EgressProxy, resolveSecrets, generatePlaceholder, parseTransparentTarget } from "./egress-proxy";
 import * as assetPaths from "./asset-paths";
-import { IPC } from "../shared/ipc";
-import { SandboxAppConfig, EgressRuntimeConfig, validateNetworkConfig, parseUpstreamProxy } from "../config";
+import { IPC, VmCondition } from "../shared/ipc";
+import { SandboxAppConfig, EgressRuntimeConfig, validateNetworkConfig, parseUpstreamProxy, loadAppConfigFile, ConfigLoadError } from "../config";
 import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "./guest-profile";
 import { ShutdownCoordinator, withTimeout } from "./shutdown";
 import { cleanupRuntimeDir, resolveWorkspaceDir } from "./workspace";
@@ -21,13 +21,63 @@ import { startTcpPortForwards, PortForwardHandle } from "./port-forwards";
 const GUEST_PROXY_RELAY_PORT = 3128;
 const GUEST_SHARE_RELAY_PORT = 8081;
 
-function loadAppConfig(root: string): SandboxAppConfig {
-  const p = path.join(root, "sandbox.config.json");
-  try {
-    return JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch {
-    return {};
+/**
+ * Cross-process start-path lock (design P0 item 4b).
+ *
+ * The app deliberately does NOT hold QEMU's `root.qcow2` write lock: QEMU
+ * takes that lock when it opens the image read-write (spike L3 is exactly this
+ * collision), so the app cannot hold it and also boot QEMU. Instead the start
+ * path claims an `O_EXCL` lockfile (pid + boot generation) in the state dir;
+ * a second instance refuses instead of dying mid-boot.
+ *
+ * Residual race window (documented, accepted): between the stale-pid probe
+ * below and the QEMU spawn, another QEMU can still take the qcow2 write lock
+ * first — QEMU then fails closed at startup with `Failed to get "write" lock`
+ * rather than corrupting anything. P2 replaces the pid-only liveness check
+ * with pid + boot-generation nonce verification in the worker lock.
+ */
+interface StateLock {
+  generation: string;
+  release(): void;
+}
+
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (err: any) { return err.code === "EPERM"; }
+}
+
+function acquireStateLock(userDataDir: string): StateLock {
+  const lockPath = path.join(userDataDir, "valencebox.lock");
+  fs.mkdirSync(userDataDir, { recursive: true });
+  const generation = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, generation, startedAt: new Date().toISOString() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return {
+        generation,
+        release() { try { fs.unlinkSync(lockPath); } catch { /* already gone */ } },
+      };
+    } catch (err: any) {
+      if (err.code !== "EEXIST") throw err;
+      let holder: { pid?: number } = {};
+      try { holder = JSON.parse(fs.readFileSync(lockPath, "utf8")); } catch { /* unreadable → treat as stale */ }
+      if (holder.pid && holder.pid !== process.pid && pidAlive(holder.pid)) {
+        throw new Error(
+          `another ValenceBox instance (pid ${holder.pid}) holds the VM state lock — ` +
+          `stop it before starting a second one (${lockPath})`,
+        );
+      }
+      // Stale lock from a crashed instance (pid dead or file unreadable):
+      // reap it and retry once.
+      try { fs.unlinkSync(lockPath); } catch { /* raced; retry will EEXIST again */ }
+    }
   }
+  throw new Error(`could not acquire VM state lock: ${lockPath}`);
 }
 
 /**
@@ -119,21 +169,53 @@ let share: HttpShare | null = null;
 let proxy: EgressProxy | null = null;
 let forwardHandle: PortForwardHandle | null = null;
 let runtimeDir: string | null = null;
+let stateLock: StateLock | null = null;
 let quitting = false;
 let detectedAccel: { name: string; available: boolean } | undefined;
 // Loaded once at startup so both the IPC handlers and the VM launcher share it.
 let appCfg: SandboxAppConfig = {};
+
+// Non-fatal VM conditions (structured {name, code, message}) surfaced over IPC.
+const vmConditions: VmCondition[] = [];
+function addVmCondition(c: Omit<VmCondition, "at">) {
+  vmConditions.push({ ...c, at: Date.now() });
+  // Push an updated status so a bind failure that happens after "ready" is
+  // visible without waiting for the next poll.
+  sendToWindow(IPC.onStatus, {
+    phase: vm?.running ? "ready" : "boot",
+    bootMs: vm?.bootMs,
+    conditions: vmConditions,
+  } as const);
+}
 
 // GPU acceleration must be toggled before app "ready". The renderer only uses
 // the DOM/canvas path (xterm without the WebGL addon), so disabling it is safe
 // and silences GLX errors on displays without XFree86-VidModeExtension (e.g.
 // SSH-forwarded X sessions).
 try {
-  if (loadAppConfig(app.getPath("userData")).gpuEnabled === false) {
+  if (loadAppConfigFile(app.getPath("userData")).gpuEnabled === false) {
     app.disableHardwareAcceleration();
   }
 } catch {
-  // userData path unavailable this early — leave GPU acceleration at default.
+  // userData path unavailable this early, or a broken config — the fail-closed
+  // load in whenReady surfaces the error to the user and refuses to boot.
+}
+
+// Single-instance guard (design P0 item 4b): a second app instance must refuse
+// instead of racing the first one for the shared root.qcow2. The Electron lock
+// covers app-vs-app; the O_EXCL state lockfile in startVm() covers the start
+// path across processes (see acquireStateLock).
+if (!app.requestSingleInstanceLock()) {
+  console.error("[startup] another ValenceBox instance is already running — this instance will exit.");
+  quitting = true;
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
 }
 
 // Minimal menu: drops the default reload (Ctrl/Cmd+R) and force-reload
@@ -192,7 +274,7 @@ function sendToWindow(channel: string, ...args: any[]) {
 function registerIpc() {
   ipcMain.handle(IPC.getStatus, () => {
     const swapCtrlCmd = appCfg.swapCtrlCmd ?? false;
-    if (!vm) return { phase: "boot", swapCtrlCmd } as const;
+    if (!vm) return { phase: "boot", swapCtrlCmd, conditions: vmConditions } as const;
     return {
       phase: vm.running ? "ready" as const : "stopped" as const,
       bootMs: vm.bootMs,
@@ -200,6 +282,7 @@ function registerIpc() {
       accelAvailable: detectedAccel?.available,
       ptyConnected: vm.ptyConnected,
       swapCtrlCmd,
+      conditions: vmConditions,
     };
   });
   ipcMain.on(IPC.serialInput, (_e, data: string) => vm?.sendInput(data));
@@ -226,6 +309,14 @@ async function startVm() {
     validateNetworkConfig(appCfg);
   } catch (err: any) {
     console.error("[network] config validation failed:", err.message);
+    sendToWindow(IPC.onStatus, { phase: "error", error: err.message });
+    return;
+  }
+  // Cross-process start-path lock (see acquireStateLock).
+  try {
+    stateLock = acquireStateLock(app.getPath("userData"));
+  } catch (err: any) {
+    console.error("[startup] state lock refused:", err.message);
     sendToWindow(IPC.onStatus, { phase: "error", error: err.message });
     return;
   }
@@ -401,7 +492,7 @@ async function startVm() {
           throw new Error(`unknown mux target '${target}'`);
         }
       });
-      forwardHandle = startTcpPortForwards(mux, portForwards);
+      forwardHandle = startTcpPortForwards(mux, portForwards, addVmCondition);
       mux.on("closed", () => {
         console.log("[mux] channel closed");
         forwardHandle?.close();
@@ -412,15 +503,32 @@ async function startVm() {
       phase: "ready", bootMs: vm.bootMs,
       accel: detectedAccel?.name, accelAvailable: detectedAccel?.available,
       swapCtrlCmd: appCfg.swapCtrlCmd ?? false,
+      conditions: vmConditions,
     });
   } catch (e: any) {
     sendToWindow(IPC.onStatus, { phase: "error", error: e.message });
     console.error("[qemu] failed to start:", e);
+    // The VM never came up: release the start-path lock so the next attempt
+    // (or the next instance) is not blocked by us.
+    stateLock?.release();
+    stateLock = null;
   }
 }
 
 app.whenReady().then(async () => {
-  appCfg = loadAppConfig(app.getPath("userData"));
+  if (quitting) return;
+  // Fail-closed config load (design P0 item 3/4a): a broken config aborts with
+  // a dialog + log line naming the file and parse position — never `{}` = open
+  // egress.
+  try {
+    appCfg = loadAppConfigFile(app.getPath("userData"));
+  } catch (err: any) {
+    const msg = err instanceof ConfigLoadError ? err.message : String(err?.message ?? err);
+    console.error(`[config] ${msg}`);
+    dialog.showErrorBox("ValenceBox: invalid sandbox.config.json", msg);
+    app.exit(1);
+    return;
+  }
   registerIpc();
   await createWindow();
   if (!quitting) await startVm();
@@ -448,6 +556,9 @@ const shutdown = new ShutdownCoordinator([
     stop: async () => {
       if (vm?.running) throw new Error("Runtime files retained because QEMU is still running");
       if (runtimeDir) await cleanupRuntimeDir(runtimeDir);
+      // Release the start-path lock only after QEMU is gone.
+      stateLock?.release();
+      stateLock = null;
     },
   },
 ], (code) => app.exit(code), () => {

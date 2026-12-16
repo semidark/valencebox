@@ -1,4 +1,6 @@
+import * as fs from "fs";
 import * as net from "net";
+import * as path from "path";
 import { GuestArch } from "./main/guest-profile";
 
 // ---- Egress proxy types ----
@@ -428,6 +430,67 @@ export interface SandboxAppConfig {
    * terminal control, physical Cmd = `metaKey` is suppressed.
    */
   swapCtrlCmd?: boolean;
+}
+
+/**
+ * Fail-closed config load error: names the file and, for JSON syntax errors,
+ * the parse position. Surfaced to the user verbatim (dialog + log line).
+ */
+export class ConfigLoadError extends Error {
+  constructor(message: string, readonly filePath: string) {
+    super(message);
+    this.name = "ConfigLoadError";
+  }
+}
+
+/**
+ * Fail-closed app config loader (design P0 item 3).
+ *
+ * A missing file means "no config" (documented defaults). A file that exists
+ * but cannot be read, is not valid JSON, or is not a JSON object THROWS with
+ * the file path and parse position — it never silently returns `{}`, because
+ * `{}` means "open egress, no policy": a typo'd config must not boot a VM
+ * with less containment than the user configured.
+ */
+export function loadAppConfigFile(root: string): SandboxAppConfig {
+  const p = path.join(root, "sandbox.config.json");
+  let raw: string;
+  try {
+    raw = fs.readFileSync(p, "utf8");
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return {};
+    throw new ConfigLoadError(
+      `${p}: cannot read config file: ${err.message}`, p,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: any) {
+    // V8 SyntaxErrors carry "in JSON at position N" — keep it: the user needs
+    // the exact spot in the file, not just "invalid JSON".
+    const pos = /position (\d+)/.exec(err.message)?.[1];
+    const where = pos !== undefined ? ` at position ${pos}` : "";
+    throw new ConfigLoadError(
+      `${p}: invalid JSON${where}: ${err.message}`, p,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConfigLoadError(
+      `${p}: config must be a JSON object (got ${Array.isArray(parsed) ? "array" : typeof parsed})`, p,
+    );
+  }
+  const cfg = parsed as SandboxAppConfig;
+  // Light shape checks (full schema validation is P1 item 11's validator).
+  // These catch the dangerous typos: a mangled `egress` block must not boot
+  // with policy=none, and a mangled `portForwards` must not silently drop.
+  if (cfg.egress !== undefined && (cfg.egress === null || typeof cfg.egress !== "object" || Array.isArray(cfg.egress))) {
+    throw new ConfigLoadError(`${p}: "egress" must be an object`, p);
+  }
+  if (cfg.portForwards !== undefined && !Array.isArray(cfg.portForwards)) {
+    throw new ConfigLoadError(`${p}: "portForwards" must be an array`, p);
+  }
+  return cfg;
 }
 
 /**

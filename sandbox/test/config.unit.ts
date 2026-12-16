@@ -123,4 +123,76 @@ assert(!matchesUpstreamNoProxy("example.com", loopback), "loopback default: exte
 // Wildcard bypasses everything.
 assert(matchesUpstreamNoProxy("anything.example", parseUpstreamNoProxy("*")), "wildcard matches all");
 
+// ---- loadAppConfigFile: fail-closed loader (design P0 item 3) ----
+import { loadAppConfigFile, ConfigLoadError } from "../src/config";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+
+function withConfigRoot(fn: (root: string) => void, label: string): void {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vb-cfg-"));
+  try {
+    fn(root);
+  } catch (err: any) {
+    throw new Error(`${label}: ${err.message}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function writeCfg(root: string, content: string): string {
+  const p = path.join(root, "sandbox.config.json");
+  fs.writeFileSync(p, content, "utf8");
+  return p;
+}
+
+function assertConfigThrows(root: string, msg: string, match: string): void {
+  try {
+    loadAppConfigFile(root);
+  } catch (err: any) {
+    assert(err instanceof ConfigLoadError, `${msg}: throws ConfigLoadError (got ${err.name})`);
+    assert(err.message.includes(path.join(root, "sandbox.config.json")), `${msg}: names the file`);
+    if (match) assert(err.message.includes(match), `${msg}: expected '${match}', got '${err.message}'`);
+    return;
+  }
+  throw new Error(`ASSERTION FAILED: ${msg}: expected throw`);
+}
+
+// Missing file = "no config" → documented defaults, not an error.
+withConfigRoot((root) => {
+  assert(Object.keys(loadAppConfigFile(root)).length === 0, "missing file returns {}");
+}, "loader: missing file");
+
+// Valid config parses through.
+withConfigRoot((root) => {
+  writeCfg(root, JSON.stringify({ egress: { policy: "allowlist", allowHosts: ["pypi.org"] }, portForwards: [] }));
+  const cfg = loadAppConfigFile(root);
+  assert(cfg.egress?.policy === "allowlist", "valid config parsed");
+}, "loader: valid config");
+
+// Malformed JSON throws with file path AND parse position (never {} = open egress).
+withConfigRoot((root) => {
+  writeCfg(root, '{ "egress": {"policy": "allowlist" } '); // missing closing brace
+  assertConfigThrows(root, "malformed JSON", "invalid JSON");
+}, "loader: malformed JSON");
+
+// Non-object JSON documents are rejected (array, string, null).
+for (const [doc, label] of [["[]", "array"], ['"hi"', "string"], ["null", "null"]] as const) {
+  withConfigRoot((root) => {
+    writeCfg(root, doc);
+    assertConfigThrows(root, `JSON ${label} rejected`, "must be a JSON object");
+  }, `loader: ${label}`);
+}
+
+// Mangled blocks fail closed: a broken egress block must not boot with policy=none.
+withConfigRoot((root) => {
+  writeCfg(root, '{"egress": "allowlist"}');
+  assertConfigThrows(root, "egress as string rejected", '"egress" must be an object');
+}, "loader: egress shape");
+
+withConfigRoot((root) => {
+  writeCfg(root, '{"portForwards": {"2222": 22}}');
+  assertConfigThrows(root, "portForwards as object rejected", '"portForwards" must be an array');
+}, "loader: portForwards shape");
+
 console.log("ALL CONFIG VALIDATION TESTS PASSED");

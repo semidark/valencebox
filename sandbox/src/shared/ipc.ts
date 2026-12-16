@@ -1,4 +1,22 @@
 // Shared IPC contract between main and renderer.
+
+/**
+ * A structured VM condition (design P0 item 4/5): a named, coded, human-readable
+ * problem on the VM that is not fatal — e.g. a port-forward bind failure.
+ * Surfaced over IPC here and (from P2) via the worker's `vm.get` RPC, so `vb`
+ * and the UI can print the same shape.
+ */
+export interface VmCondition {
+  /** Subsystem that raised it, e.g. "port-forward". */
+  name: string;
+  /** Stable machine code, e.g. "EADDRINUSE". */
+  code: string;
+  /** Human-readable detail (port, guest target, underlying error). */
+  message: string;
+  /** Epoch ms when the condition was recorded. */
+  at: number;
+}
+
 export interface SandboxStatus {
   phase: "boot" | "restore" | "hydrating" | "ready" | "stopped" | "error";
   bootMs?: number;
@@ -20,6 +38,8 @@ export interface SandboxStatus {
   ptyConnected?: boolean;
   /** True when the host config swaps physical Ctrl/Cmd for terminal control. */
   swapCtrlCmd?: boolean;
+  /** Non-fatal VM conditions (structured, see VmCondition). */
+  conditions?: VmCondition[];
   error?: string;
 }
 
