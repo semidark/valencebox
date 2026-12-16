@@ -352,6 +352,8 @@ async function main(): Promise<void> {
       spec: meta.spec,
       guestProfile: profile,
       rootImage: overlay,
+      baseImage: path.join(paths.basesDir(), meta.baseHash, "root.qcow2"),
+      seedImage: fs.existsSync(path.join(vmDir, "seed.img")) ? path.join(vmDir, "seed.img") : undefined,
       workspaceImage: workspaceDisk,
       workspaceDir: meta.workspaceDir,
       proxyCfg,

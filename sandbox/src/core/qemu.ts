@@ -33,6 +33,20 @@ export interface QemuOptions {
   proxyToken?: string;
   proxySecrets?: string;
   mitmCaFile?: string;
+  /**
+   * Read-only base image the overlay backs onto (content-addressed
+   * `bases/<hash>/root.qcow2`). When present the root chain is emitted as an
+   * explicit `-blockdev` graph with the base node `read-only=on` (design
+   * item 27); when absent the overlay opens with its recorded backing chain.
+   */
+  baseImage?: string;
+  /** Cloud-init NoCloud seed (CIDATA), attached as virtio-blk index 2. */
+  seedImage?: string;
+  /**
+   * Guest tunnel-loss action delivered on the cmdline (item 27; the guest
+   * daemon consumes it in item 30). v1 value: `poweroff`.
+   */
+  tunnelLoss?: string;
 }
 
 export interface QemuStats {
@@ -331,6 +345,8 @@ export class QemuProcess extends EventEmitter {
       if (opts.sharePort) {
         cmdline += ` valencebox.share_port=${opts.sharePort}`;
       }
+      // Tunnel-loss action (item 27; guest daemon consumes it in item 30).
+      cmdline += ` valencebox.tunnel_loss=${opts.tunnelLoss ?? "poweroff"}`;
       args.push("-append", cmdline);
     }
 
@@ -347,19 +363,43 @@ export class QemuProcess extends EventEmitter {
     const blkDev = `virtio-blk${suffix}`;
     const rngDev = `virtio-rng${suffix}`;
 
+    // Block graph via -blockdev (design item 27). Device ORDER is the guest
+    // device order: root=/dev/vda, workspace=/dev/vdb, seed=/dev/vdc — the
+    // seed must never shift the fixed names, so it attaches last. Every disk
+    // also carries a virtio `serial=` so the guest can switch lookups to
+    // /dev/disk/by-id/virtio-<serial> (guest side lands with item 29/31).
     const rootImg = opts.rootImage ?? profile.rootImage;
     if (rootImg) {
+      if (opts.baseImage) {
+        // Explicit read-only base node under the writable overlay.
+        args.push(
+          `-blockdev`, `driver=file,node-name=vb-root-base,filename=${opts.baseImage},read-only=on`,
+          `-blockdev`, `driver=qcow2,node-name=vb-root-backing,file=vb-root-base,read-only=on`,
+        );
+      }
       args.push(
-        "-drive", `id=root,file=${rootImg},format=qcow2,if=none`,
-        "-device", `${blkDev},drive=root`,
+        `-blockdev`, `driver=file,node-name=vb-root-ovl,filename=${rootImg}`,
+        `-blockdev`, `driver=qcow2,node-name=vb-root,file=vb-root-ovl${opts.baseImage ? ",backing=vb-root-backing" : ""}`,
+        `-device`, `${blkDev},drive=vb-root,serial=vbroot`,
       );
     }
 
     const wsImg = opts.workspaceImage ?? profile.workspaceImage;
     if (wsImg) {
       args.push(
-        "-drive", `id=ws,file=${wsImg},format=qcow2,if=none`,
-        "-device", `${blkDev},drive=ws`,
+        `-blockdev`, `driver=file,node-name=vb-ws-file,filename=${wsImg}`,
+        `-blockdev`, `driver=qcow2,node-name=vb-ws,file=vb-ws-file`,
+        `-device`, `${blkDev},drive=vb-ws,serial=vbws`,
+      );
+    }
+
+    // Cloud-init seed (item 26a decision): raw CIDATA volume, read-only,
+    // virtio-blk index 2. NoCloud discovers it by the CIDATA label.
+    if (opts.seedImage) {
+      args.push(
+        `-blockdev`, `driver=file,node-name=vb-seed-file,filename=${opts.seedImage},read-only=on`,
+        `-blockdev`, `driver=raw,node-name=vb-seed,file=vb-seed-file,read-only=on`,
+        `-device`, `${blkDev},drive=vb-seed,serial=vbseed`,
       );
     }
 

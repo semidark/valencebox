@@ -81,6 +81,10 @@ export interface VmInstanceOptions {
   guestProfile: GuestProfile;
   /** Per-VM root overlay (backing: content-addressed base). */
   rootImage: string;
+  /** Read-only base image the overlay backs onto (explicit -blockdev node). */
+  baseImage?: string;
+  /** Cloud-init seed.img (virtio-blk index 2, read-only). */
+  seedImage?: string;
   /** Per-VM workspace qcow2. */
   workspaceImage: string;
   /** Host workspace dir — canonical, never deleted by any verb. */
@@ -224,6 +228,8 @@ export class VmInstance extends EventEmitter {
         guestProfile: profile,
         kernelCmdline: profile.kernelCmdline,
         rootImage: this.opts.rootImage,
+        baseImage: this.opts.baseImage,
+        seedImage: this.opts.seedImage,
         workspaceImage: this.opts.workspaceImage,
         shareConfigFile,
         mitmCaFile,
