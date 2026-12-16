@@ -296,14 +296,27 @@ async function startVm() {
       );
 
   // ---- Egress proxy setup (policy resolved in core/spec.ts) ----
+  // Per-VM state layout (design P1 item 14; the P2 registry formalizes the
+  // directory): the proxy log and tokens live under the VM dir — a shared
+  // userData proxy.log interleaves VMs and is useless as an audit artifact.
+  const vmDir = paths.vmDir("default");
+  fs.mkdirSync(path.join(vmDir, "logs"), { recursive: true });
+  fs.chmodSync(vmDir, 0o700);
   const proxyCfg = buildProxyConfig(appCfg.egress);
   const caDir = path.join(app.getPath("userData"), "mitm-ca");
-  const proxyLogFile = path.join(app.getPath("userData"), "proxy.log");
+  const proxyLogFile = path.join(vmDir, "logs", "proxy.log");
   proxy = new EgressProxy(proxyCfg, caDir, proxyLogFile);
   await proxy.start();
   if (quitting) return;
   const proxyPort = proxy.port;
-  console.log(`[egress-proxy] listening on ${proxyCfg.listenHost}:${proxyPort} (policy=${proxyCfg.policy}${proxyCfg.upstreamProxy ? ", upstream chaining" : ""})`);
+  console.log(`[egress-proxy] listening on 127.0.0.1:${proxyPort} (policy=${proxyCfg.policy}${proxyCfg.upstreamProxy ? ", upstream chaining" : ""})`);
+  // Per-VM token file (0600): egress + share tokens. Written fresh each boot;
+  // the P2 worker reads it instead of receiving tokens via argv.
+  fs.writeFileSync(
+    path.join(vmDir, "proxy.token"),
+    JSON.stringify({ proxyToken: proxyCfg.authToken, shareToken: shareCfg.token }) + "\n",
+    { mode: 0o600 },
+  );
 
   // Write WebDAV share config for delivery via QEMU fw_cfg. The guest reaches
   // the share through its local mux relay, so the fw_cfg port is the guest

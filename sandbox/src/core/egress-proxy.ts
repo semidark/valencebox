@@ -385,13 +385,22 @@ export class EgressProxy {
   private stopPromise: Promise<void> | null = null;
   private rateBuckets = new Map<string, { count: number; windowStart: number }>();
   private byteCounters = new Map<string, { in: number; out: number }>();
+  private statsTimer: NodeJS.Timeout | null = null;
+  private statsIntervalMs: number;
 
   constructor(
     config: EgressRuntimeConfig,
     caDir?: string,
     logFile?: string,
+    /**
+     * Period for the observability stats log line (design P1 item 14).
+     * Default 30 000 ms; 0 disables (tests). The P2 worker additionally
+     * surfaces getStats() as a `vm.get` field.
+     */
+    statsLogIntervalMs?: number,
   ) {
     this.config = config;
+    this.statsIntervalMs = statsLogIntervalMs ?? 30_000;
     const up = config.upstreamProxy as UpstreamProxy | string | undefined;
     this.upstream = up
       ? (typeof up === "string" ? parseUpstreamProxy(up) : up)
@@ -422,7 +431,12 @@ export class EgressProxy {
     return this.mitmCa;
   }
 
-  /** Snapshot of live connection count and per-host byte counters. */
+  /**
+   * Snapshot of live connection count and per-host byte counters. Surfaced as
+   * a periodic log line (start()) and, from P2 on, as a `vm.get` field.
+   * Caveat (carried from the source): these counters cover proxied traffic
+   * only — they are not a complete resource-accounting guarantee.
+   */
   getStats(): { activeConnections: number; hosts: Record<string, { in: number; out: number }> } {
     const hosts: Record<string, { in: number; out: number }> = {};
     for (const [h, v] of this.byteCounters) hosts[h] = { ...v };
@@ -468,16 +482,48 @@ export class EgressProxy {
       this.tproxyHttpServer.requestTimeout = 0;
 
       const port = this.config.port;
-      const host = this.config.listenHost || "0.0.0.0";
+      // Strict-only (design P1 item 14): the proxy ALWAYS binds loopback.
+      // The guest has no NIC and reaches the proxy through mux injection; a
+      // non-loopback bind would just be an open LAN proxy. There is no
+      // configurable bind host anymore.
+      const host = "127.0.0.1";
       this.server.listen(port, host, () => {
         const addr = this.server!.address();
         if (addr && typeof addr === "object") {
           this.config.port = addr.port;
         }
         console.log(`[egress-proxy] listening on ${host}:${this.config.port} (policy=${this.config.policy}, mitm=${this.config.enableMitm})`);
+        this.startStatsLog();
         resolve();
       });
     });
+  }
+
+  /**
+   * Periodic stats line (design P1 item 14): makes the getStats() counters
+   * observable in the per-VM proxy log without a client. The P2 worker also
+   * exposes them via `vm.get`.
+   */
+  private startStatsLog(): void {
+    if (this.statsIntervalMs <= 0 || this.statsTimer) return;
+    this.statsTimer = setInterval(() => {
+      const s = this.getStats();
+      let inBytes = 0;
+      let outBytes = 0;
+      for (const h of Object.values(s.hosts)) {
+        inBytes += h.in;
+        outBytes += h.out;
+      }
+      this.log(
+        "INFO",
+        "STATS",
+        "egress",
+        `active_connections=${s.activeConnections} hosts=${Object.keys(s.hosts).length} ` +
+          `bytes_in=${inBytes} bytes_out=${outBytes} ` +
+          `(proxied traffic only — not a complete resource-accounting guarantee)`,
+      );
+    }, this.statsIntervalMs);
+    this.statsTimer.unref();
   }
 
   /**
@@ -647,6 +693,10 @@ export class EgressProxy {
 
   stop(): Promise<void> {
     this.stopping = true;
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
     if (this.stopPromise) return this.stopPromise;
     const server = this.server;
     this.stopPromise = new Promise((resolve) => {

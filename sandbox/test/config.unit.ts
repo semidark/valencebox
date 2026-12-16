@@ -233,7 +233,7 @@ assert(resolvePortForwards({ portForwards: [] }).length === 0, "empty list respe
 {
   process.env.VB_SPEC_TEST_SECRET = "s3cret";
   const pc = buildProxyConfig({ secrets: [{ env: "TOKEN", fromEnv: "VB_SPEC_TEST_SECRET", hosts: ["x.com"] }] });
-  assert(pc.listenHost === "127.0.0.1", "proxy binds loopback only");
+  assert(!("listenHost" in pc), "no bind-host knob: the proxy always binds loopback");
   assert(pc.port === 0, "OS-assigned port");
   assert(pc.authToken.length >= 16, "auth token generated");
   assert(pc.secrets.length === 1 && pc.secrets[0].value === "s3cret", "secret resolved at boot");

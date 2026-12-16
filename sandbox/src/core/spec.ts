@@ -158,9 +158,6 @@ export function buildProxyConfig(egress: EgressConfig | undefined): EgressRuntim
     caCert,
     maxConnections: e.maxConnections ?? 256,
     rateLimitPerMin: e.rateLimitPerMin ?? 0,
-    // Strict-only: the guest reaches the proxy through the mux tunnel, so the
-    // TCP listener is loopback-only (host-side debugging surface).
-    listenHost: "127.0.0.1",
     upstreamProxy: e.upstreamProxy ? parseUpstreamProxy(e.upstreamProxy) : undefined,
     upstreamNoProxy: e.upstreamNoProxy,
   };

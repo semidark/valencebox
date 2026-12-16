@@ -101,7 +101,6 @@ async function main() {
       policy: "denylist", allowHosts: [], denyHosts: ["blocked.valencebox.test"], allowPorts: [],
       allowAll: false, enableMitm: false, secrets: [], port: 0,
       authToken: "testtoken123", maxConnections: 64, rateLimitPerMin: 0,
-      listenHost: "127.0.0.1",
     };
     proxy = new EgressProxy(proxyCfg, path.join(tmpDir, "ca"), path.join(tmpDir, "proxy.log"));
     await proxy.start();

@@ -346,10 +346,9 @@ export interface EgressRuntimeConfig {
   maxConnections: number;
   /** Max requests per client IP per minute; 0 = unlimited. */
   rateLimitPerMin: number;
-  /** Interface the proxy binds to. */
-  listenHost: string;
-  /** Parsed upstream proxy for host-side chaining, or undefined. */
-  upstreamProxy?: UpstreamProxy;
+  /** Parsed upstream proxy for host-side chaining (or raw URL; the proxy
+   *  constructor parses it), or undefined. */
+  upstreamProxy?: UpstreamProxy | string;
   /** Parsed no_proxy exception set (or raw spec); loopback always appended. */
   upstreamNoProxy?: UpstreamNoProxySet | string | string[];
 }

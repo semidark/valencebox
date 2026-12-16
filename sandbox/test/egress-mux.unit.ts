@@ -30,7 +30,6 @@ function cfg(overrides: Partial<EgressRuntimeConfig> = {}): EgressRuntimeConfig 
     authToken: "tok123",
     maxConnections: 64,
     rateLimitPerMin: 0,
-    listenHost: "127.0.0.1",
     ...overrides,
   };
 }

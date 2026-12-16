@@ -140,7 +140,7 @@ async function testAuthTokenValidation() {
     policy: "none", allowHosts: [], denyHosts: [],
     allowPorts: [80, 443], allowAll: true, enableMitm: false,
     secrets: [], port: 0, authToken: "test-token",
-    maxConnections: 256, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+    maxConnections: 256, rateLimitPerMin: 0,
   };
   const proxy = new EgressProxy(config);
 
@@ -177,7 +177,7 @@ async function testConnectPolicyEnforcement() {
     policy: "allowlist", allowHosts: ["allowed.example.com"], denyHosts: [],
     allowPorts: [80, 443], allowAll: false, enableMitm: false,
     secrets: [], port: 0, authToken: "test",
-    maxConnections: 256, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+    maxConnections: 256, rateLimitPerMin: 0,
   };
   const proxy = new EgressProxy(config);
 
@@ -273,7 +273,6 @@ async function testMitmSecretInjection() {
       authToken: "test",
       maxConnections: 256,
       rateLimitPerMin: 0,
-      listenHost: "127.0.0.1",
     };
 
     const caDir = path.join(tmpDir, "ca");
@@ -378,7 +377,7 @@ async function testMaxConnectionLimit() {
     policy: "none", allowHosts: [], denyHosts: [],
     allowPorts: [80, 443], allowAll: true, enableMitm: false,
     secrets: [], port: 0, authToken: "test",
-    maxConnections: 1, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+    maxConnections: 1, rateLimitPerMin: 0,
   };
   const proxy = new EgressProxy(config);
   try {
@@ -412,7 +411,7 @@ async function testRateLimit() {
     policy: "none", allowHosts: [], denyHosts: [],
     allowPorts: [80, 443], allowAll: true, enableMitm: false,
     secrets: [], port: 0, authToken: "test",
-    maxConnections: 256, rateLimitPerMin: 2, listenHost: "127.0.0.1",
+    maxConnections: 256, rateLimitPerMin: 2,
   };
   const proxy = new EgressProxy(config);
   try {
@@ -459,7 +458,7 @@ async function testCustomUpstreamCa() {
       secrets: [{ env: "T", value: "real", placeholder: "psbx-sec-ca-1", hosts: ["127.0.0.1"] }],
       port: 0, authToken: "test",
       caCert: upstreamCert,
-      maxConnections: 256, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+      maxConnections: 256, rateLimitPerMin: 0,
     };
     proxy = new EgressProxy(proxyConfig, path.join(tmpDir, "ca"));
     await proxy.start();
@@ -517,7 +516,7 @@ async function testLogFileSink() {
     policy: "allowlist", allowHosts: [], denyHosts: ["blocked.example.com"],
     allowPorts: [80, 443], allowAll: false, enableMitm: false,
     secrets: [], port: 0, authToken: "test",
-    maxConnections: 256, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+    maxConnections: 256, rateLimitPerMin: 0,
   };
   const proxy = new EgressProxy(config, path.join(tmpDir, "ca"), logFile);
   try {
@@ -532,6 +531,37 @@ async function testLogFileSink() {
     assert(contents.includes("DENY"), `log file contains DENY entry (got: ${contents.slice(0, 120)})`);
     assert(contents.includes("blocked.example.com"), "log file names the blocked host");
     console.log("✓ log file sink (DENY persisted)");
+  } finally {
+    await proxy.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---- Strict-only bind + periodic stats line (design P1 item 14) ----
+
+async function testLoopbackBindAndStatsLine() {
+  const tmpDir = fs.mkdtempSync("proxystats-");
+  const logFile = path.join(tmpDir, "proxy.log");
+  const config: EgressRuntimeConfig = {
+    policy: "none", allowHosts: [], denyHosts: [],
+    allowPorts: [], allowAll: true, enableMitm: false,
+    secrets: [], port: 0, authToken: "test",
+    maxConnections: 256, rateLimitPerMin: 0,
+  };
+  // 50 ms stats interval so the test does not wait 30 s for the line.
+  const proxy = new EgressProxy(config, path.join(tmpDir, "ca"), logFile, 50);
+  try {
+    await proxy.start();
+    const addr = (proxy as any).server.address();
+    assert(addr && typeof addr === "object", "server has an address");
+    assert(addr.address === "127.0.0.1", `proxy binds loopback only (got ${addr.address})`);
+    await waitFor(() => fs.existsSync(logFile) && fs.readFileSync(logFile, "utf-8").includes("STATS"), 5000);
+    const contents = fs.readFileSync(logFile, "utf-8");
+    assert(contents.includes("active_connections="), "stats line carries connection counter");
+    assert(contents.includes("not a complete resource-accounting guarantee"), "stats line carries the accounting caveat");
+    const s = proxy.getStats();
+    assert(typeof s.activeConnections === "number" && s.hosts !== undefined, "getStats shape");
+    console.log("✓ loopback-only bind + periodic stats line");
   } finally {
     await proxy.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -599,7 +629,6 @@ async function testRepeatedHeadersPreserved() {
       authToken: "test",
       maxConnections: 256,
       rateLimitPerMin: 0,
-      listenHost: "127.0.0.1",
     };
 
     proxy = new EgressProxy(proxyConfig, path.join(tmpDir, "ca"));
@@ -843,7 +872,6 @@ async function testSecretForwardThroughUpstreamChain() {
       authToken: "test",
       maxConnections: 256,
       rateLimitPerMin: 0,
-      listenHost: "127.0.0.1",
     };
     proxy = new EgressProxy(proxyConfig, path.join(tmpDir, "ca"));
     await proxy.start();
@@ -907,6 +935,7 @@ async function main() {
     await testRateLimit();
     await testCustomUpstreamCa();
     await testLogFileSink();
+    await testLoopbackBindAndStatsLine();
     console.log("\nALL EGRESS PROXY INTEGRATION TESTS PASSED");
   } catch (err: any) {
     console.error("\nTEST FAILED:", err.message);
