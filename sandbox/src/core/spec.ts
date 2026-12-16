@@ -93,6 +93,15 @@ export interface VmSpec {
 
 export const META_SCHEMA_VERSION = 1;
 
+/** VM ids are path components and socket-name parts: strict charset, no `.`/`..`. */
+export const VM_ID_RE = /^[a-z0-9._-]{1,32}$/;
+
+export function assertVmId(id: string): void {
+  if (!VM_ID_RE.test(id) || id === "." || id === "..") {
+    throw new Error(`invalid vm id '${id}' (expected [a-z0-9._-]{1,32}, no '.'/'..')`);
+  }
+}
+
 /**
  * `meta.json` — the immutable VM identity written atomically at create
  * (design item 22). Whatever mutable fields remain use atomic writes; this
@@ -109,6 +118,10 @@ export interface VmMeta {
   spec: VmSpec;
   /** Host workspace dir (canonical; never deleted by any verb). */
   workspaceDir: string;
+  /** Boot generation: seeds the cloud-init instance-id; bumped by `rebuild`. */
+  generation: string;
+  /** Workspace disk size in MiB (rebuild recreates at the same size). */
+  workspaceMb: number;
 }
 
 /**
