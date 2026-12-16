@@ -27,7 +27,15 @@ import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { EgressProxy } from "../src/core/egress-proxy";
 import { startTcpPortForwards } from "../src/core/port-forwards";
-import { imagesDir, rootQcow2Path, workspaceQcow2Path, getRandomFreePort } from "../src/main/asset-paths";
+import { Paths } from "../src/core/paths";
+import { getRandomFreePort } from "../src/core/transports";
+
+// Explicit asset roots (design P1 item 9): tools construct Paths directly,
+// exactly like the future `vb` CLI will — no Electron discovery involved.
+const paths = new Paths({
+  resourceRoot: path.resolve(__dirname, "..", "resources"),
+  imagesRoot: path.resolve(__dirname, "..", "images"),
+});
 import { x86_64Profile } from "../src/core/guest-profile";
 import { EgressRuntimeConfig } from "../src/config";
 
@@ -120,10 +128,10 @@ async function main() {
     const sshPort = await getRandomFreePort();
 
     // ---- boot VM ----
-    const kernel = path.join(imagesDir(), "vmlinuz.bin");
-    const initrd = path.join(imagesDir(), "initramfs.bin");
-    const rootImage = rootQcow2Path();
-    const workspaceImage = workspaceQcow2Path();
+    const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
+    const initrd = path.join(paths.imagesDir(), "initramfs.bin");
+    const rootImage = paths.rootQcow2Path();
+    const workspaceImage = paths.workspaceQcow2Path();
     const profile = x86_64Profile(rootImage, workspaceImage, kernel, initrd);
 
     const shareConfigFile = path.join(tmpDir, "share-config.json");
@@ -136,6 +144,7 @@ async function main() {
       memoryMB: 1024,
       smp: 2,
       tmpDir,
+      paths,
       accel: ACCEL as any,
       guestProfile: profile,
       kernel, initrd, rootImage, workspaceImage,
@@ -173,7 +182,7 @@ async function main() {
     const matter = await new Promise<string>((res, rej) => {
       execFile("ssh", [
         "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "IdentitiesOnly=yes", "-i", path.join(imagesDir(), "vm-debug"),
+        "-o", "IdentitiesOnly=yes", "-i", path.join(paths.imagesDir(), "vm-debug"),
         "-p", String(sshPort), "root@127.0.0.1", "echo READY",
       ], { timeout: 30000 }, (e, out) => (e ? rej(e) : res(String(out))));
     });
@@ -184,7 +193,7 @@ async function main() {
       new Promise((res, rej) => {
         execFile("ssh", [
           "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-          "-o", "IdentitiesOnly=yes", "-i", path.join(imagesDir(), "vm-debug"),
+          "-o", "IdentitiesOnly=yes", "-i", path.join(paths.imagesDir(), "vm-debug"),
           "-p", String(sshPort), "root@127.0.0.1", `bash -lc '${cmd.replace(/'/g, `'\\''`)}'`,
         ], { timeout, maxBuffer: 64 * 1024 * 1024 }, (e, out, err) => {
           if (e) rej(new Error(`ssh cmd failed killed=${(e as any).killed} code=${(e as any).code} signal=${(e as any).signal}: ${e.message} | stderr: ${String(err).slice(0, 400)}`));

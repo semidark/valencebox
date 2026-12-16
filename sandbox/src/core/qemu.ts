@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as fsp from "fs/promises";
 import { EventEmitter } from "events";
-import { qemuBinaryPath, firmwareDir, qemuPlatformDir, qemuManifest } from "./paths";
+import { Paths } from "./paths";
 import { allocSerialTransport, allocQmpTransport, allocPtyTransport, allocMuxTransport, VmTransport } from "./transports";
 import { QmpClient } from "./qmp";
 import { GuestProfile } from "./guest-profile";
@@ -13,6 +13,12 @@ export interface QemuOptions {
   memoryMB: number;
   smp: number;
   tmpDir: string;
+  /**
+   * Injected host-location resolver (design P1 item 9): the core never
+   * discovers asset paths itself; the host layer constructs `Paths` with an
+   * explicit resource root and passes it here.
+   */
+  paths: Paths;
   accel?: "auto" | "kvm" | "hvf" | "whpx" | "tcg";
   freeze?: boolean;
   guestProfile: GuestProfile;
@@ -49,6 +55,7 @@ export class QemuProcess extends EventEmitter {
   private _qmp: QmpClient | null = null;
   private stopPromise: Promise<void> | null = null;
   private stopping = false;
+  private _paths: Paths | null = null;
 
   /** Expose QMP client for balloon control and other direct QMP calls. */
   get qmp(): QmpClient | null { return this._qmp; }
@@ -83,8 +90,10 @@ export class QemuProcess extends EventEmitter {
     // simply absent), or argument building. There is deliberately no $PATH
     // fallback — a system QEMU of unknown version must never end up running
     // a ValenceBox guest.
-    const binPath = qemuBinaryPath(opts.guestProfile.arch);
-    const fwDir = firmwareDir();
+    const paths = opts.paths;
+    this._paths = paths;
+    const binPath = paths.qemuBinaryPath(opts.guestProfile.arch);
+    const fwDir = paths.firmwareDir();
     console.log(`[qemu] binary: ${binPath}`);
     console.log(`[qemu] firmware: ${fwDir}`);
 
@@ -95,7 +104,7 @@ export class QemuProcess extends EventEmitter {
     this.muxTransport = opts.strictNet ? await allocMuxTransport(opts.tmpDir) : null;
     if (this.stopping) throw new Error("QEMU startup cancelled");
 
-    const detected = QemuProcess.checkAccel(process.platform, opts.guestProfile.arch);
+    const detected = QemuProcess.checkAccel(process.platform, opts.guestProfile.arch, paths);
     const hw = opts.accel && opts.accel !== "auto" && opts.accel !== "tcg"
       ? { name: opts.accel, available: opts.accel === detected.name && detected.available, hint: detected.hint }
       : detected;
@@ -108,7 +117,7 @@ export class QemuProcess extends EventEmitter {
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     if (process.platform === "darwin") {
-      const libDir = path.join(qemuPlatformDir(), "lib");
+      const libDir = path.join(paths.qemuPlatformDir(), "lib");
       if (fs.existsSync(libDir)) {
         spawnEnv.DYLD_LIBRARY_PATH = [libDir, spawnEnv.DYLD_LIBRARY_PATH].filter(Boolean).join(":");
       }
@@ -406,7 +415,7 @@ export class QemuProcess extends EventEmitter {
     return args;
   }
 
-  static checkAccel(platform: string, arch?: string): { name: string; available: boolean; hint?: string } {
+  static checkAccel(platform: string, arch?: string, paths?: Paths | null): { name: string; available: boolean; hint?: string } {
     if (platform === "linux") {
       try {
         fs.accessSync("/dev/kvm", fs.constants.R_OK | fs.constants.W_OK);
@@ -431,7 +440,9 @@ export class QemuProcess extends EventEmitter {
       if (arch === "aarch64") {
         return { name: "tcg", available: true };
       }
-      const whpxAvailable = QemuProcess.checkWhpx();
+      // The probe needs the staged binary; without injected Paths there is
+      // no legitimate way to find it (never $PATH) — report unavailable.
+      const whpxAvailable = paths ? QemuProcess.checkWhpx(paths) : false;
       return whpxAvailable
         ? { name: "whpx", available: true }
         : { name: "whpx", available: false, hint: "WHPX not available — enable Windows Hypervisor Platform (Windows Features) or use -accel tcg" };
@@ -440,9 +451,9 @@ export class QemuProcess extends EventEmitter {
   }
 
   /** Probe WHPX by briefly starting QEMU with `-accel whpx`. */
-  private static checkWhpx(): boolean {
+  private static checkWhpx(paths: Paths): boolean {
     try {
-      const qemu = qemuBinaryPath("x86_64");
+      const qemu = paths.qemuBinaryPath("x86_64");
       // Spawn QEMU with WHPX + minimal config.
       // If WHPX is available and working, QEMU will start running and time out (ETIMEDOUT).
       // If WHPX is not available, QEMU will exit immediately with an error (status !== 0).
@@ -479,7 +490,7 @@ export class QemuProcess extends EventEmitter {
         return;
       }
       console.log(`[qemu] version: ${first}`);
-      const manifest = qemuManifest();
+      const manifest = this._paths?.qemuManifest() ?? null;
       if (!manifest) {
         console.warn("[qemu] WARNING: no MANIFEST.json beside the staged binary — build provenance unknown (rebuild with scripts/build-qemu.*)");
       } else if (!first.includes(manifest.qemuVersion)) {
@@ -493,7 +504,7 @@ export class QemuProcess extends EventEmitter {
   private resolveAccels(override: string | undefined, profile: GuestProfile): string[] {
     if (override && override !== "auto") {
       if (override === "tcg") return ["tcg,thread=multi"];
-      const accelInfo = QemuProcess.checkAccel(process.platform, profile.arch);
+      const accelInfo = QemuProcess.checkAccel(process.platform, profile.arch, this._paths);
       if (accelInfo.name === override && accelInfo.available) {
         return [override, "tcg,thread=multi"];
       }
@@ -501,7 +512,7 @@ export class QemuProcess extends EventEmitter {
     }
     const accels: string[] = [];
     {
-      const info = QemuProcess.checkAccel(process.platform, profile.arch);
+      const info = QemuProcess.checkAccel(process.platform, profile.arch, this._paths);
       if (info.available) accels.push(info.name);
     }
     accels.push("tcg,thread=multi");

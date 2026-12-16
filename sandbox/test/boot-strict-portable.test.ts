@@ -29,7 +29,15 @@ import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
 import { startTcpPortForwards } from "../src/core/port-forwards";
-import { imagesDir, rootQcow2Path, workspaceQcow2Path, getRandomFreePort } from "../src/main/asset-paths";
+import { Paths } from "../src/core/paths";
+import { getRandomFreePort } from "../src/core/transports";
+
+// Explicit asset roots (design P1 item 9): tests construct Paths directly,
+// exactly like the future `vb` CLI will — no Electron discovery involved.
+const paths = new Paths({
+  resourceRoot: path.resolve(__dirname, "..", "resources"),
+  imagesRoot: path.resolve(__dirname, "..", "images"),
+});
 import { x86_64Profile, aarch64Profile, GuestArch } from "../src/core/guest-profile";
 import { EgressRuntimeConfig } from "../src/config";
 
@@ -72,10 +80,10 @@ async function main() {
   let forwards: { close(): void } | undefined;
 
   try {
-    const kernel = path.join(imagesDir(), `vmlinuz${ARCH_SUFFIX}.bin`);
-    const initrd = path.join(imagesDir(), `initramfs${ARCH_SUFFIX}.bin`);
-    const rootImage = rootQcow2Path(GUEST_ARCH);
-    const workspaceImage = workspaceQcow2Path(GUEST_ARCH);
+    const kernel = path.join(paths.imagesDir(), `vmlinuz${ARCH_SUFFIX}.bin`);
+    const initrd = path.join(paths.imagesDir(), `initramfs${ARCH_SUFFIX}.bin`);
+    const rootImage = paths.rootQcow2Path(GUEST_ARCH);
+    const workspaceImage = paths.workspaceQcow2Path(GUEST_ARCH);
     for (const f of [kernel, initrd, rootImage, workspaceImage]) {
       if (!fs.existsSync(f)) throw new Error(`missing image: ${f}`);
     }
@@ -111,6 +119,7 @@ async function main() {
       memoryMB: 512,
       smp: 1,
       tmpDir,
+      paths,
       accel: ACCEL as any,
       guestProfile: profile,
       kernel,
@@ -330,7 +339,7 @@ async function main() {
     // Full ssh login over the forward. execFile (async) — the mux channel and
     // forward listeners must keep serving while ssh runs; execFileSync would
     // freeze the event loop and starve the tunnel.
-    const keyPath = path.join(imagesDir(), "vm-debug");
+    const keyPath = path.join(paths.imagesDir(), "vm-debug");
     const sshOut = await new Promise<string>((res, rej) => {
       execFile(
         "ssh",

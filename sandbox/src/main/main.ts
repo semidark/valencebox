@@ -7,7 +7,7 @@ import * as path from "path";
 import { VmManager } from "../core/vm-manager";
 import { HttpShare } from "../core/http-share";
 import { EgressProxy, resolveSecrets, generatePlaceholder, parseTransparentTarget } from "../core/egress-proxy";
-import * as assetPaths from "./asset-paths";
+import { paths } from "./asset-paths";
 import { IPC, VmCondition } from "../shared/ipc";
 import { SandboxAppConfig, EgressRuntimeConfig, validateNetworkConfig, parseUpstreamProxy, loadAppConfigFile, ConfigLoadError } from "../config";
 import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "../core/guest-profile";
@@ -328,11 +328,11 @@ async function startVm() {
   // Resolve guest architecture before checking images (paths differ by arch)
   const guestArch = selectGuest(
     appCfg.guest,
-    (arch) => assetPaths.qemuBinaryExists(arch),
-    (arch) => fs.existsSync(assetPaths.rootQcow2Path(arch)),
+    (arch) => paths.qemuBinaryExists(arch),
+    (arch) => fs.existsSync(paths.rootQcow2Path(arch)),
   );
 
-  const rootImage = assetPaths.rootQcow2Path(guestArch);
+  const rootImage = paths.rootQcow2Path(guestArch);
   if (!fs.existsSync(rootImage)) {
     sendToWindow(IPC.onStatus, { phase: "error", error: `${path.basename(rootImage)} not found — run \`npm run images\` first` });
     return;
@@ -354,7 +354,7 @@ async function startVm() {
   fs.writeFileSync(markerPath, "");
   console.log(`[share] sync marker at ${markerPath}`);
 
-  const workspaceImage = assetPaths.workspaceQcow2Path(guestArch);
+  const workspaceImage = paths.workspaceQcow2Path(guestArch);
   if (!fs.existsSync(workspaceImage)) {
     sendToWindow(IPC.onStatus, { phase: "error", error: `${path.basename(workspaceImage)} not found — run \`npm run images\` first` });
     return;
@@ -364,14 +364,14 @@ async function startVm() {
     ? aarch64Profile(
         rootImage,
         workspaceImage,
-        assetPaths.kernelPath(guestArch),
-        assetPaths.initrdPath(guestArch),
+        paths.kernelPath(guestArch),
+        paths.initrdPath(guestArch),
       )
     : x86_64Profile(
         rootImage,
         workspaceImage,
-        path.join(assetPaths.imagesDir(), "vmlinuz.bin"),
-        path.join(assetPaths.imagesDir(), "initramfs.bin"),
+        path.join(paths.imagesDir(), "vmlinuz.bin"),
+        path.join(paths.imagesDir(), "initramfs.bin"),
       );
 
   // ---- Egress proxy setup ----
@@ -431,6 +431,7 @@ async function startVm() {
     memoryMB: appCfg.memMb ?? 4096,
     smp: appCfg.smp ?? 2,
     tmpDir,
+    paths,
     accel: appCfg.accel,
     guestProfile: profile,
     kernelCmdline: profile.kernelCmdline,

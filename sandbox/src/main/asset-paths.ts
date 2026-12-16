@@ -1,53 +1,29 @@
-// Electron-side asset discovery (design P1 item 8/10 split): this module is
-// the ONLY place that knows how to locate staged assets from the Electron host
-// (app.isPackaged / process.resourcesPath, or the dev-tree fallback). It
-// installs the roots into core/paths and re-exports the resolvers so existing
-// call sites keep working unchanged. Engine code under core/ must import the
-// resolvers from core/paths, never from here.
+// Electron-side path discovery (design P1 item 10): the ONLY module that
+// knows how the Electron host locates staged assets. It constructs the core
+// `Paths` with explicit roots — no `__dirname`-relative resolution (that was
+// the relocation trap: it silently broke whenever engine code moved), and no
+// plain-Node fallback (engine code and tests construct `Paths` explicitly).
 
 import { app } from "electron";
 import * as path from "path";
-import { configureAssetRoots } from "../core/paths";
+import { Paths } from "../core/paths";
 
-function isDev(): boolean {
-  if (typeof app === "undefined" || app === null) return true;
-  return !app.isPackaged;
+export function discoverPaths(): Paths {
+  if (app.isPackaged) {
+    // Packaged: flat under process.resourcesPath alongside qemu/.
+    return new Paths({
+      resourceRoot: process.resourcesPath,
+      imagesRoot: path.join(process.resourcesPath, "images"),
+    });
+  }
+  // Dev: app root is <sandbox>/ (the directory with package.json).
+  const appRoot = app.getAppPath();
+  return new Paths({
+    resourceRoot: path.join(appRoot, "resources"),
+    imagesRoot: path.join(appRoot, "images"),
+  });
 }
 
-function resourceDir(): string {
-  // Packaged: process.resourcesPath is the app bundle Resources directory.
-  // Dev (or plain-Node tests importing this module): <sandbox>/resources/
-  return isDev() ? path.resolve(__dirname, "..", "..", "resources") : process.resourcesPath;
-}
-
-function imagesDirDev(): string {
-  // Packaged: flat under process.resourcesPath alongside qemu/.
-  // Dev: <sandbox>/images/
-  return isDev() ? path.resolve(__dirname, "..", "..", "images") : path.join(process.resourcesPath, "images");
-}
-
-// Install the roots at module load: importing this module is the host's
-// declaration that Electron-side discovery is available.
-configureAssetRoots({ resourceRoot: resourceDir(), imagesRoot: imagesDirDev() });
-
-export {
-  imagesDir,
-  qemuPlatformDir,
-  qemuBinaryExists,
-  qemuBinaryPath,
-  firmwareDir,
-  qemuManifest,
-  rootQcow2Path,
-  workspaceQcow2Path,
-  kernelPath,
-  initrdPath,
-  QemuBuildManifest,
-} from "../core/paths";
-export {
-  VmTransport,
-  allocSerialTransport,
-  allocQmpTransport,
-  allocPtyTransport,
-  allocMuxTransport,
-  getRandomFreePort,
-} from "../core/transports";
+/** The app-wide Paths instance. Constructed lazily so importing this module
+ * before app "ready" is safe (app.getAppPath() is valid from module load). */
+export const paths: Paths = discoverPaths();
