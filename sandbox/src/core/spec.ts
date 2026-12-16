@@ -26,9 +26,20 @@ export const VM_SPEC_VERSION = 1;
 
 /** Balloon floor default (design decision C18): 512 MB. */
 export const DEFAULT_BALLOON_FLOOR_MB = 512;
+/**
+ * Default outer stop grace (design item 21): QMP powerdown → guest systemd
+ * shutdown runs the final unison flush → kill and record
+ * `stopped(reason: grace-timeout)` when the grace expires.
+ */
+export const DEFAULT_STOP_GRACE_MS = 120_000;
 
-/** Default stop grace for a graceful (QMP powerdown) stop. */
-export const DEFAULT_STOP_GRACE_MS = 10_000;
+/**
+ * Guest-side mux relay ports (strict mode). The guest-mux daemon binds these
+ * on the guest loopback; the host passes them via kernel cmdline / fw_cfg so
+ * the guest's proxy env and davfs2 config point at the relays.
+ */
+export const GUEST_PROXY_RELAY_PORT = 3128;
+export const GUEST_SHARE_RELAY_PORT = 8081;
 
 /**
  * Host-level resolved configuration (versioned). The file location is defined
@@ -80,6 +91,22 @@ export interface VmSpec {
   configGeneration?: string;
 }
 
+/**
+ * `stopGraceMs` knob resolution (fail-closed): must be an integer in
+ * 1000–600000 ms. The outer grace bounds the whole stop sequence, so a
+ * nonsensical value is a config error, not a silent default.
+ */
+export function resolveStopGraceMs(cfg: Pick<SandboxAppConfig, "stopGraceMs">): number {
+  if (cfg.stopGraceMs === undefined) return DEFAULT_STOP_GRACE_MS;
+  const v = cfg.stopGraceMs;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1_000 || v > 600_000) {
+    throw new Error(
+      `stopGraceMs must be an integer between 1000 and 600000 (ms), got ${JSON.stringify(cfg.stopGraceMs)}`,
+    );
+  }
+  return v;
+}
+
 /** Map a loaded app config (Electron sandbox.config.json shape) to HostConfig. */
 export function resolveHostConfig(cfg: SandboxAppConfig): HostConfig {
   return {
@@ -87,7 +114,7 @@ export function resolveHostConfig(cfg: SandboxAppConfig): HostConfig {
     accel: cfg.accel,
     defaultMemMb: cfg.memMb ?? 4096,
     defaultSmp: cfg.smp ?? 2,
-    stopGraceMs: DEFAULT_STOP_GRACE_MS,
+    stopGraceMs: resolveStopGraceMs(cfg),
     balloonFloorMb: cfg.balloonFloorMb ?? DEFAULT_BALLOON_FLOOR_MB,
     egress: cfg.egress ?? {},
   };
