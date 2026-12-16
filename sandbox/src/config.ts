@@ -356,11 +356,21 @@ export interface EgressRuntimeConfig {
 // ---- Port forwarding ----
 
 export interface PortForward {
-  /** Host port to listen on (1–65535). */
-  hostPort: number;
+  /**
+   * Legacy TCP listener port (1–65535) for the Electron in-process path.
+   * Strict-mode workers bind NO TCP listener: forwards are per-VM Unix
+   * sockets in the VM runtime dir (design item 28). Optional; when absent
+   * the socket name is `ssh` for guestPort 22, else `fwd-<guestPort>`.
+   */
+  hostPort?: number;
   /** Guest port to forward to (1–65535). */
   guestPort: number;
-  /** Host bind address. Default "127.0.0.1" for security. */
+  /**
+   * Socket name: the forward binds `<runtimeDir>/<name>.sock`. Must match
+   * ^[a-z0-9-]{1,64}$. Defaults to "ssh" for guestPort 22, else "fwd-<port>".
+   */
+  name?: string;
+  /** Host bind address (legacy TCP path). Default "127.0.0.1" for security. */
   hostIp?: string;
   /** Protocol: "tcp" (default) or "udp". */
   protocol?: "tcp" | "udp";
@@ -526,7 +536,22 @@ export function validateNetworkConfig(cfg: SandboxAppConfig): void {
     if ((fwd.protocol ?? "tcp") !== "tcp") {
       throw new Error(
         `protocol: "udp" port forwards are not supported: strict network containment has no UDP path ` +
-        `(hostPort ${fwd.hostPort} → guestPort ${fwd.guestPort}). Remove the rule.`
+        `(guestPort ${fwd.guestPort}${fwd.hostPort !== undefined ? `, hostPort ${fwd.hostPort}` : ""}). Remove the rule.`
+      );
+    }
+    // Fail-closed shape checks: a mangled forward must abort startup, not
+    // silently bind nothing (item 28: the socket name is the forward's
+    // identity, so it must be a safe file-name component).
+    if (!Number.isInteger(fwd.guestPort) || fwd.guestPort < 1 || fwd.guestPort > 65535) {
+      throw new Error(`portForwards: guestPort must be an integer 1-65535 (got ${JSON.stringify(fwd.guestPort)}).`);
+    }
+    if (fwd.hostPort !== undefined && (!Number.isInteger(fwd.hostPort) || fwd.hostPort < 1 || fwd.hostPort > 65535)) {
+      throw new Error(`portForwards: hostPort must be an integer 1-65535 when present (got ${JSON.stringify(fwd.hostPort)}).`);
+    }
+    if (fwd.name !== undefined && !/^[a-z0-9-]{1,64}$/.test(fwd.name)) {
+      throw new Error(
+        `portForwards: name must match ^[a-z0-9-]{1,64}$ (got ${JSON.stringify(fwd.name)}); ` +
+        `it names the forward's Unix socket in the VM runtime dir.`
       );
     }
   }

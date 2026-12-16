@@ -31,7 +31,7 @@ import { VmManager } from "./vm-manager";
 import { HttpShare } from "./http-share";
 import { EgressProxy, parseTransparentTarget } from "./egress-proxy";
 import { ShutdownCoordinator } from "./shutdown";
-import { startTcpPortForwards, PortForwardHandle } from "./port-forwards";
+import { startForwardSockets, PortForwardHandle } from "./port-forwards";
 import { MuxChannel } from "./mux-channel";
 import { Paths } from "./paths";
 import { GuestProfile } from "./guest-profile";
@@ -251,7 +251,9 @@ export class VmInstance extends EventEmitter {
       const mux = this.vm.mux;
       if (!mux) throw new Error("strict mode requires the mux channel (no mux transport)");
       this.wireMux(mux);
-      this.forwards = startTcpPortForwards(mux, spec.portForwards, (c) => this.logFn(`port-forward condition: ${c.message}`));
+      this.forwards = startForwardSockets(mux, this.opts.runtimeDir, spec.portForwards, (c) =>
+        this.logFn(`port-forward condition: ${c.message}`),
+      );
 
       // Guest up = mux HELLO and the login prompt, in any arrival order.
       // A QEMU death during boot aborts the waits immediately (cancellable).

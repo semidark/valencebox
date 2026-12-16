@@ -150,19 +150,30 @@ its own requests).
 
 ## Port forwards
 
-Host → guest TCP forwards: host listeners bridged
-over the mux tunnel (the guest dials `127.0.0.1:<guestPort>`).
+Host → guest TCP forwards bridged over the mux tunnel (the guest dials
+`127.0.0.1:<guestPort>`). How the forward is exposed on the host depends on
+the engine path:
+
+- **Worker (registry) VMs — socket inversion (design item 28):** no host TCP
+  listener at all. Each forward binds a per-VM Unix socket
+  `<vm runtime dir>/<name>.sock` (mode 0600). Reach it with the `vb` bridge
+  (`ProxyCommand='vb __sshbridge <vm-id> ssh'`, used by `vb ssh`) — `nc -U`
+  does not exist on Windows, hence the bridge.
+- **Electron app (in-process engine, until the P3 repoint):** legacy TCP
+  listeners on `hostIp:hostPort` (`ssh -p 2222 root@127.0.0.1`).
 
 | Key | Default | Notes |
 |---|---|---|
-| `hostPort` / `guestPort` | required | 1–65535. |
-| `hostIp` | `"127.0.0.1"` | Bind address for the host listener (`0.0.0.0` exposes to the network). |
+| `guestPort` | required | 1–65535. |
+| `name` | `ssh` for 22, else `fwd-<guestPort>` | Socket name for worker VMs; `^[a-z0-9-]{1,64}$`, unique per VM. |
+| `hostPort` | — | Legacy TCP port (Electron path only); 1–65535 when present. |
+| `hostIp` | `"127.0.0.1"` | Bind address for the legacy TCP listener (`0.0.0.0` exposes to the network). |
 | `protocol` | `"tcp"` | `"udp"` is **rejected** (fail-closed; strict-only has no UDP path). |
 | `label` | — | Display/log label. |
 
 Default when the key is absent:
-`[{ "hostPort": 2222, "guestPort": 22, "label": "SSH debug access" }]`.
-Set `[]` to disable all forwards. If another VM or service already owns the
+`[{ "hostPort": 2222, "guestPort": 22, "name": "ssh", "label": "SSH debug access" }]`.
+Set `[]` to disable all forwards. If another service already owns the
 host port, pick a different one (e.g. 2223):
 
 ```jsonc

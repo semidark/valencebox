@@ -28,6 +28,31 @@ validateNetworkConfig({ portForwards: [{ hostPort: 2222, guestPort: 22 }] });
 validateNetworkConfig({ portForwards: [] });
 validateNetworkConfig({});
 
+// Item 28 (socket inversion): hostPort is optional (workers bind Unix
+// sockets, not TCP ports); the name must be a safe socket file component;
+// ports must be real integers (fail-closed).
+validateNetworkConfig({ portForwards: [{ guestPort: 22, name: "ssh" }] });
+assertThrows(
+  () => validateNetworkConfig({ portForwards: [{ guestPort: 22, name: "Bad Name" }] }),
+  "name must match",
+  "forward name with spaces rejected",
+);
+assertThrows(
+  () => validateNetworkConfig({ portForwards: [{ guestPort: 22, name: "../escape" }] }),
+  "name must match",
+  "forward name with path chars rejected",
+);
+assertThrows(
+  () => validateNetworkConfig({ portForwards: [{ guestPort: 0 }] }),
+  "guestPort must be an integer",
+  "guestPort 0 rejected",
+);
+assertThrows(
+  () => validateNetworkConfig({ portForwards: [{ guestPort: 22, hostPort: 70000 }] }),
+  "hostPort must be an integer",
+  "hostPort out of range rejected",
+);
+
 // Mixed list: one UDP entry fails the whole config (fail-closed).
 assertThrows(
   () => validateNetworkConfig({
