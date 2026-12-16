@@ -1,7 +1,14 @@
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
-import { GuestArch } from "./core/guest-profile";
+
+/**
+ * Guest architecture. Defined in the config schema layer (not in the engine)
+ * so config loading never depends on the core — the old `config.ts` →
+ * `main/guest-profile` import was a layering inversion (design P1 item 11);
+ * `core/guest-profile` re-exports this type.
+ */
+export type GuestArch = "x86_64" | "aarch64";
 
 // ---- Egress proxy types ----
 
@@ -54,9 +61,6 @@ export interface EgressConfig {
   /** If true, bypass all filtering (open egress). Default false. */
   allowAll?: boolean;
 
-  /** Explicit proxy listen port. Default 0 (OS assigns a random available port). */
-  listenPort?: number;
-
   /** Enable MITM TLS interception for secret injection. Default false. */
   enableMitm?: boolean;
 
@@ -85,30 +89,12 @@ export interface EgressConfig {
   rateLimitPerMin?: number;
 
   /**
-   * Host interface the proxy binds to. Default "0.0.0.0" so the guest can reach
-   * it via the SLIRP gateway (10.0.2.2). Set to "127.0.0.1" to restrict to
-   * loopback only if your SLIRP setup delivers guest connections via loopback.
-   * In strict network mode (egress.enforce, default true on verified platforms)
-   * the default becomes "127.0.0.1": the guest reaches the proxy through the
-   * virtio-serial mux tunnel, not through SLIRP.
+   * DROPPED knobs (strict-only, design P1 item 11): `listenHost` and
+   * `enforce` no longer exist. The proxy always binds 127.0.0.1 (the guest
+   * reaches it through the mux tunnel), and strict containment is the only
+   * mode — there is no SLIRP fallback to opt into. Setting either key is a
+   * config error (validateNetworkConfig) with a removal message.
    */
-  listenHost?: string;
-
-  /**
-   * Strict network containment. When true (the default on verified platforms),
-   * the VM boots with `-nic none`: no SLIRP, no guest NIC, no UDP, no ICMP.
-   * The only guest↔host data path is a multiplexed virtio-serial tunnel, and
-   * all guest egress is forced through EgressProxy where host policy applies.
-   * TCP port forwards are implemented as host-initiated mux streams.
-   *
-   * Set false to opt in to the legacy SLIRP path (unrestricted guest network
-   * with proxy environment variables steering cooperating clients).
-   *
-   * On platforms where the tunnel is not yet verified (macOS, Windows) a
-   * requested strict mode falls back to legacy SLIRP with a warning — never a
-   * silent strict boot.
-   */
-  enforce?: boolean;
 
   /**
    * Optional corporate/parent HTTP proxy (e.g. `http://proxy.corp.example:8080`,
@@ -391,7 +377,12 @@ export interface SandboxAppConfig {
   workspaceDir?: string;
   memMb?: number;
   smp?: number;
-  balloonMinMb?: number;
+  /**
+   * Cooperative-balloon floor per VM in MB (HostConfig key, default 512).
+   * Replaces the old `balloonMinMb` (which defaulted to 2048 and made dynamic
+   * reclamation impossible); the old key is rejected with a rename message.
+   */
+  balloonFloorMb?: number;
 
   /**
    * Set false to disable Chromium GPU acceleration (app.disableHardwareAcceleration()).
@@ -497,20 +488,39 @@ export function loadAppConfigFile(root: string): SandboxAppConfig {
  * Fail-closed network config validation. Runs on the loaded config (not the
  * silent JSON fallback) before the VM is started. Throws with a clear message
  * when the configuration cannot be honored — the VM refuses to start.
+ *
+ * Strict-only (design P1 item 11): the dropped knobs (`egress.listenPort`,
+ * `egress.listenHost`, `egress.enforce`, `balloonMinMb`) are rejected with
+ * actionable removal/rename messages, and UDP port forwards are always a
+ * config error (strict mode has no UDP path).
  */
 export function validateNetworkConfig(cfg: SandboxAppConfig): void {
-  const egress = cfg.egress ?? {};
-  const enforce = egress.enforce ?? true;
+  const egress = cfg.egress as (EgressConfig & Record<string, unknown>) | undefined ?? {};
 
-  if (enforce) {
-    for (const fwd of cfg.portForwards ?? []) {
-      if ((fwd.protocol ?? "tcp") !== "tcp") {
-        throw new Error(
-          `strict network mode (egress.enforce) does not support protocol: "udp" ` +
-          `port forwards (hostPort ${fwd.hostPort} → guestPort ${fwd.guestPort}). ` +
-          `Remove the rule or set egress.enforce: false for legacy SLIRP networking.`
-        );
-      }
+  for (const dropped of ["listenPort", "listenHost", "enforce"] as const) {
+    if (egress[dropped] !== undefined) {
+      throw new Error(
+        `egress.${dropped} is no longer supported: strict network containment is the only mode ` +
+        `(the proxy binds 127.0.0.1 and all guest egress rides the mux tunnel). ` +
+        `Remove "egress.${dropped}" from sandbox.config.json.`
+      );
+    }
+  }
+
+  if ((cfg as Record<string, unknown>).balloonMinMb !== undefined) {
+    throw new Error(
+      `balloonMinMb was renamed to balloonFloorMb (default 512). ` +
+      `Replace "balloonMinMb": ${JSON.stringify((cfg as Record<string, unknown>).balloonMinMb)} ` +
+      `with "balloonFloorMb" in sandbox.config.json.`
+    );
+  }
+
+  for (const fwd of cfg.portForwards ?? []) {
+    if ((fwd.protocol ?? "tcp") !== "tcp") {
+      throw new Error(
+        `protocol: "udp" port forwards are not supported: strict network containment has no UDP path ` +
+        `(hostPort ${fwd.hostPort} → guestPort ${fwd.guestPort}). Remove the rule.`
+      );
     }
   }
 
