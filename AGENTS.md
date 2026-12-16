@@ -141,16 +141,20 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -p 2222 root@127.0.0.1
 ```
 
-- Forwarded via a host-initiated mux stream (`OPEN fwd:22`,
-  `src/core/port-forwards.ts`).
+- Forwarded via a host-initiated mux stream (`OPEN fwd:22`, `src/core/port-forwards.ts`).
+  **Worker (registry) VMs use socket inversion instead of TCP (design item
+  28):** each forward binds `<runtimeDir>/<name>.sock` bridged over mux; the
+  consumer is the `vb` bridge (`ProxyCommand='vb __sshbridge <id> ssh'`).
+  The TCP listener above is the Electron in-process path only (until P3).
 - Only Ed25519 host key; `chacha20-poly1305` cipher, `curve25519-sha256` kex
 - `vm-debug` SSH public key baked into `/root/.ssh/authorized_keys`
 - Works as long as the app is running (mux forward active)
 - **Configurable via `sandbox.config.json` → `portForwards`.** Default is
-  `[{ hostPort: 2222, guestPort: 22, label: "SSH debug access" }]`. Set
-  `portForwards: []` to disable, or add custom forwards alongside SSH.
-  Only TCP forwards are allowed — `protocol: "udp"` fails
-  config validation (fail-closed).
+  `[{ hostPort: 2222, guestPort: 22, name: "ssh", label: "SSH debug access" }]`.
+  Set `portForwards: []` to disable, or add custom forwards alongside SSH.
+  `name` (^[a-z0-9-]{1,64}$) names the worker forward socket; `hostPort` is
+  the legacy Electron TCP port. Only TCP forwards are allowed —
+  `protocol: "udp"` fails config validation (fail-closed).
 
 ## Cross-cutting constraints
 
@@ -224,7 +228,7 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
       "secrets": []
     },
     "portForwards": [
-      { "hostPort": 2222, "guestPort": 22, "label": "SSH debug access" },
+      { "hostPort": 2222, "guestPort": 22, "name": "ssh", "label": "SSH debug access" },
       { "hostPort": 8080, "guestPort": 80, "label": "HTTP dev server" }
     ]
   }

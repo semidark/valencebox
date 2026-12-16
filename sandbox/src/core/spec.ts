@@ -179,7 +179,7 @@ export function resolveVmSpec(
  */
 export function resolvePortForwards(cfg: Pick<SandboxAppConfig, "portForwards">): PortForward[] {
   return cfg.portForwards ?? [
-    { hostPort: 2222, guestPort: 22, label: "SSH debug access" },
+    { hostPort: 2222, guestPort: 22, name: "ssh", label: "SSH debug access" },
   ];
 }
 

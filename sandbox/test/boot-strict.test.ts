@@ -5,7 +5,8 @@
 //   - valencebox-mux daemon active; HELLO seen; share+proxy injected streams work
 //   - WebDAV sync reaches active state over the tunnel (mount-share + unison)
 //   - HTTP through the guest proxy relay reaches a host-side service
-//   - SSH debug access over a host-initiated mux forward
+//   - SSH debug access over a host-initiated mux forward, exposed as a
+//     per-VM Unix socket (ssh.sock) bridged via ProxyCommand (item 28)
 //
 // Requires images/root.qcow2 with valencebox-mux (npm run images) and cargo
 // artifacts are not needed here. ACCEL defaults to tcg.
@@ -17,9 +18,8 @@ import * as path from "path";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
-import { startTcpPortForwards } from "../src/core/port-forwards";
+import { startForwardSockets } from "../src/core/port-forwards";
 import { Paths } from "../src/core/paths";
-import { getRandomFreePort } from "../src/core/transports";
 
 // Explicit asset roots (design P1 item 9): tests construct Paths directly,
 // exactly like the future `vb` CLI will — no Electron discovery involved.
@@ -74,7 +74,23 @@ async function main() {
     const shareConfigFile = path.join(tmpDir, "share-config.json");
     fs.writeFileSync(shareConfigFile, JSON.stringify({ port: GUEST_SHARE_RELAY_PORT, token: shareCfg.token }), { mode: 0o600 });
 
-    const sshHostPort = await getRandomFreePort();
+    // Item 28 (socket inversion): forwards are per-VM Unix sockets in the
+    // runtime dir, not host TCP ports. ssh reaches the guest through a
+    // ProxyCommand bridge (mirrors bridgeSocketToStdio; standalone so ssh can
+    // spawn it without the dist build).
+    const sshForward = { guestPort: 22, name: "ssh", label: "SSH debug (mux)" };
+    const sshSockPath = path.join(tmpDir, "ssh.sock");
+    const bridgeJs = path.join(tmpDir, "ssh-bridge.js");
+    fs.writeFileSync(
+      bridgeJs,
+      'const net = require("net");\n' +
+        "const sock = net.createConnection(process.argv[2]);\n" +
+        "sock.pipe(process.stdout);\n" +
+        "process.stdin.pipe(sock);\n" +
+        'sock.on("error", () => process.exit(1));\n' +
+        'sock.on("close", () => process.exit(0));\n' +
+        'process.stdin.on("end", () => sock.end());\n',
+    );
 
     vm = new VmManager({
       memoryMB: 512,
@@ -92,7 +108,7 @@ async function main() {
       proxyPort: GUEST_PROXY_RELAY_PORT,
       sharePort: GUEST_SHARE_RELAY_PORT,
       proxyToken: proxyCfg.authToken,
-      portForwards: [{ hostPort: sshHostPort, guestPort: 22, label: "SSH debug (mux)" }],
+      portForwards: [sshForward],
     });
 
     if (VERBOSE) {
@@ -125,7 +141,7 @@ async function main() {
         proxy.injectTransparentConnection(stream, dialHost, parsed.port);
       } else throw new Error(`unknown mux target '${target}'`);
     });
-    forwards = startTcpPortForwards(mux, [{ hostPort: sshHostPort, guestPort: 22, label: "SSH debug (mux)" }]);
+    forwards = startForwardSockets(mux, tmpDir, [sshForward]);
 
     await vm.waitSerial(/login:/, 180000);
     console.log(`✓ boot to login prompt in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
@@ -236,10 +252,10 @@ async function main() {
     }
     console.log(`✓ transparent proxy policy: denied host blocked (${tDenyCode})`);
 
-    // Raw TCP probe of the SSH forward (captures the mux failure reason).
+    // Raw probe of the SSH forward socket (captures the mux failure reason).
     console.log("[probe] starting; state:", mux.connected, (mux as any).stopped);
     const probe = await new Promise<string>((res) => {
-      const s = net.createConnection(sshHostPort, "127.0.0.1");
+      const s = net.createConnection(sshSockPath);
       let buf = "";
       s.on("connect", () => { buf += "connected;"; });
       s.on("data", (c: Buffer) => { buf += c.toString(); if (buf.includes("SSH-")) { s.destroy(); res(buf); } });
@@ -251,17 +267,20 @@ async function main() {
     if (!probe.includes("SSH-")) throw new Error(`ssh forward probe failed: ${probe}`);
     console.log("✓ SSH banner received over host-initiated mux forward");
 
-    // Full ssh login over the forward. execFile (async) — the mux channel and
-    // forward listeners must keep serving while ssh runs; execFileSync would
-    // freeze the event loop and starve the tunnel.
+    // Full ssh login over the forward socket. execFile (async) — the mux
+    // channel and forward listeners must keep serving while ssh runs;
+    // execFileSync would freeze the event loop and starve the tunnel.
     const keyPath = path.join(paths.imagesDir(), "vm-debug");
+    const proxyCmd =
+      `${JSON.stringify(process.execPath)} ${JSON.stringify(bridgeJs)} ${JSON.stringify(sshSockPath)}`;
     const sshOut = await new Promise<string>((res, rej) => {
       execFile(
         "ssh",
         [
           "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-          "-o", "ProxyCommand=none", "-o", "ConnectTimeout=10",
-          "-i", keyPath, "-p", String(sshHostPort), "root@127.0.0.1", "echo SSH_OVER_MUX",
+          "-o", `ProxyCommand=${proxyCmd}`,
+          "-o", "ConnectTimeout=10",
+          "-i", keyPath, "root@127.0.0.1", "echo SSH_OVER_MUX",
         ],
         { encoding: "utf8", timeout: 45000 },
         (err, stdout, stderr) => {
