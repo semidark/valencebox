@@ -7,7 +7,6 @@ import { Paths } from "./paths";
 import { allocSerialTransport, allocQmpTransport, allocPtyTransport, allocMuxTransport, VmTransport } from "./transports";
 import { QmpClient } from "./qmp";
 import { GuestProfile } from "./guest-profile";
-import { PortForward } from "../config";
 
 export interface QemuOptions {
   memoryMB: number;
@@ -34,13 +33,6 @@ export interface QemuOptions {
   proxyToken?: string;
   proxySecrets?: string;
   mitmCaFile?: string;
-  portForwards?: PortForward[];
-  /**
-   * Strict network containment: boot with `-nic none` (no SLIRP, no guest NIC)
-   * and expose a virtio-serial mux port instead. Port forwards are handled
-   * host-side over the mux channel, not via SLIRP hostfwd.
-   */
-  strictNet?: boolean;
 }
 
 export interface QemuStats {
@@ -101,7 +93,7 @@ export class QemuProcess extends EventEmitter {
     this.serialTransport = await allocSerialTransport(opts.tmpDir);
     this.qmpTransport = await allocQmpTransport(opts.tmpDir);
     this.ptyTransport = await allocPtyTransport(opts.tmpDir);
-    this.muxTransport = opts.strictNet ? await allocMuxTransport(opts.tmpDir) : null;
+    this.muxTransport = await allocMuxTransport(opts.tmpDir);
     if (this.stopping) throw new Error("QEMU startup cancelled");
 
     const detected = QemuProcess.checkAccel(process.platform, opts.guestProfile.arch, paths);
@@ -353,7 +345,6 @@ export class QemuProcess extends EventEmitter {
 
     const suffix = profile.virtioSuffix(machineType);
     const blkDev = `virtio-blk${suffix}`;
-    const netDev = `virtio-net${suffix}`;
     const rngDev = `virtio-rng${suffix}`;
 
     const rootImg = opts.rootImage ?? profile.rootImage;
@@ -372,21 +363,12 @@ export class QemuProcess extends EventEmitter {
       );
     }
 
-    if (opts.strictNet) {
-      // Strict network containment: no NIC at all. `-nic none` is mandatory on
-      // `virt` (which skips -nodefaults above) and explicit everywhere else.
-      // The only guest↔host path is the virtio-serial mux port below; TCP port
-      // forwards are host-side listeners bridged over the mux channel.
-      args.push("-nic", "none");
-    } else {
-      const netdevParts = [`user,id=net0`];
-      for (const fwd of opts.portForwards ?? []) {
-        const proto = fwd.protocol ?? "tcp";
-        const ip = fwd.hostIp ?? "127.0.0.1";
-        netdevParts.push(`hostfwd=${proto}:${ip}:${fwd.hostPort}-:${fwd.guestPort}`);
-      }
-      args.push("-netdev", netdevParts.join(","), "-device", `${netDev},netdev=net0`);
-    }
+    // Strict network containment is the only emitted shape (design P1 item
+    // 13): no NIC at all. `-nic none` is mandatory on `virt` (which skips
+    // -nodefaults above) and explicit everywhere else. The only guest↔host
+    // path is the virtio-serial mux port below; TCP port forwards are
+    // host-side listeners bridged over the mux channel.
+    args.push("-nic", "none");
     args.push("-device", rngDev);
     args.push("-device", `virtio-balloon${suffix}`);
 
@@ -401,8 +383,8 @@ export class QemuProcess extends EventEmitter {
       args.push("-device", `virtserialport,chardev=pty,name=pty`);
     }
 
-    // Mux tunnel via a second virtio-serial port (strict network mode)
-    if (opts.strictNet && muxTransport) {
+    // Mux tunnel via a second virtio-serial port (the only guest↔host path).
+    if (muxTransport) {
       const muxTr = muxTransport;
       const muxArg = muxTr.type === "unix"
         ? `socket,id=mux,path=${muxTr.local},server=on,wait=off`

@@ -132,7 +132,6 @@ async function main() {
       sharePort: GUEST_SHARE_RELAY_PORT,
       proxyToken: proxyCfg.authToken,
       portForwards: [{ hostPort: sshHostPort, guestPort: 22, label: "SSH debug (mux)" }],
-      strictNet: true,
     });
 
     if (VERBOSE) {
