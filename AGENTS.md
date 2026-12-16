@@ -181,10 +181,12 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 
 ## Workspace sync
 
-- `WORKSPACE_DIR=~/src/project npm start` points the guest `/workspace` at a
+- `sandbox.config.json` → `workspaceDir` points the guest `/workspace` at a
   host dir served over plain-HTTP WebDAV and mirrored into the qcow2 working
-  tree by unison. `/workspace` is not a passthrough mount; `/host-workspace`
-  is a guest WebDAV mount. Host conflict preference does not guarantee lossless
+  tree by unison (the old `WORKSPACE_DIR` env fallback was removed by the
+  design P2 arbitration: `meta.json`'s `VmSpec.workspaceDir` is authoritative).
+  `/workspace` is not a passthrough mount; `/host-workspace` is a guest WebDAV
+  mount. Host conflict preference does not guarantee lossless
   sync or protection against mount loss after sync starts.
 - Never synced at any depth: `node_modules`, `.git`, `.DS_Store`,
   `lost+found`. Run `npm install` inside the guest.
