@@ -169,7 +169,7 @@ async function testServerStops() {
   const proxy = new EgressProxy({
     policy: "none", allowHosts: [], denyHosts: [], allowPorts: [], allowAll: true,
     enableMitm: false, secrets: [], port: 0, authToken: "",
-    maxConnections: 256, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+    maxConnections: 256, rateLimitPerMin: 0,
   });
   const share = new HttpShare();
   let tunnel: net.Socket | undefined;
