@@ -7,11 +7,20 @@
 Description=Workspace bidirectional sync via unison
 Requires=mount-share.service
 After=mount-share.service
+# The davfs mount rides the mux share relay: order after the daemon so the
+# relay is listening before the first mount attempt (item 31; retries in
+# workspace-sync.sh remain the fallback).
+After=valencebox-mux.service
 
 [Service]
 Type=simple
 ExecStart=/usr/local/libexec/workspace-sync.sh
 ExecStop=/bin/sh -c 'pkill unison 2>/dev/null || true'
+# systemd waits for the main process (unison, via exec) to exit before the
+# stop job completes — shutdown-flush.service orders After this unit, so the
+# flush never races a second unison on one tree. Bound the wait well inside
+# the worker's stop grace (default 120 s).
+TimeoutStopSec=15
 Restart=on-failure
 RestartSec=10
 StartLimitBurst=5

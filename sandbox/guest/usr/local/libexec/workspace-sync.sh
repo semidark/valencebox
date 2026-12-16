@@ -27,8 +27,10 @@ host_ws_ok() {
 # If davfs left /host-workspace stale ("Transport endpoint not connected"),
 # force-unmount it. Regular `umount` cannot detach a broken FUSE endpoint;
 # `umount -l` (lazy) detaches the namespace entry. Also remove davfs's stale
-# pidfile which blocks remount ("already mounted" error).
-if mountpoint -q /host-workspace && ! ls /host-workspace >/dev/null 2>&1; then
+# pidfile which blocks remount ("already mounted" error). Note: `mountpoint
+# -q` itself fails on a stale endpoint (ENOTCONN), so the umount must NOT be
+# guarded by a mountpoint check.
+if ! host_ws_ok && [ -d /host-workspace ]; then
   umount -l /host-workspace 2>/dev/null || true
   rm -f /var/run/mount.davfs/host-workspace.pid
 fi
