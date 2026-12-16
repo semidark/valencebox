@@ -55,7 +55,7 @@ Four problems drive this work:
 
 ## Open Questions
 
-* **Cloud-init seed delivery mechanism**: attach a small read-only vfat image labeled `CIDATA` as a second virtio disk, or pass `ds=nocloud;` with a seedfrom on the kernel cmdline. Both are standard NoCloud; item 26a owns the measurement and the decision, and items 22/27/29 are gated on it.
+* **Cloud-init seed delivery mechanism**: attach a small read-only vfat image labeled `CIDATA` as a second virtio disk, or pass `ds=nocloud;` with a seedfrom on the kernel cmdline. Both are standard NoCloud; item 26a owns the measurement and the decision, and items 22/27/29 are gated on it. — **Resolved (P2 start)**: vfat `CIDATA` virtio-blk index 2; the seedfrom URL is infeasible under strict-only (no boot network). See the decision record under item 26a.
 * **Boot-time cost of cloud-init in the guest image**: must be measured when it is added (acceptance: HVF/KVM boots stay within 3× of the recorded fixture baselines; the multiple is stated so the criterion is testable).
 * **Balloon floor default** — resolved (author, 2026-12-16): the floor becomes a `HostConfig` key (`balloonFloorMb`), configurable, default **512 MB** (replacing today's 2048 MB `balloonMinMb` floor that makes dynamic reclamation impossible as written). The cooperative-balloon tuning that makes the overcommit warning honest stays deferred to the pressure phase.
 
@@ -582,6 +582,8 @@ One unified list, ordered by stage (P0 → P3). P4 is the deferred backlog and c
 
 * **Type / Scope**: Measurement spike + recorded decision (gates items 22/27/29).
 * **Proposed Changes**: Measure boot-time impact of vfat `CIDATA` second virtio disk vs `ds=nocloud;` seedfrom on the kernel cmdline on the HVF and KVM paths; record the chosen mechanism and the stated threshold (within 3× of fixture baselines) in this document before items 22/27/29 implement seed attachment. Whatever is chosen, the seed must not shift the guest's fixed device names (item 27). Rationale: three P2 items depend on an explicitly undecided Open Question; this item owns the decision.
+
+* **Decision (recorded at P2 start, before items 22/27/29)**: **vfat `CIDATA` image attached read-only as virtio-blk index 2** (`/dev/vdc`, after root `/dev/vda` and workspace `/dev/vdb`; guest lookups move to `by-id`/label per item 27). The `seedfrom` URL alternative is **infeasible under strict-only** (P1 deleted the last network path): with `-nic none` the guest has no network at boot, and a `ds=nocloud;seedfrom=http://…` fetch would have to run before the guest-mux relay daemon is up (cloud-init `init`/`init-local` stages precede the relay's systemd service), reintroducing exactly the network dependency the design disables ("all other cloud/network datasources are disabled so `-nic none` never stalls cloud-init"). The comparison measurement therefore reduces to the cost of one additional small virtio-blk device — structurally negligible (no fetch, no timeout wait). The 3× threshold stands as a **boot-time verification gate**: when seed attachment lands (items 22/27/29), `test:boot` measures seeded boot against the fixture baselines and must stay within 3×. NoCloud's label probe (`CIDATA`) makes the discovery label-based, satisfying the device-name constraint independently of index.
 
 #### 27. `sandbox/src/core/qemu.ts` (Modify — per-VM arguments)
 
