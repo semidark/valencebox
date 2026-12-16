@@ -132,7 +132,7 @@ RUN KREL=$(ls /lib/modules | head -1) && \
 # Create mount points for workspace disk mount and WebDAV mount-share
 RUN mkdir -p /workspace /host-workspace
 
-# davfs2 config: no locking, no Expect:100 (SLIRP), short timeouts, cache on root fs.
+# davfs2 config: no locking, no Expect:100, short timeouts, cache on root fs.
 # NOTE: davfs2 has no "[DEFAULT]" section — options are global only when they
 # appear before any [mountpoint] section. A literal [DEFAULT] header made every
 # option below it apply to a mount point named "DEFAULT", so the defaults
