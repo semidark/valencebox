@@ -45,13 +45,15 @@ import { aarch64Profile, x86_64Profile } from "./guest-profile";
 import {
   HostConfig,
   META_SCHEMA_VERSION,
+  VM_ID_RE,
   VmMeta,
+  assertVmId,
   buildProxyConfig,
 } from "./spec";
+import { verifyBaseImage } from "./registry";
 import { deriveState, parseLastExit } from "./state";
 
-/** VM ids are path components and socket-name parts: strict charset, no `.`/`..`. */
-export const VM_ID_RE = /^[a-z0-9._-]{1,32}$/;
+export { VM_ID_RE };
 
 export interface WorkerArgs {
   vmId: string;
@@ -64,16 +66,23 @@ export interface WorkerArgs {
    * PROTOCOL_VERSION stays authoritative — a mismatch is answered by the
    * `vm.hello` handshake (with `stop` still permitted). */
   clientProtocolVersion: number;
+  /** Override the refuse-boot base-hash check (design item 22). */
+  allowBaseMismatch: boolean;
 }
 
 const USAGE =
   "usage: worker-main --vm-id <id> --state-dir <dir> --runtime-dir <dir> " +
-  "--resource-root <dir> --images-root <dir> --host-config <path> --protocol-version <n>";
+  "--resource-root <dir> --images-root <dir> --host-config <path> --protocol-version <n> " +
+  "[--allow-base-mismatch]";
 
 export function parseWorkerArgv(argv: string[]): WorkerArgs {
   const flags = new Map<string, string>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === "--allow-base-mismatch") {
+      flags.set("allow-base-mismatch", "1");
+      continue;
+    }
     if (!a.startsWith("--")) throw new Error(`worker: unexpected argument '${a}'\n${USAGE}`);
     const value = argv[i + 1];
     if (value === undefined || value.startsWith("--")) {
@@ -88,9 +97,7 @@ export function parseWorkerArgv(argv: string[]): WorkerArgs {
     return v;
   };
   const vmId = need("vm-id");
-  if (!VM_ID_RE.test(vmId) || vmId === "." || vmId === "..") {
-    throw new Error(`worker: invalid vm id '${vmId}' (expected [a-z0-9._-]{1,32})`);
-  }
+  assertVmId(vmId);
   const protocol = Number(need("protocol-version"));
   if (!Number.isInteger(protocol)) throw new Error(`worker: --protocol-version must be an integer`);
   return {
@@ -101,6 +108,7 @@ export function parseWorkerArgv(argv: string[]): WorkerArgs {
     imagesRoot: need("images-root"),
     hostConfigPath: need("host-config"),
     clientProtocolVersion: protocol,
+    allowBaseMismatch: flags.get("allow-base-mismatch") === "1",
   };
 }
 
@@ -282,6 +290,19 @@ async function main(): Promise<void> {
       stateRoot: args.stateDir,
       runtimeRoot: path.dirname(args.runtimeDir),
     });
+    // Refuse boot on base-hash mismatch (item 22) unless explicitly overridden.
+    const baseCheck = verifyBaseImage(paths.basesDir(), meta.baseHash);
+    if (!baseCheck.ok) {
+      if (!args.allowBaseMismatch) {
+        throw new Error(`base image check failed: ${baseCheck.reason} (override: --allow-base-mismatch)`);
+      }
+      log(`WARNING: base image check failed (${baseCheck.reason}) — proceeding per --allow-base-mismatch`);
+    }
+    // Boot-generation marker (verb × file matrix: `start` writes it). A value
+    // other than the create-time `never` proves at least one boot happened —
+    // reconcile uses "marker booted, no recorded exit" for reason
+    // host-shutdown.
+    fs.writeFileSync(path.join(vmDir, "boot-generation"), `${meta.generation}:boot-${nonce.slice(0, 8)}\n`);
     const overlay = path.join(vmDir, "overlay.qcow2");
     const workspaceDisk = path.join(vmDir, "workspace.qcow2");
     const profile =
