@@ -5,9 +5,11 @@
 //   ACCEL=auto|kvm|hvf|whpx|tcg (default auto — same resolution as the app)
 //   LOGIN_TIMEOUT=<ms>          (default 300000; TCG hosts may need more)
 //   SYNC_TIMEOUT=<ms>           (default 180000; unison first-cycle budget)
-//   SCRATCH=<dir>               (default: OS temp dir; DELETED on cleanup. On
-//                                macOS use a short path like /tmp/vb-spike —
-//                                $TMPDIR busts the 104-byte sun_path limit)
+//   SCRATCH=<dir>               (DELETED on cleanup — use a disposable dir.
+//                                Default: short /tmp path on POSIX, OS temp
+//                                dir on Windows; spike F-M1: macOS $TMPDIR is
+//                                already ~44 bytes and busts the 104-byte
+//                                sun_path limit for QEMU unix sockets)
 //   VERBOSE=1                   (echo serial console)
 //
 // Examples:
@@ -32,7 +34,19 @@ import { x86_64Profile, aarch64Profile, GuestArch } from "../src/main/guest-prof
 import { EgressRuntimeConfig } from "../src/config";
 
 const VERBOSE = !!process.env.VERBOSE;
-const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "boot-strict-portable-"));
+// Spike F-M1: macOS sun_path is 104 bytes and $TMPDIR alone eats ~44 of them,
+// so the default scratch must be a short POSIX path. Windows has no sun_path
+// constraint here (loopback-TCP transports), keep os.tmpdir() there.
+function defaultScratch(): string {
+  if (process.platform === "win32") return fs.mkdtempSync(path.join(os.tmpdir(), "vbsp-"));
+  try {
+    fs.accessSync("/tmp", fs.constants.W_OK);
+    return fs.mkdtempSync("/tmp/vbsp-");
+  } catch {
+    return fs.mkdtempSync(path.join(os.tmpdir(), "vbsp-"));
+  }
+}
+const SCRATCH = process.env.SCRATCH ?? defaultScratch();
 const ACCEL = process.env.ACCEL ?? "auto";
 const GUEST_ARCH: GuestArch = process.env.GUEST_ARCH === "aarch64" ? "aarch64" : "x86_64";
 const LOGIN_TIMEOUT = Number(process.env.LOGIN_TIMEOUT ?? 300000);
