@@ -7,7 +7,7 @@ bundled host subprocess, 64-bit guest). Current source and `sandbox/package.json
 define implemented behavior and runnable commands; `sandbox/docs/qemu.md`
 separates the current architecture from historical plans.
 
-Machine selection in `sandbox/src/main/guest-profile.ts`:
+Machine selection in `sandbox/src/core/guest-profile.ts`:
 - **microvm** on x86-64 when the resolved accelerator is hardware acceleration;
   uses MMIO virtio devices and adds `reboot=t`.
 - **pc** (i440fx) on x86-64 with resolved `tcg,thread=multi` (including forced
@@ -41,40 +41,37 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
 
 - Guest is **Ubuntu 24.04** (x86-64 or aarch64) with virtio-blk root + workspace
   disks, direct kernel boot via QEMU.
-- **Strict network containment is the default on Linux** (`egress.enforce`,
-  default true): the VM boots with `-nic none` — no SLIRP, no guest NIC, no
+- **Strict network containment is the only mode** (design P1 deleted the
+  legacy SLIRP opt-out): the VM boots with `-nic none` — no SLIRP, no guest
+  NIC, no
   UDP, no ICMP. The only guest↔host path is a framed, multiplexed
   **virtio-serial tunnel** (`-device virtserialport,name=mux`, protocol in
-  `sandbox/docs/mux-protocol.md`, implementation `sandbox/src/main/mux-channel.ts`
+  `sandbox/docs/mux-protocol.md`, implementation `sandbox/src/core/mux-channel.ts`
   + `sandbox/guest/guest-mux/`). All guest egress is forced through
   `EgressProxy` (injected streams); the WebDAV share and TCP port forwards
-  also ride the tunnel. `egress.enforce: false` opts in to the **legacy SLIRP
-  path** (unrestricted guest network; proxy env vars steer cooperating
-  clients only). On platforms where the tunnel is unverified (macOS,
-  Windows), a requested strict mode falls back to legacy SLIRP with a
-  warning.
-- **Host↔guest share** (strict: over the mux tunnel; legacy: plain HTTP over
-  loopback SLIRP, pure-Node server, no TLS). The guest mirrors the share into
+  also ride the tunnel. The proxy always binds `127.0.0.1`; there is no
+  configurable bind host and no platform fallback.
+- **Host↔guest share** (over the mux tunnel; pure-Node server, no TLS). The
+  guest mirrors the share into
   the native qcow2 working tree with **unison**.
 - **Host directory is canonical by design**; the qcow2 working tree is a synced
   cache. Guest edits are not durable on the host until synchronization succeeds.
-- **Snapshots are not implemented.** The legacy `saveSnapshot` IPC handler is
-  a no-op. QMP migration/compression is a future proposal, not a working backend;
+- **Snapshots are not implemented.** The v86-era `saveSnapshot` IPC surface was
+  deleted (design P1 item 16). QMP migration/compression is a future proposal,
+  not a working backend;
   future RAM/device-state restore also requires compatible writable-disk state.
 - Target platforms: **Linux + macOS + Windows**; strict mode is boot-verified on
   all three: Linux (microvm/KVM and pc/TCG), macOS (aarch64/HVF, unix-socket
   transports) and Windows (x86_64/WHPX, loopback-TCP transports) — evidence in
   `docs/spike-strict-portability/` (HANDOVER + RESULTS-linux/macos/windows),
   all against the self-built pinned QEMU.
-- **Strict-mode portability spike (merged, PR #9):** the tunnel architecture is
-  host-OS-portable; the Linux-only platform gate in `main.ts` is a verification
-  artifact, not an architecture limit. The shipped fallback behavior (strict
-  requested on macOS/Windows → legacy SLIRP with a warning) is still in effect;
-  removing the gate is the follow-up rework this spike gates. Two tools remain
-  on main: `VALENCEBOX_FORCE_STRICT=1` bypasses the gate on the app path
-  (dev/test escape hatch until the gate is removed), and
-  `npm run test:boot:strict:portable` (`test/boot-strict-portable.test.ts`,
-  parameterized by `GUEST_ARCH`/`ACCEL`) drives strict boot on any platform.
+- **Strict-mode portability spike (merged, PR #9) → gate removed:** the tunnel
+  architecture is
+  host-OS-portable; the Linux-only platform gate in `main.ts` and the
+  `VALENCEBOX_FORCE_STRICT` escape hatch were deleted by the design P1 rework
+  they gated. `npm run test:boot:strict:portable`
+  (`test/boot-strict-portable.test.ts`, parameterized by `GUEST_ARCH`/`ACCEL`)
+  drives strict boot on any platform.
 - **win32 release blocker (spike F9):** Smart App Control blocks unsigned
   self-built QEMU on launch (reproduced). A win32 release needs Authenticode
   signing of the whole staged `resources/qemu/win32/` tree or a documented
@@ -108,19 +105,23 @@ npm start
 
 ## Testing
 
-- No umbrella test target; run suites individually. `sandbox/package.json` is
+- Umbrella `npm test` runs the fast suites (`test:unit`, `test:egress`,
+  `test:share`); VM-dependent suites run individually. `sandbox/package.json` is
   the authority for executable script names.
-- **Current suites:** `test:unit` (guest-profile + golden-args), `test:egress`
+- **Current suites:** `test:unit` (guest-profile + golden-args + config/spec +
+  `test:boundary` engine-boundary check), `test:egress`
   (proxy policy/rewriting helpers), `test:egress:integration` (proxy sockets,
   certificates, auth and injection), `test:share` (WebDAV auth/CRUD/traversal,
   no VM), `test:qmp` (frozen QEMU query-status and process stop), and `test:boot`
-  (x86-64 serial login, disk layout, service status, fw_cfg share reading,
+  (strict-only: x86-64 serial login, disk layout, service status, fw_cfg share
+  reading over the mux relay,
   and host-guest sync round-trip). QMP tests do not test snapshot save/restore.
-  `test:boot:strict:portable` runs the full strict-mode gate (tunnel, proxy,
-  tproxy, mux SSH) parameterized by `GUEST_ARCH`/`ACCEL` on any platform (from
+  `test:boot:strict` is the full strict gate (tunnel, proxy, tproxy, mux SSH);
+  `test:boot:strict:portable` runs it parameterized by `GUEST_ARCH`/`ACCEL` on
+  any platform (from
   the portability spike; see `docs/spike-strict-portability/HANDOVER.md`).
-- **Existing legacy suite:** `test:ui` uses a stub preload and old renderer
-  fields. Requires built renderer assets and Electron/display prerequisites;
+- **Existing UI suite:** `test:ui` uses a stub preload. Requires built renderer
+  assets and Electron/display prerequisites;
   does not verify the live VM lifecycle or production security settings.
 - **Future proposals only:** `test:snapshot` and `test:e2e` do not exist as npm
   scripts. No current suite replaces full lifecycle/snapshot coverage.
@@ -140,16 +141,15 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -p 2222 root@127.0.0.1
 ```
 
-- Forwarded via `hostfwd` in the `-netdev user` argument (port 2222 → guest 22)
-  in legacy mode; via a host-initiated mux stream (`OPEN fwd:22`,
-  `src/main/port-forwards.ts`) in strict mode.
+- Forwarded via a host-initiated mux stream (`OPEN fwd:22`,
+  `src/core/port-forwards.ts`).
 - Only Ed25519 host key; `chacha20-poly1305` cipher, `curve25519-sha256` kex
 - `vm-debug` SSH public key baked into `/root/.ssh/authorized_keys`
-- Works as long as the app is running (hostfwd or mux forward active)
+- Works as long as the app is running (mux forward active)
 - **Configurable via `sandbox.config.json` → `portForwards`.** Default is
   `[{ hostPort: 2222, guestPort: 22, label: "SSH debug access" }]`. Set
   `portForwards: []` to disable, or add custom forwards alongside SSH.
-  In strict mode only TCP forwards are allowed — `protocol: "udp"` fails
+  Only TCP forwards are allowed — `protocol: "udp"` fails
   config validation (fail-closed).
 
 ## Cross-cutting constraints
@@ -159,21 +159,21 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 - **Host↔guest sync is WebDAV + unison** (poll-based). inotify cannot cross the
   network share. Do not "fix" this with a filesystem passthrough — none works
   on Windows.
-- **Proxy policy applies to requests sent through `EgressProxy`.** In strict
-  mode there is no other path: the guest has no NIC and all egress is
-  injected into the proxy over the mux tunnel. In legacy SLIRP mode, guest
-  proxy environment variables do not enforce anything — clients that ignore
-  them can egress directly.
-- **WebDAV share traffic uses a dedicated path per mode.** Strict: the guest
+- **Proxy policy covers all guest egress by construction.** The guest has no
+  NIC and every egress stream is injected into `EgressProxy` over the mux
+  tunnel; there is no other path (the legacy SLIRP bypass mode was deleted).
+- **WebDAV share traffic rides the mux tunnel.** The guest
   reaches the share through its local mux relay (`127.0.0.1:<share relay>`)
-  and the host injects the stream into the share server. Legacy: SLIRP at
-  `10.0.2.2`. Guest `no_proxy` includes `127.0.0.1,localhost,10.0.2.2,::1`
+  and the host injects the stream into the share server.
+  Guest `no_proxy` includes `127.0.0.1,localhost,::1`
   for cooperating clients; this exception is not an isolation mechanism.
 - **Host dir is canonical.** Treat the qcow2 working tree as a rebuildable
   cache; never make it the sole source of truth.
 - **Bundle, don't assume.** QEMU binary + firmware blobs + guest images ship
-  inside the app; resolve paths via `process.resourcesPath` in production, dev
-  paths otherwise. `qemuBinaryPath()`/`firmwareDir()` throw when the staged
+  inside the app; the Electron shell passes `process.resourcesPath`/dev paths
+  into the injected `Paths` (`sandbox/src/core/paths.ts`) — engine code never
+  resolves `process.resourcesPath` itself and tests/CLI pass explicit roots.
+  `qemuBinaryPath()`/`firmwareDir()`/`qemuImgPath()` throw when the staged
   build is missing — QEMU is never resolved via `$PATH`.
 - **Keep the accelerator fallback candidate intact.** Append `tcg,thread=multi`
   last, but do not promise successful fallback: bare-`tcg` mapping and preselected
@@ -195,15 +195,16 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
 
 - Egress is **mediated by the host-process `EgressProxy`** running in the
-  Electron main process (`sandbox/src/main/egress-proxy.ts`). It implements an
+  Electron main process (`sandbox/src/core/egress-proxy.ts`). It implements an
   HTTP CONNECT forward proxy plus plain HTTP forwarding, with per-session token
   authentication and allowlist/denylist host filtering.
 - When `egress` is absent or `policy` is `"none"`, the proxy still starts and
   skips host filtering (including deny rules). Authentication and nonempty
   `allowPorts` checks still apply; `allowAll` bypasses host filtering only.
 - Configuration must be strict JSON. The annotated `jsonc` example below is
-  explanatory: remove comments before saving it. The current strict `JSON.parse`
-  loader silently falls back to `{}` for invalid JSON, discarding the policy.
+  explanatory: remove comments before saving it. Loading is **fail-closed**:
+  invalid JSON, unknown keys, or dropped knobs abort startup with a clear
+  error (they are never silently discarded).
   This placeholder-free example enables host policy without provisioning secrets:
 
   ```jsonc
@@ -215,8 +216,6 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
       "allowPorts": [80, 443],          // enforced for proxied requests; [] = no port restriction
       "allowAll": false,                // bypass host filtering only
       "enableMitm": false,              // TLS interception for secret injection
-      "listenPort": 0,                  // 0 = OS-assigned
-      "enforce": true,                  // strict network containment (default true on Linux)
       "upstreamProxy": "http://proxy.corp.example:8080",  // optional host-side chaining; creds allowed
       "upstreamNoProxy": ".corp.example, 10.0.0.0/8",  // direct-dial exceptions when chaining
       "guestCaFile": "/etc/pki/corp-root.pem",  // PEM installed into the guest trust store (inspection CAs)
@@ -229,15 +228,12 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   }
   ```
 
-- **`egress.enforce` (strict containment):** default `true`. `true` boots the
-  VM with `-nic none` and routes all egress through `EgressProxy` over the
-  virtio-serial mux tunnel; UDP and ICMP do not exist for the guest and
+- **Strict containment is unconditional:** the VM boots with `-nic none` and
+  all egress routes through `EgressProxy` over the virtio-serial mux tunnel;
+  UDP and ICMP do not exist for the guest and
   `protocol: "udp"` port forwards are rejected at config load (fail-closed).
-  `false` selects the legacy SLIRP path (unrestricted guest network — proxy
-  env vars only). The shipped platform gate still falls back to legacy with a
-  warning on macOS/Windows even though the tunnel is verified there (removing
-  the gate is the follow-up rework), unless `VALENCEBOX_FORCE_STRICT=1` is set
-  (see the spike note above).
+  The former `egress.enforce`, `egress.listenPort` and `egress.listenHost`
+  knobs were dropped and are rejected at config load with removal messages.
 - **`egress.upstreamProxy` (host-side chaining):** when set, `EgressProxy`
   dials all upstreams (CONNECT tunnels, plain HTTP forwarding, MITM
   re-encryption) through this corporate proxy via HTTP CONNECT; credentials
@@ -252,7 +248,8 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   fw_cfg and installed with `update-ca-certificates` — for corporate TLS
   inspection CAs or internal roots. Independent of `enableMitm` (takes
   precedence for guest delivery when both are set).
-- **Strict-mode defaults:** the proxy binds `127.0.0.1` (the guest reaches it
+- **Proxy binding defaults:** the proxy binds `127.0.0.1` with an OS-assigned
+  port (the guest reaches it
   through the mux tunnel, not TCP); guest-side mux relays are fixed loopback
   ports (proxy `3128`, share `8081`, transparent TCP `3129`, Fake-DNS `53`),
   passed to the guest on the kernel cmdline / fw_cfg. Non-proxy-aware guest
@@ -260,12 +257,8 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   default route, and `iptables -t nat OUTPUT REDIRECT` into `127.0.0.1:3129`
   (`SO_ORIGINAL_DST` → `tproxy:<host>:<port>`).
 
-- Legacy SLIRP mode: the proxy listens on `0.0.0.0:<port>`; the guest reaches
-  it via the SLIRP gateway at `10.0.2.2:<port>` with `HTTP_PROXY`/`HTTPS_PROXY`.
-  Strict mode: the proxy binds `127.0.0.1` and the guest reaches it through
-  its local mux relay at `127.0.0.1:3128`.
-- The guest sets `no_proxy=127.0.0.1,localhost,10.0.2.2,::1` for clients that
-  honor it, including the direct WebDAV share path.
+- The guest sets `no_proxy=127.0.0.1,localhost,::1` for clients that
+  honor it, including the local WebDAV share relay path.
 - **Optional MITM TLS interception is implemented, not security-audited.** When `enableMitm: true` and a
   secret host is matched, the proxy TLS-terminates the connection, replaces
   placeholders in request headers, streams the request body without buffering,
@@ -279,32 +272,40 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   are documented in `sandbox/HARDENING.md`; do not promise the guest can never
   recover a secret.
 - Other config knobs per `docs/qemu.md`: `accel`, `workspaceDir`, `memMb`,
-  `smp`, `balloonMinMb`, `portForwards`.
+  `smp`, `balloonFloorMb`, `portForwards`.
 
 ## Egress proxy files
 
-- `sandbox/src/main/egress-proxy.ts` — proxy server, policy checks, placeholder
+- `sandbox/src/core/egress-proxy.ts` — proxy server, policy checks, placeholder
   rewriting, MITM CA/leaf helpers, stream injection, upstream chaining.
 - `sandbox/src/config.ts` — `EgressConfig`, `EgressRuntimeConfig`, `SecretSpec`,
-  `ResolvedSecret`, `validateNetworkConfig`, `parseUpstreamProxy`.
-- `sandbox/src/main/main.ts` — builds runtime config, resolves strict/legacy
-  network mode, starts/stops proxy + mux routing + port forwards, passes
+  `ResolvedSecret`, `validateNetworkConfig`, `parseUpstreamProxy`, fail-closed
+  `loadAppConfigFile`.
+- `sandbox/src/core/spec.ts` — versioned `VmSpec`/`HostConfig` resolution and
+  proxy/payload policy (`buildProxyConfig` etc.), shared by the Electron shell
+  and the future `vb` CLI.
+- `sandbox/src/core/paths.ts` — injected `Paths` (resource/images/state/runtime
+  roots; staged-binary resolvers).
+- `sandbox/src/main/main.ts` — Electron shell: loads config, calls core spec
+  resolution, starts/stops proxy + mux routing + port forwards, passes
   config to `VmManager`.
-- `sandbox/src/main/qemu.ts` — emits `valencebox.proxy_port`,
+- `sandbox/src/core/qemu.ts` — emits `valencebox.proxy_port`,
   `valencebox.proxy_token`, `valencebox.share_port`, `valencebox.secrets` on
-  the kernel cmdline; `-nic none` + mux chardev/virtserialport in strict mode.
+  the kernel cmdline; `-nic none` + mux chardev/virtserialport are the only
+  emitted network shape.
   WebDAV share config and MITM CA cert passed via `-fw_cfg` entries.
-- `sandbox/src/main/mux-channel.ts` — framed multiplexed tunnel host side
+- `sandbox/src/core/mux-channel.ts` — framed multiplexed tunnel host side
   (protocol: `sandbox/docs/mux-protocol.md`).
-- `sandbox/src/main/port-forwards.ts` — host TCP listeners bridged over mux
-  streams in strict mode.
+- `sandbox/src/core/port-forwards.ts` — host TCP listeners bridged over mux
+  streams.
 - `sandbox/guest/guest-mux/` — the guest-side Rust daemon (static musl, zero
   crates; built by a `rust:1-alpine` stage in `guest/Dockerfile`), runs as
   `valencebox-mux.service`.
 - `sandbox/guest/usr/local/libexec/mount-share.sh` — guest boot script that
   reads the cmdline and `fw_cfg`, writes `/etc/profile.d/valencebox-proxy.sh`,
-  installs MITM CA cert, and mounts `/workspace` (strict mode re-points the
-  share and proxy at the `127.0.0.1` mux relays). The separate `workspace-sync`
+  installs MITM CA cert, and mounts `/workspace` (the share and proxy are
+  reached at the `127.0.0.1` mux relays; the legacy `10.0.2.2` branch was
+  deleted). The separate `workspace-sync`
   systemd service runs `workspace-sync.sh` and unison.
 - `sandbox/test/egress-proxy.unit.ts`, `test/egress-mux.unit.ts`,
   `test/mux-channel.unit.ts` — unit tests (`npm run test:egress`).
