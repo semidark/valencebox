@@ -3,7 +3,6 @@ import { IPC, SandboxStatus, ConflictRecordDTO, BalloonStatus } from "../shared/
 
 contextBridge.exposeInMainWorld("sandbox", {
   getStatus: (): Promise<SandboxStatus> => ipcRenderer.invoke(IPC.getStatus),
-  saveSnapshot: (): Promise<void> => ipcRenderer.invoke(IPC.saveSnapshot),
   sendInput: (data: string): void => ipcRenderer.send(IPC.serialInput, data),
   onStatus: (cb: (s: SandboxStatus) => void) =>
     ipcRenderer.on(IPC.onStatus, (_e, s) => cb(s)),

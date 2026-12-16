@@ -217,8 +217,6 @@ function registerIpc() {
   ipcMain.on(IPC.clipboardWrite, (_e, text: string) => {
     if (typeof text === "string") clipboard.writeText(text);
   });
-  // Stub handler for legacy IPC channel — renderer may still call it
-  ipcMain.handle(IPC.saveSnapshot, () => {});
 }
 
 async function startVm() {
