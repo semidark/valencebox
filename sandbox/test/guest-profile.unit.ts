@@ -1,4 +1,4 @@
-import { x86_64Profile, aarch64Profile, selectGuest, isX86_64 } from "../src/main/guest-profile";
+import { x86_64Profile, aarch64Profile, selectGuest, isX86_64 } from "../src/core/guest-profile";
 
 const ROOT = "/images/root.qcow2";
 const WS = "/images/ws.qcow2";

@@ -9,10 +9,10 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { VmManager } from "../src/main/vm-manager";
-import { HttpShare } from "../src/main/http-share";
+import { VmManager } from "../src/core/vm-manager";
+import { HttpShare } from "../src/core/http-share";
 import { imagesDir, rootQcow2Path, workspaceQcow2Path } from "../src/main/asset-paths";
-import { x86_64Profile } from "../src/main/guest-profile";
+import { x86_64Profile } from "../src/core/guest-profile";
 
 const VERBOSE = !!process.env.VERBOSE;
 const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "boot-"));

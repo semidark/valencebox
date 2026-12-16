@@ -23,7 +23,7 @@
 import { Duplex } from "stream";
 import * as net from "net";
 import { EventEmitter } from "events";
-import { VmTransport } from "./asset-paths";
+import { VmTransport } from "./transports";
 
 // ---- Protocol constants ----
 

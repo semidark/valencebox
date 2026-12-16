@@ -4,10 +4,10 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const assert = require("assert/strict");
-const { ShutdownCoordinator } = require("../dist/main/shutdown");
-const { cleanupRuntimeDir, resolveWorkspaceDir } = require("../dist/main/workspace");
-const { VmManager } = require("../dist/main/vm-manager");
-const { x86_64Profile } = require("../dist/main/guest-profile");
+const { ShutdownCoordinator } = require("../dist/core/shutdown");
+const { cleanupRuntimeDir, resolveWorkspaceDir } = require("../dist/core/workspace");
+const { VmManager } = require("../dist/core/vm-manager");
+const { x86_64Profile } = require("../dist/core/guest-profile");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vb-electron-shutdown-"));
 const deadline = setTimeout(() => { console.error("FAIL: Electron shutdown deadline"); app.exit(1); }, 5000);

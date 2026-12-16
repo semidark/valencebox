@@ -6,7 +6,7 @@ import CustomAuthenticator, { User } from "@nephele/authenticator-custom";
 import { randomBytes } from "crypto";
 import { Socket } from "net";
 import { Duplex } from "stream";
-import { getRandomFreePort } from "./asset-paths";
+import { getRandomFreePort } from "./transports";
 
 export interface ShareConfig {
   port: number;

@@ -6,12 +6,12 @@ import * as os from "os";
 import * as path from "path";
 import { once } from "events";
 import { spawn } from "child_process";
-import { QmpClient } from "../src/main/qmp";
-import { QemuProcess } from "../src/main/qemu";
-import { ShutdownCoordinator, withTimeout } from "../src/main/shutdown";
-import { cleanupRuntimeDir, resolveWorkspaceDir } from "../src/main/workspace";
-import { EgressProxy } from "../src/main/egress-proxy";
-import { HttpShare } from "../src/main/http-share";
+import { QmpClient } from "../src/core/qmp";
+import { QemuProcess } from "../src/core/qemu";
+import { ShutdownCoordinator, withTimeout } from "../src/core/shutdown";
+import { cleanupRuntimeDir, resolveWorkspaceDir } from "../src/core/workspace";
+import { EgressProxy } from "../src/core/egress-proxy";
+import { HttpShare } from "../src/core/http-share";
 
 async function fakeQmp(test: (client: QmpClient, peer: net.Socket) => Promise<void>, greeting = true) {
   const peers = new Set<net.Socket>();

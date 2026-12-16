@@ -4,16 +4,16 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from "electron";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { VmManager } from "./vm-manager";
-import { HttpShare } from "./http-share";
-import { EgressProxy, resolveSecrets, generatePlaceholder, parseTransparentTarget } from "./egress-proxy";
+import { VmManager } from "../core/vm-manager";
+import { HttpShare } from "../core/http-share";
+import { EgressProxy, resolveSecrets, generatePlaceholder, parseTransparentTarget } from "../core/egress-proxy";
 import * as assetPaths from "./asset-paths";
 import { IPC, VmCondition } from "../shared/ipc";
 import { SandboxAppConfig, EgressRuntimeConfig, validateNetworkConfig, parseUpstreamProxy, loadAppConfigFile, ConfigLoadError } from "../config";
-import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "./guest-profile";
-import { ShutdownCoordinator, withTimeout } from "./shutdown";
-import { cleanupRuntimeDir, resolveWorkspaceDir } from "./workspace";
-import { startTcpPortForwards, PortForwardHandle } from "./port-forwards";
+import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "../core/guest-profile";
+import { ShutdownCoordinator, withTimeout } from "../core/shutdown";
+import { cleanupRuntimeDir, resolveWorkspaceDir } from "../core/workspace";
+import { startTcpPortForwards, PortForwardHandle } from "../core/port-forwards";
 
 // Guest-side mux relay ports (strict mode). The mux daemon binds these on the
 // guest loopback; the host passes them via kernel cmdline / fw_cfg so the

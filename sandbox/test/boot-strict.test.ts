@@ -14,12 +14,12 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
-import { VmManager } from "../src/main/vm-manager";
-import { HttpShare } from "../src/main/http-share";
-import { EgressProxy, parseTransparentTarget } from "../src/main/egress-proxy";
-import { startTcpPortForwards } from "../src/main/port-forwards";
+import { VmManager } from "../src/core/vm-manager";
+import { HttpShare } from "../src/core/http-share";
+import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
+import { startTcpPortForwards } from "../src/core/port-forwards";
 import { imagesDir, rootQcow2Path, workspaceQcow2Path, getRandomFreePort } from "../src/main/asset-paths";
-import { x86_64Profile } from "../src/main/guest-profile";
+import { x86_64Profile } from "../src/core/guest-profile";
 import { EgressRuntimeConfig } from "../src/config";
 
 const VERBOSE = !!process.env.VERBOSE;

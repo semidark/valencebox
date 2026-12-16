@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
-import { GuestArch } from "./main/guest-profile";
+import { GuestArch } from "./core/guest-profile";
 
 // ---- Egress proxy types ----
 
