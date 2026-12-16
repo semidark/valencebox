@@ -91,6 +91,26 @@ export interface VmSpec {
   configGeneration?: string;
 }
 
+export const META_SCHEMA_VERSION = 1;
+
+/**
+ * `meta.json` — the immutable VM identity written atomically at create
+ * (design item 22). Whatever mutable fields remain use atomic writes; this
+ * file is written once and only replaced wholesale by `rebuild`.
+ */
+export interface VmMeta {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  created: string;
+  /** Content hash of the read-only base image the overlay was created from. */
+  baseHash: string;
+  guest: GuestArch;
+  spec: VmSpec;
+  /** Host workspace dir (canonical; never deleted by any verb). */
+  workspaceDir: string;
+}
+
 /**
  * `stopGraceMs` knob resolution (fail-closed): must be an integer in
  * 1000–600000 ms. The outer grace bounds the whole stop sequence, so a
