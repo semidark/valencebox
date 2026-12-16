@@ -1,0 +1,182 @@
+// VmSpec + HostConfig: the security/launch policy that used to live in the
+// Electron main process, moved into the core so every client (Electron shell,
+// the P3 `vb` CLI, P2 workers) shares one resolution path (design P1 item 11).
+//
+// Both shapes are versioned and serializable: HostConfig is the host-level
+// resolved config; VmSpec is the per-VM resolved config that P2 persists into
+// `meta.json`. Secrets are carried as REFERENCES only (fromEnv/fromFile) —
+// resolved values are never persisted, only produced at boot.
+
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import {
+  EgressConfig,
+  EgressRuntimeConfig,
+  PortForward,
+  ResolvedSecret,
+  SandboxAppConfig,
+  GuestArch,
+  parseUpstreamProxy,
+} from "../config";
+import { resolveSecrets, generatePlaceholder } from "./egress-proxy";
+
+export const HOST_CONFIG_VERSION = 1;
+export const VM_SPEC_VERSION = 1;
+
+/** Balloon floor default (design decision C18): 512 MB. */
+export const DEFAULT_BALLOON_FLOOR_MB = 512;
+
+/** Default stop grace for a graceful (QMP powerdown) stop. */
+export const DEFAULT_STOP_GRACE_MS = 10_000;
+
+/**
+ * Host-level resolved configuration (versioned). The file location is defined
+ * once Electron is out of the loop (P2): `--config` flag > VALENCEBOX_CONFIG
+ * env > `<state-dir>/sandbox.config.json`, loaded fail-closed. In P1 the
+ * Electron shell still loads its own sandbox.config.json (userData) and maps
+ * it through resolveHostConfig().
+ */
+export interface HostConfig {
+  schemaVersion: number;
+  accel?: "auto" | "kvm" | "hvf" | "whpx" | "tcg";
+  defaultMemMb: number;
+  defaultSmp: number;
+  stopGraceMs: number;
+  /** Cooperative-balloon floor per VM (default 512 MB). */
+  balloonFloorMb: number;
+  /** Base-image dir (content-addressed bases, P2). Default: Paths.basesDir(). */
+  baseImageDir?: string;
+  /** MITM CA storage dir. Default: <state-dir>/mitm-ca. */
+  mitmCaDir?: string;
+  /** Global egress defaults (secret entries stay references). */
+  egress: EgressConfig;
+}
+
+/**
+ * Per-VM resolved configuration (versioned, serializable into meta.json).
+ * Resolved at create/start time; reported with a config generation so drift
+ * between running VMs and host config is visible (P2).
+ */
+export interface VmSpec {
+  schemaVersion: number;
+  /** Content hash of the read-only base image (P2 overlay pipeline). */
+  baseHash?: string;
+  guest?: GuestArch;
+  memMb: number;
+  smp: number;
+  /** Host workspace dir; authoritative over any inherited environment value. */
+  workspaceDir?: string;
+  /** Egress policy incl. secret REFERENCES (fromEnv/fromFile) — never values. */
+  egress: EgressConfig;
+  /** Forwarded guest ports (TCP only; strict mode has no UDP path). */
+  portForwards: PortForward[];
+  /** cloud-init user-data (P2 provisioning). */
+  cloudInitUserData?: string;
+  stopGraceMs: number;
+  balloonFloorMb: number;
+  accel?: "auto" | "kvm" | "hvf" | "whpx" | "tcg";
+  /** Identifier of the host config generation this spec was resolved from. */
+  configGeneration?: string;
+}
+
+/** Map a loaded app config (Electron sandbox.config.json shape) to HostConfig. */
+export function resolveHostConfig(cfg: SandboxAppConfig): HostConfig {
+  return {
+    schemaVersion: HOST_CONFIG_VERSION,
+    accel: cfg.accel,
+    defaultMemMb: cfg.memMb ?? 4096,
+    defaultSmp: cfg.smp ?? 2,
+    stopGraceMs: DEFAULT_STOP_GRACE_MS,
+    balloonFloorMb: cfg.balloonFloorMb ?? DEFAULT_BALLOON_FLOOR_MB,
+    egress: cfg.egress ?? {},
+  };
+}
+
+/** Resolve the per-VM spec from host config (+ per-VM overrides). */
+export function resolveVmSpec(
+  cfg: SandboxAppConfig,
+  host: HostConfig = resolveHostConfig(cfg),
+): VmSpec {
+  return {
+    schemaVersion: VM_SPEC_VERSION,
+    guest: cfg.guest,
+    memMb: cfg.memMb ?? host.defaultMemMb,
+    smp: cfg.smp ?? host.defaultSmp,
+    workspaceDir: cfg.workspaceDir,
+    egress: structuredClone(host.egress),
+    portForwards: resolvePortForwards(cfg),
+    stopGraceMs: host.stopGraceMs,
+    balloonFloorMb: host.balloonFloorMb,
+    accel: host.accel,
+  };
+}
+
+/**
+ * Port-forward defaults (moved out of main.ts): SSH debug access unless the
+ * user names a list; `[]` disables forwarding entirely. UDP entries are a
+ * config error (validateNetworkConfig), not silently dropped.
+ */
+export function resolvePortForwards(cfg: Pick<SandboxAppConfig, "portForwards">): PortForward[] {
+  return cfg.portForwards ?? [
+    { hostPort: 2222, guestPort: 22, label: "SSH debug access" },
+  ];
+}
+
+/**
+ * Build the egress proxy runtime config (moved out of main.ts). Strict-only:
+ * the proxy always binds loopback (the guest reaches it through the mux
+ * tunnel); the dropped `listenPort`/`listenHost` knobs are rejected by
+ * validateNetworkConfig before this runs. Secret references are resolved
+ * HERE, at boot — the values never persist.
+ */
+export function buildProxyConfig(egress: EgressConfig | undefined): EgressRuntimeConfig {
+  const e = egress ?? {};
+  const resolvedSecrets = e.secrets ? resolveSecrets(e.secrets) : [];
+  const authToken = generatePlaceholder(); // random hex token for proxy auth
+
+  let caCert: string | undefined;
+  if (e.caCertFile) {
+    const p = expandHome(e.caCertFile);
+    try {
+      caCert = fs.readFileSync(p, "utf-8");
+    } catch (err: any) {
+      throw new Error(`egress.caCertFile: failed to read '${p}': ${err.message}`);
+    }
+  }
+
+  return {
+    policy: e.policy ?? "none",
+    allowHosts: e.allowHosts ?? [],
+    denyHosts: e.denyHosts ?? [],
+    allowPorts: e.allowPorts ?? [80, 443],
+    allowAll: e.allowAll ?? false,
+    enableMitm: e.enableMitm ?? false,
+    secrets: resolvedSecrets,
+    port: 0, // OS-assigned; per-VM sockets make a fixed port meaningless.
+    authToken,
+    caCert,
+    maxConnections: e.maxConnections ?? 256,
+    rateLimitPerMin: e.rateLimitPerMin ?? 0,
+    // Strict-only: the guest reaches the proxy through the mux tunnel, so the
+    // TCP listener is loopback-only (host-side debugging surface).
+    listenHost: "127.0.0.1",
+    upstreamProxy: e.upstreamProxy ? parseUpstreamProxy(e.upstreamProxy) : undefined,
+    upstreamNoProxy: e.upstreamNoProxy,
+  };
+}
+
+/** fw_cfg share payload: what the guest's mount-share.sh reads from fw_cfg. */
+export function shareConfigPayload(port: number, token: string): string {
+  return JSON.stringify({ port, token });
+}
+
+/** fw_cfg/cmdline secrets placeholder list: "ENV=ph,ENV2=ph" (never values). */
+export function secretPlaceholdersArg(secrets: ResolvedSecret[]): string {
+  return secrets.map((s) => `${s.env}=${s.placeholder}`).join(",");
+}
+
+function expandHome(p: string): string {
+  if (p.startsWith("~")) return path.join(os.homedir(), p.slice(1));
+  return p;
+}

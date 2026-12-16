@@ -1,4 +1,9 @@
-export type GuestArch = "x86_64" | "aarch64";
+import { GuestArch } from "../config";
+
+// GuestArch is defined in the config schema layer (design P1 item 11 fixes
+// the old config→engine import inversion); re-exported so engine consumers
+// keep importing it from guest-profile.
+export type { GuestArch };
 
 export interface GuestProfile {
   arch: GuestArch;

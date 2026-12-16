@@ -16,28 +16,21 @@ function assertThrows(fn: () => void, match: string, msg: string): void {
   throw new Error(`ASSERTION FAILED: ${msg}: expected throw`);
 }
 
-// Default (no config) is strict — UDP forwards must be rejected.
+// Strict-only (design P1 item 11): UDP forwards are always rejected.
 assertThrows(
   () => validateNetworkConfig({ portForwards: [{ hostPort: 5353, guestPort: 53, protocol: "udp" }] }),
   'protocol: "udp"',
-  "udp forward rejected by default",
+  "udp forward rejected",
 );
 
-// TCP forwards are fine in strict mode.
+// TCP forwards are fine.
 validateNetworkConfig({ portForwards: [{ hostPort: 2222, guestPort: 22 }] });
 validateNetworkConfig({ portForwards: [] });
 validateNetworkConfig({});
 
-// Legacy opt-out accepts UDP forwards.
-validateNetworkConfig({
-  egress: { enforce: false },
-  portForwards: [{ hostPort: 5353, guestPort: 53, protocol: "udp" }],
-});
-
 // Mixed list: one UDP entry fails the whole config (fail-closed).
 assertThrows(
   () => validateNetworkConfig({
-    egress: { enforce: true },
     portForwards: [
       { hostPort: 2222, guestPort: 22 },
       { hostPort: 5353, guestPort: 53, protocol: "udp" },
@@ -47,15 +40,23 @@ assertThrows(
   "mixed list rejected",
 );
 
-// Explicit enforce: true behaves like the default.
+// Dropped knobs (strict-only): listenPort / listenHost / enforce are config
+// errors with actionable removal messages — never silently ignored.
+for (const [key, value] of [["listenPort", 3128], ["listenHost", "0.0.0.0"], ["enforce", false]] as const) {
+  assertThrows(
+    () => validateNetworkConfig({ egress: { [key]: value } as any }),
+    `egress.${key} is no longer supported`,
+    `dropped knob egress.${key} rejected`,
+  );
+}
+
+// balloonMinMb was renamed to balloonFloorMb.
 assertThrows(
-  () => validateNetworkConfig({
-    egress: { enforce: true },
-    portForwards: [{ hostPort: 53, guestPort: 53, protocol: "udp" }],
-  }),
-  'protocol: "udp"',
-  "explicit strict rejects udp",
+  () => validateNetworkConfig({ balloonMinMb: 1024 } as any),
+  "renamed to balloonFloorMb",
+  "balloonMinMb rename enforced",
 );
+validateNetworkConfig({ balloonFloorMb: 1024 });
 
 // upstreamProxy parsing: valid URL with credentials.
 const up = parseUpstreamProxy("http://user:p%40ss@proxy.corp.example:8080");
@@ -194,5 +195,59 @@ withConfigRoot((root) => {
   writeCfg(root, '{"portForwards": {"2222": 22}}');
   assertConfigThrows(root, "portForwards as object rejected", '"portForwards" must be an array');
 }, "loader: portForwards shape");
+
+// ---- core/spec.ts resolution (design P1 item 11) ----
+import { resolveHostConfig, resolveVmSpec, resolvePortForwards, buildProxyConfig, shareConfigPayload, secretPlaceholdersArg, DEFAULT_BALLOON_FLOOR_MB } from "../src/core/spec";
+
+// HostConfig defaults (C18: balloon floor 512 MB, configurable).
+{
+  const host = resolveHostConfig({});
+  assert(host.schemaVersion === 1, "HostConfig versioned");
+  assert(host.balloonFloorMb === DEFAULT_BALLOON_FLOOR_MB, "balloon floor defaults to 512");
+  assert(host.defaultMemMb === 4096 && host.defaultSmp === 2, "mem/smp defaults");
+  const host2 = resolveHostConfig({ balloonFloorMb: 1024, memMb: 2048, smp: 4 });
+  assert(host2.balloonFloorMb === 1024 && host2.defaultMemMb === 2048 && host2.defaultSmp === 4, "host overrides");
+}
+
+// VmSpec: serializable, versioned, secrets stay references (never values).
+{
+  const cfg: SandboxAppConfig = {
+    memMb: 1024,
+    egress: { policy: "allowlist", allowHosts: ["pypi.org"], secrets: [{ env: "TOKEN", fromEnv: "REAL_TOKEN", hosts: ["api.example.com"] }] },
+  };
+  const spec = resolveVmSpec(cfg);
+  assert(spec.schemaVersion === 1, "VmSpec versioned");
+  assert(spec.memMb === 1024 && spec.smp === 2, "spec resolves mem/smp from config");
+  const round = JSON.parse(JSON.stringify(spec));
+  assert(round.egress.secrets[0].fromEnv === "REAL_TOKEN", "secret reference survives serialization");
+  assert(!("value" in round.egress.secrets[0]), "no resolved secret value in the spec");
+  assert(round.portForwards.length === 1 && round.portForwards[0].guestPort === 22, "default SSH forward in spec");
+}
+
+// Port-forward defaults: SSH debug access unless overridden; [] disables.
+assert(resolvePortForwards({}).length === 1, "default forward list");
+assert(resolvePortForwards({ portForwards: [] }).length === 0, "empty list respected");
+
+// buildProxyConfig: strict-only shape — loopback bind, OS-assigned port,
+// fresh token, secret references resolved at boot.
+{
+  process.env.VB_SPEC_TEST_SECRET = "s3cret";
+  const pc = buildProxyConfig({ secrets: [{ env: "TOKEN", fromEnv: "VB_SPEC_TEST_SECRET", hosts: ["x.com"] }] });
+  assert(pc.listenHost === "127.0.0.1", "proxy binds loopback only");
+  assert(pc.port === 0, "OS-assigned port");
+  assert(pc.authToken.length >= 16, "auth token generated");
+  assert(pc.secrets.length === 1 && pc.secrets[0].value === "s3cret", "secret resolved at boot");
+  assert(pc.secrets[0].placeholder.startsWith("psbx-sec-"), "guest sees a placeholder, not the value");
+  assert(pc.policy === "none", "policy defaults to none");
+  delete process.env.VB_SPEC_TEST_SECRET;
+}
+
+// fw_cfg payload helpers.
+{
+  const payload = JSON.parse(shareConfigPayload(8081, "tok"));
+  assert(payload.port === 8081 && payload.token === "tok", "share payload {port,token}");
+  const ph = secretPlaceholdersArg([{ env: "A", value: "v", placeholder: "ph-a", hosts: [] }, { env: "B", value: "w", placeholder: "ph-b", hosts: [] }]);
+  assert(ph === "A=ph-a,B=ph-b", "placeholders arg format");
+}
 
 console.log("ALL CONFIG VALIDATION TESTS PASSED");

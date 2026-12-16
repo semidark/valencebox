@@ -6,10 +6,11 @@ import * as os from "os";
 import * as path from "path";
 import { VmManager } from "../core/vm-manager";
 import { HttpShare } from "../core/http-share";
-import { EgressProxy, resolveSecrets, generatePlaceholder, parseTransparentTarget } from "../core/egress-proxy";
+import { EgressProxy, parseTransparentTarget } from "../core/egress-proxy";
 import { paths } from "./asset-paths";
 import { IPC, VmCondition } from "../shared/ipc";
-import { SandboxAppConfig, EgressRuntimeConfig, validateNetworkConfig, parseUpstreamProxy, loadAppConfigFile, ConfigLoadError } from "../config";
+import { SandboxAppConfig, validateNetworkConfig, loadAppConfigFile, ConfigLoadError } from "../config";
+import { buildProxyConfig, resolveHostConfig, resolvePortForwards, shareConfigPayload, secretPlaceholdersArg } from "../core/spec";
 import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "../core/guest-profile";
 import { ShutdownCoordinator, withTimeout } from "../core/shutdown";
 import { cleanupRuntimeDir, resolveWorkspaceDir } from "../core/workspace";
@@ -78,89 +79,6 @@ function acquireStateLock(userDataDir: string): StateLock {
     }
   }
   throw new Error(`could not acquire VM state lock: ${lockPath}`);
-}
-
-/**
- * Platforms where the virtio-serial mux tunnel has been verified (boot test
- * on KVM and TCG). On unverified platforms a requested strict mode falls back
- * to legacy SLIRP with a warning — never a silent strict boot.
- *
- * SPIKE OVERRIDE (branch spike/strict-net-portability): setting
- * VALENCEBOX_FORCE_STRICT=1 bypasses this gate so the tunnel can be verified
- * on macOS/Windows. This is a verification knob for the portability spike —
- * it asserts nothing about the platform, it only stops the silent fallback.
- */
-function strictNetSupportedForPlatform(): boolean {
-  if (process.env.VALENCEBOX_FORCE_STRICT === "1") {
-    console.warn(
-      `[network] VALENCEBOX_FORCE_STRICT=1 — strict-mode platform gate bypassed on '${process.platform}' ` +
-      "(spike override: platform is UNVERIFIED, no SLIRP fallback).",
-    );
-    return true;
-  }
-  return process.platform === "linux";
-}
-
-function resolveNetworkMode(cfg: SandboxAppConfig): { strict: boolean; requested: boolean } {
-  const requested = cfg.egress?.enforce ?? true;
-  if (!requested) return { strict: false, requested: false };
-  if (!strictNetSupportedForPlatform()) {
-    console.warn(
-      "[network] strict egress (virtio-serial tunnel) is not verified on this platform yet — " +
-      "falling back to legacy SLIRP networking. UDP and ICMP are NOT contained in this mode.",
-    );
-    return { strict: false, requested: true };
-  }
-  return { strict: true, requested: true };
-}
-
-/**
- * Build the egress proxy runtime config from the app config.
- * Resolves secret values (inline or from host env), picks a random port, and
- * generates an auth token.
- */
-function buildProxyConfig(cfg: SandboxAppConfig, strict: boolean): EgressRuntimeConfig {
-  const egress = cfg.egress || {};
-
-  const resolvedSecrets = egress.secrets ? resolveSecrets(egress.secrets) : [];
-
-  const authToken = generatePlaceholder(); // random hex token for proxy auth
-
-  // Use port from config if specified, otherwise let the OS assign one.
-  const port = egress.listenPort ?? 0;
-
-  // Resolve a custom upstream CA bundle (PEM) if configured.
-  let caCert: string | undefined;
-  if (egress.caCertFile) {
-    const p = egress.caCertFile.startsWith("~")
-      ? path.join(os.homedir(), egress.caCertFile.slice(1))
-      : egress.caCertFile;
-    try {
-      caCert = fs.readFileSync(p, "utf-8");
-    } catch (err: any) {
-      throw new Error(`egress.caCertFile: failed to read '${p}': ${err.message}`);
-    }
-  }
-
-  return {
-    policy: egress.policy ?? "none",
-    allowHosts: egress.allowHosts ?? [],
-    denyHosts: egress.denyHosts ?? [],
-    allowPorts: egress.allowPorts ?? [80, 443],
-    allowAll: egress.allowAll ?? false,
-    enableMitm: egress.enableMitm ?? false,
-    secrets: resolvedSecrets,
-    port,
-    authToken,
-    caCert,
-    maxConnections: egress.maxConnections ?? 256,
-    rateLimitPerMin: egress.rateLimitPerMin ?? 0,
-    // Strict mode: the guest reaches the proxy through the mux tunnel, so the
-    // TCP listener is loopback-only (host-side debugging).
-    listenHost: egress.listenHost ?? (strict ? "127.0.0.1" : "0.0.0.0"),
-    upstreamProxy: egress.upstreamProxy ? parseUpstreamProxy(egress.upstreamProxy) : undefined,
-    upstreamNoProxy: egress.upstreamNoProxy,
-  };
 }
 
 let win: BrowserWindow | null = null;
@@ -320,8 +238,11 @@ async function startVm() {
     sendToWindow(IPC.onStatus, { phase: "error", error: err.message });
     return;
   }
-  const networkMode = resolveNetworkMode(appCfg);
-  console.log(`[network] mode: ${networkMode.strict ? "strict (virtio-serial mux tunnel, no NIC)" : "legacy SLIRP"}`);
+  // Strict network containment is the only mode (design P1 item 12): the
+  // platform gate and the legacy SLIRP fallback are deleted — the tunnel is
+  // boot-verified on Linux, macOS and Windows (spike PR #9).
+  console.log("[network] mode: strict (virtio-serial mux tunnel, no NIC)");
+  const hostCfg = resolveHostConfig(appCfg);
   const tmpDir = fs.mkdtempSync(path.join(app.getPath("userData"), "qemu-"));
   runtimeDir = tmpDir;
 
@@ -374,9 +295,8 @@ async function startVm() {
         path.join(paths.imagesDir(), "initramfs.bin"),
       );
 
-  // ---- Egress proxy setup ----
-  const proxyCfg = buildProxyConfig(appCfg, networkMode.strict);
-  // buildProxyConfig already returns port=0 (OS-assign) unless egress.listenPort is set.
+  // ---- Egress proxy setup (policy resolved in core/spec.ts) ----
+  const proxyCfg = buildProxyConfig(appCfg.egress);
   const caDir = path.join(app.getPath("userData"), "mitm-ca");
   const proxyLogFile = path.join(app.getPath("userData"), "proxy.log");
   proxy = new EgressProxy(proxyCfg, caDir, proxyLogFile);
@@ -385,13 +305,13 @@ async function startVm() {
   const proxyPort = proxy.port;
   console.log(`[egress-proxy] listening on ${proxyCfg.listenHost}:${proxyPort} (policy=${proxyCfg.policy}${proxyCfg.upstreamProxy ? ", upstream chaining" : ""})`);
 
-  // Write WebDAV share config for delivery via QEMU fw_cfg. In strict mode the
-  // guest reaches the share through its local mux relay, so the fw_cfg port is
-  // the guest relay port, not the host TCP port.
+  // Write WebDAV share config for delivery via QEMU fw_cfg. The guest reaches
+  // the share through its local mux relay, so the fw_cfg port is the guest
+  // relay port, not the host TCP port.
   const shareConfigFile = path.join(tmpDir, "share-config.json");
   fs.writeFileSync(
     shareConfigFile,
-    JSON.stringify({ port: networkMode.strict ? GUEST_SHARE_RELAY_PORT : shareCfg.port, token: shareCfg.token }),
+    shareConfigPayload(GUEST_SHARE_RELAY_PORT, shareCfg.token),
     { mode: 0o600 },
   );
 
@@ -419,35 +339,33 @@ async function startVm() {
     console.log(`[egress-proxy] CA cert copied for fw_cfg: ${mitmCaFile}`);
   }
 
-  // Build secret placeholders string for the guest kernel cmdline.
-  // Format: env=placeholder,env2=placeholder2 (URL-safe, no spaces)
-  const secretPlaceholders = proxyCfg.secrets.map((s) => `${s.env}=${s.placeholder}`).join(",");
+  // Secret placeholders for the guest kernel cmdline: "ENV=ph,ENV2=ph"
+  // (URL-safe, no spaces) — references only, never values.
+  const secretPlaceholders = secretPlaceholdersArg(proxyCfg.secrets);
 
-  const portForwards = appCfg.portForwards ?? [
-    { hostPort: 2222, guestPort: 22, label: "SSH debug access" },
-  ];
+  const portForwards = resolvePortForwards(appCfg);
 
   vm = new VmManager({
-    memoryMB: appCfg.memMb ?? 4096,
-    smp: appCfg.smp ?? 2,
+    memoryMB: hostCfg.defaultMemMb,
+    smp: hostCfg.defaultSmp,
     tmpDir,
     paths,
-    accel: appCfg.accel,
+    accel: hostCfg.accel,
     guestProfile: profile,
     kernelCmdline: profile.kernelCmdline,
     rootImage,
     workspaceImage,
     shareConfigFile,
     mitmCaFile,
-    balloonMinMb: appCfg.balloonMinMb,
+    balloonFloorMb: hostCfg.balloonFloorMb,
     // Strict mode: the guest relays through local mux ports; the cmdline
     // carries the guest relay ports (the daemon reads them, with fallbacks).
-    proxyPort: networkMode.strict ? GUEST_PROXY_RELAY_PORT : proxyPort,
-    sharePort: networkMode.strict ? GUEST_SHARE_RELAY_PORT : undefined,
+    proxyPort: GUEST_PROXY_RELAY_PORT,
+    sharePort: GUEST_SHARE_RELAY_PORT,
     proxyToken: proxyCfg.authToken,
     proxySecrets: secretPlaceholders,
     portForwards,
-    strictNet: networkMode.strict,
+    strictNet: true,
   });
 
   vm.on("serial:data", (chunk: string) => sendToWindow(IPC.onSerial, chunk));
@@ -474,9 +392,9 @@ async function startVm() {
     await vm.start();
     if (quitting) return;
 
-    // Strict mode: route mux streams into the in-process proxy/share servers
-    // and expose host→guest TCP port forwards over the tunnel.
-    if (networkMode.strict && vm.mux) {
+    // Route mux streams into the in-process proxy/share servers and expose
+    // host→guest TCP port forwards over the tunnel.
+    if (vm.mux) {
       const mux = vm.mux;
       mux.onStream((target, stream) => {
         if (target === "proxy" && proxy) {

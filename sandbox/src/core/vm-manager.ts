@@ -28,7 +28,8 @@ export interface VmManagerOptions {
   proxyToken?: string;
   proxySecrets?: string;
   mitmCaFile?: string;
-  balloonMinMb?: number;
+  /** Cooperative-balloon floor in MB (HostConfig.balloonFloorMb, default 512). */
+  balloonFloorMb?: number;
   portForwards: PortForward[];
   /** Strict network containment: -nic none + virtio-serial mux tunnel. */
   strictNet?: boolean;
@@ -107,13 +108,13 @@ export class VmManager extends EventEmitter {
     return this._serialLog;
   }
 
-  private get balloonMinMb(): number {
-    return this.opts.balloonMinMb ?? 2048;
+  private get balloonFloorMb(): number {
+    return this.opts.balloonFloorMb ?? 512;
   }
 
-  /** Set balloon target in MB. Clamped to [balloonMinMb, memoryMB]. */
+  /** Set balloon target in MB. Clamped to [balloonFloorMb, memoryMB]. */
   async setBalloon(mb: number): Promise<void> {
-    const clamped = Math.max(this.balloonMinMb, Math.min(this.opts.memoryMB, mb));
+    const clamped = Math.max(this.balloonFloorMb, Math.min(this.opts.memoryMB, mb));
     await this.qemu.qmp?.setBalloon(clamped);
   }
 
@@ -148,7 +149,7 @@ export class VmManager extends EventEmitter {
   async getBalloon(): Promise<{ currentMB: number; ceilingMB: number; minMB: number } | null> {
     if (!this.qemu.qmp?.connected) return null;
     const result = await this.qemu.qmp.queryBalloon();
-    return { currentMB: Math.round(result.actual / (1024 * 1024)), ceilingMB: this.opts.memoryMB, minMB: this.balloonMinMb };
+    return { currentMB: Math.round(result.actual / (1024 * 1024)), ceilingMB: this.opts.memoryMB, minMB: this.balloonFloorMb };
   }
 
   /** Wait for a regex match in the serial log. Returns the full matched text. */
