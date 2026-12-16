@@ -23,20 +23,24 @@ if [ -b /dev/vdb ] && ! mountpoint -q /workspace; then
   mount -o noatime /dev/vdb /workspace
 fi
 
-# ---- Strict network mode detection ----
-# Strict mode boots with -nic none: no SLIRP, no 10.0.2.2. Host services are
+# ---- Strict network containment (the only mode, design P1 item 15) ----
+# The VM boots with -nic none: no SLIRP, no 10.0.2.2. Host services are
 # reached through the valencebox-mux daemon's guest-loopback relays (proxy on
 # valencebox.proxy_port, share on valencebox.share_port — the fw_cfg share
-# config carries the relay port as well). Legacy mode keeps the SLIRP gateway.
-STRICT=no
-if [ -e /dev/virtio-ports/mux ]; then
-  STRICT=yes
-  SHARE_HOST="127.0.0.1"
-  PROXY_HOST="127.0.0.1"
-else
-  SHARE_HOST="10.0.2.2"
-  PROXY_HOST="10.0.2.2"
+# config carries the relay port as well). A missing mux port means the host
+# never established the tunnel: wait briefly for device enumeration, then fail
+# closed — there is no fallback path anymore.
+i=0
+while [ ! -e /dev/virtio-ports/mux ] && [ "$i" -lt 60 ]; do
+  sleep 0.5
+  i=$((i + 1))
+done
+if [ ! -e /dev/virtio-ports/mux ]; then
+  echo "FATAL: /dev/virtio-ports/mux missing — strict tunnel not established" >&2
+  exit 1
 fi
+SHARE_HOST="127.0.0.1"
+PROXY_HOST="127.0.0.1"
 
 # ---- Grow filesystems if the qcow2 was resized larger on the host ----
 # resize2fs with no size argument grows the fs to the device size and is a
@@ -60,29 +64,27 @@ tproxy_port=$(sed -n 's/.*valencebox\.tproxy_port=\([0-9]*\).*/\1/p' /proc/cmdli
 dns_port=$(sed -n 's/.*valencebox\.dns_port=\([0-9]*\).*/\1/p' /proc/cmdline)
 [ -n "$dns_port" ] || dns_port=53
 
-# ---- Strict-mode transparent proxy (Fake-DNS + lo OUTPUT REDIRECT) ----
+# ---- Transparent proxy (Fake-DNS + lo OUTPUT REDIRECT) ----
 # Non-proxy-aware clients resolve hostnames via valencebox-mux's Fake-DNS on
 # 127.0.0.1:53 (receiving synthetic 198.18.0.0/15 addresses) and connect().
 # A default route over `lo` prevents ENETUNREACH under `-nic none`, and
 # netfilter OUTPUT REDIRECT steers non-loopback TCP connections to
 # valencebox-mux's transparent listener (127.0.0.1:3129), which recovers the
 # original destination via SO_ORIGINAL_DST and opens `tproxy:<host>:<port>`.
-if [ "$STRICT" = "yes" ]; then
-  rm -f /etc/resolv.conf
-  printf 'nameserver 127.0.0.1\noptions ndots:1\n' > /etc/resolv.conf
-  chmod 0644 /etc/resolv.conf
+rm -f /etc/resolv.conf
+printf 'nameserver 127.0.0.1\noptions ndots:1\n' > /etc/resolv.conf
+chmod 0644 /etc/resolv.conf
 
-  ip link set lo up 2>/dev/null || true
-  ip addr add 198.18.0.1/32 dev lo 2>/dev/null || true
-  ip route replace default dev lo src 198.18.0.1
+ip link set lo up 2>/dev/null || true
+ip addr add 198.18.0.1/32 dev lo 2>/dev/null || true
+ip route replace default dev lo src 198.18.0.1
 
-  if command -v iptables >/dev/null 2>&1; then
-    iptables -t nat -F OUTPUT 2>/dev/null || true
-    iptables -t nat -A OUTPUT -d 127.0.0.0/8 -j RETURN
-    iptables -t nat -A OUTPUT -d 198.18.0.1/32 -j RETURN
-    iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$dns_port"
-    iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports "$tproxy_port"
-  fi
+if command -v iptables >/dev/null 2>&1; then
+  iptables -t nat -F OUTPUT 2>/dev/null || true
+  iptables -t nat -A OUTPUT -d 127.0.0.0/8 -j RETURN
+  iptables -t nat -A OUTPUT -d 198.18.0.1/32 -j RETURN
+  iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$dns_port"
+  iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports "$tproxy_port"
 fi
 
 # ---- Read QEMU fw_cfg config ----
@@ -132,7 +134,7 @@ HTTPS_PROXY="http://valencebox:PROXY_TOKEN@PROXY_HOST:PROXY_PORT/"
 # curl honors only lowercase http_proxy for plain-HTTP URLs; export both cases.
 http_proxy="$HTTP_PROXY"
 https_proxy="$HTTPS_PROXY"
-NO_PROXY="127.0.0.1,localhost,10.0.2.2,::1"
+NO_PROXY="127.0.0.1,localhost,::1"
 no_proxy="$NO_PROXY"
 NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/valencebox-mitm.crt
 # Python (requests/httpx/uv/litellm) and Rust/Go tools that ignore the system
@@ -150,7 +152,7 @@ PROXYEOF
   # Also export for the current shell (mount-share runs as root from systemd).
   export HTTP_PROXY="http://valencebox:${proxy_token}@${PROXY_HOST}:${proxy_port}/"
   export HTTPS_PROXY="http://valencebox:${proxy_token}@${PROXY_HOST}:${proxy_port}/"
-  export NO_PROXY="127.0.0.1,localhost,10.0.2.2,::1"
+  export NO_PROXY="127.0.0.1,localhost,::1"
   export NODE_EXTRA_CA_CERTS="/usr/local/share/ca-certificates/valencebox-mitm.crt"
   export http_proxy="$HTTP_PROXY"
   export https_proxy="$HTTPS_PROXY"
