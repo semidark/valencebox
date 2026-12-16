@@ -28,6 +28,12 @@ export interface VmManagerOptions {
   proxyToken?: string;
   proxySecrets?: string;
   mitmCaFile?: string;
+  /** Read-only base under the root overlay (explicit -blockdev base node). */
+  baseImage?: string;
+  /** Cloud-init seed attached as virtio-blk index 2 (item 26a/27). */
+  seedImage?: string;
+  /** Guest tunnel-loss action (cmdline; item 27). */
+  tunnelLoss?: string;
   /** Cooperative-balloon floor in MB (HostConfig.balloonFloorMb, default 512). */
   balloonFloorMb?: number;
   portForwards: PortForward[];

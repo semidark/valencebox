@@ -91,6 +91,43 @@ testCase("full x86_64 TCG", buildOpts(pFull, {
   assert(cpuIdx !== -1 && args[cpuIdx + 1] === "max", "cpu = max under TCG");
 });
 
+// Case 2b: per-VM blockdev graph (design item 27): explicit read-only base
+// node under the overlay, seed attached as virtio-blk index 2 (after root and
+// workspace — the fixed guest device names must not shift), by-id serials,
+// tunnel-loss action on the cmdline, and NO legacy -drive anywhere.
+const BASE = "/state/bases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/root.qcow2";
+testCase("blockdev + seed x86_64 TCG", buildOpts(pFull, {
+  rootImage: "/vms/dev1/overlay.qcow2",
+  baseImage: BASE,
+  seedImage: "/vms/dev1/seed.img",
+  workspaceImage: "/vms/dev1/workspace.qcow2",
+  kernelCmdline: "console=ttyS0 root=/dev/vda quiet",
+}), "pc", (args) => {
+  assert(!args.includes("-drive"), "no legacy -drive");
+  assert(args.some(a => a === `driver=file,node-name=vb-root-base,filename=${BASE},read-only=on`), "base file node read-only");
+  assert(args.some(a => a === "driver=qcow2,node-name=vb-root-backing,file=vb-root-base,read-only=on"), "base qcow2 node read-only");
+  assert(args.some(a => a === "driver=qcow2,node-name=vb-root,file=vb-root-ovl,backing=vb-root-backing"), "overlay backs explicit base node");
+  assert(args.some(a => a === "driver=raw,node-name=vb-seed,file=vb-seed-file,read-only=on"), "seed raw node read-only");
+  const devIdx = args.map((a, i) => a.startsWith("virtio-blk") ? i : -1).filter((i) => i >= 0);
+  assert(devIdx.length === 3, `three virtio-blk devices: ${devIdx.length}`);
+  assert(args[devIdx[0]].includes("drive=vb-root,serial=vbroot"), "root first (vda) + by-id serial");
+  assert(args[devIdx[1]].includes("drive=vb-ws,serial=vbws"), "workspace second (vdb)");
+  assert(args[devIdx[2]].includes("drive=vb-seed,serial=vbseed"), "seed third (vdc)");
+  const appendIdx = args.indexOf("-append");
+  assert(args[appendIdx + 1].includes("valencebox.tunnel_loss=poweroff"), "tunnel-loss action on cmdline");
+});
+
+// Case 2c: no base image (Electron single-VM path) → overlay opens with its
+// recorded backing chain, no explicit base node.
+testCase("blockdev no-base x86_64 TCG", buildOpts(pFull, {
+  rootImage: "/images/root.qcow2",
+  workspaceImage: "/images/ws.qcow2",
+}), "pc", (args) => {
+  assert(!args.some(a => a.includes("vb-root-backing")), "no explicit base node without baseImage");
+  assert(args.some(a => a === "driver=qcow2,node-name=vb-root,file=vb-root-ovl"), "plain overlay node");
+  assert(!args.some(a => a.includes("vb-seed")), "no seed device when seedImage absent");
+});
+
 // Case 3: no kernel, no cmdline (still works)
 const pNoKernel = x86_64Profile("/r.qcow2", "/w.qcow2");
 testCase("no-kernel x86_64 TCG", buildOpts(pNoKernel, {
