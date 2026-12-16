@@ -5,7 +5,7 @@ import * as tls from "tls";
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
-import { EgressProxy, ensureMitmCa, ensureLeafCertificate, MitmCa } from "../src/main/egress-proxy";
+import { EgressProxy, ensureMitmCa, ensureLeafCertificate, MitmCa } from "../src/core/egress-proxy";
 import { EgressRuntimeConfig, EgressConfig } from "../src/config";
 
 function assert(cond: boolean, msg: string): void {

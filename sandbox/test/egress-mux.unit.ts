@@ -8,7 +8,7 @@ import * as net from "net";
 import * as os from "os";
 import * as http from "http";
 import { AddressInfo } from "net";
-import { EgressProxy, parseTransparentTarget } from "../src/main/egress-proxy";
+import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
 import { EgressRuntimeConfig } from "../src/config";
 
 function assert(cond: boolean, msg: string): void {

@@ -4,7 +4,7 @@
 import * as net from "net";
 import * as http from "http";
 import { AddressInfo } from "net";
-import { MuxChannel, MuxStream, MUX_WINDOW, MT_HELLO } from "../src/main/mux-channel";
+import { MuxChannel, MuxStream, MUX_WINDOW, MT_HELLO } from "../src/core/mux-channel";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);

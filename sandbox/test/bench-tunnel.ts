@@ -23,12 +23,12 @@ import * as os from "os";
 import * as path from "path";
 import { execFile } from "child_process";
 import { generate as selfsignedGenerate } from "selfsigned";
-import { VmManager } from "../src/main/vm-manager";
-import { HttpShare } from "../src/main/http-share";
-import { EgressProxy } from "../src/main/egress-proxy";
-import { startTcpPortForwards } from "../src/main/port-forwards";
+import { VmManager } from "../src/core/vm-manager";
+import { HttpShare } from "../src/core/http-share";
+import { EgressProxy } from "../src/core/egress-proxy";
+import { startTcpPortForwards } from "../src/core/port-forwards";
 import { imagesDir, rootQcow2Path, workspaceQcow2Path, getRandomFreePort } from "../src/main/asset-paths";
-import { x86_64Profile } from "../src/main/guest-profile";
+import { x86_64Profile } from "../src/core/guest-profile";
 import { EgressRuntimeConfig } from "../src/config";
 
 const args = process.argv.slice(2);

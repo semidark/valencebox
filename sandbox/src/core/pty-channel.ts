@@ -1,6 +1,6 @@
 import { EventEmitter } from "events";
 import * as net from "net";
-import { VmTransport } from "./asset-paths";
+import { VmTransport } from "./transports";
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB sanity cap
 const MAX_ACCUM = 65536;

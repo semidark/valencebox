@@ -12,7 +12,7 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { AddressInfo } from "net";
-import { MuxChannel } from "../src/main/mux-channel";
+import { MuxChannel } from "../src/core/mux-channel";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);

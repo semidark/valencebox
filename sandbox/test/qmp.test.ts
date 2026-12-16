@@ -2,8 +2,8 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { QemuProcess } from "../src/main/qemu";
-import { x86_64Profile } from "../src/main/guest-profile";
+import { QemuProcess } from "../src/core/qemu";
+import { x86_64Profile } from "../src/core/guest-profile";
 
 const VERBOSE = !!process.env.VERBOSE;
 const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "qmp-"));

@@ -1,10 +1,10 @@
 // Golden-argument test: verifies QemuProcess.buildArgs produces the correct
 // argument vector for each guest arch + machine type combination.
 // Calls the real static method directly — no duplication.
-import { QemuProcess, QemuOptions } from "../src/main/qemu";
-import { x86_64Profile, aarch64Profile, GuestProfile } from "../src/main/guest-profile";
+import { QemuProcess, QemuOptions } from "../src/core/qemu";
+import { x86_64Profile, aarch64Profile, GuestProfile } from "../src/core/guest-profile";
 import { PortForward } from "../src/config";
-import { VmTransport } from "../src/main/asset-paths";
+import { VmTransport } from "../src/core/transports";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);

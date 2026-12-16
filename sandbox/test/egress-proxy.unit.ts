@@ -7,7 +7,7 @@ import {
   sanitizeResponseHeaders,
   PlaceholderViolation,
   EgressProxy,
-} from "../src/main/egress-proxy";
+} from "../src/core/egress-proxy";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
