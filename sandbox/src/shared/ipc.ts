@@ -18,11 +18,10 @@ export interface VmCondition {
 }
 
 export interface SandboxStatus {
-  phase: "boot" | "restore" | "hydrating" | "ready" | "stopped" | "error";
+  phase: "boot" | "ready" | "stopped" | "error";
   bootMs?: number;
   accel?: string;
   accelAvailable?: boolean;
-  restored?: boolean;
   guest?: { root: string; version: number };
   net?: { relayUrl: string; policyHosts: string[]; dataPlane?: boolean };
   sync?: {
@@ -34,7 +33,6 @@ export interface SandboxStatus {
     bytesIn: number;
     throughput?: { out: number; in: number };
   };
-  snapshot?: { at: number; compressedBytes: number } | null;
   ptyConnected?: boolean;
   /** True when the host config swaps physical Ctrl/Cmd for terminal control. */
   swapCtrlCmd?: boolean;
@@ -60,7 +58,6 @@ export const IPC = {
   onStatus: "sandbox:status",
   onSerial: "sandbox:serial",
   onConflict: "sandbox:conflict",
-  saveSnapshot: "sandbox:saveSnapshot",
   serialInput: "sandbox:serialInput", // raw keystrokes renderer→guest serial (fire-and-forget)
   // PTY terminal (opens after sandbox reaches "ready" phase)
   onPtyData: "sandbox:pty:data", // guest→renderer: PTY output bytes

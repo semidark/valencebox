@@ -5,7 +5,6 @@ interface RSyncStats { pushed: number; pulled: number; deleted: number; conflict
 interface RStatus {
   phase: string;
   bootMs?: number;
-  restored?: boolean;
   sync?: RSyncStats;
   net?: { relayUrl: string; policyHosts: string[]; dataPlane?: boolean };
   ptyConnected?: boolean;
@@ -15,7 +14,6 @@ interface RStatus {
 interface RConflict { path: string; winner: string; at: number; }
 interface SandboxAPI {
   getStatus(): Promise<RStatus>;
-  saveSnapshot(): Promise<void>;
   sendInput(data: string): void;
   onStatus(cb: (s: RStatus) => void): void;
   onSerial(cb: (chunk: string) => void): void;
@@ -98,8 +96,6 @@ window.addEventListener("resize", refit);
 let debugMode = false;
 const OVERLAY_MSG: Record<string, string> = {
   boot: "Booting…",
-  restore: "Restoring snapshot…",
-  hydrating: "Syncing files…",
   error: "Error",
   ready: "",
   stopped: "Stopped",
@@ -108,7 +104,7 @@ const OVERLAY_MSG: Record<string, string> = {
 function render(s: RStatus) {
   swapCtrlCmd = s.swapCtrlCmd ?? false;
   const phase = $("phase");
-  phase.textContent = s.phase + (s.restored ? " (restored)" : "");
+  phase.textContent = s.phase;
   phase.className = "badge" + (s.phase === "ready" ? " ready" : s.phase === "error" ? " error" : "");
   const wasReady = isReady;
   isReady = s.phase === "ready";
@@ -159,10 +155,6 @@ api.onStatus(render);
 api.onConflict((c) => {
   const el = $("conflicts");
   el.textContent = `⚠ conflict: ${c.path} — ${c.winner} won @ ${new Date(c.at).toLocaleTimeString()}\n` + el.textContent;
-});
-
-$("snap").addEventListener("click", () => {
-  if (isReady) api.saveSnapshot();
 });
 
 term.focus();

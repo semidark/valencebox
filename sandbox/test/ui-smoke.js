@@ -21,7 +21,7 @@ app.whenReady().then(async () => {
   const result = await win.webContents.executeJavaScript(`
     (async () => {
       const cbs = globalThis.__cbs;
-      cbs.status({ phase: "ready", bootMs: 34200, restored: true,
+      cbs.status({ phase: "ready", bootMs: 34200,
         sync: { pushed: 353, pulled: 2, deleted: 1, conflicts: 1, bytesOut: 13300000, bytesIn: 0 },
         net: { relayUrl: "wisp://127.0.0.1:5000/", policyHosts: ["a","b","c"] } });
       // serial output → terminal via the real api.onSerial wiring, then
@@ -57,7 +57,7 @@ app.whenReady().then(async () => {
   `);
 
   const checks = [
-    ["phase ready (restored)", result.phase === "ready (restored)"],
+    ["phase ready", result.phase === "ready"],
     ["phase css .ready", result.phaseClass.includes("ready")],
     ["boot time 34.2s", result.boot === "34.2s"],
     ["pushed 353", result.pushed === "353"],
