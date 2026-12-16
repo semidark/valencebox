@@ -8,10 +8,10 @@ documented here.
 - **macOS:** `~/Library/Application Support/valencebox/sandbox.config.json`
 - **Windows:** `%APPDATA%\valencebox\sandbox.config.json`
 
-> **The file must be strict JSON** — no comments, no trailing commas. The
-> loader silently falls back to an empty config if parsing fails, so a syntax
-> error silently restores defaults. Validate with `python3 -m json.tool
-> sandbox.config.json` (or an editor) before saving.
+> **The file must be strict JSON** — no comments, no trailing commas. Loading
+> is **fail-closed**: a syntax error, an unknown key, or a dropped knob aborts
+> startup with a clear error instead of silently restoring defaults. Validate
+> with `python3 -m json.tool sandbox.config.json` (or an editor) before saving.
 
 Restart the app after changing the file — config is read at startup only.
 
@@ -24,21 +24,18 @@ Restart the app after changing the file — config is read at startup only.
   "accel": "auto",                // "auto" | "kvm" | "hvf" | "whpx" | "tcg"
   "memMb": 4096,                  // guest RAM
   "smp": 2,                       // guest vCPUs
-  "balloonMinMb": 2048,           // memory-balloon floor
+  "balloonFloorMb": 512,          // memory-balloon floor
   "workspaceDir": "/home/you/src/project", // absolute path (JSON: no ~ expansion)
   "gpuEnabled": true,             // false disables Chromium GPU accel (broken GLX hosts)
   "swapCtrlCmd": false,           // macOS: swap physical Ctrl/Cmd for terminal control
 
   // ── Egress / networking ───────────────────────────────────────────────
   "egress": {
-    "enforce": true,              // strict containment (default true on Linux)
     "policy": "allowlist",        // "allowlist" | "denylist" | "none"
     "allowHosts": ["pypi.org", "*.pythonhosted.org"],
     "denyHosts": [],
     "allowPorts": [80, 443],      // [] = any port
     "allowAll": false,            // bypass host filtering (policy only)
-    "listenPort": 0,              // host proxy port; 0 = OS-assigned
-    "listenHost": "127.0.0.1",    // strict mode defaults to 127.0.0.1
     "enableMitm": false,          // TLS interception for secret injection
     "maxConnections": 256,
     "rateLimitPerMin": 0,         // per client IP; 0 = unlimited
@@ -66,33 +63,33 @@ Restart the app after changing the file — config is read at startup only.
 | `guest` | auto | `x86_64` or `aarch64`. Auto-selects aarch64 only on Apple Silicon with ARM assets installed. |
 | `accel` | `"auto"` | `kvm` (Linux), `hvf` (Apple Silicon), `whpx` (Windows); `tcg,thread=multi` is appended last as a candidate. Hardware accel on x86-64 runs the `microvm` machine; TCG runs `pc`. Fallback is a candidate, not a guaranteed working boot: machine and CPU arguments are chosen before launch, so macOS auto mode maps bare `tcg` to `microvm` (a mapping gap, not a verified boot path) and HVF startup failure may still fail launch. See `docs/qemu.md`. |
 | `memMb` / `smp` | 4096 / 2 | Guest RAM and vCPUs. |
-| `balloonMinMb` | 2048 | The host may reclaim guest memory down to this floor. |
+| `balloonFloorMb` | 512 | The host may reclaim guest memory down to this floor. (The old name `balloonMinMb` is rejected with a rename message.) |
 | `workspaceDir` | userData dir | Host directory served to the guest as `/workspace` (canonical side of the sync). Use an **absolute path in JSON** — `~` is not expanded for this config value (set it via the shell `WORKSPACE_DIR=~/…` env instead). `node_modules` and `.git` are never synced — run package managers inside the guest. |
 | `gpuEnabled` | `true` | Set `false` on hosts with broken GLX (e.g. SSH-forwarded X) to silence GPU-process errors. |
 | `swapCtrlCmd` | `false` | macOS terminal key handling. |
 
-## Network mode: `egress.enforce`
+## Network mode: strict containment (the only mode)
 
-- **`true` (default on Linux)** — strict containment: the VM boots with
-  `-nic none`. There is no guest NIC, no SLIRP, **no UDP, no ICMP**. The only
-  guest↔host path is the virtio-serial mux tunnel (see `docs/NET-CONTAINMENT.md`,
-  protocol in `docs/mux-protocol.md`); all guest egress is forced through
-  `EgressProxy`, where host policy applies. TCP port forwards are implemented
-  as host listeners bridged over the tunnel.
-- **`false`** — legacy SLIRP networking: unrestricted guest network; proxy
-  environment variables steer cooperating clients only (they are not
-  enforcement).
-- On platforms where the tunnel is unverified (macOS, Windows), a requested
-  strict mode falls back to legacy with a console warning — it never boots
-  silently half-contained.
-- **`protocol: "udp"` port forwards are rejected at startup in strict mode**
-  (fail-closed). UDP forwards keep working only in legacy mode.
+The VM always boots with `-nic none`. There is no guest NIC, no SLIRP,
+**no UDP, no ICMP**. The only guest↔host path is the virtio-serial mux tunnel
+(see `docs/NET-CONTAINMENT.md`, protocol in `docs/mux-protocol.md`); all guest
+egress is forced through `EgressProxy`, where host policy applies. TCP port
+forwards are implemented as host listeners bridged over the tunnel.
+
+The legacy opt-out was deleted (design P1): `egress.enforce`,
+`egress.listenPort`, and `egress.listenHost` are **rejected at config load**
+with removal messages, and the platform fallback (strict requested on an
+unverified platform → SLIRP with a warning) no longer exists — the tunnel is
+boot-verified on Linux, macOS and Windows.
+
+**`protocol: "udp"` port forwards are always rejected at startup**
+(fail-closed).
 
 ## Egress proxy
 
 The proxy runs in the Electron main process. The guest reaches it through the
-mux tunnel (`127.0.0.1:3128` relay in strict mode; `10.0.2.2:<port>` in legacy
-mode). Requests must speak the standard proxy dialect — most tools do this via
+mux tunnel (its local relay at `127.0.0.1:3128`). Requests must speak the
+standard proxy dialect — most tools do this via
 `HTTP_PROXY`/`HTTPS_PROXY`, which the guest sets automatically.
 
 | Key | Default | Notes |
@@ -101,7 +98,6 @@ mode). Requests must speak the standard proxy dialect — most tools do this via
 | `allowHosts` / `denyHosts` | `[]` | Hostname patterns: `example.com`, `*.example.com`, `*`. `denyHosts` wins over `allowHosts`. |
 | `allowPorts` | `[80, 443]` | Destination ports allowed through the proxy (CONNECT + plain HTTP). |
 | `allowAll` | `false` | Skips host filtering only — ports, auth and rate limits still apply. |
-| `listenPort` / `listenHost` | 0 / `127.0.0.1` in strict mode | Host-side TCP listener (for debugging; the guest does not use it in strict mode). Legacy mode defaults to `0.0.0.0`. |
 | `maxConnections` / `rateLimitPerMin` | 256 / 0 | Concurrency cap and per-client-IP request rate (0 = unlimited). |
 | `secrets` | `[]` | See below. |
 | `enableMitm` | `false` | TLS interception on secret hosts for placeholder→secret rewriting. Experimental — see `HARDENING.md`. |
@@ -154,15 +150,14 @@ its own requests).
 
 ## Port forwards
 
-Host → guest TCP forwards. In strict mode these are host listeners bridged
-over the mux tunnel (the guest dials `127.0.0.1:<guestPort>`); in legacy mode
-they are SLIRP `hostfwd` rules.
+Host → guest TCP forwards: host listeners bridged
+over the mux tunnel (the guest dials `127.0.0.1:<guestPort>`).
 
 | Key | Default | Notes |
 |---|---|---|
 | `hostPort` / `guestPort` | required | 1–65535. |
 | `hostIp` | `"127.0.0.1"` | Bind address for the host listener (`0.0.0.0` exposes to the network). |
-| `protocol` | `"tcp"` | `"udp"` is **rejected in strict mode** (fail-closed). |
+| `protocol` | `"tcp"` | `"udp"` is **rejected** (fail-closed; strict-only has no UDP path). |
 | `label` | — | Display/log label. |
 
 Default when the key is absent:
@@ -184,5 +179,7 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 ## Not configurable (fixed by design)
 
 - Mux relay ports inside the guest: `3128` (egress proxy), `8081` (share).
-- The WebDAV share token and proxy token are per-run random values.
-- Snapshot save/restore is not implemented (`IPC.saveSnapshot` is a no-op).
+- The WebDAV share token and proxy token are per-run random values; the proxy
+  always binds `127.0.0.1` on the host side (OS-assigned port).
+- Snapshot save/restore is not implemented (the v86-era `saveSnapshot` IPC
+  surface was deleted; a QMP-based proposal is the future path).
