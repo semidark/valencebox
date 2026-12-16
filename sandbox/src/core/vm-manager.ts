@@ -2,6 +2,7 @@ import { EventEmitter } from "events";
 import * as net from "net";
 import { QemuProcess, QemuOptions } from "./qemu";
 import { GuestProfile } from "./guest-profile";
+import { Paths } from "./paths";
 import { PortForward } from "../config";
 import { PtyChannel } from "./pty-channel";
 import { MuxChannel } from "./mux-channel";
@@ -11,6 +12,8 @@ export interface VmManagerOptions {
   memoryMB: number;
   smp: number;
   tmpDir: string;
+  /** Injected host-location resolver (passed through to QemuProcess). */
+  paths: Paths;
   accel?: "auto" | "kvm" | "hvf" | "whpx" | "tcg";
   guestProfile: GuestProfile;
   kernel?: string;

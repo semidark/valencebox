@@ -11,7 +11,14 @@ import * as path from "path";
 import * as os from "os";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
-import { imagesDir, rootQcow2Path, workspaceQcow2Path } from "../src/main/asset-paths";
+import { Paths } from "../src/core/paths";
+
+// Explicit asset roots (design P1 item 9): tests construct Paths directly,
+// exactly like the future `vb` CLI will — no Electron discovery involved.
+const paths = new Paths({
+  resourceRoot: path.resolve(__dirname, "..", "resources"),
+  imagesRoot: path.resolve(__dirname, "..", "images"),
+});
 import { x86_64Profile } from "../src/core/guest-profile";
 
 const VERBOSE = !!process.env.VERBOSE;
@@ -25,10 +32,10 @@ async function main() {
   let share: HttpShare | undefined;
 
   try {
-    const kernel = path.join(imagesDir(), "vmlinuz.bin");
-    const initrd = path.join(imagesDir(), "initramfs.bin");
-    const rootImage = rootQcow2Path();
-    const workspaceImage = workspaceQcow2Path();
+    const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
+    const initrd = path.join(paths.imagesDir(), "initramfs.bin");
+    const rootImage = paths.rootQcow2Path();
+    const workspaceImage = paths.workspaceQcow2Path();
 
     if (!fs.existsSync(kernel)) throw new Error(`Kernel not found: ${kernel}`);
     if (!fs.existsSync(initrd)) throw new Error(`Initrd not found: ${initrd}`);
@@ -50,6 +57,7 @@ async function main() {
       memoryMB: 512,
       smp: 1,
       tmpDir,
+      paths,
       accel: (ACCEL as any) ?? "tcg",
       guestProfile: profile,
       kernel,
