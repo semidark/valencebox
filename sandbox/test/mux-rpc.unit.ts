@@ -57,6 +57,9 @@ async function expectRpcError(fn: () => Promise<unknown>, code: string, msg: str
 const methods: Record<string, RpcMethod> = {
   "vm.get": () => ({ state: "running" }),
   stop: () => "stopping",
+  // The real worker registers `vm.stop` (worker-main.ts); the stop exemption
+  // must cover the registered name, not just the bare `stop`.
+  "vm.stop": () => "stopping",
   boom: () => {
     throw new Error("kaboom");
   },
@@ -148,8 +151,9 @@ async function main(): Promise<void> {
     } catch (err) {
       assert(String((err as Error).message).includes("handshake required"), "attach gated pre-handshake");
     }
-    // stop is always answered.
+    // stop is always answered (both the bare name and the registered one).
     assert((await rpc.call("stop")) === "stopping", "pre-handshake stop allowed");
+    assert((await rpc.call("vm.stop")) === "stopping", "pre-handshake vm.stop allowed");
     close();
     console.log("✓ pre-handshake gating + stop exemption");
   }
@@ -177,6 +181,7 @@ async function main(): Promise<void> {
       assert(String((err as Error).message).includes("protocol mismatch"), "attach gated post-mismatch");
     }
     assert((await rpc.call("stop")) === "stopping", "post-mismatch stop allowed");
+    assert((await rpc.call("vm.stop")) === "stopping", "post-mismatch vm.stop allowed (escape hatch)");
     close();
     console.log("✓ version mismatch: only stop remains");
   }

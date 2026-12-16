@@ -827,7 +827,9 @@ export class Registry {
 
   /** Structured `qemu-img info` (used by tests and doctor). */
   async imageInfo(file: string): Promise<Record<string, unknown>> {
-    const out = await this.qemuImg(["info", "--output=json", file]);
+    // --force-share: metadata inspection must work while a live QEMU holds
+    // the image's write lock (e.g. asserting the overlay chain of a running VM).
+    const out = await this.qemuImg(["info", "--output=json", "--force-share", file]);
     return JSON.parse(out) as Record<string, unknown>;
   }
 

@@ -515,9 +515,21 @@ export class MuxChannel extends EventEmitter {
       case MT_DATA:
         this.streams.get(id)?.handleData(payload);
         break;
-      case MT_FIN:
+      case MT_FIN: {
         this.streams.get(id)?.handleFin();
+        // A FIN for a stream still awaiting OPEN_OK means the peer closed
+        // without accepting (frames are ordered, so a real OPEN_OK would
+        // have arrived first). Fail fast — a retry is cheaper than the full
+        // open timeout — instead of hanging until the pending-open timer.
+        const p = this.pendingOpens.get(id);
+        if (p) {
+          clearTimeout(p.timer);
+          this.pendingOpens.delete(id);
+          this.streams.delete(id);
+          p.reject(new Error(`mux stream ${id} closed by peer before open`));
+        }
         break;
+      }
       case MT_RESET: {
         const st = this.streams.get(id);
         if (st) {
