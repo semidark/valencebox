@@ -222,12 +222,15 @@ export class RpcServer {
       return okRes(req.id, result);
     }
 
-    // `stop` is always answered — pre-handshake and post-mismatch — so a
-    // version-mismatched worker is never unkillable.
-    if (!session.handshaked && !session.mismatched && req.method !== "stop") {
+    // `vm.stop` is always answered — pre-handshake and post-mismatch — so a
+    // version-mismatched worker is never unkillable. (The worker registers
+    // `vm.stop`; bare `stop` is accepted too so the exemption cannot drift
+    // from the registered method name unnoticed.)
+    const isStop = req.method === "vm.stop" || req.method === "stop";
+    if (!session.handshaked && !session.mismatched && !isStop) {
       return errRes(req.id, "handshake-required", "handshake required: call vm.hello first");
     }
-    if (session.mismatched && req.method !== "stop") {
+    if (session.mismatched && !isStop) {
       return errRes(req.id, "protocol-mismatch", this.mismatchMessage("<unknown>"));
     }
 
@@ -257,9 +260,9 @@ export class RpcClient {
 
   /** Perform the app-level handshake. Throws `RpcError` with code
    * `protocol-mismatch` (message names the worker pid) on version mismatch. */
-  hello(clientVersion?: string): Promise<HelloResult> {
+  hello(clientVersion?: string, timeoutMs?: number): Promise<HelloResult> {
     const params: HelloParams = { protocolVersion: PROTOCOL_VERSION, clientVersion };
-    return this.call("vm.hello", params) as Promise<HelloResult>;
+    return this.call("vm.hello", params, timeoutMs) as Promise<HelloResult>;
   }
 
   /** One unary call: opens an `rpc` stream, sends the request, reads the response. */

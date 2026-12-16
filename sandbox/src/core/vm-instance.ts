@@ -198,9 +198,17 @@ export class VmInstance extends EventEmitter {
       const caDir = this.opts.hostCfg.mitmCaDir ?? path.join(this.opts.paths.stateDir(), "mitm-ca");
       this.proxy = new EgressProxy(this.opts.proxyCfg, caDir, path.join(this.opts.vmDir, "logs", "proxy.log"));
       await this.proxy.start();
+      // Per-VM credentials AND listener ports (host-side only, 0600): the
+      // multi-VM isolation assertions and `vb` tooling read this to prove
+      // tokens/ports are pairwise distinct and to cross-test rejection.
       fs.writeFileSync(
         path.join(this.opts.vmDir, "proxy.token"),
-        JSON.stringify({ proxyToken: this.opts.proxyCfg.authToken, shareToken: shareCfg.token }) + "\n",
+        JSON.stringify({
+          proxyToken: this.opts.proxyCfg.authToken,
+          shareToken: shareCfg.token,
+          proxyPort: this.proxy.port,
+          sharePort: shareCfg.port,
+        }) + "\n",
         { mode: 0o600 },
       );
 

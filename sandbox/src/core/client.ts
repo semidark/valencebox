@@ -163,7 +163,10 @@ export class VmClient {
       });
     });
     try {
-      await client.rpc.hello(opts.buildVersion);
+      // Bound the handshake by the connect budget too: without it a hung
+      // hello would burn the default 30 s call budget and overrun the
+      // caller's connect deadline.
+      await client.rpc.hello(opts.buildVersion, opts.connectTimeoutMs);
     } catch (err) {
       if (err instanceof RpcError && err.code === "protocol-mismatch") {
         const pid = /pid (\d+)/.exec(err.message)?.[1];
