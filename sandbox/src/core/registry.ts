@@ -39,8 +39,12 @@ export interface BaseManifest {
   importedAt: string;
 }
 
+/**
+ * Image-file suffix in the images/ dir (build-guest.sh naming: `-arm64`).
+ * The content-addressed base dir itself is suffix-free (normalized names).
+ */
 function archSuffix(arch: GuestArch): string {
-  return arch === "aarch64" ? "-aarch64" : "";
+  return arch === "aarch64" ? "-arm64" : "";
 }
 
 /** Base source files (bundle/images layout) normalized into the base dir. */
@@ -318,8 +322,13 @@ export class Registry {
       // build-guest.sh may ship its own manifest (item 29); its digest fields
       // must agree with what we computed over the actual bytes.
       let manifest: BaseManifest;
-      const srcManifest = path.join(sourceDir, "base-manifest.json");
-      if (fs.existsSync(srcManifest)) {
+      // build-guest.sh emits a per-arch manifest (base-manifest[-arm64].json);
+      // a suffix-free one is the fallback for hand-assembled dirs.
+      const srcManifest = [
+        path.join(sourceDir, `base-manifest${archSuffix(arch)}.json`),
+        path.join(sourceDir, "base-manifest.json"),
+      ].find((c) => fs.existsSync(c));
+      if (srcManifest) {
         const parsed = JSON.parse(fs.readFileSync(srcManifest, "utf8")) as Partial<BaseManifest>;
         for (const [dst, h] of Object.entries(files)) {
           if (parsed.files && parsed.files[dst] !== h) {

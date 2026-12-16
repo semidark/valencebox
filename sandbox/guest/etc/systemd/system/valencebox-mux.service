@@ -1,9 +1,15 @@
 # ValenceBox Mux Tunnel Daemon
 # Bridges guest loopback services to the host over the virtio-serial mux port
 # (strict network mode). See docs/mux-protocol.md.
+#
+# NO After=multi-user.target (design item 31): the relays must be up BEFORE
+# workspace-sync mounts WebDAV through them, and ordering this unit after the
+# target made every WantedBy=multi-user.target unit that orders After this
+# one (shutdown-flush, workspace-sync) an ordering cycle systemd breaks by
+# deleting jobs. The daemon exits and Restart=always retries if the mux port
+# device is not ready yet, so early start is safe.
 [Unit]
 Description=ValenceBox Mux Tunnel Daemon
-After=multi-user.target
 
 [Service]
 ExecStart=/usr/local/sbin/valencebox-mux

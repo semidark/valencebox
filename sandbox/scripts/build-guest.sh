@@ -165,6 +165,33 @@ WSZ="${WORKSPACE_MB:-10240}"
 rm -f "images/workspace${SUFFIX}.qcow2"
 "$QEMU_IMG" create -f qcow2 "images/workspace${SUFFIX}.qcow2" "${WSZ}M"
 
+# Base-image manifest (design item 29): version + sha256 digests of the base
+# file set, emitted next to the images. The registry's importBase re-hashes
+# the actual bytes and refuses on digest mismatch, then computes the
+# domain-separated content hash itself — this manifest is provenance, not
+# trust. GUEST_VERSION pins the version string for reproducible labels.
+GUEST_VERSION="${GUEST_VERSION:-ubuntu24.04-$(date -u +%Y.%m.%d)}"
+if [ "$ARCH" = "arm64" ]; then ARCH_LABEL="aarch64"; else ARCH_LABEL="x86_64"; fi
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+H_ROOT=$(sha256_of "images/root${SUFFIX}.qcow2")
+H_VML=$(sha256_of "images/vmlinuz${SUFFIX}.bin")
+H_INIT=$(sha256_of "images/initramfs${SUFFIX}.bin")
+cat > "images/base-manifest${SUFFIX}.json" <<EOF
+{
+  "schemaVersion": 1,
+  "version": "$GUEST_VERSION",
+  "arch": "$ARCH_LABEL",
+  "files": {
+    "root.qcow2": "$H_ROOT",
+    "vmlinuz.bin": "$H_VML",
+    "initramfs.bin": "$H_INIT"
+  }
+}
+EOF
+
 # Clean up (root-owned .ssh from prior build may block host rm; ignore errors)
 rm -rf "/tmp/sandbox-rootfs${SUFFIX}" 2>/dev/null || true
 rm -f "images/rootfs${SUFFIX}.tar"

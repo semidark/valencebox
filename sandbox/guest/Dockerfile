@@ -47,6 +47,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     e2fsprogs && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# cloud-init (design item 29): consumes the per-VM cloud-init seed (CIDATA
+# volume on virtio-blk index 2, item 26a) via the NoCloud datasource ONLY.
+# Strict containment has no NIC, so every network metadata datasource (Ec2,
+# OpenStack, ConfigDrive, ...) is dead weight that only slows boot; None is
+# the fallback so a seed-less boot stays fast and clean. NoCloud discovers
+# the seed by the CIDATA label on any block device — the fixed device order
+# (root=vda, ws=vdb, seed=vdc, item 27) makes discovery deterministic.
+RUN apt-get update && apt-get install -y --no-install-recommends cloud-init && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    printf 'datasource_list: [ NoCloud, None ]\n' > /etc/cloud/cloud.cfg.d/90_valencebox.cfg
+
 # Extra kernel modules. Two in-tree modules the base linux-virtual metapackage
 # omits live in linux-modules-extra, and the version-locked install forces a
 # matching set when the kernel upgrades (apt refuses a mismatch):
@@ -194,18 +205,22 @@ RUN systemctl enable dhcpcd
 # Enable SSH
 RUN systemctl enable ssh
 
-# Copy systemd unit files for mount-share, workspace-sync, pty-daemon, mux
+# Copy systemd unit files for mount-share, workspace-sync, pty-daemon, mux,
+# and the shutdown flush (item 31: guest-wins final sync, ordered after the
+# sync loop stops and before the tunnel/mounts go away).
 COPY etc/systemd/system/mount-share.service /etc/systemd/system/mount-share.service
 COPY etc/systemd/system/workspace-sync.service /etc/systemd/system/workspace-sync.service
+COPY etc/systemd/system/shutdown-flush.service /etc/systemd/system/shutdown-flush.service
 COPY etc/systemd/system/pty-daemon.service /etc/systemd/system/pty-daemon.service
 COPY etc/systemd/system/valencebox-mux.service /etc/systemd/system/valencebox-mux.service
-RUN systemctl enable mount-share && systemctl enable workspace-sync && systemctl enable pty-daemon && systemctl enable valencebox-mux
+RUN systemctl enable mount-share && systemctl enable workspace-sync && systemctl enable shutdown-flush && systemctl enable pty-daemon && systemctl enable valencebox-mux
 
 # Copy helper scripts
 COPY usr/local/libexec/mount-share.sh /usr/local/libexec/mount-share.sh
 COPY usr/local/libexec/workspace-sync.sh /usr/local/libexec/workspace-sync.sh
+COPY usr/local/libexec/shutdown-flush.sh /usr/local/libexec/shutdown-flush.sh
 COPY usr/local/libexec/pty-daemon.py /usr/local/libexec/pty-daemon.py
-RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/workspace-sync.sh /usr/local/libexec/pty-daemon.py
+RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/workspace-sync.sh /usr/local/libexec/shutdown-flush.sh /usr/local/libexec/pty-daemon.py
 
 # Mux tunnel daemon (static musl, no runtime deps)
 COPY --from=muxbuild /src/target/release/valencebox-mux /usr/local/sbin/valencebox-mux
