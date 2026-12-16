@@ -197,7 +197,7 @@ withConfigRoot((root) => {
 }, "loader: portForwards shape");
 
 // ---- core/spec.ts resolution (design P1 item 11) ----
-import { resolveHostConfig, resolveVmSpec, resolvePortForwards, buildProxyConfig, shareConfigPayload, secretPlaceholdersArg, DEFAULT_BALLOON_FLOOR_MB } from "../src/core/spec";
+import { resolveHostConfig, resolveVmSpec, resolvePortForwards, buildProxyConfig, shareConfigPayload, secretPlaceholdersArg, resolveStopGraceMs, DEFAULT_BALLOON_FLOOR_MB, DEFAULT_STOP_GRACE_MS } from "../src/core/spec";
 
 // HostConfig defaults (C18: balloon floor 512 MB, configurable).
 {
@@ -207,6 +207,18 @@ import { resolveHostConfig, resolveVmSpec, resolvePortForwards, buildProxyConfig
   assert(host.defaultMemMb === 4096 && host.defaultSmp === 2, "mem/smp defaults");
   const host2 = resolveHostConfig({ balloonFloorMb: 1024, memMb: 2048, smp: 4 });
   assert(host2.balloonFloorMb === 1024 && host2.defaultMemMb === 2048 && host2.defaultSmp === 4, "host overrides");
+}
+
+// stopGraceMs (design item 21): default 120 s outer grace; fail-closed on junk.
+{
+  assert(DEFAULT_STOP_GRACE_MS === 120_000, "stop grace default is 120 s");
+  assert(resolveStopGraceMs({}) === DEFAULT_STOP_GRACE_MS, "default applies");
+  assert(resolveStopGraceMs({ stopGraceMs: 30_000 }) === 30_000, "override applies");
+  assert(resolveHostConfig({ stopGraceMs: 45_000 }).stopGraceMs === 45_000, "host config carries it");
+  assert(resolveVmSpec({ stopGraceMs: 50_000 }).stopGraceMs === 50_000, "vm spec carries it");
+  for (const bad of [0, 999, 600_001, 1500.5, -1, NaN]) {
+    assertThrows(() => resolveStopGraceMs({ stopGraceMs: bad }), "stopGraceMs", `rejects ${bad}`);
+  }
 }
 
 // VmSpec: serializable, versioned, secrets stay references (never values).

@@ -10,17 +10,13 @@ import { EgressProxy, parseTransparentTarget } from "../core/egress-proxy";
 import { paths } from "./asset-paths";
 import { IPC, VmCondition } from "../shared/ipc";
 import { SandboxAppConfig, validateNetworkConfig, loadAppConfigFile, ConfigLoadError } from "../config";
-import { buildProxyConfig, resolveHostConfig, resolvePortForwards, shareConfigPayload, secretPlaceholdersArg } from "../core/spec";
+import { buildProxyConfig, resolveHostConfig, resolvePortForwards, shareConfigPayload, secretPlaceholdersArg, GUEST_PROXY_RELAY_PORT, GUEST_SHARE_RELAY_PORT } from "../core/spec";
 import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "../core/guest-profile";
 import { ShutdownCoordinator, withTimeout } from "../core/shutdown";
 import { cleanupRuntimeDir, resolveWorkspaceDir } from "../core/workspace";
 import { startTcpPortForwards, PortForwardHandle } from "../core/port-forwards";
 
-// Guest-side mux relay ports (strict mode). The mux daemon binds these on the
-// guest loopback; the host passes them via kernel cmdline / fw_cfg so the
-// guest's proxy env and davfs2 config point at the relays.
-const GUEST_PROXY_RELAY_PORT = 3128;
-const GUEST_SHARE_RELAY_PORT = 8081;
+// Guest-side mux relay ports come from core/spec.ts (shared with the P2 worker).
 
 /**
  * Cross-process start-path lock (design P0 item 4b).

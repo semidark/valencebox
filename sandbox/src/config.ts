@@ -384,6 +384,14 @@ export interface SandboxAppConfig {
   balloonFloorMb?: number;
 
   /**
+   * Outer stop grace in ms (design item 21): QMP powerdown, the guest runs
+   * its final unison flush, and only after this window QEMU is killed with
+   * reason `grace-timeout`. Default 120000 (2 min); accepted range
+   * 1000–600000.
+   */
+  stopGraceMs?: number;
+
+  /**
    * Set false to disable Chromium GPU acceleration (app.disableHardwareAcceleration()).
    * The renderer only needs the DOM/canvas path (xterm without the WebGL addon),
    * so this is safe on displays where GLX is broken — e.g. SSH-forwarded X
