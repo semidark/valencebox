@@ -1,11 +1,14 @@
 // QEMU rewrite boot test: boot to Ubuntu serial login, verify disk layout,
-// and confirm key guest services are running (systemd).
+// and confirm key guest services are running (systemd). Strict-only (design
+// P1 item 13): the VM boots with `-nic none` and reaches the host share
+// through the virtio-serial mux tunnel.
 //
 // Runs WITH a real host WebDAV share so the fw_cfg share-config path is
 // exercised end-to-end: the guest must load qemu_fw_cfg, read the share
-// config from /sys/firmware, mount /host-workspace, and bring workspace-sync
-// to a stable `active` state. Without a share the sync script exits on the
-// missing davfs secrets and the `active` window is too short to sample.
+// config from /sys/firmware, mount /host-workspace over the mux relay, and
+// bring workspace-sync to a stable `active` state. Without a share the sync
+// script exits on the missing davfs secrets and the `active` window is too
+// short to sample.
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -47,9 +50,12 @@ async function main() {
     fs.writeFileSync(path.join(hostWorkspace, ".valence-sync-marker"), "");
     share = new HttpShare();
     const shareCfg = await share.start(hostWorkspace);
+    // Strict mode: the guest reaches the share through its local mux relay,
+    // so the fw_cfg port is the guest relay port (8081), not the host port.
+    const GUEST_SHARE_RELAY = 8081;
     const shareConfigFile = path.join(tmpDir, "share-config.json");
-    fs.writeFileSync(shareConfigFile, JSON.stringify({ port: shareCfg.port, token: shareCfg.token }), { mode: 0o600 });
-    console.log(`[test] host share on 127.0.0.1:${shareCfg.port}`);
+    fs.writeFileSync(shareConfigFile, JSON.stringify({ port: GUEST_SHARE_RELAY, token: shareCfg.token }), { mode: 0o600 });
+    console.log(`[test] host share on 127.0.0.1:${shareCfg.port} (guest relay :${GUEST_SHARE_RELAY})`);
 
     const profile = x86_64Profile(rootImage, workspaceImage, kernel, initrd);
 
@@ -66,6 +72,7 @@ async function main() {
       workspaceImage,
       kernelCmdline: profile.kernelCmdline,
       shareConfigFile,
+      sharePort: GUEST_SHARE_RELAY,
       portForwards: [],
     });
 
@@ -73,9 +80,18 @@ async function main() {
       vm.on("serial:data", (data: string) => process.stdout.write(data));
     }
 
-    console.log("booting...");
+    console.log("booting (strict: -nic none)...");
     const t0 = Date.now();
     await vm.start();
+
+    // Route the guest's share streams into the in-process HttpShare (as
+    // main.ts does). No egress proxy is needed for this test's scope.
+    const mux = vm.mux;
+    if (!mux) throw new Error("mux channel missing");
+    mux.onStream((target, stream) => {
+      if (target === "share") share!.injectConnection(stream);
+      else throw new Error(`unexpected mux target '${target}'`);
+    });
 
     await vm.waitSerial(/login:/, 120000);
     console.log(`✓ boot to login prompt in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
@@ -113,7 +129,7 @@ async function main() {
     // exists and mount-share.sh could read the port/token from it.
     await run(
       "cat /sys/firmware/qemu_fw_cfg/by_name/opt/org.valencebox.config/raw; echo FWCFG_DONE",
-      new RegExp(`"port":${shareCfg.port}[\\s\\S]*"token":"${shareCfg.token}"[\\s\\S]*FWCFG_DONE`),
+      new RegExp(`"port":${GUEST_SHARE_RELAY}[\\s\\S]*"token":"${shareCfg.token}"[\\s\\S]*FWCFG_DONE`),
       15000
     );
     console.log("✓ fw_cfg share config readable in guest (qemu_fw_cfg loaded)");

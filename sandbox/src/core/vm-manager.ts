@@ -31,8 +31,6 @@ export interface VmManagerOptions {
   /** Cooperative-balloon floor in MB (HostConfig.balloonFloorMb, default 512). */
   balloonFloorMb?: number;
   portForwards: PortForward[];
-  /** Strict network containment: -nic none + virtio-serial mux tunnel. */
-  strictNet?: boolean;
 }
 
 export class VmManager extends EventEmitter {

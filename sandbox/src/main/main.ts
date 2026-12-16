@@ -365,7 +365,6 @@ async function startVm() {
     proxyToken: proxyCfg.authToken,
     proxySecrets: secretPlaceholders,
     portForwards,
-    strictNet: true,
   });
 
   vm.on("serial:data", (chunk: string) => sendToWindow(IPC.onSerial, chunk));
