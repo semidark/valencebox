@@ -18,8 +18,18 @@ export type VmState =
   | "orphaned"
   | "failed";
 
-/** Reasons recorded for `stopped` (design state table). */
-export type StopReason = "user-stop" | "grace-timeout" | "worker-crash" | "reaped";
+/**
+ * Reasons recorded for `stopped` (design state table). `host-shutdown` /
+ * `unknown` are written only by reconcile (unclean host reboot/power loss:
+ * boot marker shows a boot with no recorded exit / marker itself missing).
+ */
+export type StopReason =
+  | "user-stop"
+  | "grace-timeout"
+  | "worker-crash"
+  | "reaped"
+  | "host-shutdown"
+  | "unknown";
 
 /** Failure subtypes recorded for `failed` (design state table). */
 export type FailureKind = "boot-timeout" | "qemu-exit" | "config-error";
@@ -29,6 +39,8 @@ export const STOP_REASONS: readonly StopReason[] = [
   "grace-timeout",
   "worker-crash",
   "reaped",
+  "host-shutdown",
+  "unknown",
 ];
 
 export const FAILURE_KINDS: readonly FailureKind[] = [

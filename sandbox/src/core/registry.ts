@@ -18,7 +18,7 @@ import { GuestArch } from "./guest-profile";
 import { Paths } from "./paths";
 import { buildSeedImage, defaultSeedFiles } from "./seed";
 import { META_SCHEMA_VERSION, VmMeta, VmSpec, assertVmId } from "./spec";
-import { LastExit, VmStatus, deriveState, isTerminalState, parseLastExit } from "./state";
+import { LastExit, StopReason, VmStatus, deriveState, isTerminalState, parseLastExit } from "./state";
 
 const execFileAsync = promisify(execFile);
 
@@ -150,6 +150,82 @@ function writeFileAtomic(file: string, data: string | Buffer, mode?: number): vo
   fs.renameSync(tmp, file);
 }
 
+// ---- live QEMU enumeration (reconcile input, design item 22) ----
+
+export interface QemuProcess {
+  pid: number;
+  /** Same-uid check input; undefined where the platform probe can't tell. */
+  uid?: number;
+  /** Full command line (space-joined args). */
+  cmdline: string;
+  args: string[];
+}
+
+const QEMU_ARG_RE = /(^|[\\/])qemu-system-[a-z0-9_]+(\.exe)?$/;
+
+/**
+ * Enumerate live QEMU processes per OS: `/proc` on Linux, `ps` on macOS,
+ * a CIM snapshot via PowerShell on Windows. Adopt-shaped per the design:
+ * v1's action column is kill; v2 flips to adopt.
+ */
+export async function enumerateQemuProcesses(): Promise<QemuProcess[]> {
+  if (process.platform === "linux") return enumerateQemuLinux();
+  if (process.platform === "darwin") return enumerateQemuPs();
+  if (process.platform === "win32") return enumerateQemuWindows();
+  return [];
+}
+
+function enumerateQemuLinux(): QemuProcess[] {
+  const out: QemuProcess[] = [];
+  for (const name of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    try {
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`);
+      const args = raw.toString("utf8").split("\0").filter((s) => s.length > 0);
+      if (!args.some((a) => QEMU_ARG_RE.test(a))) continue;
+      out.push({ pid, uid: fs.statSync(`/proc/${pid}`).uid, cmdline: args.join(" "), args });
+    } catch {
+      /* process vanished or not readable — not ours to reconcile */
+    }
+  }
+  return out;
+}
+
+async function enumerateQemuPs(): Promise<QemuProcess[]> {
+  // macOS: full args via ps; uid from the same row (no lsof needed — the VM
+  // dir path is in QEMU's argv: overlay, workspace, seed, logs).
+  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,uid=,args="]);
+  const out: QemuProcess[] = [];
+  for (const line of stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const args = m[3].trim().split(/\s+/);
+    if (!args.some((a) => QEMU_ARG_RE.test(a))) continue;
+    out.push({ pid: Number(m[1]), uid: Number(m[2]), cmdline: m[3].trim(), args });
+  }
+  return out;
+}
+
+async function enumerateQemuWindows(): Promise<QemuProcess[]> {
+  const script =
+    "Get-CimInstance Win32_Process -Filter \"Name LIKE 'qemu-system-%'\" " +
+    "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress";
+  try {
+    const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
+    const parsed = JSON.parse(stdout.trim() || "[]");
+    const rows: Array<{ ProcessId: number; CommandLine: string | null }> = Array.isArray(parsed) ? parsed : [parsed];
+    return rows
+      .filter((r) => r.CommandLine)
+      .map((r) => {
+        const cmdline = String(r.CommandLine);
+        return { pid: r.ProcessId, cmdline, args: cmdline.split(/\s+/) };
+      });
+  } catch {
+    return [];
+  }
+}
+
 export interface RegistryOptions {
   paths: Paths;
   log?: (msg: string) => void;
@@ -181,6 +257,29 @@ export interface RegistryEntry {
 export interface DestroyOptions {
   /** Stop a running VM (graceful SIGTERM to the worker) before deleting. */
   force?: boolean;
+}
+
+export interface ReconcileReport {
+  /** Orphaned QEMUs killed (v1 action; v2 flips to adopt). */
+  reaped: Array<{ id: string; pid: number }>;
+  /** QEMUs matching no VM dir — reported, NEVER killed. */
+  foreign: Array<{ pid: number; cmdline: string }>;
+  /** last-exit reasons written by this pass. */
+  recorded: Array<{ id: string; reason: StopReason }>;
+  skipped: Array<{ id: string; why: string }>;
+}
+
+export interface OverlayCheck {
+  overlay: string;
+  clean: boolean;
+  output: string;
+}
+
+export interface DoctorReport {
+  reconcile: ReconcileReport;
+  cleaned: string[];
+  overlays: OverlayCheck[];
+  errors: string[];
 }
 
 export class Registry {
@@ -505,6 +604,208 @@ export class Registry {
     } catch (err) {
       fs.rmSync(tmp, { recursive: true, force: true });
       throw err;
+    }
+  }
+
+  // ---- reconcile (design item 22 + crash-truth section) ----
+
+  /**
+   * Reap-shaped reconcile, triggered by client activity (`vb ls`/`vb start`/
+   * `vb doctor`). Matches live QEMU processes to VM dirs by the VM dir path
+   * appearing in the process argv (the nonce stays host-side in the pidfile —
+   * argv is world-readable, so it is NOT the matcher; the identity is the
+   * content-addressed dir path). Guards per the design: never touch a VM
+   * whose worker.sock/pidfile is live, require the boot-generation marker
+   * before reaping, verify same-uid and the staged-QEMU path before any kill,
+   * and NEVER silently kill a QEMU that matches no VM dir (`foreign-qemu`).
+   * Also records unclean-host-shutdown reasons: boot marker shows a boot with
+   * no recorded exit → `host-shutdown`; marker itself missing → `unknown`.
+   */
+  async reconcile(opts: { reap?: boolean } = {}): Promise<ReconcileReport> {
+    const reap = opts.reap !== false;
+    const report: ReconcileReport = { reaped: [], foreign: [], recorded: [], skipped: [] };
+    const entries = await this.list();
+    const procs = await enumerateQemuProcesses();
+    let stagedDir: string | undefined;
+    try {
+      stagedDir = fs.realpathSync(this.paths.qemuPlatformDir());
+    } catch {
+      /* no staged build — the staged-path guard then rejects every kill */
+    }
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+
+    const matchedVms = new Set<string>();
+    for (const p of procs) {
+      const owner = entries.find((e) => p.cmdline.includes(this.paths.vmDir(e.id) + path.sep));
+      if (!owner) {
+        report.foreign.push({ pid: p.pid, cmdline: p.cmdline.slice(0, 200) });
+        continue;
+      }
+      matchedVms.add(owner.id);
+      const live = owner.status.state === "starting" || owner.status.state === "running" || owner.status.state === "stopping";
+      if (live) {
+        report.skipped.push({ id: owner.id, why: "worker live" });
+        continue;
+      }
+      // Reap guards.
+      let marker: string | undefined;
+      try {
+        marker = fs.readFileSync(path.join(this.paths.vmDir(owner.id), "boot-generation"), "utf8").trim();
+      } catch {
+        /* missing marker → refuse to reap */
+      }
+      if (marker === undefined) {
+        report.skipped.push({ id: owner.id, why: "no boot-generation marker" });
+        continue;
+      }
+      if (uid !== undefined && p.uid !== undefined && p.uid !== uid) {
+        report.skipped.push({ id: owner.id, why: "foreign uid" });
+        continue;
+      }
+      const staged = stagedDir !== undefined && p.args.some((a) => {
+        if (!QEMU_ARG_RE.test(a) || !path.isAbsolute(a)) return false;
+        try {
+          return fs.realpathSync(a) === path.join(stagedDir, path.basename(a));
+        } catch {
+          return false;
+        }
+      });
+      if (!staged) {
+        report.skipped.push({ id: owner.id, why: "not the staged QEMU binary" });
+        continue;
+      }
+      if (!reap) {
+        report.skipped.push({ id: owner.id, why: "orphaned (reap disabled)" });
+        continue;
+      }
+      try {
+        process.kill(p.pid, "SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      report.reaped.push({ id: owner.id, pid: p.pid });
+      // Mark the reason unless a more specific hint already exists.
+      try {
+        fs.readFileSync(path.join(this.paths.vmDir(owner.id), "state", "last-exit"));
+      } catch {
+        writeFileAtomic(
+          path.join(this.paths.vmDir(owner.id), "state", "last-exit"),
+          JSON.stringify({ kind: "stopped", reason: "reaped", at: new Date().toISOString() }) + "\n",
+        );
+        report.recorded.push({ id: owner.id, reason: "reaped" });
+      }
+    }
+
+    // Unclean host shutdown detection: dead worker, no QEMU, no exit hint.
+    for (const e of entries) {
+      if (matchedVms.has(e.id)) continue;
+      if (e.status.state !== "stopped" || e.status.reason !== "worker-crash") continue; // hint exists or worker live
+      let marker: string | undefined;
+      try {
+        marker = fs.readFileSync(path.join(this.paths.vmDir(e.id), "boot-generation"), "utf8").trim();
+      } catch {
+        /* missing */
+      }
+      if (marker === undefined) {
+        writeFileAtomic(
+          path.join(this.paths.vmDir(e.id), "state", "last-exit"),
+          JSON.stringify({ kind: "stopped", reason: "unknown", at: new Date().toISOString() }) + "\n",
+        );
+        report.recorded.push({ id: e.id, reason: "unknown" });
+      } else if (marker !== BOOT_NEVER) {
+        writeFileAtomic(
+          path.join(this.paths.vmDir(e.id), "state", "last-exit"),
+          JSON.stringify({ kind: "stopped", reason: "host-shutdown", at: new Date().toISOString() }) + "\n",
+        );
+        report.recorded.push({ id: e.id, reason: "host-shutdown" });
+      }
+    }
+    return report;
+  }
+
+  // ---- doctor ----
+
+  /**
+   * reconcile + hygiene: clear stale sockets/pidfiles of dead workers, sweep
+   * crashed-create tmp dirs and leftover atomic-write (credential) tmp files,
+   * and `qemu-img check` every overlay (with `-r all` when repairing). `vb
+   * start` refuses on a `host-shutdown`/`unknown` last-exit until a repair
+   * succeeds or the user overrides (CLI-side, P3).
+   */
+  async doctor(opts: { repair?: boolean } = {}): Promise<DoctorReport> {
+    const report: DoctorReport = {
+      reconcile: await this.reconcile({ reap: true }),
+      cleaned: [],
+      overlays: [],
+      errors: [],
+    };
+    const entries = await this.list();
+    for (const e of entries) {
+      const live = e.status.state === "starting" || e.status.state === "running" || e.status.state === "stopping";
+      if (live) continue;
+      const rt = this.paths.vmRuntimeDir(e.id);
+      // Stale socket: only remove when nothing answers on it.
+      const sock = path.join(rt, "worker.sock");
+      if (fs.existsSync(sock) && !(await probeSocket(sock))) {
+        try {
+          fs.unlinkSync(sock);
+          report.cleaned.push(sock);
+        } catch {
+          /* ignore */
+        }
+      }
+      const pidFile = path.join(rt, "worker.pid");
+      try {
+        const info = JSON.parse(fs.readFileSync(pidFile, "utf8")) as { pid: number };
+        if (!pidAlive(info.pid)) {
+          fs.unlinkSync(pidFile);
+          report.cleaned.push(pidFile);
+        }
+      } catch {
+        /* nothing */
+      }
+      // Overlay integrity (dirty after unclean shutdown).
+      const overlay = path.join(this.paths.vmDir(e.id), "overlay.qcow2");
+      if (fs.existsSync(overlay)) {
+        try {
+          report.overlays.push(await this.checkOverlay(overlay, opts.repair === true));
+        } catch (err) {
+          report.errors.push(`${e.id}: qemu-img check failed: ${(err as Error).message}`);
+        }
+      }
+    }
+    // Sweep crashed-create/import tmp dirs whose creating pid is dead.
+    for (const dir of [this.paths.vmsDir(), this.paths.basesDir()]) {
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        // Crashed-create/import leftovers: `.tmp-<id>-<pid>` (vms) or
+        // `<hash>.tmp-<pid>` (bases). The pid is the trailing dash group.
+        const m = /-(\d+)$/.exec(name);
+        const isTmp = name.startsWith(".tmp-") || name.includes(".tmp-");
+        if (!isTmp || !m) continue;
+        const ownerPid = Number(m[1]);
+        if (pidAlive(ownerPid)) continue; // a live sibling process is mid-create
+        const full = path.join(dir, name);
+        fs.rmSync(full, { recursive: true, force: true });
+        report.cleaned.push(full);
+      }
+    }
+    return report;
+  }
+
+  private async checkOverlay(overlay: string, repair: boolean): Promise<OverlayCheck> {
+    const args = repair ? ["check", "-r", "all", overlay] : ["check", overlay];
+    try {
+      const stdout = await this.qemuImg(args);
+      return { overlay, clean: true, output: stdout.trim().split("\n").slice(-3).join(" | ") };
+    } catch (err) {
+      const e = err as Error & { stdout?: string; code?: number };
+      return { overlay, clean: false, output: (e.stdout ?? e.message).toString().trim().split("\n").slice(-3).join(" | ") };
     }
   }
 
