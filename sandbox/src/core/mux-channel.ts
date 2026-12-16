@@ -19,6 +19,15 @@
 // Liveness: the host role sends PING every 10 s and expects PONG within 30 s.
 // The guest daemon sends HELLO on every start; a repeated HELLO means the
 // daemon restarted and all previous streams are dead — host state is reset.
+//
+// Reuse as worker control transport (design item 26): the worker binds
+// worker.sock and attaches each accepted client socket here in the **host**
+// role (worker owns PING/PONG and the pong-drop); the client attaches in the
+// guest role. The app-level protocol on top is core/mux-rpc.ts (`vm.hello`
+// handshake, `rpc`/`attach`/`fwd:<port>` targets). There is no per-stream
+// idle timeout anywhere in this channel — control streams stay open while
+// the channel's PING/PONG proves liveness, so an idle CLI client is never
+// timed out.
 
 import { Duplex } from "stream";
 import * as net from "net";
@@ -283,9 +292,16 @@ export class MuxChannel extends EventEmitter {
     return this.socket !== null && !this.socket.destroyed;
   }
 
-  /** True once the peer's HELLO was received (safe to open streams). */
+  /**
+   * True once opening streams to the peer is safe. For the host role that is
+   * the peer's HELLO (daemon up); the guest role never receives HELLO (it is
+   * a one-directional daemon-restart signal), so a guest-role channel is
+   * ready by construction — it connected to a listening peer (the
+   * guest↔host chardev, or a worker's worker.sock in the control-plane
+   * reuse, item 26).
+   */
   get ready(): boolean {
-    return this.hello;
+    return this.hello || this.role === "guest";
   }
 
   onStream(handler: MuxStreamHandler): void {
@@ -361,7 +377,9 @@ export class MuxChannel extends EventEmitter {
       this.pingTimer.unref?.();
     } else {
       // The guest daemon sends HELLO on every start (see docs/mux-protocol.md);
-      // the guest-role channel mirrors that on attach.
+      // the guest-role channel mirrors that on attach. Readiness for the
+      // guest role is by construction (see the `ready` getter) — no HELLO is
+      // expected back from a host.
       this.sendFrame(MT_HELLO, 0, Buffer.from("1"));
     }
     this.emit("connected");
@@ -403,7 +421,7 @@ export class MuxChannel extends EventEmitter {
   }
 
   waitReady(): Promise<void> {
-    if (this.hello) return Promise.resolve();
+    if (this.ready) return Promise.resolve();
     if (this.stopped) return Promise.reject(new Error("mux channel stopped"));
     return new Promise<void>((resolve, reject) => {
       this.readyWaiters.push({ resolve, reject });
