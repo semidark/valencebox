@@ -50,7 +50,8 @@ import {
   assertVmId,
   buildProxyConfig,
 } from "./spec";
-import { verifyBaseImage } from "./registry";
+import { Registry, verifyBaseImage } from "./registry";
+import { runArbitration } from "./arbitration";
 import { deriveState, parseLastExit } from "./state";
 
 export { VM_ID_RE };
@@ -303,6 +304,28 @@ async function main(): Promise<void> {
     // reconcile uses "marker booted, no recorded exit" for reason
     // host-shutdown.
     fs.writeFileSync(path.join(vmDir, "boot-generation"), `${meta.generation}:boot-${nonce.slice(0, 8)}\n`);
+    // Host arbitration (item 25) runs HERE, under the per-VM lock (the
+    // worker.sock bind above is the lock), so no TOCTOU between check and
+    // spawn. The confirmation gate ran at create/start time (CLI); the worker
+    // re-checks uniqueness/disk/memory.
+    const registry = new Registry({ paths });
+    let overlayActualBytes = 0;
+    try {
+      overlayActualBytes = Number((await registry.imageInfo(path.join(vmDir, "overlay.qcow2")))["actual-size"] ?? 0);
+    } catch {
+      /* reserve 0 when the overlay can't be inspected; the floor still applies */
+    }
+    const arbitration = await runArbitration({
+      paths,
+      registry,
+      vmId: args.vmId,
+      workspaceDir: meta.workspaceDir,
+      memMb: meta.spec.memMb,
+      balloonFloorMb: meta.spec.balloonFloorMb,
+      overlayActualBytes,
+      skipGate: true,
+    });
+    for (const w of arbitration.warnings) log(`WARNING: ${w}`);
     const overlay = path.join(vmDir, "overlay.qcow2");
     const workspaceDisk = path.join(vmDir, "workspace.qcow2");
     const profile =

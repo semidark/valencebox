@@ -254,7 +254,7 @@ async function startVm() {
   }
 
   // Start HTTP share server (WebDAV) before QEMU so port+token are ready for fw_cfg
-  const workspaceDir = resolveWorkspaceDir(appCfg, app.getPath("userData"));
+  const workspaceDir = resolveWorkspaceDir(appCfg, app.getPath("userData"), "default");
   share = new HttpShare();
   const shareCfg = await share.start(workspaceDir);
   if (quitting) return;

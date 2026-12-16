@@ -3,10 +3,15 @@ import * as fsp from "fs/promises";
 import * as path from "path";
 import { SandboxAppConfig } from "../config";
 
-export function resolveWorkspaceDir(cfg: SandboxAppConfig, userDataDir: string): string {
+/**
+ * Resolve the host workspace dir (design item 25): the `WORKSPACE_DIR` env
+ * fallback is REMOVED (an inherited spawn environment must never silently
+ * point a VM at a different host dir — meta.json's VmSpec is authoritative),
+ * and the default is a PER-VM dir, not the old shared `userData/workspace`.
+ */
+export function resolveWorkspaceDir(cfg: SandboxAppConfig, defaultRoot: string, vmId: string): string {
   if (cfg.workspaceDir) return cfg.workspaceDir;
-  if (process.env.WORKSPACE_DIR) return process.env.WORKSPACE_DIR;
-  const workspace = path.join(userDataDir, "workspace");
+  const workspace = path.join(defaultRoot, "workspaces", vmId);
   fs.mkdirSync(workspace, { recursive: true });
   return workspace;
 }
