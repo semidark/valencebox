@@ -1,74 +1,97 @@
 # ValenceBox
 
-An experimental desktop coding sandbox for AI agents, running an x86-64
-or aarch64 Ubuntu VM under QEMU inside an Electron app. Commands run in the
-VM, with a local ext4 workspace disk and bidirectional host↔guest file sync
-via WebDAV + unison. See [HARDENING.md](HARDENING.md) for implementation
-limits; VM isolation and proxy configuration are not a current security audit.
+An experimental multi-VM coding sandbox for AI agents. Each VM is an x86-64 or
+aarch64 Ubuntu guest under QEMU with a local ext4 workspace disk and
+bidirectional host↔guest file sync via WebDAV + unison. Several named VMs run
+side by side on one host, driven from the `vb` CLI, scripts, or the Electron
+app. See [HARDENING.md](HARDENING.md) for implementation limits; VM isolation
+and proxy configuration are not a current security audit.
 
-## Architecture
+## Architecture: engine out of Electron, one worker per VM
+
+There is **no central daemon**. Every running VM is owned by its own detached
+worker process (`dist/core/worker-main.js`) that holds the QEMU child, the mux
+tunnel, the egress proxy, the WebDAV share, and workspace sync for exactly one
+VM. Clients — the `vb` CLI and the Electron app — are peers that talk to
+workers over per-VM Unix sockets (framed, versioned RPC). **VMs outlive every
+client**: closing the terminal or the Electron window never stops a VM.
+
+The state directory **is** the registry: one directory per VM, enumerated to
+list, deleted to remove — no central registry file that can drift from reality.
 
 ```mermaid
 flowchart TB
-    subgraph App["Electron app"]
-        direction TB
-        subgraph Host["Main process"]
-            direction LR
-            VM["VmManager (QEMU subprocess)"]
-            Share["HttpShare (WebDAV)"]
-            Proxy["EgressProxy"]
-        end
-        subgraph Render["Renderer process"]
-            direction LR
-            Preload["preload"]
-            Renderer["xterm.js terminal + status"]
-        end
-    end
-    subgraph Guest["Ubuntu guest (QEMU)"]
+    subgraph Clients["Clients (any number)"]
         direction LR
-        Root["root fs /dev/vda"]
+        VB["vb CLI"]
+        EL["Electron app"]
+    end
+    subgraph Workers["Detached workers (one per running VM)"]
+        direction LR
+        W1["worker VM 'web'<br/>QEMU + mux + proxy + share + sync"]
+        W2["worker VM 'dev'<br/>QEMU + mux + proxy + share + sync"]
+    end
+    subgraph Guest["Ubuntu guest (per VM, QEMU)"]
+        direction LR
+        Root["root fs /dev/vda (overlay)"]
         Work["/workspace /dev/vdb"]
-        Mux["mux tunnel (strict) / eth0 (legacy)"]
+        Mux["mux tunnel (virtio-serial)"]
     end
     UpstreamHost["upstream servers"]
-    Preload <-->|IPC| Renderer
-    VM -->|virtio-blk| Root
-    VM -->|virtio-blk| Work
-    Work <-->|unison via guest WebDAV relay| Share
-    Mux -->|injected streams| Share
-    Mux -->|proxy-aware HTTP and CONNECT| Proxy
-    Share -->|HTTP/TLS| UpstreamHost
-    Proxy -->|HTTP or TLS or tunnel| UpstreamHost
-    Mux -.->|slirp netdev (legacy only)| UpstreamHost
+    VB <-->|"worker.sock (mux-framed RPC)"| W1
+    EL <-->|"worker.sock (mux-framed RPC)"| W2
+    VB -.->|"registry dir scan + reconcile"| REG[("<state-dir>/vms/")]
+    W1 -->|virtio-blk| Root
+    W1 -->|virtio-blk| Work
+    Work <-->|unison via guest WebDAV relay| W1
+    Mux -->|injected streams| W1
+    W1 -->|HTTP or TLS or tunnel| UpstreamHost
 ```
 
-> **Network mode.** On Linux the default (`egress.enforce`, default true) is
-> **strict containment**: the VM boots with `-nic none` — no SLIRP device, no
-> guest NIC, no UDP/ICMP. The only guest↔host data path is a multiplexed
-> virtio-serial **mux tunnel** (`src/main/mux-channel.ts` + `guest/guest-mux/`),
-> whose streams are injected into `EgressProxy` and the WebDAV `HttpShare`, so
-> every guest egress passes host policy. Non-proxy-aware clients are steered
-> through the same proxy via Fake-DNS + `iptables` redirection. In **legacy
-> mode** (`egress.enforce: false`), QEMU uses an unrestricted SLIRP
-> `-netdev user` + virtio NIC; proxy variables steer cooperating clients only and
-> are not enforcement. The diagram's `eth0`/SLIRP edge applies to legacy mode
-> only. See `docs/NET-CONTAINMENT.md`.
-
-- `VmManager` spawns QEMU with direct kernel boot and two virtio-blk disks
-  (root + workspace). Serial, QMP and PTY use Unix sockets on Linux/macOS and
-  loopback TCP sockets on Windows.
-- `HttpShare` runs a plain-HTTP WebDAV server bound to host loopback; the guest
-  mirrors it into the workspace qcow2 using unison over the mux tunnel (strict)
-  or SLIRP gateway (legacy).
+- **Strict network containment is the only mode.** The VM boots with
+  `-nic none` — no SLIRP device, no guest NIC, **no UDP, no ICMP**. The only
+  guest↔host data path is a multiplexed virtio-serial **mux tunnel**
+  (`src/core/mux-channel.ts` + `guest/guest-mux/`), whose streams are injected
+  into the worker's `EgressProxy` and WebDAV `HttpShare`, so every guest
+  egress passes host policy. Non-proxy-aware clients are steered through the
+  same proxy via Fake-DNS + `iptables` redirection. See
+  `docs/NET-CONTAINMENT.md`.
+- Each VM boots from a **content-addressed read-only base image** with a
+  per-VM **qcow2 overlay** — disk state persists across stop/start; RAM does
+  not (snapshots are not implemented).
+- `HttpShare` runs a plain-HTTP WebDAV server bound to host loopback inside
+  the worker; the guest mirrors it into the workspace qcow2 using unison over
+  the mux tunnel.
 - `EgressProxy` filters requests from the guest and optionally performs TLS
-  interception (MITM) for secret injection. In strict mode (Linux default) there
-  is no other egress path — the guest has no NIC and every request reaches the
-  proxy through the tunnel, so host policy applies to all guest egress. In
-  legacy SLIRP mode guest environment variables steer cooperating clients only,
-  and clients that ignore them can egress directly.
-- The renderer displays an xterm.js terminal using the PTY channel with serial
-  fallback, plus boot status (acceleration, timing). Node integration is disabled
-  and context isolation enabled; Electron's renderer sandbox is explicitly off.
+  interception (MITM) for secret injection. There is no other egress path —
+  the guest has no NIC and every request reaches the proxy through the
+  tunnel, so host policy applies to all guest egress.
+- The Electron app is a pure client: it enumerates the registry, starts
+  workers through the same `core/client.ts` spawn-and-connect path `vb` uses,
+  and shows the selected VM's serial console over the worker's attach stream.
+  Node integration is disabled and context isolation enabled; Electron's
+  renderer sandbox is explicitly off.
+
+### Multi-VM quickstart
+
+```sh
+cd sandbox && npm run build
+node dist/cli/vb.js create web --workspace ~/src/web --egress allowlist:pypi.org,*.pythonhosted.org
+node dist/cli/vb.js start web
+node dist/cli/vb.js ls
+node dist/cli/vb.js ssh web
+node dist/cli/vb.js stop web
+```
+
+Full reference — verbs, exit-code contract, state layout, socket trust model,
+SSH `ProxyCommand` recipes, stop-grace semantics — in
+[docs/vb-cli.md](docs/vb-cli.md). Until packaging exists, `vb` is dev-only
+(`npm link` or `node dist/cli/vb.js`).
+
+**Node pin:** workers run under a system Node — never the Electron binary.
+The pin is **Node 24 LTS**, enforced via `engines` + `engine-strict=true`.
+(The Node 26 + npm 11 combination breaks the electron install; the worker
+runtime pin and the electron-install pin are stated separately.)
 
 ### Machine selection and capability status
 
@@ -79,7 +102,7 @@ flowchart TB
 | x86-64 | Bare `tcg` (macOS auto mode) | `microvm` (current mapping gap) | MMIO (`-device`) |
 | aarch64 | HVF or TCG | `virt` | PCI (`-pci`) |
 
-This reflects `src/main/guest-profile.ts`, not boot verification on every
+This reflects `src/core/guest-profile.ts`, not boot verification on every
 platform. On Apple Silicon, architecture selection checks the aarch64 binary
 and root image; remaining assets are required at launch. Missing selection
 assets defaults to x86-64. Explicit `guest` configuration overrides automatic
@@ -89,34 +112,45 @@ because the CPU arguments are chosen before QEMU tries fallback candidates.
 For x86-64 macOS auto mode, bare `tcg` currently selects `microvm`, unlike forced
 TCG's `pc`; this is not a verified working boot path. See [docs/qemu.md](docs/qemu.md).
 
-**Snapshots are not implemented.** The legacy `saveSnapshot` IPC handler is a
-no-op; remaining UI/types do not establish a functioning backend. QMP migration
-and compressed snapshots are future proposals, including disk-state consistency
-requirements for any RAM/device-state restore. The app defaults to 4096 MB RAM
-and 2 vCPUs, configurable with `memMb` and `smp`.
+**Snapshots are not implemented.** Disk state persists via the overlay; RAM
+and device state do not survive a stop. QMP migration and compressed
+snapshots are future proposals, including disk-state consistency requirements
+for any RAM/device-state restore. VMs default to 4096 MB RAM and 2 vCPUs,
+configurable per VM (`vb create --mem/--cpus`) or host-wide (`memMb`, `smp`).
 
 ## Components
 
 | File | Role |
 |------|------|
 | `guest/Dockerfile` | Ubuntu 24.04 rootfs builder (x86-64 and arm64) |
-| `src/main/vm-manager.ts` | QEMU subprocess wrapper (serial, QMP, lifecycle) |
-| `src/main/http-share.ts` | WebDAV host share server |
-| `src/main/guest-profile.ts` | Machine profile (microvm/pc/virt) + arch selection |
-| `src/main/asset-paths.ts` | Arch-aware image/kernel/initrd paths |
-| `src/main/main.ts` | Electron shell + VM lifecycle |
+| `src/core/` | **Electron-free engine** (enforced by `test/boundary.unit.ts`) |
+| `src/core/worker-main.ts` | Detached per-VM worker: lock, RPC socket, VM lifecycle |
+| `src/core/vm-instance.ts` | Owns one VM: QEMU child, mux host end, proxy, share, stop grace |
+| `src/core/vm-manager.ts` | QEMU subprocess wrapper (serial, QMP, lifecycle) |
+| `src/core/http-share.ts` | WebDAV host share server |
+| `src/core/egress-proxy.ts` | HTTP CONNECT forward proxy with MITM TLS interception |
+| `src/core/registry.ts` | Directory-as-truth registry: create/list/destroy/reconcile/doctor |
+| `src/core/state.ts` | Derived VM state machine (`running`/`stopped(reason)`/…) |
+| `src/core/client.ts` | The one client: spawn-and-connect, RPC, attach, env sanitization |
+| `src/core/spec.ts` | Versioned `VmSpec`/`HostConfig` resolution, policy helpers |
+| `src/core/paths.ts` | Injected `Paths` (state/runtime/resource/image roots) |
+| `src/core/guest-profile.ts` | Machine profile (microvm/pc/virt) + arch selection |
+| `src/cli/vb.ts` | The `vb` CLI (verbs + exit-code contract) |
+| `src/main/main.ts` | Electron shell — client only: registry view + worker RPC |
+| `src/main/asset-paths.ts` | Electron-side staged-asset discovery |
+| `src/config.ts` | Fail-closed config loader, `EgressConfig`, `SecretSpec` types |
 | `guest/usr/local/libexec/mount-share.sh` | First-boot format + /workspace mount + proxy env + CA install |
 | `guest/usr/local/libexec/workspace-sync.sh` | WebDAV mount + unison sync loop |
-| `src/main/egress-proxy.ts` | HTTP CONNECT forward proxy with MITM TLS interception |
-| `src/config.ts` | `EgressConfig`, `SecretSpec`, `EgressRuntimeConfig` types |
 
 ## Build
+
+Requires **Node 24 LTS** (`engine-strict` refuses anything else).
 
 ```sh
 npm install
 npm run images:all # Ubuntu Docker guest → disks + kernel + initramfs for both architectures
 npm run build    # compile TS → dist/
-npm start        # launch the Electron app
+npm start        # launch the Electron app (client)
 ```
 
 Image builds require Docker and `qemu-img`; runtime also needs the staged QEMU
@@ -128,15 +162,17 @@ for Apple Silicon build prerequisites and QEMU staging instructions.
 
 There is no **direct host filesystem passthrough** such as 9p/virtiofs.
 The guest mounts the WebDAV share at `/host-workspace` and unison syncs it with
-`/workspace` on its own disk. Conflicts prefer the host copy. By default the
-host share is the persistent `<Electron userData>/workspace` directory. Quit
-preserves workspace data and removes only known VM runtime files. Workspaces
-from older versions under `qemu-*/workspace` remain in place; set `workspaceDir`
-to one of those paths to reuse it. Use an existing project directory explicitly:
+`/workspace` on its own disk. Conflicts prefer the host copy. Each VM has its
+own host workspace, chosen at create time:
 
 ```sh
-WORKSPACE_DIR=~/src/myproject npm start
+vb create myproj --workspace ~/src/myproj
 ```
+
+Without `--workspace`, the default is `<state-dir>/workspaces/<id>`. The
+workspace must be **disjoint** from every other VM's (same or nested dirs are
+refused, exit 4). The host directory is canonical; guest edits become durable
+there only after a sync pass succeeds. `vb rm` never touches it.
 
 When the share is mounted and sync succeeds, files present at boot are copied
 into the guest and edits are reconciled by unison (`-repeat 2`). This is a poll
@@ -150,23 +186,18 @@ disk size: `WORKSPACE_MB=<n> npm run images`.
 
 ## Egress proxy configuration
 
-How the guest reaches `EgressProxy` depends on the network mode:
+The guest has no NIC. It reaches the proxy through its local mux relay at
+`127.0.0.1:3128`, and the request is injected into the worker's
+`EgressProxy` over the virtio-serial tunnel. There is no other egress path,
+so host policy applies to every guest request. **UDP and ICMP do not exist
+for the guest**; `protocol: "udp"` port forwards are rejected at config load.
 
-- **Strict (Linux default, `egress.enforce: true`)** — the VM has no NIC. The
-  guest reaches the proxy through its local mux relay at `127.0.0.1:3128`, and
-  the request is injected into `EgressProxy` over the virtio-serial tunnel. There
-  is no other egress path, so host policy applies to every guest request.
-- **Legacy (`egress.enforce: false`)** — guest proxy environment variables direct
-  cooperating HTTP/HTTPS clients to `EgressProxy` via the SLIRP gateway
-  (`10.0.2.2:<port>`); WebDAV uses a separate direct share path. These settings
-  do **not** block direct network access by clients that ignore them.
-
-Configure the proxy via `sandbox.config.json` in the Electron `userData`
-directory (`~/Library/Application Support/valencebox/` on macOS):
-
-Use **strict JSON**: comments or trailing commas cause the current loader to
-silently fall back to empty configuration, discarding the intended policy.
-This example configures host filtering without real credentials:
+Configure via `sandbox.config.json` — precedence `--config` >
+`VALENCEBOX_CONFIG` > `<state-dir>/sandbox.config.json` (see
+[docs/CONFIG.md](docs/CONFIG.md) for the full reference). Use **strict JSON**:
+comments or trailing commas abort the fail-closed load with the file and
+position named — the intended policy is never silently discarded. This
+example configures host filtering without real credentials:
 
 ```json
 {
@@ -177,10 +208,7 @@ This example configures host filtering without real credentials:
     "allowPorts": [80, 443],
     "allowAll": false,
     "enableMitm": false,
-    "secrets": [],
-    "maxConnections": 256,
-    "rateLimitPerMin": 0,
-    "listenHost": "0.0.0.0"
+    "secrets": []
   }
 }
 ```
@@ -203,7 +231,11 @@ to a readable PEM bundle.
 | `caCertFile` | — | PEM bundle used to verify upstream TLS servers in addition to the system trust store (for internal/self-signed upstreams). Supports `~` |
 | `maxConnections` | `256` | Reject over-limit TCP connections with `503`; accounting recovery has a known gap (see HARDENING.md) |
 | `rateLimitPerMin` | `0` | Max requests/CONNECTs per client IP per minute; over-limit returns `429`. `0` disables |
-| `listenHost` | `"127.0.0.1"` in strict mode, `"0.0.0.0"` in legacy | Interface the proxy's host-side TCP listener binds to. Strict mode uses loopback (the guest reaches it through the mux tunnel, not TCP); legacy mode uses `0.0.0.0` so the guest reaches it via the SLIRP gateway `10.0.2.2` |
+
+The proxy always binds `127.0.0.1` on the host side (OS-assigned port); the
+guest never reaches it over TCP — streams arrive through the tunnel. The
+dropped knobs `egress.enforce`, `egress.listenPort` and `egress.listenHost`
+are rejected at config load with removal messages.
 
 Runtime MITM CA and leaf generation uses pure Node (`selfsigned` →
 `@peculiar/x509`), without host `openssl`. Integration fixtures still use it.
@@ -211,7 +243,7 @@ Runtime MITM CA and leaf generation uses pure Node (`selfsigned` →
 ### How MITM works
 
 1. When `enableMitm: true`, the proxy generates or reuses a persistent CA in
-   `mitm-ca/` under `userData`; it is not a new ephemeral CA each session.
+   `<state-dir>/mitm-ca/`; it is not a new ephemeral CA each session.
 2. The CA certificate is passed to the guest via QEMU `fw_cfg` and installed by
    `mount-share.sh` at boot (`update-ca-certificates`).
 3. For each host listed in `secrets[*].hosts`, the proxy TLS-terminates the
@@ -228,11 +260,6 @@ transmitting them without upstream TLS.
 Upstream MITM TLS verification follows `NODE_TLS_REJECT_UNAUTHORIZED`;
 never set it to `0` during normal app use. See [HARDENING.md](HARDENING.md) for
 source evidence and follow-ups before using real credentials.
-
-In legacy mode the proxy defaults to `0.0.0.0`, unlike the loopback-bound WebDAV
-share — review its listening interface and host firewall; token authentication
-is not equivalent to loopback-only exposure. In strict mode the proxy binds
-`127.0.0.1` and the guest never reaches it over TCP.
 
 ### Verify from inside the guest
 
@@ -254,15 +281,22 @@ curl --silent --show-error --output /dev/null https://pypi.org
 
 ## Tests
 
-Run the non-UI suites individually; there is no umbrella test script:
+The umbrella `npm test` runs the fast suites (`test:unit`, `test:egress`,
+`test:share`, `test:cli`). VM-dependent suites run individually:
 
 ```sh
-npm run test:unit     # guest profiles and generated QEMU argument assertions
+npm run test:unit     # guest profiles, golden QEMU args, fail-closed config, state machine,
+                      # registry, reconcile, arbitration, client, boundary (no electron in core)
 npm run test:share    # WebDAV auth/CRUD/traversal assertions, no VM
 npm run test:egress   # proxy policy, mux-channel, and rewriting helpers (unit)
+npm run test:cli      # vb refusal contracts: exit codes, workspace conflicts, sentinel dirs
 npm run test:qmp      # frozen QEMU query-status and process stop, no snapshots
-npm run test:boot     # x86-64 login, /workspace disk layout, fw_cfg share reading, and sync round-trip
-npm run test:boot:strict # strict-mode boot: no NIC, mux tunnel, share-over-tunnel sync, transparent proxy, SSH forward
+npm run test:worker.integration # worker lock/handshake/grace-kill/orphan-reap (fake QEMU)
+npm run test:boot     # x86-64 login, /workspace disk layout, fw_cfg share reading, sync round-trip
+npm run test:boot:strict        # strict-mode boot: no NIC, mux tunnel, share-over-tunnel sync,
+                      # transparent proxy, SSH forward (ACCEL=kvm covers microvm, default tcg)
+npm run test:boot:strict:portable # same gate parameterized by GUEST_ARCH/ACCEL
+npm run test:multi-vm-isolation # 4 simultaneous VMs on Linux/KVM: disk/egress/socket/log isolation
 ```
 
 QMP requires staged QEMU/firmware; boot also requires x86-64 guest images.
@@ -284,29 +318,36 @@ NODE_TLS_REJECT_UNAUTHORIZED=0 npm run test:egress:integration
 That override weakens TLS verification for the process; never use it for normal
 app operation. Passing the fixture is not a strict TLS/security audit.
 
-`npm run test:ui` is an existing **legacy renderer smoke script** with a fake
-preload and stale renderer fields. Requires a prior build and Electron/display
-prerequisites (including a display server on Linux). Its stubbed restored status
-is not snapshot implementation or production-isolation coverage.
+`npm run test:ui` is a headless renderer smoke script with a fake preload
+replaying the multi-VM `UiStatus` contract (VM list, egress summary, serial
+console, start/stop gating). Requires a prior build and Electron/display
+prerequisites (including a display server on Linux). It does not exercise the
+live worker path.
 
-`VERBOSE=1` enables extra logs. QMP/boot tests create temporary scratch storage
-by default and delete their entire `SCRATCH` directory during cleanup. If you
-override `SCRATCH`, use a dedicated disposable directory, never a project or
-shared temp root.
+`VERBOSE=1` enables extra logs. Boot/worker tests create temporary scratch
+storage by default and delete their entire `SCRATCH` directory during cleanup.
+If you override `SCRATCH`, use a dedicated disposable directory, never a
+project or shared temp root.
 
 ### Performance measurement
 
 Boot timing depends on guest architecture, accelerator, image and host. Measure
 against a documented configuration before making performance claims;
-`test:boot` reports its x86-64 login timing, not aarch64 HVF timing.
+`test:boot` reports its x86-64 login timing, not aarch64 HVF timing. The
+4-VM isolation suite logs per-VM boot timings (production-sized fixture).
 
 ## Security
 
 See [HARDENING.md](HARDENING.md) for source-scoped controls, test coverage and
 known gaps—not a current security audit. The workspace uses WebDAV rather than
 direct filesystem passthrough. The host directory is canonical by design, but
-successful sync is required for guest edits to become durable there. Unrestricted
-SLIRP, root guest privileges and credential-rewriting limitations remain relevant.
+successful sync is required for guest edits to become durable there. Root
+guest privileges and credential-rewriting limitations remain relevant.
+
+Per-VM control sockets (`worker.sock`, forward sockets) are mode 0600 and
+**same-uid only**: your uid is the authentication boundary. Any process
+running as your user can control your VMs. Do not treat ValenceBox as a
+multi-user isolation boundary.
 
 ## License
 
