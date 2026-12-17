@@ -5,6 +5,12 @@
 // Electron is one client among equals (design item 36): the renderer shows the
 // same VM list `vb ls` prints and drives the selected VM over the worker
 // socket via the main process. The console is the serial attach stream.
+interface RVmCondition {
+  name: string;
+  code: string;
+  message: string;
+  at: number;
+}
 interface RVmRow {
   id: string;
   state: string;
@@ -12,6 +18,7 @@ interface RVmRow {
   egress: string;
   resources: string;
   workspace: string;
+  conditions?: RVmCondition[];
   metaError?: string;
 }
 interface RUiStatus {
@@ -131,6 +138,14 @@ function renderVmList(s: RUiStatus): void {
     row.appendChild(head);
     row.appendChild(line1);
     row.appendChild(line2);
+    // Structured VM conditions from the worker (design item 4(c)/5): same
+    // shape `vb ls` prints, so host and UI agree on what a VM reports.
+    for (const c of vm.conditions ?? []) {
+      const cond = document.createElement("div");
+      cond.className = "vm-line vm-condition";
+      cond.textContent = `! ${c.name}/${c.code}: ${c.message}`;
+      row.appendChild(cond);
+    }
     row.addEventListener("click", () => {
       void api.select(vm.id).then((r) => {
         if (!r.ok && r.error) showError(r.error);

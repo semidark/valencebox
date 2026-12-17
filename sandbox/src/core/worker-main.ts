@@ -53,6 +53,7 @@ import {
 import { Registry, verifyBaseImage } from "./registry";
 import { runArbitration } from "./arbitration";
 import { deriveState, parseLastExit } from "./state";
+import { createLogger } from "./logger";
 
 export { VM_ID_RE };
 
@@ -69,12 +70,15 @@ export interface WorkerArgs {
   clientProtocolVersion: number;
   /** Override the refuse-boot base-hash check (design item 22). */
   allowBaseMismatch: boolean;
+  /** Operation id of the spawning client action (Per-VM observability):
+   * included in the worker's startup log trail. */
+  op?: string;
 }
 
 const USAGE =
   "usage: worker-main --vm-id <id> --state-dir <dir> --runtime-dir <dir> " +
   "--resource-root <dir> --images-root <dir> --host-config <path> --protocol-version <n> " +
-  "[--allow-base-mismatch]";
+  "[--op <id>] [--allow-base-mismatch]";
 
 export function parseWorkerArgv(argv: string[]): WorkerArgs {
   const flags = new Map<string, string>();
@@ -110,6 +114,7 @@ export function parseWorkerArgv(argv: string[]): WorkerArgs {
     hostConfigPath: need("host-config"),
     clientProtocolVersion: protocol,
     allowBaseMismatch: flags.get("allow-base-mismatch") === "1",
+    op: flags.get("op"),
   };
 }
 
@@ -204,7 +209,8 @@ function recordConfigError(vmDir: string | undefined, msg: string): void {
 
 async function main(): Promise<void> {
   const args = parseWorkerArgv(process.argv.slice(2));
-  const log = (m: string): void => console.log(`[worker ${args.vmId}] ${m}`);
+  const logger = createLogger({ vmId: args.vmId, subsystem: "worker" });
+  const log = (m: string): void => logger.info(m);
   const vmDir = path.join(args.stateDir, "vms", args.vmId);
 
   // ---- 1. per-VM lock: lockfile check, then bind worker.sock first ----
@@ -362,7 +368,7 @@ async function main(): Promise<void> {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[worker ${args.vmId}] config error: ${msg}`);
+    logger.error(`config error: ${msg}`);
     recordConfigError(vmDir, msg);
     server.close();
     process.exit(1);
@@ -461,6 +467,9 @@ async function main(): Promise<void> {
       pid: process.pid,
       methods,
       onStream,
+      // Operation-id trail (design: Per-VM observability): one greppable
+      // line per client RPC in this VM's worker.log.
+      onRequest: (m, op) => log(`rpc${op ? ` op=${op}` : ""} ${m}`),
     }).attach(channel);
     channel.attachSocket(sock);
   });
@@ -485,7 +494,21 @@ async function main(): Promise<void> {
     });
   }
 
-  log(`worker up (pid ${process.pid}, protocol ${PROTOCOL_VERSION}, nonce ${nonce.slice(0, 8)}…)`);
+  log(
+    `worker up (pid ${process.pid}, protocol ${PROTOCOL_VERSION}, nonce ${nonce.slice(0, 8)}…` +
+      (args.op ? `, op=${args.op}` : "") +
+      `)`,
+  );
+  // Periodic worker self-stats (design: Per-VM observability): RSS/fd/stream
+  // counters on a fixed cadence so a resource trend is greppable per VM.
+  // Counters are best-effort, not complete accounting (source caveat).
+  const statsTimer = setInterval(() => {
+    const s = instance.selfStats();
+    log(
+      `stats rss=${s.rssMb}MiB fds=${s.fdCount ?? "n/a"} muxStreams=${s.muxStreams} proxyConns=${s.proxyConnections}`,
+    );
+  }, 30_000);
+  statsTimer.unref();
   void instance.start().catch((err) => {
     // fail() already recorded the reason and emitted "failed"; the exit path
     // above handles termination.

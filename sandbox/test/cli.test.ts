@@ -110,6 +110,27 @@ async function main(): Promise<void> {
     assert(r.err.includes("--allow-base-mismatch"), "mismatch message names the override");
     fs.writeFileSync(manifestPath, manifestOriginal);
 
+    // ---- dirty-overlay start gate (design crash-cleanup item 3) ----
+    // After an unclean host shutdown (derived reason host-shutdown), start
+    // refuses until the overlay passes `qemu-img check` again (i.e. until
+    // `vb doctor --repair`), unless --allow-unclean. No worker is spawned.
+    r = vb(S, IMG, ["create", "td"]);
+    assert(r.code === 0, `create td: exit 0 (got ${r.code}: ${r.err})`);
+    const tdDir = path.join(S, "vms", "td");
+    fs.mkdirSync(path.join(tdDir, "state"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tdDir, "state", "last-exit"),
+      JSON.stringify({ kind: "stopped", reason: "host-shutdown", at: new Date().toISOString() }),
+    );
+    // Corrupt the overlay so `qemu-img check` fails (garbage where the qcow2
+    // header should be).
+    fs.writeFileSync(path.join(tdDir, "overlay.qcow2"), "this-is-not-a-qcow2-file");
+    r = vb(S, IMG, ["start", "td"]);
+    assert(
+      r.code === 1 && r.err.includes("doctor --repair") && r.err.includes("--allow-unclean"),
+      `start with dirty overlay after host-shutdown: exit 1 + repair/override hint (got ${r.code}: ${r.err})`,
+    );
+
     // ---- stop no-op on a never-started VM (exit 0) ----
     r = vb(S, IMG, ["stop", "t1"]);
     assert(r.code === 0 && r.out.includes("not running"), `stop no-op: exit 0 (got ${r.code})`);

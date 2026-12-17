@@ -268,6 +268,11 @@ export class MuxChannel extends EventEmitter {
   private socket: net.Socket | null = null;
   private accum: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private streams = new Map<number, MuxStream>();
+
+  /** Number of currently open streams (worker self-stats surface). */
+  streamCount(): number {
+    return this.streams.size;
+  }
   private pendingOpens = new Map<number, PendingOpen>();
   private readyWaiters: ReadyWaiter[] = [];
   private nextId: number;

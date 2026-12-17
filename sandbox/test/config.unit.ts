@@ -222,7 +222,7 @@ withConfigRoot((root) => {
 }, "loader: portForwards shape");
 
 // ---- core/spec.ts resolution (design P1 item 11) ----
-import { resolveHostConfig, resolveVmSpec, resolvePortForwards, buildProxyConfig, shareConfigPayload, secretPlaceholdersArg, resolveStopGraceMs, DEFAULT_BALLOON_FLOOR_MB, DEFAULT_STOP_GRACE_MS } from "../src/core/spec";
+import { resolveHostConfig, resolveVmSpec, resolvePortForwards, buildProxyConfig, shareConfigPayload, secretPlaceholdersArg, resolveStopGraceMs, configGenerationOf, DEFAULT_BALLOON_FLOOR_MB, DEFAULT_STOP_GRACE_MS } from "../src/core/spec";
 
 // HostConfig defaults (C18: balloon floor 512 MB, configurable).
 {
@@ -285,6 +285,21 @@ assert(resolvePortForwards({ portForwards: [] }).length === 0, "empty list respe
   assert(payload.port === 8081 && payload.token === "tok", "share payload {port,token}");
   const ph = secretPlaceholdersArg([{ env: "A", value: "v", placeholder: "ph-a", hosts: [] }, { env: "B", value: "w", placeholder: "ph-b", hosts: [] }]);
   assert(ph === "A=ph-a,B=ph-b", "placeholders arg format");
+}
+
+// Config generation (design Config section): a stable digest of the resolved
+// HostConfig, carried on the VmSpec so clients can surface config drift.
+{
+  const host = resolveHostConfig({});
+  const gen = configGenerationOf(host);
+  assert(/^[0-9a-f]{12}$/.test(gen), "generation is a 12-hex digest");
+  assert(configGenerationOf(resolveHostConfig({})) === gen, "same config → same generation (key-stable)");
+  // Key order must not matter: build the same effective config two ways.
+  assert(configGenerationOf(resolveHostConfig({ memMb: 2048, smp: 4 })) === configGenerationOf(resolveHostConfig({ smp: 4, memMb: 2048 })), "key order independent");
+  assert(configGenerationOf(resolveHostConfig({ memMb: 2048 })) !== gen, "different config → different generation");
+  // resolveVmSpec stamps the generation it was resolved from.
+  const spec = resolveVmSpec({});
+  assert(spec.configGeneration === configGenerationOf(resolveHostConfig({})), "VmSpec carries its config generation");
 }
 
 console.log("ALL CONFIG VALIDATION TESTS PASSED");

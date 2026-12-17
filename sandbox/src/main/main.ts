@@ -4,6 +4,7 @@
 // the per-VM worker socket — the exact code path `vb` uses. Workers own their
 // VMs, so closing this window never stops a VM (CUJ 6).
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from "electron";
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { MuxStream } from "../core/mux-channel";
@@ -20,7 +21,17 @@ import {
   validateNetworkConfig,
 } from "../config";
 import { discoverPaths } from "./asset-paths";
-import { IPC, OpResult, UiStatus, VmRow } from "../shared/ipc";
+import { IPC, OpResult, UiStatus, VmCondition, VmRow } from "../shared/ipc";
+
+/**
+ * Operation id for one UI action (design: Per-VM observability). The UI is a
+ * long-running process, so unlike `vb` (one id per invocation) each start/stop
+ * click gets its own id, threaded to the worker so the action's trail is
+ * greppable in the per-VM worker.log.
+ */
+function actionOp(): string {
+  return crypto.randomBytes(4).toString("hex");
+}
 
 const paths = discoverPaths();
 const registry = new Registry({ paths, log: (m) => console.log(`[registry] ${m}`) });
@@ -171,12 +182,15 @@ async function refresh(): Promise<void> {
     const next: VmRow[] = [];
     for (const e of entries) {
       let status = e.status;
+      let conditions: VmCondition[] | undefined;
       if (e.meta) {
         // Live probe over the worker socket (same as `vb ls`); the
         // registry-derived status stands when nothing answers.
         try {
           const c = await VmClient.connect({ runtimeDir: paths.vmRuntimeDir(e.id), connectTimeoutMs: 1_500, buildVersion: appVersion() });
-          status = (await c.get()).state;
+          const g = await c.get();
+          status = g.state;
+          conditions = ((g.status as { conditions?: VmCondition[] })?.conditions) ?? [];
           c.close();
         } catch {
           /* not running / unreachable — derived status stands */
@@ -189,6 +203,7 @@ async function refresh(): Promise<void> {
         egress: e.meta ? egressSummary(e.meta.spec.egress) : "—",
         resources: e.meta ? `${e.meta.spec.memMb}MiB/${e.meta.spec.smp}cpu` : "—",
         workspace: e.meta ? e.meta.workspaceDir : `(${e.metaError ?? "no meta"})`,
+        conditions,
         metaError: e.metaError,
       });
     }
@@ -301,6 +316,7 @@ async function startVm(id: string): Promise<OpResult> {
       hostConfigPath,
       workerEntry: path.join(__dirname, "..", "core", "worker-main.js"),
       extraArgs,
+      op: actionOp(),
       // nodeBinary omitted: spawnWorker resolves the system Node (never the
       // Electron binary) via findNodeBinary().
     });
@@ -317,7 +333,7 @@ async function startVm(id: string): Promise<OpResult> {
 async function stopVm(id: string): Promise<OpResult> {
   let client: VmClient;
   try {
-    client = await VmClient.connect({ runtimeDir: paths.vmRuntimeDir(id), connectTimeoutMs: 3_000, buildVersion: appVersion() });
+    client = await VmClient.connect({ runtimeDir: paths.vmRuntimeDir(id), connectTimeoutMs: 3_000, buildVersion: appVersion(), op: actionOp() });
   } catch {
     return { ok: true }; // no-op contract (same as `vb stop`): stopping a stopped VM succeeds
   }

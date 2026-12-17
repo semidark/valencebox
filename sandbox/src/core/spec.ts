@@ -7,6 +7,7 @@
 // `meta.json`. Secrets are carried as REFERENCES only (fromEnv/fromFile) —
 // resolved values are never persisted, only produced at boot.
 
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -164,6 +165,29 @@ export function resolveHostConfig(cfg: SandboxAppConfig): HostConfig {
 }
 
 /** Resolve the per-VM spec from host config (+ per-VM overrides). */
+/**
+ * Identifier of a resolved HostConfig ("config generation", design Config
+ * section): a short digest over a key-stable serialization, so two loads of
+ * the same effective config agree and any host-config change yields a new
+ * id. VmSpecs carry the generation they were resolved from; clients compare
+ * it against the current host config to make config drift visible.
+ */
+export function configGenerationOf(host: HostConfig): string {
+  const stable = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(stable);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as object).sort()) {
+        const val = (v as Record<string, unknown>)[k];
+        if (val !== undefined) out[k] = stable(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(stable(host))).digest("hex").slice(0, 12);
+}
+
 export function resolveVmSpec(
   cfg: SandboxAppConfig,
   host: HostConfig = resolveHostConfig(cfg),
@@ -179,6 +203,7 @@ export function resolveVmSpec(
     stopGraceMs: host.stopGraceMs,
     balloonFloorMb: host.balloonFloorMb,
     accel: host.accel,
+    configGeneration: configGenerationOf(host),
   };
 }
 
