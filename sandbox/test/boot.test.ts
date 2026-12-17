@@ -12,9 +12,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import * as crypto from "crypto";
+import { spawnSync } from "child_process";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { Paths } from "../src/core/paths";
+import { DEFAULT_WORKSPACE_MB } from "../src/core/registry";
 import { buildSeedImage, defaultSeedFiles } from "../src/core/seed";
 
 // Explicit asset roots (design P1 item 9): tests construct Paths directly,
@@ -29,22 +32,62 @@ const VERBOSE = !!process.env.VERBOSE;
 const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "boot-"));
 const ACCEL = process.env.ACCEL;
 
+function assert(cond: boolean, msg: string): void {
+  if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
+}
+
+/** Stream-hashed sha256 (root.qcow2 is hundreds of MB; never buffer it whole). */
+function sha256File(file: string): string {
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    let n: number;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+/** Staged qemu-img only (paths.qemuImgPath() throws if the build is missing). */
+function qemuImg(args: string[]): void {
+  const res = spawnSync(paths.qemuImgPath(), args, { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`qemu-img ${args.join(" ")} failed (exit ${res.status}): ${(res.stderr ?? res.error?.message ?? "").toString().trim()}`);
+  }
+}
+
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(SCRATCH, "boot-test-"));
   const hostWorkspace = fs.mkdtempSync(path.join(SCRATCH, "host-ws-"));
   let vm: VmManager | undefined;
   let share: HttpShare | undefined;
+  let baseDigestBefore: string | undefined;
 
   try {
     const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
     const initrd = path.join(paths.imagesDir(), "initramfs.bin");
-    const rootImage = paths.rootQcow2Path();
-    const workspaceImage = paths.workspaceQcow2Path();
+    const baseRootImage = paths.rootQcow2Path();
 
     if (!fs.existsSync(kernel)) throw new Error(`Kernel not found: ${kernel}`);
     if (!fs.existsSync(initrd)) throw new Error(`Initrd not found: ${initrd}`);
-    if (!fs.existsSync(rootImage)) throw new Error(`Root image not found: ${rootImage}`);
-    if (!fs.existsSync(workspaceImage)) throw new Error(`Workspace image not found: ${workspaceImage}`);
+    if (!fs.existsSync(baseRootImage)) throw new Error(`Root image not found: ${baseRootImage}`);
+
+    // Throwaway disks (test hygiene): booting mutates the writable root image
+    // (qcow2 dirty bit) and the guest formats + writes the workspace disk, so
+    // neither may be the shared asset under images/ — a mutated base desyncs
+    // it from base-manifest.json and breaks Registry.importBase() consumers.
+    // Mirror the production overlay pattern (registry.ts): writable overlay
+    // backed by the base, base passed as an explicit read-only backing node.
+    const rootImage = path.join(tmpDir, "root-overlay.qcow2");
+    const workspaceImage = path.join(tmpDir, "workspace.qcow2");
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseRootImage, rootImage]);
+    qemuImg(["create", "-f", "qcow2", workspaceImage, `${DEFAULT_WORKSPACE_MB}M`]);
+    if (!fs.existsSync(rootImage)) throw new Error(`Root overlay not created: ${rootImage}`);
+    if (!fs.existsSync(workspaceImage)) throw new Error(`Workspace image not created: ${workspaceImage}`);
 
     // ---- Host share: seed a file + the sync marker the guest waits for ----
     fs.writeFileSync(path.join(hostWorkspace, "host-seed.txt"), "hello-from-host");
@@ -86,6 +129,7 @@ async function main() {
       kernel,
       initrd,
       rootImage,
+      baseImage: baseRootImage,
       workspaceImage,
       kernelCmdline: profile.kernelCmdline,
       shareConfigFile,
@@ -99,6 +143,9 @@ async function main() {
     }
 
     console.log("booting (strict: -nic none)...");
+    // Regression guard: the VM must write only to the tmpDir overlay. Record
+    // the base digest pre-boot and re-check it after the VM is stopped.
+    baseDigestBefore = sha256File(baseRootImage);
     const t0 = Date.now();
     await vm.start();
 
@@ -256,13 +303,16 @@ async function main() {
       throw new Error(".nephelemeta sidecars detected in host workspace tree");
     }
     console.log("✓ no .nephelemeta sidecars in /workspace or host tree");
-
-    console.log("ALL BOOT TESTS PASSED");
   } finally {
     if (vm) await vm.stop();
     if (share) await share.stop();
+    if (baseDigestBefore) {
+      assert(sha256File(paths.rootQcow2Path()) === baseDigestBefore, "boot must not mutate the base root image");
+      console.log("✓ base root image unchanged (sha256)");
+    }
     fs.rmSync(SCRATCH, { recursive: true, force: true });
   }
+  console.log("ALL BOOT TESTS PASSED");
 }
 
 main().catch((e) => {
