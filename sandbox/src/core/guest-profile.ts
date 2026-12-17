@@ -71,9 +71,12 @@ export function x86_64Profile(
     // when no read-write flag is on the cmdline. `rootflags=rw` only appends mount
     // options and is ineffective by itself. No `modules=` parameter needed
     // (an Alpine mkinitfs feature — unused in Ubuntu); initramfs has modules
-    // baked in via /etc/initramfs-tools/modules.
+    // baked in via /etc/initramfs-tools/modules. root= is the virtio by-id link
+    // (serial vbroot, qemu.ts block graph) so root resolution is independent of
+    // kernel enumeration order (design item 27); rootwait lets initramfs udev
+    // create the by-id symlink before the root mount.
     kernelCmdline:
-      "console=ttyS0 root=/dev/vda rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0",
+      "console=ttyS0 root=/dev/disk/by-id/virtio-vbroot rootwait rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0",
 
     rootImage,
     workspaceImage,
@@ -111,7 +114,7 @@ export function aarch64Profile(
     },
 
     kernelCmdline:
-      "console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0",
+      "console=ttyAMA0 root=/dev/disk/by-id/virtio-vbroot rootwait rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0",
 
     rootImage,
     workspaceImage,
