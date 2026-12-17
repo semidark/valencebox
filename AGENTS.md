@@ -39,6 +39,16 @@ This describes selection logic, not verified boots or guaranteed runtime fallbac
 
 Full detail in `sandbox/docs/qemu.md`. In brief:
 
+- **Engine out of Electron, one worker per VM** (design P0–P3, merged): every
+  running VM is owned by a detached Node worker (`dist/core/worker-main.js`)
+  holding that VM's QEMU child, mux tunnel, egress proxy, share and sync.
+  The `vb` CLI (`sandbox/src/cli/vb.ts`) and the Electron app are peers
+  talking to per-VM `worker.sock` via `sandbox/src/core/client.ts` — there is
+  **no in-process engine path in Electron** and no central daemon. The state
+  dir (`~/.local/share/valencebox`) is the registry: one dir per VM. VMs
+  outlive every client; quitting Electron never stops a VM. Workers run under
+  a system Node (pin: Node 24 LTS, `engine-strict`), never the Electron
+  binary (`findNodeBinary`). Docs: `sandbox/docs/vb-cli.md`.
 - Guest is **Ubuntu 24.04** (x86-64 or aarch64) with virtio-blk root + workspace
   disks, direct kernel boot via QEMU.
 - **Strict network containment is the only mode** (design P1 deleted the
@@ -106,13 +116,16 @@ npm start
 ## Testing
 
 - Umbrella `npm test` runs the fast suites (`test:unit`, `test:egress`,
-  `test:share`); VM-dependent suites run individually. `sandbox/package.json` is
+  `test:share`, `test:cli`); VM-dependent suites run individually. `sandbox/package.json` is
   the authority for executable script names.
 - **Current suites:** `test:unit` (guest-profile + golden-args + config/spec +
+  state/registry/reconcile/arbitration/client +
   `test:boundary` engine-boundary check), `test:egress`
   (proxy policy/rewriting helpers), `test:egress:integration` (proxy sockets,
   certificates, auth and injection), `test:share` (WebDAV auth/CRUD/traversal,
-  no VM), `test:qmp` (frozen QEMU query-status and process stop), and `test:boot`
+  no VM), `test:cli` (vb refusal contracts: exit-code contract, workspace
+  conflicts, sentinel host workspace, ProxyCommand generation), `test:qmp`
+  (frozen QEMU query-status and process stop), and `test:boot`
   (strict-only: x86-64 serial login, disk layout, service status, fw_cfg share
   reading over the mux relay,
   and host-guest sync round-trip). QMP tests do not test snapshot save/restore.
@@ -120,7 +133,13 @@ npm start
   `test:boot:strict:portable` runs it parameterized by `GUEST_ARCH`/`ACCEL` on
   any platform (from
   the portability spike; see `docs/spike-strict-portability/HANDOVER.md`).
-- **Existing UI suite:** `test:ui` uses a stub preload. Requires built renderer
+  Worker-era suites: `test:worker.integration` (worker lock/handshake/grace
+  kill/orphan reap, fake QEMU) and `test:multi-vm-isolation` (4 simultaneous
+  VMs on Linux/KVM: disk/egress/socket/log isolation — the design's falsifiable
+  success criterion).
+- **Existing UI suite:** `test:ui` uses a stub preload replaying the multi-VM
+  `UiStatus` contract (VM list, egress summary, serial console, start/stop
+  gating). Requires built renderer
   assets and Electron/display prerequisites;
   does not verify the live VM lifecycle or production security settings.
 - **Future proposals only:** `test:snapshot` and `test:e2e` do not exist as npm
@@ -132,29 +151,31 @@ npm start
 
 ## SSH debug access
 
-When the app VM is running via `npm start` with the default port forwards,
-you can SSH in for interactive debugging. `test:boot` does not configure the
-app's default SSH forward.
+VMs run as detached workers (any client may have started them: `vb` or the
+Electron app). With the default port forwards, SSH in via the mux socket
+bridge:
 
 ```sh
+vb ssh <vm-id>
+# or with a plain ssh client:
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -p 2222 root@127.0.0.1
+    -i sandbox/images/vm-debug \
+    -o ProxyCommand='node sandbox/dist/cli/vb.js __sshbridge <vm-id> ssh' root@<vm-id>
 ```
 
-- Forwarded via a host-initiated mux stream (`OPEN fwd:22`, `src/core/port-forwards.ts`).
-  **Worker (registry) VMs use socket inversion instead of TCP (design item
-  28):** each forward binds `<runtimeDir>/<name>.sock` bridged over mux; the
-  consumer is the `vb` bridge (`ProxyCommand='vb __sshbridge <id> ssh'`).
-  The TCP listener above is the Electron in-process path only (until P3).
+- **Socket inversion (design item 28, now the only path):** each named forward
+  binds `<runtimeDir>/<name>.sock` bridged over mux — no host TCP listener.
+  The consumer is the `vb` bridge (`ProxyCommand='vb __sshbridge <id> ssh'`).
+  The Electron in-process TCP listener was deleted with the P3 repoint;
+  `hostPort`/`hostIp` config keys are accepted but ignored.
 - Only Ed25519 host key; `chacha20-poly1305` cipher, `curve25519-sha256` kex
 - `vm-debug` SSH public key baked into `/root/.ssh/authorized_keys`
-- Works as long as the app is running (mux forward active)
+- Works as long as the worker runs (mux forward active)
 - **Configurable via `sandbox.config.json` → `portForwards`.** Default is
   `[{ hostPort: 2222, guestPort: 22, name: "ssh", label: "SSH debug access" }]`.
   Set `portForwards: []` to disable, or add custom forwards alongside SSH.
-  `name` (^[a-z0-9-]{1,64}$) names the worker forward socket; `hostPort` is
-  the legacy Electron TCP port. Only TCP forwards are allowed —
-  `protocol: "udp"` fails config validation (fail-closed).
+  `name` (^[a-z0-9-]{1,64}$) names the forward socket. Only TCP forwards are
+  allowed — `protocol: "udp"` fails config validation (fail-closed).
 
 ## Cross-cutting constraints
 
@@ -198,10 +219,14 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 
 ## Egress config (sandbox.config.json)
 
-Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
+Precedence: `--config` flag > `VALENCEBOX_CONFIG` env >
+`<state-dir>/sandbox.config.json` (e.g. `~/.local/share/valencebox/` on
+Linux). The Electron `userData` dir remains a compatibility fallback read
+only by the Electron shell.
 
-- Egress is **mediated by the host-process `EgressProxy`** running in the
-  Electron main process (`sandbox/src/core/egress-proxy.ts`). It implements an
+- Egress is **mediated by the host-process `EgressProxy`** running inside the
+  VM's detached worker process (`sandbox/src/core/egress-proxy.ts`). It
+  implements an
   HTTP CONNECT forward proxy plus plain HTTP forwarding, with per-session token
   authentication and allowlist/denylist host filtering.
 - When `egress` is absent or `policy` is `"none"`, the proxy still starts and
@@ -288,13 +313,21 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   `ResolvedSecret`, `validateNetworkConfig`, `parseUpstreamProxy`, fail-closed
   `loadAppConfigFile`.
 - `sandbox/src/core/spec.ts` — versioned `VmSpec`/`HostConfig` resolution and
-  proxy/payload policy (`buildProxyConfig` etc.), shared by the Electron shell
-  and the future `vb` CLI.
+  proxy/payload policy (`buildProxyConfig` etc.), shared by the `vb` CLI and
+  the Electron shell (both via `core/client.ts`).
 - `sandbox/src/core/paths.ts` — injected `Paths` (resource/images/state/runtime
   roots; staged-binary resolvers).
-- `sandbox/src/main/main.ts` — Electron shell: loads config, calls core spec
-  resolution, starts/stops proxy + mux routing + port forwards, passes
-  config to `VmManager`.
+- `sandbox/src/core/registry.ts` — directory-as-truth registry (list/create/
+  destroy/reconcile/doctor); `sandbox/src/core/state.ts` — derived state machine.
+- `sandbox/src/core/client.ts` — the one client: `spawnWorker`/`spawnAndConnect`/
+  `VmClient` (per-VM socket RPC, attach, env sanitization, `findNodeBinary`).
+- `sandbox/src/core/worker-main.ts` — detached per-VM worker entry (binds
+  `worker.sock` as the lock, serves `vm.hello/get/start/stop` + attach/forwards).
+- `sandbox/src/cli/vb.ts` — the `vb` CLI (verbs + exit-code contract; bin entry
+  `dist/cli/vb.js`).
+- `sandbox/src/main/main.ts` — Electron shell as pure client: registry
+  enumeration + reconcile-on-touch, VM ops over `core/client.ts`, serial
+  console bridge; never stops VMs on quit.
 - `sandbox/src/core/qemu.ts` — emits `valencebox.proxy_port`,
   `valencebox.proxy_token`, `valencebox.share_port`, `valencebox.secrets` on
   the kernel cmdline; `-nic none` + mux chardev/virtserialport are the only
@@ -302,8 +335,9 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
   WebDAV share config and MITM CA cert passed via `-fw_cfg` entries.
 - `sandbox/src/core/mux-channel.ts` — framed multiplexed tunnel host side
   (protocol: `sandbox/docs/mux-protocol.md`).
-- `sandbox/src/core/port-forwards.ts` — host TCP listeners bridged over mux
-  streams.
+- `sandbox/src/core/port-forwards.ts` — per-VM forward Unix sockets bridged
+  over mux streams (socket inversion; the legacy host-TCP listener was deleted
+  with the P3 repoint).
 - `sandbox/guest/guest-mux/` — the guest-side Rust daemon (static musl, zero
   crates; built by a `rust:1-alpine` stage in `guest/Dockerfile`), runs as
   `valencebox-mux.service`.
@@ -335,6 +369,8 @@ Place in the Electron `userData` dir (`~/.config/ValenceBox/` on Linux).
 ## Key docs
 
 - **`sandbox/docs/qemu.md` — current implementation summary plus historical rewrite plan.**
+- `sandbox/docs/vb-cli.md` — `vb` CLI: verbs, exit-code contract, state layout, socket trust, SSH recipes, stop semantics.
+- `sandbox/docs/CONFIG.md` — full `sandbox.config.json` reference with recipes (corporate chaining, guest CA, port forwards).
 - `sandbox/docs/mitm-plan.md` — MITM egress proxy plan and current status.
 - `sandbox/README.md` — architecture overview.
 - `sandbox/HARDENING.md` — security-relevant implementation evidence and known gaps.
