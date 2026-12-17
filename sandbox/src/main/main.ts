@@ -1,105 +1,64 @@
-// Electron main process: owns the HTTP share + egress proxy + VmManager (QEMU),
-// bridges to renderer.
+// Electron main process — a CLIENT among equals (design item 36). There is no
+// in-process engine path: VM enumeration goes through the directory registry
+// (core/registry.ts) and every VM operation goes through core/client.ts over
+// the per-VM worker socket — the exact code path `vb` uses. Workers own their
+// VMs, so closing this window never stops a VM (CUJ 6).
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from "electron";
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
-import { VmManager } from "../core/vm-manager";
-import { HttpShare } from "../core/http-share";
-import { EgressProxy, parseTransparentTarget } from "../core/egress-proxy";
-import { paths } from "./asset-paths";
-import { IPC, VmCondition } from "../shared/ipc";
-import { SandboxAppConfig, validateNetworkConfig, loadAppConfigFile, ConfigLoadError } from "../config";
-import { buildProxyConfig, resolveHostConfig, resolvePortForwards, shareConfigPayload, secretPlaceholdersArg, GUEST_PROXY_RELAY_PORT, GUEST_SHARE_RELAY_PORT } from "../core/spec";
-import { GuestArch, selectGuest, x86_64Profile, aarch64Profile } from "../core/guest-profile";
-import { ShutdownCoordinator, withTimeout } from "../core/shutdown";
-import { cleanupRuntimeDir, resolveWorkspaceDir } from "../core/workspace";
-import { startTcpPortForwards, PortForwardHandle } from "../core/port-forwards";
+import { MuxStream } from "../core/mux-channel";
+import { Registry, verifyBaseImage } from "../core/registry";
+import { VmClient, spawnAndConnect } from "../core/client";
+import { runArbitration } from "../core/arbitration";
+import { egressSummary, resolveHostConfig, HostConfig } from "../core/spec";
+import { stateLine } from "../core/state";
+import {
+  SandboxAppConfig,
+  ConfigLoadError,
+  loadAppConfigFile,
+  resolveAppConfig,
+  validateNetworkConfig,
+} from "../config";
+import { discoverPaths } from "./asset-paths";
+import { IPC, OpResult, UiStatus, VmRow } from "../shared/ipc";
 
-// Guest-side mux relay ports come from core/spec.ts (shared with the P2 worker).
-
-/**
- * Cross-process start-path lock (design P0 item 4b).
- *
- * The app deliberately does NOT hold QEMU's `root.qcow2` write lock: QEMU
- * takes that lock when it opens the image read-write (spike L3 is exactly this
- * collision), so the app cannot hold it and also boot QEMU. Instead the start
- * path claims an `O_EXCL` lockfile (pid + boot generation) in the state dir;
- * a second instance refuses instead of dying mid-boot.
- *
- * Residual race window (documented, accepted): between the stale-pid probe
- * below and the QEMU spawn, another QEMU can still take the qcow2 write lock
- * first — QEMU then fails closed at startup with `Failed to get "write" lock`
- * rather than corrupting anything. P2 replaces the pid-only liveness check
- * with pid + boot-generation nonce verification in the worker lock.
- */
-interface StateLock {
-  generation: string;
-  release(): void;
-}
-
-function pidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (err: any) { return err.code === "EPERM"; }
-}
-
-function acquireStateLock(userDataDir: string): StateLock {
-  const lockPath = path.join(userDataDir, "valencebox.lock");
-  fs.mkdirSync(userDataDir, { recursive: true });
-  const generation = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, generation, startedAt: new Date().toISOString() }));
-      } finally {
-        fs.closeSync(fd);
-      }
-      return {
-        generation,
-        release() { try { fs.unlinkSync(lockPath); } catch { /* already gone */ } },
-      };
-    } catch (err: any) {
-      if (err.code !== "EEXIST") throw err;
-      let holder: { pid?: number } = {};
-      try { holder = JSON.parse(fs.readFileSync(lockPath, "utf8")); } catch { /* unreadable → treat as stale */ }
-      if (holder.pid && holder.pid !== process.pid && pidAlive(holder.pid)) {
-        throw new Error(
-          `another ValenceBox instance (pid ${holder.pid}) holds the VM state lock — ` +
-          `stop it before starting a second one (${lockPath})`,
-        );
-      }
-      // Stale lock from a crashed instance (pid dead or file unreadable):
-      // reap it and retry once.
-      try { fs.unlinkSync(lockPath); } catch { /* raced; retry will EEXIST again */ }
-    }
-  }
-  throw new Error(`could not acquire VM state lock: ${lockPath}`);
-}
+const paths = discoverPaths();
+const registry = new Registry({ paths, log: (m) => console.log(`[registry] ${m}`) });
 
 let win: BrowserWindow | null = null;
-let vm: VmManager | null = null;
-let share: HttpShare | null = null;
-let proxy: EgressProxy | null = null;
-let forwardHandle: PortForwardHandle | null = null;
-let runtimeDir: string | null = null;
-let stateLock: StateLock | null = null;
-let quitting = false;
-let detectedAccel: { name: string; available: boolean } | undefined;
-// Loaded once at startup so both the IPC handlers and the VM launcher share it.
+// Loaded once at startup (fail-closed); shared by the IPC handlers and start.
 let appCfg: SandboxAppConfig = {};
+let hostCfg: HostConfig = resolveHostConfig({});
+let rows: VmRow[] = [];
+let selected: string | undefined;
+/** Enumeration/reconcile failure shown in the UI (fail-closed display). */
+let uiError: string | undefined;
+/** Live serial-console bridge to the selected VM's worker (attach stream). */
+let attach: { id: string; client: VmClient; stream: MuxStream } | undefined;
+let pollTimer: NodeJS.Timeout | undefined;
+let refreshing = false;
+let quitting = false;
 
-// Non-fatal VM conditions (structured {name, code, message}) surfaced over IPC.
-const vmConditions: VmCondition[] = [];
-function addVmCondition(c: Omit<VmCondition, "at">) {
-  vmConditions.push({ ...c, at: Date.now() });
-  // Push an updated status so a bind failure that happens after "ready" is
-  // visible without waiting for the next poll.
-  sendToWindow(IPC.onStatus, {
-    phase: vm?.running ? "ready" : "boot",
-    bootMs: vm?.bootMs,
-    conditions: vmConditions,
-  } as const);
+function appVersion(): string {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", "..", "package.json"), "utf8")).version ?? "0.0.0");
+  } catch {
+    return "0.0.0";
+  }
+}
+
+/**
+ * Config precedence (design "HostConfig"): VALENCEBOX_CONFIG >
+ * `<state-dir>/sandbox.config.json`; the Electron userData location remains a
+ * compatibility fallback read ONLY by this shell. Fail-closed either way.
+ */
+function loadElectronConfig(): { cfg: SandboxAppConfig; source: string } {
+  const stateFile = path.join(paths.stateRoot, "sandbox.config.json");
+  if (process.env.VALENCEBOX_CONFIG || fs.existsSync(stateFile)) {
+    return resolveAppConfig({ stateDir: paths.stateRoot });
+  }
+  const userData = app.getPath("userData");
+  return { cfg: loadAppConfigFile(userData), source: path.join(userData, "sandbox.config.json") };
 }
 
 // GPU acceleration must be toggled before app "ready". The renderer only uses
@@ -112,13 +71,12 @@ try {
   }
 } catch {
   // userData path unavailable this early, or a broken config — the fail-closed
-  // load in whenReady surfaces the error to the user and refuses to boot.
+  // load in whenReady surfaces the error to the user and refuses to start.
 }
 
-// Single-instance guard (design P0 item 4b): a second app instance must refuse
-// instead of racing the first one for the shared root.qcow2. The Electron lock
-// covers app-vs-app; the O_EXCL state lockfile in startVm() covers the start
-// path across processes (see acquireStateLock).
+// Single-instance guard: one UI window per machine profile. Engine-level
+// contention (two clients starting the same VM) is arbitrated by the per-VM
+// worker lock, not here.
 if (!app.requestSingleInstanceLock()) {
   console.error("[startup] another ValenceBox instance is already running — this instance will exit.");
   quitting = true;
@@ -133,19 +91,17 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 // Minimal menu: drops the default reload (Ctrl/Cmd+R) and force-reload
-// accelerators (which would reload the renderer and kick the terminal back
-// to the serial fallback) and the edit menu (Cmd+C/V would steal terminal
-// copy/paste — the terminal now uses Ctrl+Shift+C/V instead).
+// accelerators (which would reload the renderer and drop the serial console
+// bridge) and the edit menu (Cmd+C/V would steal terminal copy/paste — the
+// terminal now uses Ctrl+Shift+C/V instead).
 function buildMenu() {
   const template: Electron.MenuItemConstructorOptions[] = [
-    ...(process.platform === "darwin"
-      ? [{ role: "appMenu" as const }]
-      : []),
+    ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
     { role: "fileMenu" },
     {
       label: "View",
       submenu: [
-        // No accelerator on purpose: reloads the renderer (to test PTY
+        // No accelerator on purpose: reloads the renderer (to test console
         // re-attach) without re-introducing the Ctrl/Cmd+R binding.
         { label: "Reload Window", click: () => win?.webContents.reload() },
         { role: "toggleDevTools" },
@@ -185,28 +141,219 @@ function sendToWindow(channel: string, ...args: any[]) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
 }
 
-function registerIpc() {
-  ipcMain.handle(IPC.getStatus, () => {
-    const swapCtrlCmd = appCfg.swapCtrlCmd ?? false;
-    if (!vm) return { phase: "boot", swapCtrlCmd, conditions: vmConditions } as const;
-    return {
-      phase: vm.running ? "ready" as const : "stopped" as const,
-      bootMs: vm.bootMs,
-      accel: detectedAccel?.name,
-      accelAvailable: detectedAccel?.available,
-      ptyConnected: vm.ptyConnected,
-      swapCtrlCmd,
-      conditions: vmConditions,
+function statusSnapshot(): UiStatus {
+  return {
+    vms: rows,
+    selected,
+    attached: !!attach,
+    error: uiError,
+    swapCtrlCmd: appCfg.swapCtrlCmd ?? false,
+  };
+}
+
+function pushStatus() {
+  sendToWindow(IPC.onStatus, statusSnapshot());
+}
+
+// ---- registry view (reconcile-on-touch: Electron enumeration is a v1
+// reconcile trigger, exactly like `vb ls`) ----
+
+async function refresh(): Promise<void> {
+  if (refreshing || quitting) return;
+  refreshing = true;
+  try {
+    try {
+      await registry.reconcile({ reap: true });
+    } catch (err: any) {
+      uiError = `reconcile failed: ${err.message}`;
+    }
+    const entries = await registry.list();
+    const next: VmRow[] = [];
+    for (const e of entries) {
+      let status = e.status;
+      if (e.meta) {
+        // Live probe over the worker socket (same as `vb ls`); the
+        // registry-derived status stands when nothing answers.
+        try {
+          const c = await VmClient.connect({ runtimeDir: paths.vmRuntimeDir(e.id), connectTimeoutMs: 1_500, buildVersion: appVersion() });
+          status = (await c.get()).state;
+          c.close();
+        } catch {
+          /* not running / unreachable — derived status stands */
+        }
+      }
+      next.push({
+        id: e.id,
+        state: stateLine(status),
+        running: ["running", "starting", "stopping"].includes(status.state),
+        egress: e.meta ? egressSummary(e.meta.spec.egress) : "—",
+        resources: e.meta ? `${e.meta.spec.memMb}MiB/${e.meta.spec.smp}cpu` : "—",
+        workspace: e.meta ? e.meta.workspaceDir : `(${e.metaError ?? "no meta"})`,
+        metaError: e.metaError,
+      });
+    }
+    rows = next;
+    if (!selected || !rows.some((r) => r.id === selected)) {
+      selected = rows.find((r) => r.running)?.id ?? rows[0]?.id;
+    }
+    uiError = undefined;
+  } catch (err: any) {
+    uiError = `enumerate failed: ${err.message}`;
+  } finally {
+    refreshing = false;
+    await syncAttach();
+    pushStatus();
+  }
+}
+
+// ---- serial console bridge (attach stream of the selected VM) ----
+
+function teardownAttach(): void {
+  const a = attach;
+  attach = undefined;
+  if (!a) return;
+  try {
+    a.stream.destroy();
+  } catch {
+    /* already down */
+  }
+  a.client.close();
+}
+
+async function syncAttach(): Promise<void> {
+  const row = rows.find((r) => r.id === selected);
+  const want = !!row && row.running;
+  if (attach && (!want || attach.id !== selected)) teardownAttach();
+  if (!want || attach) return;
+  const client = await VmClient.connect({ runtimeDir: paths.vmRuntimeDir(selected!), connectTimeoutMs: 3_000, buildVersion: appVersion() }).catch(() => undefined);
+  if (!client) return; // not attachable this tick (starting, or the worker just died): next refresh retries
+  try {
+    const stream = await client.attach();
+    attach = { id: selected!, client, stream };
+    stream.on("data", (chunk: Buffer) => sendToWindow(IPC.onSerial, chunk.toString("utf8")));
+    const drop = () => {
+      if (attach?.stream === stream) {
+        teardownAttach();
+        pushStatus();
+      }
     };
+    stream.once("close", drop);
+    stream.once("error", drop);
+  } catch {
+    client.close();
+  }
+}
+
+// ---- VM operations (identical code path to the vb verbs) ----
+
+async function startVm(id: string): Promise<OpResult> {
+  try {
+    validateNetworkConfig(appCfg);
+    const entry = await registry.status(id);
+    if (!entry.meta) {
+      throw new Error(`cannot start '${id}': ${entry.metaError ?? "no meta"} — create it first ('vb create ${id} --workspace <dir>')`);
+    }
+    const st = entry.status.state;
+    if (st === "running" || st === "starting" || st === "stopping") {
+      throw new Error(`vm '${id}' is already ${st}${entry.workerPid ? ` (worker pid ${entry.workerPid})` : ""}`);
+    }
+    const base = verifyBaseImage(paths.basesDir(), entry.meta.baseHash);
+    const extraArgs: string[] = [];
+    if (!base.ok) {
+      // The UI deliberately offers no override button: the override is an
+      // explicit terminal action so it cannot be clicked by accident.
+      throw new Error(`base image check failed: ${base.reason} — override from a terminal: vb start ${id} --allow-base-mismatch`);
+    }
+    const spec = entry.meta.spec;
+    let overlayActualBytes = 0;
+    try {
+      const info = await registry.imageInfo(path.join(paths.vmDir(id), "overlay.qcow2"));
+      overlayActualBytes = Number(info["actual-size"] ?? 0);
+    } catch {
+      /* size unknown — floor-only check */
+    }
+    const arb = await runArbitration({
+      paths,
+      registry,
+      vmId: id,
+      workspaceDir: spec.workspaceDir ?? entry.meta.workspaceDir,
+      memMb: spec.memMb,
+      balloonFloorMb: spec.balloonFloorMb,
+      overlayActualBytes,
+      stdinIsTty: false,
+      yes: true,
+      skipGate: true, // the workspace gate ran at create; meta is authoritative
+    });
+    for (const w of arb.warnings) console.warn(`[start:${id}] warning: ${w}`);
+
+    // The worker reads its HostConfig from this file; per-VM runtime dir keeps
+    // concurrent starts of different VMs independent.
+    fs.mkdirSync(paths.vmRuntimeDir(id), { recursive: true, mode: 0o700 });
+    const hostConfigPath = path.join(paths.vmRuntimeDir(id), "host-config.json");
+    fs.writeFileSync(hostConfigPath, JSON.stringify(hostCfg));
+
+    const client = await spawnAndConnect({
+      vmId: id,
+      stateDir: paths.stateRoot,
+      runtimeDir: paths.vmRuntimeDir(id),
+      resourceRoot: paths.resourceRoot,
+      imagesRoot: paths.imagesRoot,
+      hostConfigPath,
+      workerEntry: path.join(__dirname, "..", "core", "worker-main.js"),
+      extraArgs,
+      // nodeBinary omitted: spawnWorker resolves the system Node (never the
+      // Electron binary) via findNodeBinary().
+    });
+    client.close();
+    selected = id;
+    void refresh();
+    return { ok: true };
+  } catch (err: any) {
+    console.error(`[start:${id}] failed:`, err);
+    return { ok: false, error: err.message };
+  }
+}
+
+async function stopVm(id: string): Promise<OpResult> {
+  let client: VmClient;
+  try {
+    client = await VmClient.connect({ runtimeDir: paths.vmRuntimeDir(id), connectTimeoutMs: 3_000, buildVersion: appVersion() });
+  } catch {
+    return { ok: true }; // no-op contract (same as `vb stop`): stopping a stopped VM succeeds
+  }
+  try {
+    await client.stop();
+  } catch (err: any) {
+    client.close();
+    console.error(`[stop:${id}] failed:`, err);
+    return { ok: false, error: err.message };
+  }
+  client.close();
+  // The worker runs out its stop grace on its own; the poll loop shows
+  // stopping → stopped. The UI never blocks on it.
+  void refresh();
+  return { ok: true };
+}
+
+function registerIpc() {
+  ipcMain.handle(IPC.getStatus, () => statusSnapshot());
+  ipcMain.handle(IPC.refresh, async () => {
+    await refresh();
+    return statusSnapshot();
   });
-  ipcMain.on(IPC.serialInput, (_e, data: string) => vm?.sendInput(data));
-  ipcMain.on(IPC.ptyInput, (_e, data: Uint8Array) => vm?.sendPtyInput(data));
-  ipcMain.on(IPC.ptyResize, (_e, cols: number, rows: number) => vm?.resizePty(cols, rows));
-  ipcMain.handle(IPC.setBalloon, (_e, mb: number) => {
-    if (typeof mb !== "number" || !Number.isFinite(mb)) return;
-    return vm?.setBalloon(mb);
+  ipcMain.handle(IPC.select, async (_e, id: unknown): Promise<OpResult> => {
+    if (typeof id !== "string" || !rows.some((r) => r.id === id)) return { ok: false, error: "unknown vm" };
+    if (attach && attach.id !== id) teardownAttach();
+    selected = id;
+    await syncAttach();
+    pushStatus();
+    return { ok: true };
   });
-  ipcMain.handle(IPC.getBalloon, () => vm ? vm.getBalloon() : null);
+  ipcMain.handle(IPC.start, (_e, id: unknown) => (typeof id === "string" ? startVm(id) : Promise.resolve({ ok: false, error: "bad id" } as OpResult)));
+  ipcMain.handle(IPC.stop, (_e, id: unknown) => (typeof id === "string" ? stopVm(id) : Promise.resolve({ ok: false, error: "bad id" } as OpResult)));
+  ipcMain.on(IPC.serialInput, (_e, data: unknown) => {
+    if (typeof data === "string" && attach) attach.stream.write(data);
+  });
   // Terminal copy/paste (Ctrl+Shift+C/V) — main-process clipboard so it works
   // regardless of renderer secure-context / permission state on file://.
   ipcMain.handle(IPC.clipboardRead, () => clipboard.readText());
@@ -215,238 +362,17 @@ function registerIpc() {
   });
 }
 
-async function startVm() {
-  if (quitting) return;
-  try {
-    validateNetworkConfig(appCfg);
-  } catch (err: any) {
-    console.error("[network] config validation failed:", err.message);
-    sendToWindow(IPC.onStatus, { phase: "error", error: err.message });
-    return;
-  }
-  // Cross-process start-path lock (see acquireStateLock).
-  try {
-    stateLock = acquireStateLock(app.getPath("userData"));
-  } catch (err: any) {
-    console.error("[startup] state lock refused:", err.message);
-    sendToWindow(IPC.onStatus, { phase: "error", error: err.message });
-    return;
-  }
-  // Strict network containment is the only mode (design P1 item 12): the
-  // platform gate and the legacy SLIRP fallback are deleted — the tunnel is
-  // boot-verified on Linux, macOS and Windows (spike PR #9).
-  console.log("[network] mode: strict (virtio-serial mux tunnel, no NIC)");
-  const hostCfg = resolveHostConfig(appCfg);
-  const tmpDir = fs.mkdtempSync(path.join(app.getPath("userData"), "qemu-"));
-  runtimeDir = tmpDir;
-
-  // Resolve guest architecture before checking images (paths differ by arch)
-  const guestArch = selectGuest(
-    appCfg.guest,
-    (arch) => paths.qemuBinaryExists(arch),
-    (arch) => fs.existsSync(paths.rootQcow2Path(arch)),
-  );
-
-  const rootImage = paths.rootQcow2Path(guestArch);
-  if (!fs.existsSync(rootImage)) {
-    sendToWindow(IPC.onStatus, { phase: "error", error: `${path.basename(rootImage)} not found — run \`npm run images\` first` });
-    return;
-  }
-
-  // Start HTTP share server (WebDAV) before QEMU so port+token are ready for fw_cfg
-  const workspaceDir = resolveWorkspaceDir(appCfg, app.getPath("userData"), "default");
-  share = new HttpShare();
-  const shareCfg = await share.start(workspaceDir);
-  if (quitting) return;
-  console.log(`[share] WebDAV on 127.0.0.1:${shareCfg.port}, token=${shareCfg.token.slice(0, 8)}...`);
-  console.log(`[share] workspace: ${workspaceDir}`);
-
-  // Write a marker file that unison on the guest checks before syncing.
-  // If the davfs2 mount drops, the marker becomes inaccessible and unison
-  // refuses to start — preventing the guest from deleting everything under
-  // the false assumption that the host workspace is empty.
-  const markerPath = path.join(workspaceDir, ".valence-sync-marker");
-  fs.writeFileSync(markerPath, "");
-  console.log(`[share] sync marker at ${markerPath}`);
-
-  const workspaceImage = paths.workspaceQcow2Path(guestArch);
-  if (!fs.existsSync(workspaceImage)) {
-    sendToWindow(IPC.onStatus, { phase: "error", error: `${path.basename(workspaceImage)} not found — run \`npm run images\` first` });
-    return;
-  }
-
-  const profile = guestArch === "aarch64"
-    ? aarch64Profile(
-        rootImage,
-        workspaceImage,
-        paths.kernelPath(guestArch),
-        paths.initrdPath(guestArch),
-      )
-    : x86_64Profile(
-        rootImage,
-        workspaceImage,
-        path.join(paths.imagesDir(), "vmlinuz.bin"),
-        path.join(paths.imagesDir(), "initramfs.bin"),
-      );
-
-  // ---- Egress proxy setup (policy resolved in core/spec.ts) ----
-  // Per-VM state layout (design P1 item 14; the P2 registry formalizes the
-  // directory): the proxy log and tokens live under the VM dir — a shared
-  // userData proxy.log interleaves VMs and is useless as an audit artifact.
-  const vmDir = paths.vmDir("default");
-  fs.mkdirSync(path.join(vmDir, "logs"), { recursive: true });
-  fs.chmodSync(vmDir, 0o700);
-  const proxyCfg = buildProxyConfig(appCfg.egress);
-  const caDir = path.join(app.getPath("userData"), "mitm-ca");
-  const proxyLogFile = path.join(vmDir, "logs", "proxy.log");
-  proxy = new EgressProxy(proxyCfg, caDir, proxyLogFile);
-  await proxy.start();
-  if (quitting) return;
-  const proxyPort = proxy.port;
-  console.log(`[egress-proxy] listening on 127.0.0.1:${proxyPort} (policy=${proxyCfg.policy}${proxyCfg.upstreamProxy ? ", upstream chaining" : ""})`);
-  // Per-VM token file (0600): egress + share tokens. Written fresh each boot;
-  // the P2 worker reads it instead of receiving tokens via argv.
-  fs.writeFileSync(
-    path.join(vmDir, "proxy.token"),
-    JSON.stringify({ proxyToken: proxyCfg.authToken, shareToken: shareCfg.token }) + "\n",
-    { mode: 0o600 },
-  );
-
-  // Write WebDAV share config for delivery via QEMU fw_cfg. The guest reaches
-  // the share through its local mux relay, so the fw_cfg port is the guest
-  // relay port, not the host TCP port.
-  const shareConfigFile = path.join(tmpDir, "share-config.json");
-  fs.writeFileSync(
-    shareConfigFile,
-    shareConfigPayload(GUEST_SHARE_RELAY_PORT, shareCfg.token),
-    { mode: 0o600 },
-  );
-
-  // If MITM is enabled, copy the CA cert for delivery via fw_cfg. A configured
-  // egress.guestCaFile takes precedence (corporate inspection CA / internal
-  // root provisioned into the guest trust store).
-  let mitmCaFile: string | undefined;
-  if (appCfg.egress?.guestCaFile) {
-    const p = appCfg.egress.guestCaFile.startsWith("~")
-      ? path.join(os.homedir(), appCfg.egress.guestCaFile.slice(1))
-      : appCfg.egress.guestCaFile;
-    try {
-      fs.accessSync(p);
-    } catch {
-      throw new Error(`egress.guestCaFile: file not found: ${p}`);
-    }
-    mitmCaFile = path.join(tmpDir, "mitm-ca.pem");
-    fs.copyFileSync(p, mitmCaFile);
-    fs.chmodSync(mitmCaFile, 0o600);
-    console.log(`[egress-proxy] guest CA cert copied for fw_cfg: ${mitmCaFile} (from ${p})`);
-  } else if (proxy.runtimeConfig.enableMitm && proxy.ca) {
-    mitmCaFile = path.join(tmpDir, "mitm-ca.pem");
-    fs.copyFileSync(proxy.ca.cert, mitmCaFile);
-    fs.chmodSync(mitmCaFile, 0o600);
-    console.log(`[egress-proxy] CA cert copied for fw_cfg: ${mitmCaFile}`);
-  }
-
-  // Secret placeholders for the guest kernel cmdline: "ENV=ph,ENV2=ph"
-  // (URL-safe, no spaces) — references only, never values.
-  const secretPlaceholders = secretPlaceholdersArg(proxyCfg.secrets);
-
-  const portForwards = resolvePortForwards(appCfg);
-
-  vm = new VmManager({
-    memoryMB: hostCfg.defaultMemMb,
-    smp: hostCfg.defaultSmp,
-    tmpDir,
-    paths,
-    accel: hostCfg.accel,
-    guestProfile: profile,
-    kernelCmdline: profile.kernelCmdline,
-    rootImage,
-    workspaceImage,
-    shareConfigFile,
-    mitmCaFile,
-    balloonFloorMb: hostCfg.balloonFloorMb,
-    // Strict mode: the guest relays through local mux ports; the cmdline
-    // carries the guest relay ports (the daemon reads them, with fallbacks).
-    proxyPort: GUEST_PROXY_RELAY_PORT,
-    sharePort: GUEST_SHARE_RELAY_PORT,
-    proxyToken: proxyCfg.authToken,
-    proxySecrets: secretPlaceholders,
-    portForwards,
-  });
-
-  vm.on("serial:data", (chunk: string) => sendToWindow(IPC.onSerial, chunk));
-  vm.on("serial:connected", () => console.log("[qemu] serial connected"));
-  vm.on("serial:error", (err: Error) => {
-    console.error("[qemu] serial error:", err);
-    sendToWindow(IPC.onStatus, { phase: "error", error: err.message });
-  });
-  vm.on("serial:closed", () => {
-    console.log("[qemu] serial closed");
-    sendToWindow(IPC.onStatus, { phase: "stopped" });
-  });
-  vm.on("pty:data", (chunk: Uint8Array) => sendToWindow(IPC.onPtyData, chunk));
-  vm.on("pty:closed", () => sendToWindow(IPC.onPtyClosed));
-  vm.on("qmp:event", (event: string) => {
-    console.log("[qemu] QMP event:", event);
-  });
-  vm.on("accel", (info: { name: string; available: boolean }) => {
-    detectedAccel = info;
-    console.log(`[qemu] accelerator: ${info.name}${info.available ? "" : " (unavailable — using TCG fallback)"}`);
-  });
-
-  try {
-    await vm.start();
-    if (quitting) return;
-
-    // Route mux streams into the in-process proxy/share servers and expose
-    // host→guest TCP port forwards over the tunnel.
-    if (vm.mux) {
-      const mux = vm.mux;
-      mux.onStream((target, stream) => {
-        if (target === "proxy" && proxy) {
-          proxy.injectConnection(stream);
-        } else if (target === "share" && share) {
-          share.injectConnection(stream);
-        } else if (target.startsWith("tproxy:") && proxy) {
-          const parsed = parseTransparentTarget(target);
-          if (!parsed) {
-            throw new Error(`malformed tproxy target '${target}'`);
-          }
-          proxy.injectTransparentConnection(stream, parsed.host, parsed.port);
-        } else {
-          throw new Error(`unknown mux target '${target}'`);
-        }
-      });
-      forwardHandle = startTcpPortForwards(mux, portForwards, addVmCondition);
-      mux.on("closed", () => {
-        console.log("[mux] channel closed");
-        forwardHandle?.close();
-      });
-    }
-
-    sendToWindow(IPC.onStatus, {
-      phase: "ready", bootMs: vm.bootMs,
-      accel: detectedAccel?.name, accelAvailable: detectedAccel?.available,
-      swapCtrlCmd: appCfg.swapCtrlCmd ?? false,
-      conditions: vmConditions,
-    });
-  } catch (e: any) {
-    sendToWindow(IPC.onStatus, { phase: "error", error: e.message });
-    console.error("[qemu] failed to start:", e);
-    // The VM never came up: release the start-path lock so the next attempt
-    // (or the next instance) is not blocked by us.
-    stateLock?.release();
-    stateLock = null;
-  }
-}
-
 app.whenReady().then(async () => {
   if (quitting) return;
   // Fail-closed config load (design P0 item 3/4a): a broken config aborts with
   // a dialog + log line naming the file and parse position — never `{}` = open
   // egress.
   try {
-    appCfg = loadAppConfigFile(app.getPath("userData"));
+    const { cfg, source } = loadElectronConfig();
+    appCfg = cfg;
+    validateNetworkConfig(cfg);
+    hostCfg = resolveHostConfig(cfg);
+    console.log(`[config] loaded from ${source}`);
   } catch (err: any) {
     const msg = err instanceof ConfigLoadError ? err.message : String(err?.message ?? err);
     console.error(`[config] ${msg}`);
@@ -456,7 +382,10 @@ app.whenReady().then(async () => {
   }
   registerIpc();
   await createWindow();
-  if (!quitting) await startVm();
+  await refresh().catch((err) => console.error("[startup] enumerate failed:", err));
+  // Client-side view refresh: registry rescan + live probe. The workers own
+  // their VMs; the UI only watches and commands over the sockets.
+  pollTimer = setInterval(() => void refresh(), 2_000);
 }).catch((err) => {
   if (!quitting) console.error("[startup] failed:", err);
 });
@@ -465,36 +394,10 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-const shutdown = new ShutdownCoordinator([
-  {
-    name: "VM stop", timeoutMs: 31_000,
-    stop: async () => {
-      try { await withTimeout(vm?.stop() ?? Promise.resolve(), 30_000, "QEMU stop"); }
-      catch (err) { vm?.forceStop(); throw err; }
-    },
-  },
-  { name: "port forwards", timeoutMs: 2_000, stop: async () => { forwardHandle?.close(); } },
-  { name: "proxy stop", timeoutMs: 2_000, stop: async () => { await proxy?.stop(); } },
-  { name: "share stop", timeoutMs: 2_000, stop: async () => { await share?.stop(); } },
-  {
-    name: "runtime cleanup", timeoutMs: 2_000,
-    stop: async () => {
-      if (vm?.running) throw new Error("Runtime files retained because QEMU is still running");
-      if (runtimeDir) await cleanupRuntimeDir(runtimeDir);
-      // Release the start-path lock only after QEMU is gone.
-      stateLock?.release();
-      stateLock = null;
-    },
-  },
-], (code) => app.exit(code), () => {
-  vm?.forceStop();
-  forwardHandle?.close();
-  proxy?.forceStop();
-  share?.forceStop();
-});
-
-app.on("before-quit", (e) => {
-  e.preventDefault();
+app.on("will-quit", () => {
   quitting = true;
-  void shutdown.request();
+  if (pollTimer) clearInterval(pollTimer);
+  // Deliberately NO VM shutdown here: VMs outlive the UI (design CUJ 6). The
+  // only local resources are our client sockets.
+  teardownAttach();
 });

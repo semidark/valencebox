@@ -24,9 +24,8 @@ import { generate as selfsignedGenerate } from "selfsigned";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { EgressProxy } from "../src/core/egress-proxy";
-import { startTcpPortForwards } from "../src/core/port-forwards";
+import { startForwardSockets } from "../src/core/port-forwards";
 import { Paths } from "../src/core/paths";
-import { getRandomFreePort } from "../src/core/transports";
 
 // Explicit asset roots (design P1 item 9): tools construct Paths directly,
 // exactly like the future `vb` CLI will — no Electron discovery involved.
@@ -121,7 +120,7 @@ async function main() {
     // Host-side switch: during S1 the "proxy" stream goes to the raw server
     // (isolates tunnel+relay), afterwards to EgressProxy (full chain).
     let sink: "raw" | "proxy" = "proxy";
-    const sshPort = await getRandomFreePort();
+    const sshSock = path.join(tmpDir, "ssh.sock");
 
     // ---- boot VM ----
     const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
@@ -149,7 +148,7 @@ async function main() {
       proxyPort: GUEST_PROXY_RELAY,
       sharePort: 8081,
       proxyToken: TOKEN,
-      portForwards: [{ hostPort: sshPort, guestPort: 22, label: "bench ssh (mux)" }],
+      portForwards: [{ guestPort: 22, name: "ssh", label: "bench ssh (mux)" }],
     });
     console.log("booting (strict, -nic none)...");
     const t0 = Date.now();
@@ -164,7 +163,7 @@ async function main() {
         share.injectConnection(stream);
       } else throw new Error(`unknown mux target '${target}'`);
     });
-    forwards = startTcpPortForwards(mux, [{ hostPort: sshPort, guestPort: 22, label: "bench ssh (mux)" }]);
+    forwards = startForwardSockets(mux, tmpDir, [{ guestPort: 22, name: "ssh", label: "bench ssh (mux)" }]);
 
     await vm.waitSerial(/login:/, 180000);
     (globalThis as any).__benchVm = vm;
@@ -174,7 +173,7 @@ async function main() {
       execFile("ssh", [
         "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
         "-o", "IdentitiesOnly=yes", "-i", path.join(paths.imagesDir(), "vm-debug"),
-        "-p", String(sshPort), "root@127.0.0.1", "echo READY",
+        "-o", `ProxyCommand=nc -U ${sshSock}`, "root@bench-guest", "echo READY",
       ], { timeout: 30000 }, (e, out) => (e ? rej(e) : res(String(out))));
     });
     if (!matter.includes("READY")) throw new Error("ssh into guest failed");
@@ -185,7 +184,7 @@ async function main() {
         execFile("ssh", [
           "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
           "-o", "IdentitiesOnly=yes", "-i", path.join(paths.imagesDir(), "vm-debug"),
-          "-p", String(sshPort), "root@127.0.0.1", `bash -lc '${cmd.replace(/'/g, `'\\''`)}'`,
+          "-o", `ProxyCommand=nc -U ${sshSock}`, "root@bench-guest", `bash -lc '${cmd.replace(/'/g, `'\\''`)}'`,
         ], { timeout, maxBuffer: 64 * 1024 * 1024 }, (e, out, err) => {
           if (e) rej(new Error(`ssh cmd failed killed=${(e as any).killed} code=${(e as any).code} signal=${(e as any).signal}: ${e.message} | stderr: ${String(err).slice(0, 400)}`));
           else res(String(out));
@@ -219,7 +218,7 @@ async function main() {
 
       // Probe: is the HOST LISTENER still accepting?
       const tcpProbe = await new Promise<string>((res) => {
-        const c = net.createConnection(sshPort, "127.0.0.1");
+        const c = net.createConnection(sshSock);
         c.setTimeout(3000);
         c.on("connect", () => { c.destroy(); res("listener accepts"); });
         c.on("error", (e: any) => res("listener connect error: " + e.code));

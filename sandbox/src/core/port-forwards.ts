@@ -6,8 +6,8 @@
 // consumer side is `vb __sshbridge <id> <name>` (stdio ↔ socket bridge,
 // `bridgeSocketToStdio` below) because `nc -U` does not exist on Windows.
 //
-// `startTcpPortForwards` remains ONLY for the legacy Electron in-process path
-// until P3 repoints it to the worker; it is deleted with that repoint.
+// The legacy host-TCP listener path (`startTcpPortForwards`) was deleted with
+// the P3 Electron repoint — the in-process engine path it served is gone.
 
 import * as fs from "fs";
 import * as net from "net";
@@ -143,66 +143,3 @@ export function bridgeSocketToStdio(sockPath: string): Promise<void> {
   });
 }
 
-/** Legacy TCP listener path (Electron in-process engine only; deleted in P3). */
-export function startTcpPortForwards(
-  mux: MuxChannel,
-  forwards: PortForward[],
-  onCondition?: PortForwardConditionSink,
-): PortForwardHandle {
-  const servers: net.Server[] = [];
-  const sockets = new Set<net.Socket>();
-
-  const report = (code: string, message: string) => {
-    console.error(`[port-forwards] ${code}: ${message}`);
-    try {
-      onCondition?.({ name: "port-forward", code, message });
-    } catch { /* sink must never break the forward path */ }
-  };
-
-  for (const fwd of forwards) {
-    if ((fwd.protocol ?? "tcp") !== "tcp") {
-      // Config validation rejects UDP forwards in strict mode; this is a
-      // belt-and-suspenders skip for direct callers.
-      console.warn(`[port-forwards] skipping non-TCP forward ${fwd.hostPort}→${fwd.guestPort}`);
-      continue;
-    }
-    const bindIp = fwd.hostIp ?? "127.0.0.1";
-    const label = fwd.label ?? `${bindIp}:${fwd.hostPort}→guest:${fwd.guestPort}`;
-    const srv = net.createServer((sock) => {
-      sockets.add(sock);
-      sock.once("close", () => sockets.delete(sock));
-      mux.openStream(fwdTarget(fwd.guestPort)).then((stream) => {
-        if (sock.destroyed) {
-          stream.destroy();
-          return;
-        }
-        stream.on("error", () => sock.destroy());
-        sock.on("error", () => stream.destroy());
-        sock.on("close", () => stream.destroy());
-        stream.on("close", () => sock.destroy());
-        stream.pipe(sock);
-        sock.pipe(stream);
-      }).catch((err) => {
-        report("MUX_OPEN_FAILED", `${label}: stream open failed: ${err.message}`);
-        sock.destroy();
-      });
-    });
-    // A bind failure (EADDRINUSE on the default 2222 is the common case) must
-    // be a visible VM condition, not just a console line: the VM otherwise
-    // reports ready while the forward the user asked for does not exist.
-    srv.on("error", (err: NodeJS.ErrnoException) => {
-      report(err.code ?? "BIND_FAILED", `${label}: ${err.message}`);
-    });
-    srv.listen(fwd.hostPort, bindIp, () => {
-      console.log(`[port-forwards] ${label} listening`);
-    });
-    servers.push(srv);
-  }
-
-  return {
-    close() {
-      for (const s of servers) s.close();
-      for (const s of sockets) s.destroy();
-    },
-  };
-}
