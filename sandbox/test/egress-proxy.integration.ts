@@ -4,9 +4,22 @@ import * as net from "net";
 import * as tls from "tls";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "os";
 import * as crypto from "crypto";
 import { EgressProxy, ensureMitmCa, ensureLeafCertificate, MitmCa } from "../src/core/egress-proxy";
 import { EgressRuntimeConfig, EgressConfig } from "../src/config";
+
+// Scratch root (design item 6 / F1): honor the SCRATCH env like the boot
+// suites so per-test dirs land in a disposable location instead of the
+// package CWD (bare relative mkdtemp used to drop them in the repo). Per-test
+// dirs are removed individually; the SCRATCH root itself is only removed when
+// this suite created it (an env-provided SCRATCH may be shared).
+const SCRATCH_OWNED = !process.env.SCRATCH;
+const SCRATCH = SCRATCH_OWNED
+  ? fs.mkdtempSync(path.join(os.tmpdir(), "egress-int-"))
+  : process.env.SCRATCH!;
+fs.mkdirSync(SCRATCH, { recursive: true });
+const mkScratch = (prefix: string): string => fs.mkdtempSync(path.join(SCRATCH, prefix));
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -71,7 +84,7 @@ function generateTestKeyPair(tmpDir: string): { key: string; cert: string } {
 // ---- MITM CA + leaf cert generation ----
 
 async function testMitmCertGeneration() {
-  const tmpDir = fs.mkdtempSync("mitm-test-");
+  const tmpDir = mkScratch("mitm-test-");
   try {
     const ca = await createMitmCa(tmpDir);
     assert(fs.existsSync(ca.cert), "CA cert file exists");
@@ -226,7 +239,7 @@ async function testConnectPolicyEnforcement() {
 // ---- MITM secret injection end-to-end ----
 
 async function testMitmSecretInjection() {
-  const tmpDir = fs.mkdtempSync("mitm-test-");
+  const tmpDir = mkScratch("mitm-test-");
   let upstreamServer: https.Server | undefined;
   let proxy: EgressProxy | undefined;
 
@@ -435,7 +448,7 @@ async function testRateLimit() {
 // ---- D9: custom upstream CA verification ----
 
 async function testCustomUpstreamCa() {
-  const tmpDir = fs.mkdtempSync("mitm-ca-test-");
+  const tmpDir = mkScratch("mitm-ca-test-");
   let upstreamServer: https.Server | undefined;
   let proxy: EgressProxy | undefined;
 
@@ -510,7 +523,7 @@ async function testCustomUpstreamCa() {
 // ---- C2: log file sink ----
 
 async function testLogFileSink() {
-  const tmpDir = fs.mkdtempSync("proxylog-");
+  const tmpDir = mkScratch("proxylog-");
   const logFile = path.join(tmpDir, "proxy.log");
   const config: EgressRuntimeConfig = {
     policy: "allowlist", allowHosts: [], denyHosts: ["blocked.example.com"],
@@ -540,7 +553,7 @@ async function testLogFileSink() {
 // ---- Strict-only bind + periodic stats line (design P1 item 14) ----
 
 async function testLoopbackBindAndStatsLine() {
-  const tmpDir = fs.mkdtempSync("proxystats-");
+  const tmpDir = mkScratch("proxystats-");
   const logFile = path.join(tmpDir, "proxy.log");
   const config: EgressRuntimeConfig = {
     policy: "none", allowHosts: [], denyHosts: [],
@@ -593,7 +606,7 @@ async function testRepeatedHeadersPreserved() {
     });
     const plainPort = (plainUpstream.address() as any).port;
 
-    tmpDir = fs.mkdtempSync("mitm-rep-");
+    tmpDir = mkScratch("mitm-rep-");
     const upstreamDir = path.join(tmpDir, "upstream");
     fs.mkdirSync(upstreamDir, { recursive: true });
     const upstreamKeyPair = generateTestKeyPair(upstreamDir);
@@ -855,7 +868,7 @@ async function testSecretForwardThroughUpstreamChain() {
     });
     const upstreamPort = (upstreamProxy.address() as any).port;
 
-    tmpDir = fs.mkdtempSync("secret-chain-");
+    tmpDir = mkScratch("secret-chain-");
     const proxyConfig: EgressRuntimeConfig = {
       policy: "allowlist",
       allowHosts: ["chain-target.test"],
@@ -939,8 +952,10 @@ async function main() {
     console.log("\nALL EGRESS PROXY INTEGRATION TESTS PASSED");
   } catch (err: any) {
     console.error("\nTEST FAILED:", err.message);
+    if (SCRATCH_OWNED) fs.rmSync(SCRATCH, { recursive: true, force: true });
     process.exit(1);
   }
+  if (SCRATCH_OWNED) fs.rmSync(SCRATCH, { recursive: true, force: true });
 }
 
 main();
