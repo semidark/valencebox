@@ -10,7 +10,7 @@ import { execFileSync } from "child_process";
 import { Paths } from "../src/core/paths";
 import { Registry } from "../src/core/registry";
 import { resolveHostConfig, resolveVmSpec } from "../src/core/spec";
-import { VmClient, sanitizeWorkerEnv, spawnAndConnect } from "../src/core/client";
+import { VmClient, findNodeBinary, sanitizeWorkerEnv, spawnAndConnect } from "../src/core/client";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -40,6 +40,21 @@ async function main(): Promise<void> {
   assert(env.SSH_AUTH_SOCK === "/tmp/s", "sock path kept");
   for (const bad of ["WORKSPACE_DIR", "NODE_TLS_REJECT_UNAUTHORIZED", "ELECTRON_RUN_AS_NODE", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "MY_API_KEY"]) {
     assert(env[bad] === undefined, `${bad} stripped`);
+  }
+
+  // ---- node binary resolution (workers never run under the Electron binary) ----
+  assert(findNodeBinary({ ...process.env, VALENCEBOX_NODE: "/opt/node24/bin/node" }) === "/opt/node24/bin/node", "VALENCEBOX_NODE override wins");
+  if (!process.versions.electron) {
+    assert(findNodeBinary({ ...process.env, VALENCEBOX_NODE: undefined }) === process.execPath, "plain node: execPath is the worker runtime");
+    // Simulate running under Electron: the PATH search must find a node, not
+    // the (simulated) Electron binary.
+    try {
+      (process.versions as Record<string, unknown>).electron = "0.0-test";
+      const found = findNodeBinary({ ...process.env, VALENCEBOX_NODE: undefined });
+      assert(/(^|\/)node(\.exe)?$/.test(found), `electron mode: PATH search resolves node (got ${found})`);
+    } finally {
+      delete (process.versions as Record<string, unknown>).electron;
+    }
   }
 
   const workerEntry = path.join(SANDBOX, "dist", "core", "worker-main.js");

@@ -140,6 +140,16 @@ export function resolveStopGraceMs(cfg: Pick<SandboxAppConfig, "stopGraceMs">): 
   return v;
 }
 
+/** One-line effective egress policy rendering (`vb ls` / Electron VM list):
+ * `allowlist(N)` / `denylist(M)` / `OPEN (policy none)` / `OPEN (allowAll)`. */
+export function egressSummary(e: EgressConfig | undefined): string {
+  if (!e) return "OPEN (policy none)";
+  if (e.allowAll) return "OPEN (allowAll)";
+  if (e.policy === "allowlist") return `allowlist(${e.allowHosts?.length ?? 0})`;
+  if (e.policy === "denylist") return `denylist(${e.denyHosts?.length ?? 0})`;
+  return "OPEN (policy none)";
+}
+
 /** Map a loaded app config (Electron sandbox.config.json shape) to HostConfig. */
 export function resolveHostConfig(cfg: SandboxAppConfig): HostConfig {
   return {

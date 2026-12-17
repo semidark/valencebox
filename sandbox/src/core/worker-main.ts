@@ -413,8 +413,13 @@ async function main(): Promise<void> {
     },
   };
 
+  let attachActive = false;
   const onStream: RpcStreamHandler = (target, stream) => {
     if (target === ATTACH_TARGET) {
+      // Single-attach for v1 (design CUJ 2): a second concurrent attach is
+      // refused; read-only shadow viewing is a deferred (P4) feature.
+      if (attachActive) throw new Error("already attached (single-attach v1; detach the other client first)");
+      attachActive = true;
       // Serial console bridge: client bytes → guest serial input, serial
       // output → client. Detach on stream close.
       const onData = (chunk: string): void => {
@@ -422,7 +427,10 @@ async function main(): Promise<void> {
       };
       instance.on("serial:data", onData);
       stream.on("data", (c: Buffer) => instance.manager?.sendInput(c.toString("utf8")));
-      stream.once("close", () => instance.off("serial:data", onData));
+      stream.once("close", () => {
+        attachActive = false;
+        instance.off("serial:data", onData);
+      });
       stream.on("error", () => {});
       return;
     }

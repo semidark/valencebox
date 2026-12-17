@@ -97,6 +97,7 @@ export async function checkWorkspaceUniqueness(input: WorkspaceUniquenessInput):
       throw new ArbitrationError(
         `workspace '${input.workspaceDir}' ${kind === "equal" ? "is the same dir as" : "nests/contains"} vm '${entry.id}' ` +
           `(workspace '${entry.meta.workspaceDir}'); VMs must use disjoint host directories`,
+        4,
       );
     }
   }

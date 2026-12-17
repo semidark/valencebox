@@ -461,7 +461,11 @@ export class ConfigLoadError extends Error {
  * with less containment than the user configured.
  */
 export function loadAppConfigFile(root: string): SandboxAppConfig {
-  const p = path.join(root, "sandbox.config.json");
+  return loadAppConfigFromPath(path.join(root, "sandbox.config.json"));
+}
+
+/** Fail-closed load of an EXPLICIT config file path (missing file = `{}`). */
+export function loadAppConfigFromPath(p: string): SandboxAppConfig {
   let raw: string;
   try {
     raw = fs.readFileSync(p, "utf8");
@@ -499,6 +503,20 @@ export function loadAppConfigFile(root: string): SandboxAppConfig {
     throw new ConfigLoadError(`${p}: "portForwards" must be an array`, p);
   }
   return cfg;
+}
+
+/**
+ * Host-level config source precedence (design "HostConfig"): `--config` flag >
+ * VALENCEBOX_CONFIG env > `<state-dir>/sandbox.config.json`. Fail-closed like
+ * every other config read; returns the source path for error messages.
+ */
+export function resolveAppConfig(opts: { configFlag?: string; stateDir: string }): {
+  cfg: SandboxAppConfig;
+  source: string;
+} {
+  const p =
+    opts.configFlag ?? process.env.VALENCEBOX_CONFIG ?? path.join(opts.stateDir, "sandbox.config.json");
+  return { cfg: loadAppConfigFromPath(p), source: p };
 }
 
 /**

@@ -84,6 +84,13 @@ export interface VmStatus {
   exitCode?: number;
 }
 
+/** One-line state rendering shared by `vb` and the Electron UI. */
+export function stateLine(s: VmStatus): string {
+  if (s.state === "stopped" && s.reason) return `stopped(${s.reason})`;
+  if (s.state === "failed") return `failed(${s.failure ?? "unknown"}${s.exitCode !== undefined ? ` code=${s.exitCode}` : ""})`;
+  return s.state;
+}
+
 /**
  * Derive the VM state from the observation inputs (design state table):
  *
