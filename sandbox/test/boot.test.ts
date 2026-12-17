@@ -15,6 +15,7 @@ import * as os from "os";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { Paths } from "../src/core/paths";
+import { buildSeedImage, defaultSeedFiles } from "../src/core/seed";
 
 // Explicit asset roots (design P1 item 9): tests construct Paths directly,
 // exactly like the future `vb` CLI will — no Electron discovery involved.
@@ -59,6 +60,22 @@ async function main() {
 
     const profile = x86_64Profile(rootImage, workspaceImage, kernel, initrd);
 
+    // Cloud-init seed (design item 26a): a real CIDATA NoCloud volume, built
+    // exactly as `vb create` builds it, attached read-only as virtio-blk index
+    // 2. The boot below is therefore a *seeded* boot, which is what the 3×
+    // boot-time gate must measure. The seed's instance hostname is what the
+    // guest reports from `hostname` (cloud-init owns it once a seed is present),
+    // so it uses the guest's expected name.
+    const seedImage = path.join(tmpDir, "seed.img");
+    const seed = buildSeedImage("CIDATA", defaultSeedFiles({ vmId: "sandbox", generation: "test" }));
+    const seedFd = fs.openSync(seedImage, "w", 0o600);
+    try {
+      seed.write(seedFd);
+    } finally {
+      fs.closeSync(seedFd);
+    }
+    console.log(`[test] cloud-init seed attached (${seed.size} bytes, CIDATA)`);
+
     vm = new VmManager({
       memoryMB: 512,
       smp: 1,
@@ -74,6 +91,7 @@ async function main() {
       shareConfigFile,
       sharePort: GUEST_SHARE_RELAY,
       portForwards: [],
+      seedImage,
     });
 
     if (VERBOSE) {
@@ -94,7 +112,31 @@ async function main() {
     });
 
     await vm.waitSerial(/login:/, 120000);
-    console.log(`✓ boot to login prompt in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    const bootMs = Date.now() - t0;
+    console.log(`✓ seeded boot to login prompt in ${(bootMs / 1000).toFixed(1)}s`);
+
+    // Cloud-init boot-time verification gate (design item 26a): a seeded boot
+    // must stay within 3× of the recorded fixture baselines (512 MB/1 vCPU:
+    // 0.9 s HVF, 3.4 s KVM). The seed is a local virtio-blk device — no fetch,
+    // no timeout — so its cost is structurally negligible; a regression past
+    // 3× means the seed path broke in a way that stalls boot. TCG/WHPX are far
+    // outside the budget and noisy, so they are logged, not gated (the design
+    // states the acceptance criterion for HVF/KVM). Override: BASELINE_BOOT_MS.
+    const BASELINES_MS: Record<string, number> = { kvm: 3400, hvf: 900 };
+    const baseline = process.env.BASELINE_BOOT_MS
+      ? Number(process.env.BASELINE_BOOT_MS)
+      : BASELINES_MS[ACCEL ?? "tcg"];
+    if (baseline && Number.isFinite(baseline)) {
+      const limit = baseline * 3;
+      if (bootMs > limit) {
+        throw new Error(
+          `seeded boot ${bootMs}ms exceeds 3× fixture baseline ${baseline}ms (limit ${limit}ms) — cloud-init boot-time regression (item 26a)`,
+        );
+      }
+      console.log(`✓ seeded boot ${bootMs}ms within 3× baseline ${baseline}ms (limit ${limit}ms)`);
+    } else {
+      console.log(`· seeded boot ${bootMs}ms logged, not gated (accel '${ACCEL ?? "tcg"}' has no fixture baseline; gate covers kvm/hvf)`);
+    }
 
     // root auto-login (agetty -a root), no password prompt
     await vm.waitSerial(/:~#/, 10000);

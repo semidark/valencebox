@@ -11,13 +11,14 @@
 // Every confirmation/gate has a non-interactive path (--yes); gates fail
 // closed when stdin is not a TTY.
 
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import * as readline from "readline";
 import { spawn } from "child_process";
 import { Paths } from "../core/paths";
-import { Registry, verifyBaseImage } from "../core/registry";
-import { resolveHostConfig, resolveVmSpec, egressSummary, HostConfig } from "../core/spec";
+import { Registry, verifyBaseImage, uncleanStartBlock } from "../core/registry";
+import { resolveHostConfig, resolveVmSpec, egressSummary, configGenerationOf, HostConfig } from "../core/spec";
 import { resolveAppConfig, SandboxAppConfig, ConfigLoadError, validateNetworkConfig } from "../config";
 import { EgressConfig } from "../config";
 import { runArbitration, ArbitrationError, defaultWorkspaceDir } from "../core/arbitration";
@@ -29,6 +30,14 @@ import {
 } from "../core/client";
 import { GuestArch, selectGuest } from "../core/guest-profile";
 import { stateLine } from "../core/state";
+import { VmCondition } from "../shared/ipc";
+
+/**
+ * Operation id for this `vb` invocation (design: Per-VM observability).
+ * Threaded into every worker RPC and the spawn argv so the action's trail
+ * is greppable in the per-VM worker.log (`grep 'op=<id>' worker.log`).
+ */
+const OP = crypto.randomBytes(4).toString("hex");
 
 export const EXIT = {
   OK: 0,
@@ -56,7 +65,7 @@ class Args {
   /** Trailing args after `--` (passed through, e.g. `vb ssh id -- -p 2222`). */
   passthrough: string[] = [];
   /** Flags that never take a value (else `vb start --flag id` eats the id). */
-  private static readonly BOOL_FLAGS = new Set(["yes", "follow", "repair", "allow-base-mismatch"]);
+  private static readonly BOOL_FLAGS = new Set(["yes", "follow", "repair", "allow-base-mismatch", "allow-unclean"]);
 
   constructor(argv: string[]) {
     // The first positional token is the verb wherever it appears, so global
@@ -148,7 +157,12 @@ function workerEntry(): string {
 }
 
 async function connectVm(paths: Paths, id: string, timeoutMs = 5_000): Promise<VmClient> {
-  return VmClient.connect({ runtimeDir: paths.vmRuntimeDir(id), connectTimeoutMs: timeoutMs, buildVersion: vbVersion() });
+  return VmClient.connect({
+    runtimeDir: paths.vmRuntimeDir(id),
+    connectTimeoutMs: timeoutMs,
+    buildVersion: vbVersion(),
+    op: OP,
+  });
 }
 
 function vbVersion(): string {
@@ -206,27 +220,43 @@ async function verbLs(f: Args): Promise<number> {
     console.log("no vms — create one: vb create <id> --workspace <dir>");
     return EXIT.OK;
   }
+  // Config-generation baseline for the drift marker: a VM whose spec was
+  // resolved from an older host config shows it (design Config section).
+  let hostGen: string | undefined;
+  try {
+    hostGen = configGenerationOf(loadHost(paths, f).host);
+  } catch {
+    /* unreadable host config — no drift marker */
+  }
   for (const e of entries) {
     let status = e.status;
+    let conditions: VmCondition[] = [];
     if (e.meta) {
       try {
         const c = await connectVm(paths, e.id, 1_500);
-        status = (await c.get()).state;
+        const g = await c.get();
+        status = g.state;
+        conditions = ((g.status as { conditions?: VmCondition[] })?.conditions) ?? [];
         c.close();
       } catch {
         /* registry-derived status stands */
       }
     }
     const meta = e.meta;
+    const drift =
+      meta && hostGen && meta.spec.configGeneration && meta.spec.configGeneration !== hostGen
+        ? " (config changed)"
+        : "";
     console.log(
       [
         e.id,
         stateLine(status),
         meta ? egressSummary(meta.spec.egress) : "—",
-        meta ? `${meta.spec.memMb}MiB/${meta.spec.smp}cpu` : "—",
+        meta ? `${meta.spec.memMb}MiB/${meta.spec.smp}cpu${drift}` : "—",
         meta ? meta.workspaceDir : `(${e.metaError ?? "no meta"})`,
       ].join("\t"),
     );
+    for (const c of conditions) console.log(`\t! ${c.name}/${c.code}: ${c.message}`);
   }
   for (const r of rep.reaped) console.error(`reaped orphan qemu for '${r.id}' (pid ${r.pid})`);
   for (const rec of rep.recorded) console.error(`recorded '${rec.id}': ${rec.reason}`);
@@ -298,6 +328,16 @@ async function verbStart(f: Args): Promise<number> {
       EXIT.ALREADY_RUNNING,
     );
   }
+  // Dirty-overlay gate (design crash-cleanup item 3): after an unclean host
+  // shutdown (reconcile reason host-shutdown/unknown) the overlay must pass
+  // `qemu-img check` again — i.e. `vb doctor --repair` succeeded — before the
+  // VM may boot, unless the user explicitly overrides.
+  if (entry.status.state === "stopped" && (entry.status.reason === "host-shutdown" || entry.status.reason === "unknown")) {
+    const check = await reg.overlayCheck(paths.vmDir(id));
+    const block = uncleanStartBlock(entry.status.reason, check);
+    if (block && !f.has("allow-unclean")) throw new CliError(block);
+    if (block) console.error(`warning: ${block} — proceeding per --allow-unclean`);
+  }
   const { host } = loadHost(paths, f);
   const spec = entry.meta.spec;
   let overlayActualBytes = 0;
@@ -336,10 +376,11 @@ async function verbStart(f: Args): Promise<number> {
     hostConfigPath,
     workerEntry: workerEntry(),
     extraArgs,
+    op: OP,
   });
   const g = await client.get();
   client.close();
-  console.log(`vm '${id}' ${stateLine(g.state)} — worker started (vb start returns; poll with 'vb ls')`);
+  console.log(`vm '${id}' ${stateLine(g.state)} — worker started (op=${OP}; poll with 'vb ls')`);
   return EXIT.OK;
 }
 

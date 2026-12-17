@@ -35,6 +35,9 @@ export interface VmRow {
   resources: string;
   /** Host workspace dir (canonical copy), or a `(...)` error note. */
   workspace: string;
+  /** Structured VM conditions from the worker (`vm.get`); empty/absent when
+   * no worker answers or none were recorded. */
+  conditions?: VmCondition[];
   /** Set when meta.json is missing/unparseable. */
   metaError?: string;
 }

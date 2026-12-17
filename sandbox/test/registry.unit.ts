@@ -8,7 +8,7 @@ import * as net from "net";
 import * as path from "path";
 import { spawn, execFileSync } from "child_process";
 import { Paths } from "../src/core/paths";
-import { Registry, BOOT_NEVER, computeBaseHash, verifyBaseImage } from "../src/core/registry";
+import { Registry, BOOT_NEVER, computeBaseHash, verifyBaseImage, uncleanStartBlock } from "../src/core/registry";
 import { resolveVmSpec } from "../src/core/spec";
 
 function assert(cond: boolean, msg: string): void {
@@ -152,6 +152,17 @@ async function main(): Promise<void> {
   fs.writeFileSync(path.join(paths.vmRuntimeDir("rb"), "worker.pid"), JSON.stringify({ pid: process.pid, nonce: "n", startedAt: "", protocolVersion: 1 }));
   await assertReject(() => reg.rebuild("rb"), "rebuild refuses on live vm");
   fs.unlinkSync(path.join(paths.vmRuntimeDir("rb"), "worker.pid"));
+
+  // ---- uncleanStartBlock: pure dirty-overlay start gate (item 3) ----
+  // Only an unclean derived reason (host-shutdown/unknown) AND a failing
+  // overlay blocks; everything else allows the start.
+  assert(uncleanStartBlock("user-stop", { clean: false }) === undefined, "clean stop reason never blocks");
+  assert(uncleanStartBlock(undefined, { clean: false }) === undefined, "no reason never blocks");
+  assert(uncleanStartBlock("host-shutdown", { clean: true }) === undefined, "clean overlay never blocks");
+  assert(uncleanStartBlock("qemu-crash", { clean: false }) === undefined, "crash reason not gated here");
+  const blocked = uncleanStartBlock("host-shutdown", { clean: false, output: "corrupt" });
+  assert(!!blocked && blocked.includes("doctor --repair") && blocked.includes("--allow-unclean"), "host-shutdown + dirty overlay blocks with repair hint");
+  assert(!!uncleanStartBlock("unknown", { clean: false }), "unknown reason + dirty overlay blocks");
 
   console.log("ALL REGISTRY TESTS PASSED");
 }

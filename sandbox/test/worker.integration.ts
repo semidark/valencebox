@@ -214,6 +214,7 @@ async function main(): Promise<void> {
       hostConfigPath: HOST_CFG,
       workerEntry: WORKER_ENTRY,
       env: workerEnv(),
+      op: "w1testop",
     });
     clients.push(w1);
     await waitRunning(w1, "w1");
@@ -224,7 +225,20 @@ async function main(): Promise<void> {
     const rec = await reg.reconcile();
     assert(rec.reaped.length === 0, `reconcile reaps nothing while worker live: ${JSON.stringify(rec.reaped)}`);
     assert(rec.skipped.some((s) => s.id === "w1" && s.why === "worker live"), "live worker skipped by reconcile");
-    console.log("✓ worker boot to running; reconcile skips live worker");
+
+    // vm.get carries the structured conditions list and worker self-stats
+    // (design: Per-VM observability) — the shape `vb ls` and the UI render.
+    const g1 = await w1.get();
+    const st1 = g1.status as { conditions?: unknown; selfStats?: { rssMb?: number; muxStreams?: number; proxyConnections?: number } };
+    assert(Array.isArray(st1.conditions), "vm.get status.conditions is an array");
+    assert(st1.selfStats && typeof st1.selfStats.rssMb === "number" && st1.selfStats.rssMb > 0, `vm.get selfStats.rssMb present: ${JSON.stringify(st1.selfStats)}`);
+    assert(typeof st1.selfStats!.muxStreams === "number" && typeof st1.selfStats!.proxyConnections === "number", "selfStats has stream/connection counters");
+
+    // Operation-id trail (design: Per-VM observability): the spawn op and the
+    // op-stamped RPC lines are greppable in the per-VM worker.log.
+    const w1Log = fs.readFileSync(path.join(paths.vmDir("w1"), "logs", "worker.log"), "utf8");
+    assert(/op=w1testop/.test(w1Log), "worker.log carries the op= trail from the spawning client");
+    console.log("✓ worker boot to running; reconcile skips live worker; vm.get conditions/selfStats + op trail");
 
     // ---- 2. lock race: second worker exits "already running", no 2nd QEMU ----
     const second = spawn(process.execPath, workerArgs("w1"), { env: workerEnv() });

@@ -286,6 +286,27 @@ export interface DoctorReport {
   errors: string[];
 }
 
+/**
+ * Pure decision for the `vb start` dirty-overlay gate (design crash-cleanup
+ * item 3): after an unclean host shutdown (derived reason `host-shutdown` or
+ * `unknown`), start refuses until `vb doctor --repair` has made the overlay
+ * pass `qemu-img check` again, or the user passes the override flag. Any
+ * other reason (or none) never blocks; a clean overlay never blocks either.
+ * Returns the refusal message, or undefined to allow the start.
+ */
+export function uncleanStartBlock(
+  reason: StopReason | undefined,
+  overlay: { clean: boolean; output?: string },
+): string | undefined {
+  if (reason !== "host-shutdown" && reason !== "unknown") return undefined;
+  if (overlay.clean) return undefined;
+  return (
+    `last shutdown was unclean (${reason}) and the overlay fails 'qemu-img check'` +
+    (overlay.output ? `: ${overlay.output}` : "") +
+    ` — run 'vb doctor --repair' or pass --allow-unclean to start anyway`
+  );
+}
+
 export class Registry {
   private paths: Paths;
   private log: (msg: string) => void;
@@ -805,6 +826,14 @@ export class Registry {
       }
     }
     return report;
+  }
+
+  /**
+   * `qemu-img check` on a VM's overlay without repairing (the `vb start`
+   * dirty-overlay gate). Missing overlay counts as not clean.
+   */
+  async overlayCheck(vmDir: string): Promise<OverlayCheck> {
+    return this.checkOverlay(path.join(vmDir, "overlay.qcow2"), false);
   }
 
   private async checkOverlay(overlay: string, repair: boolean): Promise<OverlayCheck> {

@@ -38,6 +38,7 @@ import { GuestProfile } from "./guest-profile";
 import { EgressRuntimeConfig } from "../config";
 import { HostConfig, VmSpec, GUEST_PROXY_RELAY_PORT, GUEST_SHARE_RELAY_PORT, secretPlaceholdersArg, shareConfigPayload } from "./spec";
 import { LastExit, StopReason, formatLastExit } from "./state";
+import { VmCondition } from "../shared/ipc";
 
 /** Named login detector: the serial-console regex the boot tests wait on. */
 export const LOGIN_DETECTOR = /login:/;
@@ -51,6 +52,22 @@ export interface BootMilestones {
   login?: number;
   muxHello?: number;
   syncActive?: number;
+}
+
+/**
+ * Worker self-stats (design: Per-VM observability). RSS/fd/stream counters
+ * make the memory-overcommit warning actionable — with the source's caveat
+ * that they are NOT a complete resource-accounting guarantee.
+ */
+export interface SelfStats {
+  /** Worker RSS in MiB (process.memoryUsage). */
+  rssMb: number;
+  /** Open file descriptors (Linux via /proc/self/fd; undefined elsewhere). */
+  fdCount?: number;
+  /** Open mux streams on the guest tunnel (worker role). */
+  muxStreams: number;
+  /** Live egress proxy connections. */
+  proxyConnections: number;
 }
 
 export interface VmInstanceStatus {
@@ -67,6 +84,14 @@ export interface VmInstanceStatus {
   /** Effective policy shape for display (`vb ls`): never claims more
    * filtering than the proxy enforces. */
   egressPolicy: { policy: string; allowCount: number; denyCount: number; allowAll: boolean };
+  /**
+   * Structured VM conditions (design item 4(c)/5): non-fatal problems like a
+   * port-forward bind failure, carried to `vm.get` so `vb` and the UI print
+   * the same shape. Bounded list (oldest dropped past the cap).
+   */
+  conditions: VmCondition[];
+  /** Worker self-stats (RSS/fd/streams); counters, not full accounting. */
+  selfStats: SelfStats;
 }
 
 export interface VmInstanceOptions {
@@ -114,6 +139,8 @@ export class VmInstance extends EventEmitter {
   private qemuExit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private qemuExitWaiters: Array<() => void> = [];
   private lastReason: StopReason | null = null;
+  /** Bounded structured-condition list (see VmInstanceStatus.conditions). */
+  private conditions: VmCondition[] = [];
   private readonly bootTimeoutMs: number;
   private readonly stopGraceMs: number;
   private readonly logFn: (msg: string) => void;
@@ -151,6 +178,36 @@ export class VmInstance extends EventEmitter {
     return this.vm.waitSerial(re, timeoutMs, from);
   }
 
+  /** Record a structured VM condition (bounded list; oldest dropped). */
+  recordCondition(c: Omit<VmCondition, "at">): void {
+    this.conditions.push({ ...c, at: Date.now() });
+    if (this.conditions.length > 32) this.conditions.shift();
+    this.logFn(`condition ${c.name}/${c.code}: ${c.message}`);
+  }
+
+  /**
+   * Worker self-stats (design: Per-VM observability). RSS/fd/stream counters
+   * — surfaced on `vm.get` and as the worker's periodic log line. Counters
+   * are best-effort, not complete resource accounting (source caveat).
+   */
+  selfStats(): SelfStats {
+    const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+    let fdCount: number | undefined;
+    if (process.platform === "linux") {
+      try {
+        fdCount = fs.readdirSync("/proc/self/fd").length;
+      } catch {
+        /* probe unavailable */
+      }
+    }
+    return {
+      rssMb,
+      fdCount,
+      muxStreams: this.vm?.mux?.streamCount() ?? 0,
+      proxyConnections: this.proxy?.getStats().activeConnections ?? 0,
+    };
+  }
+
   status(): VmInstanceStatus {
     const cfg = this.opts.proxyCfg;
     return {
@@ -167,6 +224,8 @@ export class VmInstance extends EventEmitter {
         denyCount: cfg.denyHosts?.length ?? 0,
         allowAll: cfg.allowAll,
       },
+      conditions: [...this.conditions],
+      selfStats: this.selfStats(),
     };
   }
 
@@ -260,7 +319,7 @@ export class VmInstance extends EventEmitter {
       if (!mux) throw new Error("strict mode requires the mux channel (no mux transport)");
       this.wireMux(mux);
       this.forwards = startForwardSockets(mux, this.opts.runtimeDir, spec.portForwards, (c) =>
-        this.logFn(`port-forward condition: ${c.message}`),
+        this.recordCondition(c),
       );
 
       // Guest up = mux HELLO and the login prompt, in any arrival order.

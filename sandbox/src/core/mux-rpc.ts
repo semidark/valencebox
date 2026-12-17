@@ -51,6 +51,12 @@ export interface RpcRequest {
   id: number;
   method: string;
   params?: unknown;
+  /**
+   * Operation id (design: Per-VM observability): generated per `vb`/UI action
+   * and threaded CLI→engine→log line so one action's trail is greppable in
+   * the per-VM worker.log. Optional — workers must treat it as a hint.
+   */
+  op?: string;
 }
 
 export type RpcErrorCode =
@@ -111,6 +117,12 @@ export interface RpcServerOptions {
   methods: Record<string, RpcMethod>;
   /** Handler for `attach` / `fwd:<port>` streams. */
   onStream?: RpcStreamHandler;
+  /**
+   * Observability hook: called for every parsed request with the method and
+   * the client-supplied operation id (if any). The worker logs this so one
+   * client action's trail is greppable in the per-VM worker.log.
+   */
+  onRequest?: (method: string, op?: string) => void;
 }
 
 /** Cap on a single request line (fail the stream beyond it). */
@@ -205,6 +217,12 @@ export class RpcServer {
     } catch {
       return errRes(-1, "bad-request", "malformed rpc request");
     }
+    const op = typeof req.op === "string" ? req.op : undefined;
+    try {
+      this.opts.onRequest?.(req.method, op);
+    } catch {
+      /* logging must never break the RPC path */
+    }
 
     if (req.method === "vm.hello") {
       const params = (req.params ?? {}) as HelloParams;
@@ -250,13 +268,19 @@ export class RpcServer {
 export interface RpcClientOptions {
   /** Per-call timeout (default 30 s; openStream uses its own budget). */
   callTimeoutMs?: number;
+  /** Operation id stamped onto every request from this client (see RpcRequest.op). */
+  op?: string;
 }
 
 /** Client side of the control protocol over a guest-role `MuxChannel`. */
 export class RpcClient {
   private nextId = 1;
+  /** Operation id stamped onto every request (mutable; see RpcRequest.op). */
+  op: string | undefined;
 
-  constructor(private channel: MuxChannel, private opts: RpcClientOptions = {}) {}
+  constructor(private channel: MuxChannel, private opts: RpcClientOptions = {}) {
+    this.op = opts.op;
+  }
 
   /** Perform the app-level handshake. Throws `RpcError` with code
    * `protocol-mismatch` (message names the worker pid) on version mismatch. */
@@ -279,6 +303,7 @@ export class RpcClient {
     try {
       const req: RpcRequest = { id, method };
       if (params !== undefined) req.params = params;
+      if (this.op !== undefined) req.op = this.op;
       const responseLine = this.readResponseLine(stream, remaining());
       stream.write(JSON.stringify(req) + "\n");
       stream.end();

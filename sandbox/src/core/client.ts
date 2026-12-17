@@ -61,6 +61,12 @@ export interface WorkerSpawnOptions {
   nodeBinary?: string;
   /** Extra worker args (e.g. --allow-base-mismatch). */
   extraArgs?: string[];
+  /**
+   * Operation id for this client action (design: Per-VM observability).
+   * Passed to the worker as `--op` so its startup trail is greppable; the
+   * same id is stamped onto every RPC of the session.
+   */
+  op?: string;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -110,6 +116,7 @@ export function spawnWorker(opts: WorkerSpawnOptions): { pid: number; logFile: s
     "--images-root", opts.imagesRoot,
     "--host-config", opts.hostConfigPath,
     "--protocol-version", String(PROTOCOL_VERSION),
+    ...(opts.op !== undefined ? ["--op", opts.op] : []),
     ...(opts.extraArgs ?? []),
   ];
   const nodeBinary = opts.nodeBinary ?? findNodeBinary(opts.env ?? process.env);
@@ -142,6 +149,8 @@ export interface ConnectOptions {
   /** Client build version reported in the handshake (informational). */
   buildVersion?: string;
   connectTimeoutMs?: number;
+  /** Operation id stamped onto every RPC of this session (see RpcRequest.op). */
+  op?: string;
 }
 
 /**
@@ -186,7 +195,9 @@ export class VmClient {
         // construction).
         const channel = new MuxChannel("guest");
         channel.attachSocket(sock);
-        resolve(new VmClient(channel, sock));
+        const client = new VmClient(channel, sock);
+        if (opts.op !== undefined) client.rpc.op = opts.op;
+        resolve(client);
       });
     });
     try {
@@ -268,7 +279,12 @@ export async function spawnAndConnect(opts: StartOptions): Promise<VmClient> {
   const deadline = Date.now() + (opts.connectTimeoutMs ?? 15_000);
   for (;;) {
     try {
-      return await VmClient.connect({ runtimeDir: opts.runtimeDir, buildVersion: opts.buildVersion, connectTimeoutMs: 5_000 });
+      return await VmClient.connect({
+        runtimeDir: opts.runtimeDir,
+        buildVersion: opts.buildVersion,
+        connectTimeoutMs: 5_000,
+        op: opts.op,
+      });
     } catch (err) {
       if (Date.now() >= deadline) {
         const tail = tailFile(logFile, 20);
