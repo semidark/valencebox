@@ -65,6 +65,32 @@ export interface WorkerSpawnOptions {
 }
 
 /**
+ * Resolve the Node binary the worker runs under. The design pins workers to
+ * a system Node LTS — never `ELECTRON_RUN_AS_NODE` — and under the Electron
+ * shell `process.execPath` IS the Electron binary, so there we search PATH.
+ * Override: `VALENCEBOX_NODE=/path/to/node`.
+ */
+export function findNodeBinary(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.VALENCEBOX_NODE) return env.VALENCEBOX_NODE;
+  if (!process.versions.electron) return process.execPath;
+  const exe = process.platform === "win32" ? "node.exe" : "node";
+  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, exe);
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {
+      /* keep searching */
+    }
+  }
+  throw new Error(
+    "no system Node binary found — workers run under a pinned Node LTS, not the Electron binary. " +
+      "Install Node or set VALENCEBOX_NODE=/path/to/node.",
+  );
+}
+
+/**
  * Launch the detached per-VM worker with stdio appended to
  * `<vm-dir>/logs/worker.log`. Returns the child handle; the caller must not
  * assume the worker stays alive — connect() proves it.
@@ -86,7 +112,8 @@ export function spawnWorker(opts: WorkerSpawnOptions): { pid: number; logFile: s
     "--protocol-version", String(PROTOCOL_VERSION),
     ...(opts.extraArgs ?? []),
   ];
-  const child = spawn(opts.nodeBinary ?? process.execPath, args, {
+  const nodeBinary = opts.nodeBinary ?? findNodeBinary(opts.env ?? process.env);
+  const child = spawn(nodeBinary, args, {
     detached: true,
     stdio: ["ignore", fd, fd],
     env: sanitizeWorkerEnv(opts.env ?? process.env),
@@ -258,4 +285,36 @@ function tailFile(file: string, lines: number): string {
   } catch {
     return "(no log)";
   }
+}
+
+/**
+ * Bridge this process's stdio to a per-VM forward socket (the `vb
+ * __sshbridge` internal verb — ssh's ProxyCommand data path). Raw byte
+ * passthrough: exits when either side closes. Kept in core so every client
+ * (and the Electron repoint's ssh recipe) shares one implementation.
+ */
+export function bridgeSocketToStdio(sockPath: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const sock = net.createConnection(sockPath);
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(new Error(`bridge connect timeout: ${sockPath}`));
+    }, 10_000);
+    timer.unref?.();
+    sock.once("error", (err) => {
+      clearTimeout(timer);
+      process.stdin.pause();
+      reject(err);
+    });
+    sock.once("connect", () => {
+      clearTimeout(timer);
+      process.stdin.pipe(sock);
+      sock.pipe(process.stdout);
+      sock.on("close", () => {
+        process.stdin.pause();
+        resolve();
+      });
+      process.stdin.once("end", () => sock.end());
+    });
+  });
 }

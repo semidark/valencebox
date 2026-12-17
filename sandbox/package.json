@@ -3,13 +3,16 @@
   "version": "0.1.0",
   "description": "Secure QEMU microVM coding sandbox for an AI agent (Electron)",
   "main": "dist/main/main.js",
+  "bin": {
+    "vb": "dist/cli/vb.js"
+  },
   "private": true,
   "license": "AGPL-3.0-only",
   "scripts": {
     "build": "tsc -p . && node scripts/copy-renderer.js",
     "start": "npm run build && electron .",
     "start:no-sandbox": "npm run build && electron . --no-sandbox",
-    "test": "npm run test:unit && npm run test:egress && npm run test:share",
+    "test": "npm run test:unit && npm run test:egress && npm run test:share && npm run test:cli",
     "test:unit": "tsx test/guest-profile.unit.ts && tsx test/golden-args.unit.ts && tsx test/config.unit.ts && tsx test/state.unit.ts && tsx test/mux-rpc.unit.ts && tsx test/seed.unit.ts && tsx test/registry.unit.ts && tsx test/reconcile.unit.ts && tsx test/arbitration.unit.ts && tsx test/port-forwards.unit.ts && tsx test/client.unit.ts && tsx test/boundary.unit.ts",
     "test:boundary": "tsx test/boundary.unit.ts",
     "test:egress": "tsx test/egress-proxy.unit.ts && tsx test/egress-mux.unit.ts && tsx test/mux-channel.unit.ts",
@@ -17,6 +20,7 @@
     "test:qmp": "tsx test/qmp.test.ts",
     "test:shutdown": "npm run build && tsx test/shutdown.test.ts && electron test/shutdown.electron.js",
     "test:share": "tsx test/share.test.ts",
+    "test:cli": "npm run build && tsx test/cli.test.ts",
     "test:boot": "tsx test/boot.test.ts",
     "test:boot:strict": "tsx test/boot-strict.test.ts",
     "test:boot:strict:portable": "tsx test/boot-strict-portable.test.ts",
