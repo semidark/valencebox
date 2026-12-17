@@ -389,6 +389,8 @@ function assertThrows(fn: () => void, msg: string): void {
     secrets: [],
     port: 0,
     authToken: "test-token",
+    maxConnections: 256,
+    rateLimitPerMin: 0,
   };
   assertEq(config.policy, "allowlist", "config allows allowlist");
   assertEq(config.allowHosts[0], "pypi.org", "config has allow hosts");

@@ -132,7 +132,7 @@ async function main(): Promise<void> {
   // 'exit' listener (it may have fired before we could attach).
   let sleeperDead = false;
   try {
-    process.kill(sleeper.pid, 0);
+    process.kill(sleeper.pid!, 0);
   } catch {
     sleeperDead = true;
   }
@@ -159,7 +159,7 @@ async function main(): Promise<void> {
   assert(uncleanStartBlock("user-stop", { clean: false }) === undefined, "clean stop reason never blocks");
   assert(uncleanStartBlock(undefined, { clean: false }) === undefined, "no reason never blocks");
   assert(uncleanStartBlock("host-shutdown", { clean: true }) === undefined, "clean overlay never blocks");
-  assert(uncleanStartBlock("qemu-crash", { clean: false }) === undefined, "crash reason not gated here");
+  assert(uncleanStartBlock("worker-crash", { clean: false }) === undefined, "crash reason not gated here");
   const blocked = uncleanStartBlock("host-shutdown", { clean: false, output: "corrupt" });
   assert(!!blocked && blocked.includes("doctor --repair") && blocked.includes("--allow-unclean"), "host-shutdown + dirty overlay blocks with repair hint");
   assert(!!uncleanStartBlock("unknown", { clean: false }), "unknown reason + dirty overlay blocks");

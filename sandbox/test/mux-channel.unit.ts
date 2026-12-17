@@ -306,7 +306,7 @@ function guestDaemonAfterReady(guest: MuxChannel): void {
 
 // Small test hooks on MuxChannel — implemented via prototype patching here so
 // the production surface stays clean.
-declare module "../src/main/mux-channel" {
+declare module "../src/core/mux-channel" {
   interface MuxChannel {
     sendHelloForTest(): void;
     resetAllPublicForTest(): void;
