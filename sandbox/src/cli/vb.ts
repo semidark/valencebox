@@ -65,7 +65,7 @@ class Args {
   /** Trailing args after `--` (passed through, e.g. `vb ssh id -- -p 2222`). */
   passthrough: string[] = [];
   /** Flags that never take a value (else `vb start --flag id` eats the id). */
-  private static readonly BOOL_FLAGS = new Set(["yes", "follow", "repair", "allow-base-mismatch", "allow-unclean"]);
+  private static readonly BOOL_FLAGS = new Set(["yes", "follow", "repair", "allow-base-mismatch", "allow-unclean", "force"]);
 
   constructor(argv: string[]) {
     // The first positional token is the verb wherever it appears, so global
@@ -419,6 +419,41 @@ async function verbStop(f: Args): Promise<number> {
   }
 }
 
+/**
+ * Graceful stop for a destructive verb (rebuild/rm) on a live VM: the SAME
+ * shutdown flush as `vb stop` (full configured stop-grace), not the registry's
+ * 15 s killWorker shortcut — a slow final sync must be allowed to complete
+ * before the overlay is discarded. Tolerant of no worker answering: the
+ * registry's force path (killWorker) is the fallback for a wedged worker.
+ */
+async function gracefulStop(paths: Paths, reg: Registry, id: string, host: HostConfig): Promise<void> {
+  let client: VmClient;
+  try {
+    client = await connectVm(paths, id, 3_000);
+  } catch {
+    return; // no worker to ask; the registry force path reaps it
+  }
+  try {
+    await client.stop();
+  } catch (err) {
+    client.close();
+    throw err;
+  }
+  const deadline = Date.now() + host.stopGraceMs + 15_000;
+  for (;;) {
+    const entry = await reg.status(id);
+    if (entry.status.state === "stopped" || entry.status.state === "failed") {
+      client.close();
+      return;
+    }
+    if (Date.now() > deadline) {
+      client.close();
+      throw new CliError(`vm '${id}' still ${entry.status.state} after stop grace window`);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
 async function verbAttach(f: Args): Promise<number> {
   const id = f.needPos(0, "<id>");
   const paths = makePaths(f);
@@ -522,11 +557,20 @@ async function verbRebuild(f: Args): Promise<number> {
   const reg = new Registry({ paths });
   const entry = await reg.status(id);
   if (!entry.meta) throw new CliError(`cannot rebuild '${id}': ${entry.metaError ?? "no meta"}`);
-  const running = entry.status.state === "running" || entry.status.state === "starting";
+  const running = entry.status.state === "running" || entry.status.state === "starting" || entry.status.state === "stopping";
+  // Design verb semantics: rebuild on a running VM refuses without --force;
+  // with --force it runs the same shutdown flush as `stop` (full grace).
+  if (running && !f.has("force")) {
+    throw new CliError(`vm '${id}' is ${entry.status.state}; refusing to rebuild a running VM (use --force to stop it first)`, EXIT.ALREADY_RUNNING);
+  }
   await confirm(
     `rebuild '${id}': discards the overlay and workspace disk and re-materializes from the base image${running ? " (the VM is running and will be stopped)" : ""}`,
     f.yes(),
   );
+  if (running) {
+    const { host } = loadHost(paths, f);
+    await gracefulStop(paths, reg, id, host);
+  }
   const meta = await reg.rebuild(id, { force: true });
   console.log(`rebuilt vm '${id}' (generation ${meta.generation})`);
   return EXIT.OK;
@@ -538,10 +582,19 @@ async function verbRm(f: Args): Promise<number> {
   const reg = new Registry({ paths });
   const entry = await reg.status(id);
   if (!entry.meta) throw new CliError(`cannot delete '${id}': ${entry.metaError ?? "no meta"}`);
+  const running = entry.status.state === "running" || entry.status.state === "starting" || entry.status.state === "stopping";
+  // Design verb semantics: rm refuses on a running VM without --force.
+  if (running && !f.has("force")) {
+    throw new CliError(`vm '${id}' is ${entry.status.state}; refusing to delete a running VM (use --force)`, EXIT.ALREADY_RUNNING);
+  }
   await confirm(
-    `delete vm '${id}'? The VM dir and its disks are removed; the host workspace '${entry.meta.workspaceDir}' is NOT touched`,
+    `delete vm '${id}'? The VM dir and its disks are removed; the host workspace '${entry.meta.workspaceDir}' is NOT touched${running ? " (the VM is running and will be stopped)" : ""}`,
     f.yes(),
   );
+  if (running) {
+    const { host } = loadHost(paths, f);
+    await gracefulStop(paths, reg, id, host);
+  }
   await reg.destroy(id, { force: true });
   console.log(`deleted vm '${id}' (host workspace '${entry.meta.workspaceDir}' untouched)`);
   return EXIT.OK;

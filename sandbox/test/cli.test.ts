@@ -131,6 +131,19 @@ async function main(): Promise<void> {
       `start with dirty overlay after host-shutdown: exit 1 + repair/override hint (got ${r.code}: ${r.err})`,
     );
 
+    // ---- rebuild a stopped VM: regenerates overlay/seed, new generation ----
+    // (Design verb semantics: rebuild on a RUNNING vm needs --force; on a
+    // stopped one it proceeds after confirm. The running-refusal path needs a
+    // live worker and is exercised in worker.integration's stop-grace case.)
+    const genBefore = JSON.parse(fs.readFileSync(path.join(vmDir, "meta.json"), "utf8")).generation;
+    r = vb(S, IMG, ["rebuild", "t1", "--yes"]);
+    assert(r.code === 0, `rebuild stopped t1 --yes: exit 0 (got ${r.code}: ${r.out}${r.err})`);
+    const genAfter = JSON.parse(fs.readFileSync(path.join(vmDir, "meta.json"), "utf8")).generation;
+    assert(typeof genAfter === "string" && genAfter !== genBefore, `rebuild bumps the boot generation (${genBefore} → ${genAfter})`);
+    // --force is a recognized flag (no-op on a non-running VM).
+    r = vb(S, IMG, ["rebuild", "t1", "--force", "--yes"]);
+    assert(r.code === 0, `rebuild --force on a stopped vm: exit 0 (got ${r.code}: ${r.err})`);
+
     // ---- stop no-op on a never-started VM (exit 0) ----
     r = vb(S, IMG, ["stop", "t1"]);
     assert(r.code === 0 && r.out.includes("not running"), `stop no-op: exit 0 (got ${r.code})`);
