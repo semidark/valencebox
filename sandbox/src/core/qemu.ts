@@ -369,8 +369,9 @@ export class QemuProcess extends EventEmitter {
     // Block graph via -blockdev (design item 27). Device ORDER is the guest
     // device order: root=/dev/vda, workspace=/dev/vdb, seed=/dev/vdc — the
     // seed must never shift the fixed names, so it attaches last. Every disk
-    // also carries a virtio `serial=` so the guest can switch lookups to
-    // /dev/disk/by-id/virtio-<serial> (guest side lands with item 29/31).
+    // also carries a virtio `serial=` so the guest resolves root/workspace via
+    // /dev/disk/by-id/virtio-<serial> (guest mount-share.sh + kernel root= use
+    // it; design item 27).
     const rootImg = opts.rootImage ?? profile.rootImage;
     if (rootImg) {
       if (opts.baseImage) {
