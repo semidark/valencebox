@@ -1,6 +1,7 @@
 // Headless Electron smoke test for the renderer: loads the real index.html
-// with a stub sandbox API (via preload), replays the events the main process
-// sends, and reads back the rendered DOM + xterm state.
+// with a stub sandbox API (via preload), replays the UiStatus pushes the main
+// process sends (multi-VM client contract, design item 36), and reads back
+// the rendered DOM + xterm state.
 const { app, BrowserWindow } = require("electron");
 const path = require("path");
 
@@ -21,16 +22,29 @@ app.whenReady().then(async () => {
   const result = await win.webContents.executeJavaScript(`
     (async () => {
       const cbs = globalThis.__cbs;
-      cbs.status({ phase: "ready", bootMs: 34200,
-        sync: { pushed: 353, pulled: 2, deleted: 1, conflicts: 1, bytesOut: 13300000, bytesIn: 0 },
-        net: { relayUrl: "wisp://127.0.0.1:5000/", policyHosts: ["a","b","c"] } });
+      // empty registry first: the create hint must show
+      cbs.status({ vms: [], attached: false });
+      const emptyHint = document.getElementById("vm-list").textContent.includes("vb create");
+      // populated: one running VM (selected, attached) + one stopped VM
+      const status = {
+        vms: [
+          { id: "web", state: "running", running: true, egress: "allowlist(2)", resources: "1024MiB/2cpu", workspace: "/home/u/ws-web" },
+          { id: "dev", state: "stopped(user-stop)", running: false, egress: "OPEN (policy none)", resources: "4096MiB/2cpu", workspace: "/home/u/ws-dev" },
+        ],
+        selected: "web", attached: true,
+      };
+      cbs.status(status);
+      const overlayHiddenWhenAttached = document.getElementById("overlay").classList.contains("hidden");
       // serial output → terminal via the real api.onSerial wiring, then
       // flush xterm's async write queue before reading the buffer back
-      cbs.serial("sandbox:~# echo hi\\r\\nhi\\r\\n");
+      cbs.serial("root@web:~# echo hi\\r\\nhi\\r\\n");
       await new Promise(r => window.__term.write("", r));
-      cbs.conflict({ path: "src/app.ts", winner: "remote", at: Date.now() });
       // simulate a keystroke: xterm paste() fires onData → api.sendInput
       window.__term.paste("whoami\\n");
+      await new Promise(r => setTimeout(r, 50));
+      // click the stopped VM row → select IPC must fire
+      const rows = document.querySelectorAll(".vm-row");
+      rows[1].click();
       await new Promise(r => setTimeout(r, 50));
       // read the terminal buffer back
       const buf = window.__term.buffer.active;
@@ -39,37 +53,45 @@ app.whenReady().then(async () => {
         const line = buf.getLine(i);
         if (line) termText += line.translateToString(true) + "\\n";
       }
+      // detached while the selected VM claims running → console bridge down
+      cbs.status({ ...status, attached: false });
+      await new Promise(r => setTimeout(r, 20));
       return {
-        phase: document.getElementById("phase").textContent,
-        phaseClass: document.getElementById("phase").className,
-        boot: document.getElementById("boot").textContent,
-        pushed: document.getElementById("pushed").textContent,
-        conflictsN: document.getElementById("conflicts-n").textContent,
-        net: document.getElementById("net").textContent,
+        emptyHint,
+        rowCount: rows.length,
+        webState: rows[0].textContent.includes("running"),
+        webEgress: rows[0].textContent.includes("allowlist(2)"),
+        devState: rows[1].textContent.includes("stopped(user-stop)"),
+        selBadge: document.getElementById("sel").textContent,
+        startDisabled: document.getElementById("start-btn").disabled,
+        stopDisabled: document.getElementById("stop-btn").disabled,
         xtermMounted: !!document.querySelector("#term .xterm"),
         termHasSerial: termText.includes("hi"),
-        conflictShown: document.getElementById("conflicts").textContent.includes("src/app.ts"),
         lastInput: globalThis.__lastInput,
-        noCmdBox: document.getElementById("cmd") === null && document.getElementById("send") === null,
-        overlayHidden: document.getElementById("overlay").classList.contains("hidden"),
+        selectCalls: globalThis.__calls.filter(c => c[0] === "select").map(c => c[1]).join(","),
+        overlayHiddenWhenAttached,
+        overlayShownWhenDetached: !document.getElementById("overlay").classList.contains("hidden"),
+        overlayText: document.getElementById("overlay-text").textContent,
       };
     })()
   `);
 
   const checks = [
-    ["phase ready", result.phase === "ready"],
-    ["phase css .ready", result.phaseClass.includes("ready")],
-    ["boot time 34.2s", result.boot === "34.2s"],
-    ["pushed 353", result.pushed === "353"],
-    ["conflicts 1", result.conflictsN === "1"],
-    ["net 3 hosts", result.net === "3 hosts"],
+    ["empty-list create hint", result.emptyHint === true],
+    ["two vm rows rendered", result.rowCount === 2],
+    ["web row shows running", result.webState === true],
+    ["web row shows allowlist(2)", result.webEgress === true],
+    ["dev row shows stopped(user-stop)", result.devState === true],
+    ["header badge 'web · running'", result.selBadge === "web · running"],
+    ["start disabled while running", result.startDisabled === true],
+    ["stop enabled while running", result.stopDisabled === false],
     ["xterm mounted", result.xtermMounted === true],
     ["serial reached terminal", result.termHasSerial === true],
-    ["conflict banner", result.conflictShown === true],
-    // xterm normalizes the pasted \n to \r (Enter = carriage return)
     ["keystroke → sendInput IPC", result.lastInput === "whoami\r"],
-    ["old command box removed", result.noCmdBox === true],
-    ["overlay hidden when ready", result.overlayHidden === true],
+    ["row click → select IPC", result.selectCalls === "dev"],
+    ["overlay hidden when attached", result.overlayHiddenWhenAttached === true],
+    ["overlay shown when detached", result.overlayShownWhenDetached === true],
+    ["overlay says Connecting…", result.overlayText === "Connecting…"],
   ];
   let ok = true;
   for (const [name, pass] of checks) {

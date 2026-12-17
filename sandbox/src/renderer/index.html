@@ -8,44 +8,46 @@
       * { box-sizing: border-box; }
       :root { color-scheme: dark; }
       body { margin: 0; font: 13px ui-monospace, Menlo, monospace; background: #0b0d10; color: #cdd3da; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-      header { display: flex; gap: 16px; align-items: center; padding: 8px 12px; background: #12151a; border-bottom: 1px solid #222; }
+      header { display: flex; gap: 10px; align-items: center; padding: 8px 12px; background: #12151a; border-bottom: 1px solid #222; }
+      header .title { font-weight: 700; }
       .badge { padding: 2px 8px; border-radius: 4px; background: #1d2530; }
-      .badge.ready { background: #143d1e; color: #7fe08f; }
-      .badge.error { background: #3d1414; color: #ff9a9a; }
-      .stat { color: #7d8794; }
-      .stat b { color: #cdd3da; font-weight: 600; }
+      .badge.running { background: #143d1e; color: #7fe08f; }
+      .badge.starting, .badge.stopping { background: #3d3114; color: #e0c07f; }
+      .badge.error, .badge.failed { background: #3d1414; color: #ff9a9a; }
+      #error { color: #ff9a9a; margin-left: auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #main { flex: 1; display: flex; min-height: 0; }
+      #vm-list { width: 280px; min-width: 220px; overflow-y: auto; background: #101318; border-right: 1px solid #222; padding: 6px; }
+      .vm-row { padding: 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; margin-bottom: 4px; }
+      .vm-row:hover { background: #161b22; }
+      .vm-row.selected { background: #1a2330; border-color: #2f4a66; }
+      .vm-row .vm-id { font-weight: 700; }
+      .vm-row .vm-line { color: #7d8794; font-size: 11px; margin-top: 2px; word-break: break-all; }
+      #vm-list .empty { color: #7d8794; padding: 10px; }
       #term-wrap { flex: 1; min-height: 0; position: relative; overflow: hidden; }
       #term { padding: 6px 8px; height: 100%; }
       #term .xterm { height: 100%; }
-      #overlay { position: absolute; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: rgba(11, 13, 16, 0.55); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); opacity: 1; transition: opacity 0.3s ease, backdrop-filter 0.3s ease; pointer-events: none; }
-      #overlay.hidden { opacity: 0; backdrop-filter: blur(0px); -webkit-backdrop-filter: blur(0px); }
-      #overlay .spinner { width: 36px; height: 36px; border: 3px solid #2a2f38; border-top-color: #7fe08f; border-radius: 50%; animation: spin 0.8s linear infinite; }
-      @keyframes spin { to { transform: rotate(360deg); } }
+      #overlay { position: absolute; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: rgba(11, 13, 16, 0.72); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+      #overlay.hidden { display: none; }
       #overlay-text { color: #7d8794; font-size: 13px; }
-      #debug-btn { pointer-events: auto; font-size: 11px; padding: 4px 10px; opacity: 0.6; }
-      #debug-btn:hover { opacity: 1; }
       button { background: #1d2530; color: #cdd3da; border: 1px solid #2a2f38; padding: 6px 12px; border-radius: 4px; cursor: pointer; font: inherit; }
-      button:hover { background: #263040; }
-      #conflicts { color: #e0c07f; padding: 0 12px; max-height: 80px; overflow-y: auto; }
+      button:hover:not(:disabled) { background: #263040; }
+      button:disabled { opacity: 0.45; cursor: default; }
     </style>
   </head>
   <body>
     <header>
-      <span id="phase" class="badge">starting…</span>
-      <span class="stat">boot <b id="boot">–</b></span>
-      <span class="stat">↑<b id="pushed">0</b> ↓<b id="pulled">0</b> ✕<b id="deleted">0</b></span>
-      <span class="stat">conflicts <b id="conflicts-n">0</b></span>
-      <span class="stat">sync <b id="sync-speed">–</b></span>
-      <span class="stat">net <b id="net">–</b></span>
-      <span style="flex:1"></span>
+      <span class="title">ValenceBox</span>
+      <span id="sel" class="badge">no vm</span>
+      <button id="start-btn" disabled>Start</button>
+      <button id="stop-btn" disabled>Stop</button>
+      <button id="refresh-btn">Refresh</button>
+      <span id="error"></span>
     </header>
-    <div id="conflicts"></div>
-    <div id="term-wrap">
-      <div id="term"></div>
-      <div id="overlay" class="hidden">
-        <div class="spinner"></div>
-        <div id="overlay-text">Booting…</div>
-        <button id="debug-btn">Debug</button>
+    <div id="main">
+      <aside id="vm-list"><div class="empty">loading…</div></aside>
+      <div id="term-wrap">
+        <div id="term"></div>
+        <div id="overlay"><div id="overlay-text">No VM selected</div></div>
       </div>
     </div>
     <script src="./vendor/xterm.js"></script>
