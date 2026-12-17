@@ -1,7 +1,7 @@
 # Fast-suite CI (design P0 item 2). VM-dependent suites (test:boot*, test:qmp,
-# test:worker:integration, test:multi-vm-isolation) stay manual until runners
+# test:worker.integration, test:multi-vm-isolation) stay manual until runners
 # get KVM; this job runs exactly the umbrella `npm test` set
-# (test:unit + test:egress + test:share — no Electron, no VM).
+# (test:unit + test:egress + test:share + test:cli — no Electron, no VM).
 name: CI
 
 on:
