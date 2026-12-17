@@ -6,6 +6,10 @@ import { Paths } from "./paths";
 import { PortForward } from "../config";
 import { PtyChannel } from "./pty-channel";
 import { MuxChannel } from "./mux-channel";
+import { createLogger } from "./logger";
+
+const muxLog = createLogger({ subsystem: "mux" });
+const ptyLog = createLogger({ subsystem: "pty" });
 
 
 export interface VmManagerOptions {
@@ -143,7 +147,7 @@ export class VmManager extends EventEmitter {
     const transport = this.qemu.muxTransport;
     if (!transport) return;
     this.muxChannel = new MuxChannel("host", transport);
-    this.muxChannel.on("error", (err) => console.error("[mux] channel error:", err));
+    this.muxChannel.on("error", (err) => muxLog.error(`channel error: ${err}`));
     this.muxChannel.on("ready", () => this.emit("mux:ready"));
     this.muxChannel.on("closed", () => this.emit("mux:closed"));
     this.muxChannel.connect();
@@ -179,7 +183,7 @@ export class VmManager extends EventEmitter {
     this.ptyChannel = new PtyChannel(transport);
     this.ptyChannel.on("data", (chunk: Uint8Array) => this.emit("pty:data", chunk));
     this.ptyChannel.on("closed", () => this.emit("pty:closed"));
-    this.ptyChannel.on("error", (err) => console.error("[pty] channel error:", err));
+    this.ptyChannel.on("error", (err) => ptyLog.error(`channel error: ${err}`));
     this.ptyChannel.connect();
   }
 

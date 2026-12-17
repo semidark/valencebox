@@ -238,6 +238,9 @@ async function main(): Promise<void> {
     // op-stamped RPC lines are greppable in the per-VM worker.log.
     const w1Log = fs.readFileSync(path.join(paths.vmDir("w1"), "logs", "worker.log"), "utf8");
     assert(/op=w1testop/.test(w1Log), "worker.log carries the op= trail from the spawning client");
+    // Tagged-logger attribution (design item 7): the worker sets the process
+    // default vmId, so every subsystem line is tagged `[vm:<id>]`.
+    assert(w1Log.includes("[vm:w1]"), "worker.log lines carry the [vm:<id>] tag");
     console.log("✓ worker boot to running; reconcile skips live worker; vm.get conditions/selfStats + op trail");
 
     // ---- 2. lock race: second worker exits "already running", no 2nd QEMU ----

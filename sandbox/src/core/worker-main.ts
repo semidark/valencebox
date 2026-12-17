@@ -53,7 +53,7 @@ import {
 import { Registry, verifyBaseImage } from "./registry";
 import { runArbitration } from "./arbitration";
 import { deriveState, parseLastExit } from "./state";
-import { createLogger } from "./logger";
+import { createLogger, setDefaultVmId } from "./logger";
 
 export { VM_ID_RE };
 
@@ -209,6 +209,9 @@ function recordConfigError(vmDir: string | undefined, msg: string): void {
 
 async function main(): Promise<void> {
   const args = parseWorkerArgv(process.argv.slice(2));
+  // One VM per worker process (design P2): tag every subsystem logger in this
+  // process with the VM id so per-VM logs are attributable end-to-end.
+  setDefaultVmId(args.vmId);
   const logger = createLogger({ vmId: args.vmId, subsystem: "worker" });
   const log = (m: string): void => logger.info(m);
   const vmDir = path.join(args.stateDir, "vms", args.vmId);
@@ -221,7 +224,7 @@ async function main(): Promise<void> {
   try {
     const existing = JSON.parse(fs.readFileSync(pidFile, "utf8")) as PidFile;
     if (existing.pid !== process.pid && pidAlive(existing.pid)) {
-      console.error(`worker already running for vm '${args.vmId}' (pid ${existing.pid})`);
+      logger.error(`worker already running for vm '${args.vmId}' (pid ${existing.pid})`);
       process.exit(1);
     }
     log(`stale pidfile from pid ${existing.pid} — reaping`);
@@ -235,7 +238,7 @@ async function main(): Promise<void> {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") {
       if (await probeSocket(sockPath)) {
-        console.error(`worker already running for vm '${args.vmId}' (${sockPath} is live)`);
+        logger.error(`worker already running for vm '${args.vmId}' (${sockPath} is live)`);
         process.exit(1);
       }
       log(`stale socket ${sockPath} — unlinking and rebinding`);
@@ -518,7 +521,7 @@ async function main(): Promise<void> {
 
 if (require.main === module) {
   main().catch((err) => {
-    console.error(`[worker] fatal: ${err instanceof Error ? err.message : String(err)}`);
+    createLogger({ subsystem: "worker" }).error(`fatal: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   });
 }
