@@ -135,9 +135,9 @@ async function testWorkspace() {
   const previous = process.env.WORKSPACE_DIR;
   delete process.env.WORKSPACE_DIR;
   try {
-    const workspace = resolveWorkspaceDir({}, dir);
+    const workspace = resolveWorkspaceDir({}, dir, "shutdown-test");
     fs.writeFileSync(path.join(workspace, "project.txt"), "keep");
-    assert.equal(resolveWorkspaceDir({}, dir), workspace);
+    assert.equal(resolveWorkspaceDir({}, dir, "shutdown-test"), workspace);
     const runtime = fs.mkdtempSync(path.join(dir, "qemu-"));
     fs.writeFileSync(path.join(runtime, "share-config.json"), "runtime only");
     await cleanupRuntimeDir(runtime);

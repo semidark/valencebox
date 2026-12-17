@@ -231,7 +231,7 @@ async function main(): Promise<void> {
     const g1 = await w1.get();
     const st1 = g1.status as { conditions?: unknown; selfStats?: { rssMb?: number; muxStreams?: number; proxyConnections?: number } };
     assert(Array.isArray(st1.conditions), "vm.get status.conditions is an array");
-    assert(st1.selfStats && typeof st1.selfStats.rssMb === "number" && st1.selfStats.rssMb > 0, `vm.get selfStats.rssMb present: ${JSON.stringify(st1.selfStats)}`);
+    assert(!!(st1.selfStats && typeof st1.selfStats.rssMb === "number" && st1.selfStats.rssMb > 0), `vm.get selfStats.rssMb present: ${JSON.stringify(st1.selfStats)}`);
     assert(typeof st1.selfStats!.muxStreams === "number" && typeof st1.selfStats!.proxyConnections === "number", "selfStats has stream/connection counters");
 
     // Operation-id trail (design: Per-VM observability): the spawn op and the
