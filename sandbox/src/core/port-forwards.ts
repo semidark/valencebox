@@ -16,6 +16,9 @@ import { PortForward } from "../config";
 import { MuxChannel } from "./mux-channel";
 import { fwdTarget } from "./mux-rpc";
 import { VmCondition } from "../shared/ipc";
+import { createLogger } from "./logger";
+
+const log = createLogger({ subsystem: "port-forwards" });
 
 export interface PortForwardHandle {
   close(): void;
@@ -51,7 +54,7 @@ export function startForwardSockets(
   const sockets = new Set<net.Socket>();
   const boundPaths: string[] = [];
   const report = (code: string, message: string) => {
-    console.error(`[port-forwards] ${code}: ${message}`);
+    log.error(`${code}: ${message}`);
     try {
       onCondition?.({ name: "port-forward", code, message });
     } catch { /* sink must never break the forward path */ }
@@ -70,7 +73,7 @@ export function startForwardSockets(
 
   for (const fwd of forwards) {
     if ((fwd.protocol ?? "tcp") !== "tcp") {
-      console.warn(`[port-forwards] skipping non-TCP forward →guest:${fwd.guestPort}`);
+      log.warn(`skipping non-TCP forward →guest:${fwd.guestPort}`);
       continue;
     }
     const sockPath = forwardSocketPath(runtimeDir, fwd);
@@ -108,7 +111,7 @@ export function startForwardSockets(
       } catch {
         /* Windows AF_UNIX: ACLs are the boundary */
       }
-      console.log(`[port-forwards] ${label} bridging on ${sockPath}`);
+      log.info(`${label} bridging on ${sockPath}`);
     });
     boundPaths.push(sockPath);
     servers.push(srv);

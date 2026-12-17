@@ -2,6 +2,9 @@ import * as fs from "fs";
 import * as fsp from "fs/promises";
 import * as path from "path";
 import { SandboxAppConfig } from "../config";
+import { createLogger } from "./logger";
+
+const log = createLogger({ subsystem: "shutdown" });
 
 /**
  * Resolve the host workspace dir (design item 25): the `WORKSPACE_DIR` env
@@ -27,7 +30,7 @@ export async function cleanupRuntimeDir(tmpDir: string): Promise<void> {
     await fsp.rmdir(tmpDir);
   } catch (err: any) {
     if (err.code === "ENOTEMPTY" || err.code === "EEXIST") {
-      console.log(`[shutdown] retained nonempty runtime directory: ${tmpDir}`);
+      log.info(`retained nonempty runtime directory: ${tmpDir}`);
     } else if (err.code !== "ENOENT") {
       throw err;
     }

@@ -33,6 +33,7 @@ import { Duplex } from "stream";
 import * as net from "net";
 import { EventEmitter } from "events";
 import { VmTransport } from "./transports";
+import { createLogger } from "./logger";
 
 // ---- Protocol constants ----
 
@@ -66,7 +67,10 @@ const PONG_TIMEOUT_MS = 30_000;
 
 // Dev/test affordances (never set in production).
 const MUX_DEBUG = !!process.env.MUX_DEBUG;
-const mts = () => new Date().toISOString().slice(11, 23);
+const mts = (): string => new Date().toISOString().slice(11, 23);
+// MUX_DEBUG forces frame-level debug lines even without VERBOSE; the logger's
+// own level gate then applies (debug shows under MUX_DEBUG or VERBOSE=1).
+const log = createLogger({ subsystem: "mux", level: MUX_DEBUG ? "debug" : undefined });
 const ENV_PING = process.env.MUX_PING_INTERVAL_MS ? Number(process.env.MUX_PING_INTERVAL_MS) : undefined;
 const ENV_PONG = process.env.MUX_PONG_TIMEOUT_MS ? Number(process.env.MUX_PONG_TIMEOUT_MS) : undefined;
 
@@ -146,7 +150,7 @@ export class MuxStream extends Duplex {
     if (this.finCb) { const f = this.finCb; this.finCb = null; f(err); }
     if (!this.resetSent && !this.resetReceived && !this.quietAbort && !(this.finSent && this.finReceived)) {
       this.resetSent = true;
-      if (MUX_DEBUG) console.log(`[mux ${mts()}] RESET sent id=${this.id}`);
+      log.debug(`${mts()} RESET sent id=${this.id}`);
       this.channel.sendFrame(MT_RESET, this.id);
     }
     cb(err);
@@ -171,7 +175,7 @@ export class MuxStream extends Duplex {
 
   private sendFin(): void {
     this.finSent = true;
-    if (MUX_DEBUG) console.log(`[mux ${mts()}] FIN sent id=${this.id}`);
+    log.debug(`${mts()} FIN sent id=${this.id}`);
     this.channel.sendFrame(MT_FIN, this.id);
     const cb = this.finCb;
     this.finCb = null;
@@ -420,7 +424,7 @@ export class MuxChannel extends EventEmitter {
       }, timeoutMs);
       timer.unref?.();
       this.pendingOpens.set(id, { resolve, reject, timer });
-      if (MUX_DEBUG) console.log(`[mux ${mts()}] OPEN sent id=${id} target='${target}'`);
+      log.debug(`${mts()} OPEN sent id=${id} target='${target}'`);
       this.sendFrame(MT_OPEN, id, Buffer.from(target, "utf8"));
     }));
   }
@@ -457,7 +461,7 @@ export class MuxChannel extends EventEmitter {
     }
     if (Date.now() - this.lastPong > timeout) {
       this.pingFails++;
-      console.error(`[mux] peer unresponsive for ${Date.now() - this.lastPong}ms — dropping channel`);
+      log.error(`peer unresponsive for ${Date.now() - this.lastPong}ms — dropping channel`);
       const s = this.socket;
       this.socket = null;
       s.destroy();
@@ -553,11 +557,11 @@ export class MuxChannel extends EventEmitter {
         if (payload.length >= 4) this.streams.get(id)?.addCredit(payload.readUInt32BE(0));
         break;
       case MT_PING:
-        if (MUX_DEBUG) console.log(`[mux ${mts()}] PING received`);
+        log.debug(`${mts()} PING received`);
         this.sendFrame(MT_PONG, id);
         break;
       case MT_PONG:
-        if (MUX_DEBUG) console.log(`[mux ${mts()}] PONG received`);
+        log.debug(`${mts()} PONG received`);
         this.lastPong = Date.now();
         this.pingFails = 0;
         break;
@@ -570,7 +574,7 @@ export class MuxChannel extends EventEmitter {
   private handleHello(): void {
     if (this.hello) {
       // Guest daemon restarted: every previous stream is dead on the peer side.
-      console.log("[mux] HELLO re-received — peer restarted, resetting all streams");
+      log.warn("HELLO re-received — peer restarted, resetting all streams");
       this.resetAll("mux peer restarted");
     }
     this.hello = true;

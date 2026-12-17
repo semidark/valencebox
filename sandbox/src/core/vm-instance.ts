@@ -39,6 +39,7 @@ import { EgressRuntimeConfig } from "../config";
 import { HostConfig, VmSpec, GUEST_PROXY_RELAY_PORT, GUEST_SHARE_RELAY_PORT, secretPlaceholdersArg, shareConfigPayload } from "./spec";
 import { LastExit, StopReason, formatLastExit } from "./state";
 import { VmCondition } from "../shared/ipc";
+import { createLogger } from "./logger";
 
 /** Named login detector: the serial-console regex the boot tests wait on. */
 export const LOGIN_DETECTOR = /login:/;
@@ -149,7 +150,7 @@ export class VmInstance extends EventEmitter {
     super();
     this.bootTimeoutMs = opts.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS;
     this.stopGraceMs = opts.stopGraceMs ?? opts.spec.stopGraceMs ?? opts.hostCfg.stopGraceMs;
-    this.logFn = opts.log ?? ((m) => console.log(`[vm ${opts.vmId}] ${m}`));
+    this.logFn = opts.log ?? createLogger({ vmId: opts.vmId }).info;
   }
 
   get id(): string {

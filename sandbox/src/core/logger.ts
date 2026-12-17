@@ -13,6 +13,19 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 
 const LEVEL_ORDER: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 
+/**
+ * Process-global VM id applied to every logger created without an explicit
+ * `vmId`. A detached worker serves exactly one VM (design P2), so it sets this
+ * once at startup and every subsystem logger in the process then renders
+ * `[vm:<id>][subsystem]` — per-VM attribution without threading a logger
+ * through every constructor. The Electron shell and tests never set it, so
+ * their logs stay `[subsystem]`.
+ */
+let defaultVmId: string | undefined;
+export function setDefaultVmId(id: string | undefined): void {
+  defaultVmId = id;
+}
+
 export interface LoggerOptions {
   /** VM id for the `[vm:<id>]` tag. Omitted until P2 (single-VM app). */
   vmId?: string;
@@ -43,8 +56,9 @@ export function createLogger(opts: LoggerOptions = {}): Logger {
       else console.log(line);
     });
 
+  const vmId = opts.vmId ?? defaultVmId;
   const tags: string[] = [];
-  if (opts.vmId) tags.push(`vm:${opts.vmId}`);
+  if (vmId) tags.push(`vm:${vmId}`);
   if (opts.subsystem) tags.push(opts.subsystem);
   const prefix = tags.length > 0 ? tags.map((t) => `[${t}]`).join("") : "";
 
@@ -56,7 +70,7 @@ export function createLogger(opts: LoggerOptions = {}): Logger {
   return {
     child(subsystem: string): Logger {
       return createLogger({
-        vmId: opts.vmId,
+        vmId,
         subsystem: opts.subsystem ? `${opts.subsystem}.${subsystem}` : subsystem,
         level: opts.level,
         sink: opts.sink,

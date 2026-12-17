@@ -7,6 +7,9 @@ import { Paths } from "./paths";
 import { allocSerialTransport, allocQmpTransport, allocPtyTransport, allocMuxTransport, VmTransport } from "./transports";
 import { QmpClient } from "./qmp";
 import { GuestProfile } from "./guest-profile";
+import { createLogger } from "./logger";
+
+const log = createLogger({ subsystem: "qemu" });
 
 export interface QemuOptions {
   memoryMB: number;
@@ -100,8 +103,8 @@ export class QemuProcess extends EventEmitter {
     this._paths = paths;
     const binPath = paths.qemuBinaryPath(opts.guestProfile.arch);
     const fwDir = paths.firmwareDir();
-    console.log(`[qemu] binary: ${binPath}`);
-    console.log(`[qemu] firmware: ${fwDir}`);
+    log.info(`binary: ${binPath}`);
+    log.info(`firmware: ${fwDir}`);
 
     this.startedAt = Date.now();
     this.serialTransport = await allocSerialTransport(opts.tmpDir);
@@ -114,12 +117,12 @@ export class QemuProcess extends EventEmitter {
     const hw = opts.accel && opts.accel !== "auto" && opts.accel !== "tcg"
       ? { name: opts.accel, available: opts.accel === detected.name && detected.available, hint: detected.hint }
       : detected;
-    console.log(`[qemu] accel: ${hw.name}${hw.available ? "" : " (unavailable)"}`);
-    if (hw.hint) console.log(`[qemu] ${hw.hint}`);
+    log.info(`accel: ${hw.name}${hw.available ? "" : " (unavailable)"}`);
+    if (hw.hint) log.info(`${hw.hint}`);
     this.emit("accel", hw);
 
     const args = this.buildArgs(opts, fwDir);
-    console.log(`[qemu] machine: ${this.machineType}`);
+    log.info(`machine: ${this.machineType}`);
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     if (process.platform === "darwin") {
@@ -151,13 +154,13 @@ export class QemuProcess extends EventEmitter {
 
     proc.on("exit", (code, signal) => {
       const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-      console.log(`[qemu] process exited: ${reason}`);
+      log.info(`process exited: ${reason}`);
       this.emit("exit", { code, signal, reason });
       if (this.proc === proc) this.proc = null;
     });
 
     proc.on("error", (err) => {
-      console.error(`[qemu] process error:`, err);
+      log.error(`process error: ${err}`);
       this.emit("error", err);
     });
 
@@ -174,7 +177,7 @@ export class QemuProcess extends EventEmitter {
     const qmpLabel = this.qmpTransport.type === "unix"
       ? this.qmpTransport.connectPath
       : `127.0.0.1:${this.qmpTransport.connectPath}`;
-    console.log(`[qemu] spawned PID ${proc.pid}, waiting for QMP on ${qmpLabel}`);
+    log.info(`spawned PID ${proc.pid}, waiting for QMP on ${qmpLabel}`);
 
     const qmp = new QmpClient();
     this._qmp = qmp;
@@ -192,7 +195,7 @@ export class QemuProcess extends EventEmitter {
       throw e;
     }
     await qmp.execute("qmp_capabilities");
-    console.log(`[qemu] QMP handshake complete (${this.bootMs}ms)`);
+    log.info(`QMP handshake complete (${this.bootMs}ms)`);
 
     qmp.on("event", (event: string) => {
       this.emit("qmp:event", event);
@@ -237,19 +240,19 @@ export class QemuProcess extends EventEmitter {
         }
       }
     } catch (err) {
-      console.warn("[shutdown] QMP powerdown failed; terminating QEMU:", err);
+      log.warn(`QMP powerdown failed; terminating QEMU: ${err}`);
       // QMP failed — fall through to kill
     }
     this._qmp?.disconnect();
     this._qmp = null;
 
     if (!this.hasExited(proc)) {
-      console.log("[shutdown] QEMU: sending SIGTERM");
+      log.info("QEMU: sending SIGTERM");
       proc.kill("SIGTERM");
       await this.waitForExit(proc, timeoutMs);
     }
     if (!this.hasExited(proc)) {
-      console.log("[shutdown] QEMU: sending SIGKILL");
+      log.info("QEMU: sending SIGKILL");
       proc.kill("SIGKILL");
       await this.waitForExit(proc, 5_000);
     }
@@ -503,23 +506,23 @@ export class QemuProcess extends EventEmitter {
       // spawnSync reports exec failures (EACCES, ETIMEDOUT, missing loader)
       // on res.error rather than throwing.
       if (res.error) {
-        console.warn(`[qemu] could not run --version: ${res.error.message}`);
+        log.warn(`could not run --version: ${res.error.message}`);
         return;
       }
       const first = (res.stdout?.toString("utf8") ?? "").split("\n")[0]?.trim();
       if (res.status !== 0 || !first) {
-        console.warn(`[qemu] --version failed (exit ${res.status}) — cannot verify binary provenance`);
+        log.warn(`--version failed (exit ${res.status}) — cannot verify binary provenance`);
         return;
       }
-      console.log(`[qemu] version: ${first}`);
+      log.info(`version: ${first}`);
       const manifest = this._paths?.qemuManifest() ?? null;
       if (!manifest) {
-        console.warn("[qemu] WARNING: no MANIFEST.json beside the staged binary — build provenance unknown (rebuild with scripts/build-qemu.*)");
+        log.warn("WARNING: no MANIFEST.json beside the staged binary — build provenance unknown (rebuild with scripts/build-qemu.*)");
       } else if (!first.includes(manifest.qemuVersion)) {
-        console.warn(`[qemu] WARNING: binary version does not match MANIFEST.json (${manifest.qemuVersion}) — stale or mixed resources/qemu/${process.platform}?`);
+        log.warn(`WARNING: binary version does not match MANIFEST.json (${manifest.qemuVersion}) — stale or mixed resources/qemu/${process.platform}?`);
       }
     } catch (e) {
-      console.warn(`[qemu] could not read binary version: ${(e as Error).message}`);
+      log.warn(`could not read binary version: ${(e as Error).message}`);
     }
   }
 

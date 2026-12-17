@@ -7,6 +7,9 @@ import { randomBytes } from "crypto";
 import { Socket } from "net";
 import { Duplex } from "stream";
 import { getRandomFreePort } from "./transports";
+import { createLogger } from "./logger";
+
+const log = createLogger({ subsystem: "share" });
 
 export interface ShareConfig {
   port: number;
@@ -35,7 +38,7 @@ export class HttpShare {
     app.use((req, res, next) => {
       if (process.env.VERBOSE) {
         res.on("finish", () => {
-          console.log(`[share] ${req.method} ${req.originalUrl} -> ${res.statusCode}`);
+          log.info(`${req.method} ${req.originalUrl} -> ${res.statusCode}`);
         });
       }
       next();

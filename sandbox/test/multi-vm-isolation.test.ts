@@ -373,11 +373,13 @@ async function main(): Promise<void> {
     console.log("✓ socket/port isolation: no shared listeners (socks + ports pairwise distinct)");
 
     // ---- 4. per-VM log attribution ----
+    // Every line in a worker's log carries `[vm:<id>]` (the worker sets the
+    // process-global default vmId, so all subsystem loggers are tagged).
     for (const id of IDS) {
       const log = fs.readFileSync(path.join(paths.vmDir(id), "logs", "worker.log"), "utf8");
-      assert(log.includes(`[worker ${id}]`), `${id}: own log names itself`);
+      assert(log.includes(`[vm:${id}]`), `${id}: own log names itself`);
       for (const other of IDS.filter((o) => o !== id)) {
-        assert(!log.includes(`[worker ${other}]`), `${id}: log free of ${other}`);
+        assert(!log.includes(`[vm:${other}]`), `${id}: log free of ${other}`);
       }
     }
     console.log("✓ per-VM logs attributable");
