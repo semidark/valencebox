@@ -954,6 +954,18 @@ fn handle_host_open(
     streams: &mut HashMap<u32, Stream>,
     out: &mut OutQueue,
 ) {
+    // Control target: the host asks the guest to shut down gracefully. This is
+    // the stop path that works on microvm (no ACPI), and it runs the guest's
+    // systemd shutdown so shutdown-flush.service does the final workspace sync.
+    // Ack first so the host sees the request land, then trigger the same
+    // poweroff path the tunnel-loss detector uses. No stream is inserted: there
+    // is nothing to bridge, and the tunnel dies with the guest.
+    if target == "shutdown" {
+        out.push_frame(MT_OPEN_OK, id, &[]);
+        eprintln!("valencebox-mux: host requested shutdown — powering off");
+        poweroff_now();
+        return;
+    }
     let Some(port_str) = target.strip_prefix("fwd:") else {
         out.push_frame(MT_OPEN_FAIL, id, format!("unknown target '{target}'").as_bytes());
         return;
@@ -1064,6 +1076,33 @@ fn cmdline_str(key: &str) -> Option<String> {
     None
 }
 
+/// Trigger the guest's graceful poweroff (systemd shutdown, which fires
+/// shutdown-flush.service for the final workspace sync). Shared by the
+/// tunnel-loss detector and the host-initiated `shutdown` mux target.
+///
+/// The poweroff is launched with `systemd-run` into its own transient unit, NOT
+/// as a child of this daemon. The shutdown stops valencebox-mux.service (and
+/// kills its cgroup); a poweroff process living in that cgroup would be killed
+/// mid-transaction and stall the guest until the host force-kills. A detached
+/// transient unit runs the poweroff independently of this service's lifecycle.
+/// `--no-block` returns immediately so nothing lingers to be reaped.
+fn poweroff_now() {
+    let candidates: [(&str, &[&str]); 2] = [
+        (
+            "/usr/bin/systemd-run",
+            &["--collect", "--unit=valencebox-poweroff", "/usr/bin/systemctl", "--no-block", "poweroff"],
+        ),
+        ("/usr/bin/systemctl", &["--no-block", "poweroff"]),
+    ];
+    for (prog, args) in candidates {
+        match std::process::Command::new(prog).args(args).spawn() {
+            Ok(_) => return,
+            Err(_) => continue,
+        }
+    }
+    eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+}
+
 /// Tunnel-loss action (item 30). v1: "poweroff" runs the host's shutdown
 /// path from inside the guest; anything else (including the empty default
 /// when the host provides no parameter) logs only — v2 can add
@@ -1072,18 +1111,7 @@ fn execute_tunnel_loss(action: &str) {
     match action {
         "poweroff" => {
             eprintln!("valencebox-mux: tunnel loss confirmed — powering off");
-            let candidates: [(&str, &[&str]); 3] = [
-                ("/usr/sbin/poweroff", &[]),
-                ("/sbin/poweroff", &[]),
-                ("/usr/bin/systemctl", &["poweroff"]),
-            ];
-            for (prog, args) in candidates {
-                match std::process::Command::new(prog).args(args).spawn() {
-                    Ok(_) => return,
-                    Err(_) => continue,
-                }
-            }
-            eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+            poweroff_now();
         }
         other => {
             eprintln!("valencebox-mux: tunnel loss (action '{other}') — no action taken");

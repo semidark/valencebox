@@ -71,5 +71,13 @@ unison /host-workspace /workspace \
   >>/var/log/shutdown-flush.log 2>&1 \
   || log "unison exited nonzero (see /var/log/shutdown-flush.log) — final flush may be incomplete"
 
+# Detach the davfs mirror now, while the mux relay is still alive (this unit is
+# ordered After=valencebox-mux, so the tunnel is up here). If we leave it
+# mounted, the final shutdown umount runs AFTER valencebox-mux is gone and
+# davfs blocks on the dead WebDAV backend — stalling the guest until the host
+# force-kills (exactly what made `vb stop` burn the full grace). Lazy umount
+# detaches the mount from the namespace immediately and never blocks.
+umount -l /host-workspace 2>/dev/null || true
+
 log "done"
 exit 0

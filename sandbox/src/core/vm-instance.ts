@@ -149,6 +149,18 @@ export class VmInstance extends EventEmitter {
   constructor(private opts: VmInstanceOptions) {
     super();
     this.bootTimeoutMs = opts.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS;
+    // Precedence (spec is authoritative — see design "VmSpec is authoritative"):
+    //   1. opts.stopGraceMs — explicit per-call override (highest).
+    //   2. opts.spec.stopGraceMs — the per-VM value. The host `stopGraceMs`
+    //      knob is NOT dead: resolveVmSpec() bakes host.stopGraceMs into the
+    //      spec at create time (vb create / resolveVmSpec(cfg, host)), so a
+    //      config change applies to every VM created afterward. An existing VM
+    //      keeps its create-time value by design; config drift is surfaced via
+    //      configGeneration, not silently re-applied to a live VM.
+    //   3. opts.hostCfg.stopGraceMs — defensive fallback only. spec.stopGraceMs
+    //      is always resolved (never undefined), so this branch is effectively
+    //      unreachable for specs built by resolveVmSpec; it stays for callers
+    //      that hand-build a spec without going through resolveVmSpec.
     this.stopGraceMs = opts.stopGraceMs ?? opts.spec.stopGraceMs ?? opts.hostCfg.stopGraceMs;
     this.logFn = opts.log ?? createLogger({ vmId: opts.vmId }).info;
   }
@@ -466,6 +478,26 @@ export class VmInstance extends EventEmitter {
           stop: async () => {
             if (!this.vm) return;
             if (this.vm.running) {
+              // Primary graceful path: ask the guest to power off over the mux
+              // tunnel. This works on microvm (no ACPI power button, so QMP
+              // system_powerdown is a silent no-op there) and runs the guest's
+              // systemd shutdown, which fires shutdown-flush.service (the final
+              // unison sync). Only attempted when the tunnel is actually up.
+              const mux = this.vm.mux;
+              if (mux?.ready) {
+                try {
+                  const s = await mux.openStream("shutdown", 3_000);
+                  // The guest powers out and the tunnel dies; the channel drop
+                  // emits 'error' on this stream. Swallow it — the stop path
+                  // awaits the QEMU exit, it does not read this stream.
+                  s.on("error", () => {});
+                  s.end();
+                } catch (err) {
+                  this.logFn(`mux shutdown request failed (falling back to QMP/kill): ${String(err)}`);
+                }
+              }
+              // Secondary: ACPI powerdown. Works on pc/i440fx; a harmless no-op
+              // on microvm. Kept as a fallback for when the mux path is down.
               try {
                 await this.vm.qemuProcess.qmp?.execute("system_powerdown", undefined, 2_000);
               } catch (err) {

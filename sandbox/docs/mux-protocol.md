@@ -65,6 +65,7 @@ the stream is unrecoverable.
 | `tproxy:<host>:<port>` | Host `EgressProxy` transparent stream (redirected via Fake-DNS + `SO_ORIGINAL_DST`) | guest |
 | `share` | Host WebDAV share (workspace sync) | guest |
 | `fwd:<guestPort>` | Guest loopback service (e.g. `fwd:22` → sshd) | host |
+| `shutdown` | Control: ask the guest to power off gracefully. The guest replies `OPEN_OK`, then runs its systemd shutdown (which fires `shutdown-flush.service` for the final workspace sync). No data flows; the tunnel dies with the guest. This is the stop path that works on `microvm`, where QMP `system_powerdown` is a no-op (no ACPI power button). | host |
 
 Host-side injection: an accepted `proxy` stream is handed to
 `EgressProxy.injectConnection()`, a `tproxy:<host>:<port>` stream to
