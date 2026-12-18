@@ -4,7 +4,8 @@
 // streams (OPEN "fwd:<guestPort>") to the guest's loopback service. This
 // removes the host port-collision class and the loopback attack surface; the
 // consumer side is `vb __sshbridge <id> <name>` (stdio ↔ socket bridge,
-// `bridgeSocketToStdio` below) because `nc -U` does not exist on Windows.
+// `bridgeSocketToStdio`, re-exported from core/client) because `nc -U` does
+// not exist on Windows.
 //
 // The legacy host-TCP listener path (`startTcpPortForwards`) was deleted with
 // the P3 Electron repoint — the in-process engine path it served is gone.
@@ -133,16 +134,9 @@ export function startForwardSockets(
 /**
  * `vb __sshbridge <id> <name>` core: bridge this process's stdio onto a
  * forward socket (used as ssh's ProxyCommand; replaces `nc -U`, which does
- * not exist on Windows). Resolves when the socket closes cleanly.
+ * not exist on Windows). The implementation lives in core/client.ts so every
+ * client shares one hardened copy; re-exported here for the historical
+ * import site.
  */
-export function bridgeSocketToStdio(sockPath: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const sock = net.createConnection(sockPath);
-    sock.pipe(process.stdout);
-    process.stdin.pipe(sock);
-    sock.once("error", (err) => reject(err));
-    sock.once("close", () => resolve());
-    process.stdin.once("end", () => sock.end());
-  });
-}
+export { bridgeSocketToStdio } from "./client";
 

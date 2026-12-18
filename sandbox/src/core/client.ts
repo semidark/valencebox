@@ -312,24 +312,41 @@ function tailFile(file: string, lines: number): string {
 export function bridgeSocketToStdio(sockPath: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const sock = net.createConnection(sockPath);
-    const timer = setTimeout(() => {
-      sock.destroy();
-      reject(new Error(`bridge connect timeout: ${sockPath}`));
-    }, 10_000);
-    timer.unref?.();
-    sock.once("error", (err) => {
+    let settled = false;
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       process.stdin.pause();
       reject(err);
-    });
+    };
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      process.stdin.pause();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      sock.destroy();
+      fail(new Error(`bridge connect timeout: ${sockPath}`));
+    }, 10_000);
+    timer.unref?.();
+    // ssh can reset the stdio pipes mid-session (killed client, pty teardown).
+    // An unhandled 'error' event on process.stdin/stdout would crash the
+    // ProxyCommand with a raw stack trace on ssh's stderr; swallow them and
+    // let the socket close below end the bridge.
+    process.stdin.on("error", () => sock.destroy());
+    process.stdout.on("error", () => sock.destroy());
+    // Pre-connect errors reject (the caller prints a clean one-line failure);
+    // mid-session errors land here too — the forwarded session is already
+    // dead, ssh reports the disconnect itself, so this line is the only
+    // diagnostic that survives.
+    sock.once("error", (err) => fail(err));
     sock.once("connect", () => {
       clearTimeout(timer);
       process.stdin.pipe(sock);
       sock.pipe(process.stdout);
-      sock.on("close", () => {
-        process.stdin.pause();
-        resolve();
-      });
+      sock.once("close", done);
       process.stdin.once("end", () => sock.end());
     });
   });

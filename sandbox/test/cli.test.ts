@@ -42,6 +42,28 @@ function vb(stateDir: string, imagesDir: string, args: string[]): Run {
   return { code: r.status ?? -1, out: r.stdout ?? "", err: r.stderr ?? "" };
 }
 
+/**
+ * Run vb on a REAL pty (the interactive gate path — `stdin.isTTY` must be
+ * true). util-linux `script` first, BSD script as fallback; null when neither
+ * exists (Windows) so the caller can skip. Output arrives merged on stdout.
+ */
+function vbPty(stateDir: string, imagesDir: string, args: string[], input: string): Run | null {
+  const base = [
+    process.execPath, VB,
+    "--state-dir", stateDir,
+    "--resources-root", path.join(SANDBOX, "resources"),
+    "--images-root", imagesDir,
+    ...args,
+  ];
+  const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+  let r = spawnSync("script", ["-qec", base.map(shellQuote).join(" "), "/dev/null"], { input, encoding: "utf8", timeout: 60_000 });
+  if (r.error || r.status === null) {
+    r = spawnSync("script", ["-q", "/dev/null", ...base], { input, encoding: "utf8", timeout: 60_000 });
+  }
+  if (r.error || r.status === null) return null;
+  return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? ""), err: "" };
+}
+
 function mkFakeImages(qemuImg: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vb-cli-img-"));
   execFileSync(qemuImg, ["create", "-f", "qcow2", path.join(dir, "root.qcow2"), "64M"]);
@@ -95,6 +117,30 @@ async function main(): Promise<void> {
     fs.mkdirSync(ws2);
     r = vb(S, IMG, ["create", "t3", "--workspace", ws2]);
     assert(r.code === 1 && r.err.includes("not a TTY"), `gate non-TTY refusal without --yes (got ${r.code}: ${r.err})`);
+
+    // ---- gate PROMPTS on a real TTY ----
+    // Regression: verbCreate once passed no confirm handler to runArbitration,
+    // so an interactive terminal got "no confirmation handler available"
+    // instead of the [y/N] prompt (only --yes worked).
+    const wsPty = path.join(SCRATCH, "ws-pty");
+    const pDecline = vbPty(S, IMG, ["create", "tpty", "--workspace", wsPty], "n\n");
+    if (!pDecline) {
+      console.log("SKIP: no `script` utility for the pty gate test");
+    } else {
+      assert(
+        pDecline.code === 1 && pDecline.out.includes("[y/N]") && pDecline.out.includes("declined"),
+        `gate prompts on TTY, "n" declines (got ${pDecline.code}: ${pDecline.out})`,
+      );
+      assert(!fs.existsSync(path.join(S, "vms", "tpty")), "declined pty create left no vm dir");
+      const pAccept = vbPty(S, IMG, ["create", "tpty", "--workspace", wsPty], "y\n");
+      assert(
+        pAccept !== null && pAccept.code === 0 && pAccept.out.includes("created vm 'tpty'"),
+        `gate prompts on TTY, "y" proceeds (got ${pAccept?.code}: ${pAccept?.out})`,
+      );
+      assert(fs.existsSync(wsPty) && !fs.existsSync(path.join(wsPty, "sentinel.txt")), "pty create leaves the host workspace untouched");
+      r = vb(S, IMG, ["rm", "tpty", "--yes"]);
+      assert(r.code === 0, `cleanup tpty (got ${r.code}: ${r.err})`);
+    }
 
     // ---- default workspace (inside the allowlist) needs no gate ----
     r = vb(S, IMG, ["create", "t4"]);
@@ -177,6 +223,15 @@ async function main(): Promise<void> {
       const pcMeta = buildSshProxyCommand("t9", "ssh", "/opt/vb/dist/cli/vb.js", ["--state-dir", "/tmp/it's $(x) %h"]);
       assert(pcMeta.includes(`'/tmp/it'\\''s $(x) %%h'`), `POSIX ProxyCommand quotes shell metachars and doubles % (got: ${pcMeta})`);
     }
+
+    // ---- ssh bridge clean failure (no raw stack on stderr) ----
+    // Regression: a missing/dropped forward socket used to crash the bridge
+    // with an unhandled 'error' event (stack trace relayed by ssh).
+    r = vb(S, IMG, ["__sshbridge", "tnone", "ssh"]);
+    assert(
+      r.code === 1 && r.err.includes("error: ssh bridge: connect ENOENT") && !r.err.includes("at Pipe"),
+      `__sshbridge missing socket: exit 1 + one-line error (got ${r.code}: ${r.err})`,
+    );
 
     // ---- pure helpers ----
     assert(egressSummary({ policy: "allowlist", allowHosts: ["a"] }) === "allowlist(1)", "egressSummary allowlist(N)");
