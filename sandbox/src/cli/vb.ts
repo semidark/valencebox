@@ -173,16 +173,21 @@ function vbVersion(): string {
   }
 }
 
+/** Ask [y/N] on the terminal; anything but y/yes declines. */
+async function askYesNo(question: string): Promise<boolean> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = (await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve))).trim().toLowerCase();
+  rl.close();
+  return answer === "y" || answer === "yes";
+}
+
 /** Non-interactive-safe confirmation; declines abort (gates fail closed). */
 async function confirm(question: string, yes: boolean): Promise<void> {
   if (yes) return;
   if (!process.stdin.isTTY) {
     throw new CliError(`${question} — refusing: stdin is not a TTY (pass --yes to confirm non-interactively)`);
   }
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const answer = (await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve))).trim().toLowerCase();
-  rl.close();
-  if (answer !== "y" && answer !== "yes") throw new CliError("aborted");
+  if (!(await askYesNo(question))) throw new CliError("aborted");
 }
 
 export { egressSummary } from "../core/spec";
@@ -308,6 +313,9 @@ async function verbCreate(f: Args): Promise<number> {
     balloonFloorMb: spec.balloonFloorMb,
     stdinIsTty: !!process.stdin.isTTY,
     yes: f.yes(),
+    // Without this the interactive TTY path had no handler and the gate
+    // aborted with "no confirmation handler available" instead of prompting.
+    confirm: askYesNo,
   });
   // Only after arbitration: a refused create must not leave a directory
   // behind (it may sit inside another VM's workspace and get synced there).
@@ -532,7 +540,13 @@ async function verbSshBridge(f: Args): Promise<number> {
   const id = f.needPos(0, "<id>");
   const name = f.needPos(1, "<forward-name>");
   const paths = makePaths(f);
-  await bridgeSocketToStdio(path.join(paths.vmRuntimeDir(id), `${name}.sock`));
+  try {
+    await bridgeSocketToStdio(path.join(paths.vmRuntimeDir(id), `${name}.sock`));
+  } catch (err) {
+    // ProxyCommand data path: one clean line on stderr (ssh relays it to the
+    // user) instead of a raw stack for a missing socket or a mid-session drop.
+    throw new CliError(`ssh bridge: ${err instanceof Error ? err.message : String(err)}`);
+  }
   return EXIT.OK;
 }
 
