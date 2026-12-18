@@ -29,6 +29,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 // ---- libc externs (no crates) ----
@@ -1076,9 +1077,20 @@ fn cmdline_str(key: &str) -> Option<String> {
     None
 }
 
+/// Set once the first poweroff has been launched. The host-initiated `shutdown`
+/// target and the tunnel-loss detector can BOTH fire during a single stop: the
+/// host opens `shutdown` (poweroff #1), then the tunnel drops as the guest
+/// tears down and the loss detector fires (poweroff #2). A second
+/// `systemd-run --unit=valencebox-poweroff` racing the first makes systemd log
+/// "Transaction ... is destructive" and can corrupt the shutdown transaction
+/// (observed as an intermittent `grace-timeout` on idle VMs). First caller
+/// wins; every later caller is a no-op.
+static POWEROFF_ARMED: AtomicBool = AtomicBool::new(false);
+
 /// Trigger the guest's graceful poweroff (systemd shutdown, which fires
 /// shutdown-flush.service for the final workspace sync). Shared by the
-/// tunnel-loss detector and the host-initiated `shutdown` mux target.
+/// tunnel-loss detector and the host-initiated `shutdown` mux target. Fires at
+/// most once per boot (see POWEROFF_ARMED).
 ///
 /// The poweroff is launched with `systemd-run` into its own transient unit, NOT
 /// as a child of this daemon. The shutdown stops valencebox-mux.service (and
@@ -1087,6 +1099,12 @@ fn cmdline_str(key: &str) -> Option<String> {
 /// transient unit runs the poweroff independently of this service's lifecycle.
 /// `--no-block` returns immediately so nothing lingers to be reaped.
 fn poweroff_now() {
+    // Fire exactly once: a second concurrent trigger would race the first on
+    // the shared transient unit and break the shutdown transaction.
+    if POWEROFF_ARMED.swap(true, Ordering::SeqCst) {
+        eprintln!("valencebox-mux: poweroff already initiated — ignoring duplicate trigger");
+        return;
+    }
     let candidates: [(&str, &[&str]); 2] = [
         (
             "/usr/bin/systemd-run",
@@ -1097,7 +1115,12 @@ fn poweroff_now() {
     for (prog, args) in candidates {
         match std::process::Command::new(prog).args(args).spawn() {
             Ok(_) => return,
-            Err(_) => continue,
+            Err(_) => {
+                // The chosen mechanism is unavailable; allow a later trigger to
+                // retry rather than leaving the guard armed with no poweroff.
+                POWEROFF_ARMED.store(false, Ordering::SeqCst);
+                continue;
+            }
         }
     }
     eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");

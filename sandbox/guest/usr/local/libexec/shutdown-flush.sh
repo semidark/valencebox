@@ -18,6 +18,21 @@ log() {
   echo "$(date -Is) shutdown-flush: $*" >>/var/log/shutdown-flush.log 2>/dev/null || true
 }
 
+# Arm the shutdown progress guard (see shutdown-guard.sh for why). This unit
+# stops on every shutdown/reboot path, so arming here covers them all.
+# DefaultDependencies=no is REQUIRED: a transient unit created while the
+# shutdown transaction is running otherwise gets the implicit
+# Conflicts=shutdown.target edge, and systemd refuses the start ("Transaction
+# ... is destructive") — verified on this image. KillMode=none plus setsid
+# lets the guard survive shutdown: the transient unit's main process exits
+# immediately after setsid-ing the real guard, so its (re)start completes
+# instantly and cannot stall the transaction; a healthy shutdown reaps the
+# guard in the final kill-all phase.
+systemd-run --collect --unit=valencebox-shutdown-guard \
+  --property=KillMode=none --property=DefaultDependencies=no \
+  /bin/sh -c 'setsid /usr/local/libexec/shutdown-guard.sh >/dev/null 2>&1 </dev/null & exit 0' \
+  >/dev/null 2>&1 || true
+
 if ! mountpoint -q /workspace; then
   log "/workspace not mounted — nothing to flush"
   exit 0

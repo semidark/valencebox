@@ -122,7 +122,10 @@ async function waitRunning(client: VmClient, label: string): Promise<void> {
   const t0 = Date.now();
   for (;;) {
     const g = await client.get();
-    if (g.state.state === "running") return;
+    // Derived `running` (worker+QEMU+HELLO) can precede the instance's own
+    // boot completion (login milestone) by a poll interval; stop-semantics
+    // tests need the real phase, so require bootComplete too.
+    if (g.state.state === "running" && g.status.bootComplete) return;
     if (g.state.state === "failed" || g.state.state === "stopped") {
       throw new Error(`${label}: vm reached ${g.state.state} (${JSON.stringify(g.state)})`);
     }

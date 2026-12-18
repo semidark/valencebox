@@ -3,9 +3,10 @@
 // <fake-resource-root>/qemu/<platform>/qemu-system-x86_64 and spawned by the
 // real QemuProcess code path: it binds the unix transports named in argv
 // (-qmp/-serial/-chardev), speaks just enough QMP and mux framing for
-// VmInstance to reach `running`, and honors system_powerdown (exit 0) unless
-// FAKE_QEMU_STALL=1 (grace-timeout fixture: answers powerdown but never
-// exits, so the worker's stop grace must kill it).
+// VmInstance to reach `running`, and honors system_powerdown and the mux
+// `shutdown` channel open (exit 0) unless FAKE_QEMU_STALL=1 (grace-timeout
+// fixture: answers both but never exits, so the worker's stop grace must
+// kill it).
 //
 // Env:
 //   FAKE_QEMU_STALL=1       ignore system_powerdown (grace-timeout test)
@@ -98,7 +99,12 @@ bindUnix(serialPath, (sock) => {
 // ---- PTY: accepted, silent ----
 bindUnix(ptyPath, (sock) => sock.on('error', () => {}));
 
-// ---- Mux: guest-role HELLO, then PING→PONG (frame: u32 len, u8 type, u32 id) ----
+// ---- Mux: guest-role HELLO, then PING→PONG (frame: u32 len, u8 type, u32 id)
+// and OPEN handling: the real guest answers OPEN_OK and powers off on the
+// `shutdown` target (the tunnel dies with the guest); STALL mode accepts the
+// open but never exits, preserving the grace-timeout fixture. ----
+const MT_OPEN = 2;
+const MT_OPEN_OK = 3;
 const MT_PING = 9;
 const MT_PONG = 10;
 function frame(type, id, payload) {
@@ -118,8 +124,15 @@ bindUnix(muxPath, (sock) => {
       const type = buf.readUInt8(4);
       const id = buf.readUInt32BE(5);
       if (buf.length < 9 + len) break;
+      const payload = Buffer.from(buf.subarray(9, 9 + len));
       buf = buf.subarray(9 + len);
       if (type === MT_PING) sock.write(frame(MT_PONG, id));
+      if (type === MT_OPEN) {
+        sock.write(frame(MT_OPEN_OK, id));
+        if (payload.toString('utf8') === 'shutdown' && !STALL) {
+          setTimeout(() => process.exit(0), 50);
+        }
+      }
     }
   });
   sock.on('error', () => {});
