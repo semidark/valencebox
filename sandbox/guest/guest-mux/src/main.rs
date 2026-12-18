@@ -777,7 +777,13 @@ fn run() -> i32 {
 
             // Errors / hangups
             if re & sys::POLLERR != 0 || (re & sys::POLLHUP != 0 && re & (sys::POLLIN | sys::POLLRDHUP) == 0) {
-                out.push_frame(MT_RESET, *id, &[]);
+                // A hangup after we already FINed is a completed exchange, not
+                // an abort. Sending RESET here races the host's own teardown
+                // and can land after the host consumer detached — a legal but
+                // fatal frame for a worker that no longer watches the stream.
+                if !s.fin_sent {
+                    out.push_frame(MT_RESET, *id, &[]);
+                }
                 dead.push(*id);
                 continue;
             }

@@ -202,6 +202,23 @@ async function main() {
     console.log("✓ RESET propagation");
   }
 
+  // ---- 5b. RESET with NO error listener must not crash the process ----
+  // Regression: the proxy deny path ends the stream and the http server
+  // detaches; a late peer RESET then hit destroy(err) with no listener →
+  // unhandled 'error' → the whole worker died (ssh forwards + share went
+  // down with it). An unhandled 'error' here would abort this test process.
+  {
+    const { host, guest, close } = await makePair();
+    guestDaemon(guest);
+    const st = await host.openStream("echo", 5000);
+    const closed = new Promise<void>((res) => st.once("close", res));
+    (guest as any).streams.get(st.id).destroy(); // RESET, no listener on st
+    await closed;
+    assert(st.destroyed, "unwatched RESET destroys the stream quietly");
+    close();
+    console.log("✓ unwatched RESET does not crash the process");
+  }
+
   // ---- 6. HELLO restart: second HELLO destroys host streams ----
   {
     const { host, guest, close } = await makePair();
