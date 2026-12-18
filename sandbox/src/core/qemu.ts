@@ -280,10 +280,18 @@ export class QemuProcess extends EventEmitter {
 
     // Serial transport
     const serialTr = this.serialTransport!;
-    const serialArg = serialTr.type === "unix"
-      ? `unix:${serialTr.local},server,nowait`
-      : `tcp:127.0.0.1:${serialTr.local},server,nowait`;
-    args.push("-serial", serialArg);
+    const serialLog = process.env.VALENCEBOX_SERIAL_LOGFILE;
+    if (serialLog && serialTr.type === "unix") {
+      args.push(
+        "-chardev", `socket,id=serial0,path=${serialTr.local},server,nowait,logfile=${serialLog}`,
+        "-serial", "chardev:serial0",
+      );
+    } else {
+      const serialArg = serialTr.type === "unix"
+        ? `unix:${serialTr.local},server,nowait`
+        : `tcp:127.0.0.1:${serialTr.local},server,nowait`;
+      args.push("-serial", serialArg);
+    }
 
     args.push("-L", fwDir);
 

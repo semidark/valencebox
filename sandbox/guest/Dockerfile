@@ -219,8 +219,9 @@ RUN systemctl enable mount-share && systemctl enable workspace-sync && systemctl
 COPY usr/local/libexec/mount-share.sh /usr/local/libexec/mount-share.sh
 COPY usr/local/libexec/workspace-sync.sh /usr/local/libexec/workspace-sync.sh
 COPY usr/local/libexec/shutdown-flush.sh /usr/local/libexec/shutdown-flush.sh
+COPY usr/local/libexec/shutdown-guard.sh /usr/local/libexec/shutdown-guard.sh
 COPY usr/local/libexec/pty-daemon.py /usr/local/libexec/pty-daemon.py
-RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/workspace-sync.sh /usr/local/libexec/shutdown-flush.sh /usr/local/libexec/pty-daemon.py
+RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/workspace-sync.sh /usr/local/libexec/shutdown-flush.sh /usr/local/libexec/shutdown-guard.sh /usr/local/libexec/pty-daemon.py
 
 # Mux tunnel daemon (static musl, no runtime deps)
 COPY --from=muxbuild /src/target/release/valencebox-mux /usr/local/sbin/valencebox-mux

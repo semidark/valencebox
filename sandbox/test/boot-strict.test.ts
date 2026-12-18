@@ -10,7 +10,7 @@
 //
 // Requires images/root.qcow2 with valencebox-mux (npm run images) and cargo
 // artifacts are not needed here. ACCEL defaults to tcg.
-import { execFile } from "child_process";
+import { execFile, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
@@ -35,6 +35,14 @@ const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "bo
 const ACCEL = process.env.ACCEL;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Staged qemu-img only (paths.qemuImgPath() throws if the build is missing). */
+function qemuImg(args: string[]): void {
+  const res = spawnSync(paths.qemuImgPath(), args, { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`qemu-img ${args.join(" ")} failed (exit ${res.status}): ${(res.stderr ?? res.error?.message ?? "").toString().trim()}`);
+  }
+}
+
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(SCRATCH, "boot-strict-"));
   const workspaceDir = fs.mkdtempSync(path.join(SCRATCH, "ws-"));
@@ -46,11 +54,19 @@ async function main() {
   try {
     const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
     const initrd = path.join(paths.imagesDir(), "initramfs.bin");
-    const rootImage = paths.rootQcow2Path();
-    const workspaceImage = paths.workspaceQcow2Path();
-    for (const f of [kernel, initrd, rootImage, workspaceImage]) {
+    // Throwaway disks (test hygiene, same as boot.test.ts): booting sets the
+    // qcow2 dirty bit and the guest writes the workspace disk, so neither may
+    // be the shared asset under images/ — a mutated base desyncs it from
+    // base-manifest.json and breaks Registry.importBase() consumers.
+    const baseRootImage = paths.rootQcow2Path();
+    const baseWorkspaceImage = paths.workspaceQcow2Path();
+    const rootImage = path.join(tmpDir, "root-overlay.qcow2");
+    const workspaceImage = path.join(tmpDir, "workspace-overlay.qcow2");
+    for (const f of [kernel, initrd, baseRootImage, baseWorkspaceImage]) {
       if (!fs.existsSync(f)) throw new Error(`missing image: ${f}`);
     }
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseRootImage, rootImage]);
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseWorkspaceImage, workspaceImage]);
     const profile = x86_64Profile(rootImage, workspaceImage, kernel, initrd);
 
     // Host-side share + proxy (policy none; loopback listeners).

@@ -484,6 +484,7 @@ export class VmInstance extends EventEmitter {
               // systemd shutdown, which fires shutdown-flush.service (the final
               // unison sync). Only attempted when the tunnel is actually up.
               const mux = this.vm.mux;
+              let shutdownRequested = false;
               if (mux?.ready) {
                 try {
                   const s = await mux.openStream("shutdown", 3_000);
@@ -492,16 +493,26 @@ export class VmInstance extends EventEmitter {
                   // awaits the QEMU exit, it does not read this stream.
                   s.on("error", () => {});
                   s.end();
+                  shutdownRequested = true;
                 } catch (err) {
                   this.logFn(`mux shutdown request failed (falling back to QMP/kill): ${String(err)}`);
                 }
               }
-              // Secondary: ACPI powerdown. Works on pc/i440fx; a harmless no-op
-              // on microvm. Kept as a fallback for when the mux path is down.
-              try {
-                await this.vm.qemuProcess.qmp?.execute("system_powerdown", undefined, 2_000);
-              } catch (err) {
-                this.logFn(`QMP powerdown failed (will fall back to kill): ${String(err)}`);
+              // Fallback only: ACPI powerdown for when the mux shutdown could
+              // not be delivered (tunnel down). It is NOT a harmless co-signal
+              // on microvm — sending it alongside the mux shutdown queues a
+              // second shutdown that races the guest's own poweroff; when QMP
+              // wins, the guest's `systemd-run` poweroff is refused
+              // ("Transaction ... is destructive") and the QMP-driven shutdown
+              // can hang after the mux daemon stops (intermittent
+              // grace-timeout on idle VMs). So it runs only when the mux path
+              // was unavailable. On pc/i440fx with no mux it is the primary.
+              if (!shutdownRequested) {
+                try {
+                  await this.vm.qemuProcess.qmp?.execute("system_powerdown", undefined, 2_000);
+                } catch (err) {
+                  this.logFn(`QMP powerdown failed (will fall back to kill): ${String(err)}`);
+                }
               }
             }
             const exited = await this.awaitQemuExit(grace);
