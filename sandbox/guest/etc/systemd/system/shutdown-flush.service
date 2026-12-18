@@ -28,6 +28,9 @@ Before=workspace-sync.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Run the flush's temporary davfs mount in a private mount namespace so PID 1
+# never synthesizes or mutates a host\x2dworkspace.mount unit during shutdown.
+PrivateMounts=yes
 ExecStart=/bin/true
 ExecStop=/usr/local/libexec/shutdown-flush.sh
 TimeoutStopSec=60

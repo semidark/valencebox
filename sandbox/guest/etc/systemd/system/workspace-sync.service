@@ -14,12 +14,23 @@ After=valencebox-mux.service
 
 [Service]
 Type=simple
+# Isolate the davfs /host-workspace mount in a private mount namespace so PID 1
+# never synthesizes a host\x2dworkspace.mount unit from /proc/self/mountinfo.
+# Without this, davfs2's two-step mount (kernel fstype=fuse followed by _netdev
+# in /run/mount/utab) races systemd's shutdown unmount and can strip
+# After=network-online.target via unit_remove_dependencies() without requeuing
+# waiting jobs, stalling poweroff. Slave propagation keeps /workspace visible.
+PrivateMounts=yes
+# Send SIGTERM only to workspace-sync.sh (not directly to mount.davfs, which
+# hangs on direct SIGTERM until TimeoutStopSec kills it). The script's trap
+# stops unison and unmounts /host-workspace cleanly; SIGKILL still reaps the
+# whole cgroup if stop exceeds TimeoutStopSec.
+KillMode=mixed
 ExecStart=/usr/local/libexec/workspace-sync.sh
-ExecStop=/bin/sh -c 'pkill unison 2>/dev/null || true'
-# systemd waits for the main process (unison, via exec) to exit before the
-# stop job completes — shutdown-flush.service orders After this unit, so the
-# flush never races a second unison on one tree. Bound the wait well inside
-# the worker's stop grace (default 120 s).
+# systemd waits for workspace-sync.sh (which stops unison and unmounts davfs)
+# to exit before the stop job completes — shutdown-flush.service orders After
+# this unit, so the flush never races a second unison on one tree. Bound the
+# wait well inside the worker's stop grace (default 120 s).
 TimeoutStopSec=15
 Restart=on-failure
 RestartSec=10
