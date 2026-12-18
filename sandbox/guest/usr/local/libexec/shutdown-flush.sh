@@ -18,21 +18,6 @@ log() {
   echo "$(date -Is) shutdown-flush: $*" >>/var/log/shutdown-flush.log 2>/dev/null || true
 }
 
-# Arm the shutdown progress guard (see shutdown-guard.sh for why). This unit
-# stops on every shutdown/reboot path, so arming here covers them all.
-# DefaultDependencies=no is REQUIRED: a transient unit created while the
-# shutdown transaction is running otherwise gets the implicit
-# Conflicts=shutdown.target edge, and systemd refuses the start ("Transaction
-# ... is destructive") — verified on this image. KillMode=none plus setsid
-# lets the guard survive shutdown: the transient unit's main process exits
-# immediately after setsid-ing the real guard, so its (re)start completes
-# instantly and cannot stall the transaction; a healthy shutdown reaps the
-# guard in the final kill-all phase.
-systemd-run --collect --unit=valencebox-shutdown-guard \
-  --property=KillMode=none --property=DefaultDependencies=no \
-  /bin/sh -c 'setsid /usr/local/libexec/shutdown-guard.sh >/dev/null 2>&1 </dev/null & exit 0' \
-  >/dev/null 2>&1 || true
-
 if ! mountpoint -q /workspace; then
   log "/workspace not mounted — nothing to flush"
   exit 0
@@ -44,22 +29,19 @@ host_ws_ok() {
   mountpoint -q /host-workspace && ls /host-workspace >/dev/null 2>&1
 }
 
-# The davfs daemon may have been a child of workspace-sync's cgroup, so
-# stopping the sync loop (which this unit orders Before, i.e. runs first at
-# shutdown) takes the mount down with it. Repair/remount the share here —
-# the mux tunnel and the davfs secrets (mount-share) are still alive at this
-# point in the shutdown ordering.
+# workspace-sync.service mounts /host-workspace in its own private mount
+# namespace and unmounts it on stop. Mount the share privately in this unit's
+# namespace (PrivateMounts=yes) — the mux tunnel and davfs secrets are still
+# alive at this point in the shutdown ordering, and PID 1 never sees this mount
+# in /proc/self/mountinfo.
 if ! host_ws_ok; then
-  # Unmount unconditionally: on a stale FUSE endpoint `mountpoint -q` itself
-  # fails (ENOTCONN), so a mountpoint guard would skip the very umount the
-  # stale case needs. `umount -l` on a not-mounted path is a harmless error.
   umount -l /host-workspace 2>/dev/null || true
   rm -f /var/run/mount.davfs/host-workspace.pid
   share_url=$(grep -v '^#' /etc/davfs2/secrets 2>/dev/null | grep -v '^$' | head -1 | awk '{print $1}')
   if [ -n "$share_url" ]; then
     for attempt in 1 2 3; do
       host_ws_ok && break
-      mount -t davfs "$share_url" /host-workspace >/dev/null 2>&1 || true
+      mount -t davfs "$share_url" /host-workspace >/dev/null 2>&1 && break
       sleep 2
     done
   fi
@@ -86,13 +68,11 @@ unison /host-workspace /workspace \
   >>/var/log/shutdown-flush.log 2>&1 \
   || log "unison exited nonzero (see /var/log/shutdown-flush.log) — final flush may be incomplete"
 
-# Detach the davfs mirror now, while the mux relay is still alive (this unit is
-# ordered After=valencebox-mux, so the tunnel is up here). If we leave it
-# mounted, the final shutdown umount runs AFTER valencebox-mux is gone and
-# davfs blocks on the dead WebDAV backend — stalling the guest until the host
-# force-kills (exactly what made `vb stop` burn the full grace). Lazy umount
-# detaches the mount from the namespace immediately and never blocks.
-umount -l /host-workspace 2>/dev/null || true
+# Unmount the davfs mirror now, while valencebox-mux is still alive, so davfs2
+# flushes any remaining upload and exits cleanly. Fall back to lazy umount so
+# a dead share relay can never stall shutdown.
+umount /host-workspace 2>/dev/null || umount -l /host-workspace 2>/dev/null || true
+rm -f /var/run/mount.davfs/host-workspace.pid
 
 log "done"
 exit 0
