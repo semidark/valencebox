@@ -53,7 +53,10 @@ the stream is unrecoverable.
   with FIN too; the stream is then complete and both sides release it
   without RESET.
 - `RESET` aborts the stream immediately (dial failure, application error,
-  consumer abort). A side that received RESET must not echo RESET.
+  consumer abort). A side that received RESET must not echo RESET. A side
+  that already sent `FIN` must not follow a peer hangup with RESET either —
+  the exchange is complete, and a RESET landing after the peer's consumer
+  detached is at best noise (the host destroys such streams quietly).
 - Frame order on the wire is the delivery order for all streams (single
   FIFO byte stream); interleaving across streams is arbitrary.
 

@@ -544,6 +544,40 @@ export class EgressProxy {
   }
 
   /**
+   * Deny a transparent stream. Plaintext-HTTP clients get a real 403 response
+   * (curl/wget print it); TLS and raw-protocol clients cannot consume an HTTP
+   * response, so they get a bare reset — indistinguishable from a firewall
+   * drop, which is the honest answer there. The peek window matches the
+   * dispatch peek below (server-speaks-first clients never send a first
+   * chunk, so waiting for one would hang the deny).
+   */
+  private denyTransparentStream(socket: Duplex, reason: string): void {
+    let done = false;
+    const reset = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.removeListener("data", onData);
+      socket.destroy();
+    };
+    const onData = (chunk: Buffer): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (looksLikePlainHttp(chunk)) {
+        socket.write(`HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nEgress denied: ${reason}\n`);
+        socket.end();
+      } else {
+        socket.destroy();
+      }
+    };
+    const timer = setTimeout(reset, 150);
+    timer.unref?.();
+    socket.once("error", reset);
+    socket.on("data", onData);
+  }
+
+  /**
    * Inject a transparent connection (`tproxy:<host>:<port>` mux stream) from a
    * guest client that ignored HTTP_PROXY and was redirected via Fake-DNS +
    * netfilter OUTPUT REDIRECT. Enforces the same connection, rate, host, and
@@ -557,7 +591,7 @@ export class EgressProxy {
     const clientIp = (socket as net.Socket).remoteAddress || "?";
     if (!this.checkRateLimit(clientIp)) {
       this.log("DENY", "TPROXY", clientIp, "rate limit exceeded");
-      socket.destroy();
+      this.denyTransparentStream(socket, "rate limit exceeded");
       return;
     }
 
@@ -570,13 +604,13 @@ export class EgressProxy {
 
     if (!this.config.allowAll && !hostAllowed(targetHost, this.config.policy, this.config.allowHosts, this.config.denyHosts)) {
       this.log("DENY", "TPROXY", `${targetHost}:${targetPort}`, "host blocked by policy");
-      socket.destroy();
+      this.denyTransparentStream(socket, `host '${targetHost}' is not allowed`);
       return;
     }
 
     if (this.config.allowPorts.length > 0 && !this.config.allowPorts.includes(targetPort)) {
       this.log("DENY", "TPROXY", `${targetHost}:${targetPort}`, "port blocked by policy");
-      socket.destroy();
+      this.denyTransparentStream(socket, `port ${targetPort} is not allowed`);
       return;
     }
 

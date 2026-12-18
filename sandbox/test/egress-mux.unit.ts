@@ -318,7 +318,9 @@ async function main() {
     assert(r1.includes("tproxy-http-ok"), `transparent HTTP response received (got '${r1.slice(0, 80)}')`);
     assert(seenUrl === "http://allowed.example:80/v1/ping?a=1", `origin-form rewritten to absolute URL for upstream proxy (got '${seenUrl}')`);
 
-    // Denied host over transparent connection is destroyed before contacting upstream
+    // Denied host over transparent connection: a plaintext-HTTP client gets a
+    // real 403 (curl/wget print it) instead of a bare reset; upstream is
+    // never contacted either way.
     seenUrl = "";
     const denySrv = net.createServer((s) => proxy.injectTransparentConnection(s, "denied.example", 80));
     await new Promise<void>((res) => denySrv.listen(0, "127.0.0.1", res));
@@ -331,7 +333,10 @@ async function main() {
       s2.on("data", (c: Buffer) => { buf += c.toString(); });
       s2.on("close", () => res(buf));
     });
-    assert(r2 === "", `denied transparent connection closed with no response (got '${r2}')`);
+    assert(
+      r2.startsWith("HTTP/1.1 403 Forbidden") && r2.includes("Egress denied"),
+      `denied transparent HTTP connection gets a 403 response (got '${r2.slice(0, 60)}')`,
+    );
     assert(seenUrl === "", "upstream never contacted for denied transparent host");
 
     allowSrv.close();

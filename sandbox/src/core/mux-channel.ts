@@ -234,8 +234,17 @@ export class MuxStream extends Duplex {
 
   /** @internal */
   handleReset(): void {
+    if (this.resetReceived) return;
     this.resetReceived = true;
-    this.destroy(new Error("mux stream reset by peer"));
+    if (this.destroyed) return;
+    // A RESET for a stream whose consumer already detached (e.g. the proxy
+    // wrote a deny response, ended the stream, and the http server dropped
+    // its socket) is protocol-legal. destroy(err) with no 'error' listener
+    // throws ERR_UNHANDLED_ERROR and takes down the whole worker — emit
+    // only when someone is listening, else destroy quietly ('close' still
+    // fires for cleanup paths).
+    if (this.listenerCount("error") > 0) this.destroy(new Error("mux stream reset by peer"));
+    else this.destroy();
   }
 
   /** @internal */
@@ -630,7 +639,10 @@ export class MuxChannel extends EventEmitter {
   private resetAll(msg: string): void {
     for (const st of this.streams.values()) {
       st.markPeerGone();
-      st.destroy(new Error(msg));
+      // Same unhandled-'error' guard as handleReset: a stream whose consumer
+      // detached must not crash the worker on channel teardown.
+      if (st.listenerCount("error") > 0) st.destroy(new Error(msg));
+      else st.destroy();
     }
     this.streams.clear();
     for (const p of this.pendingOpens.values()) {
