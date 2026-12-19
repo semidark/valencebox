@@ -162,11 +162,13 @@ testCase("microvm x86_64 KVM", buildOpts(pFull, {
   assert(args[cpuIdx + 1] === "host", "cpu = host under KVM");
 }, "kvm");
 
-// Case 4c: x86_64 under WHPX → no -cpu (QEMU 9.2.4 rejects host under WHPX; re-verify on pinned 11.1.x)
+// Case 4c: x86_64 under WHPX → -cpu host (pinned QEMU 11.1.4 accepts host under WHPX; 9.2.4 rejected it)
 testCase("pc x86_64 WHPX", buildOpts(pFull, {
   kernelCmdline: "console=ttyS0 root=/dev/vda quiet",
 }), "pc", (args) => {
-  assert(!args.includes("-cpu"), "no -cpu under WHPX (host unsupported, default model used)");
+  const cpuIdx = args.indexOf("-cpu");
+  assert(cpuIdx !== -1, "-cpu present under WHPX");
+  assert(args[cpuIdx + 1] === "host", "cpu = host under WHPX");
 }, "whpx");
 
 // ---- aarch64 profile tests ----

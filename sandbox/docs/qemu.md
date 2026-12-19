@@ -119,7 +119,7 @@ mappings are:
 
 | Guest / resolved accel | Machine | Virtio transport / details |
 |---|---|---|
-| x86-64 hardware-accel branch (KVM / WHPX when resolved available) | `microvm` | `virtio-*-device` (MMIO); adds `reboot=t`; CPU `host` on KVM/HVF, default on WHPX |
+| x86-64 hardware-accel branch (KVM / WHPX when resolved available) | `microvm` | `virtio-*-device` (MMIO); adds `reboot=t`; CPU `host` on KVM/HVF/WHPX (9.2.4 rejected host under WHPX; the pinned 11.1.4 accepts it) |
 | x86-64 `tcg,thread=multi` (including forced `accel=tcg`) | `pc` (i440fx) | `virtio-*-pci`; HPET + ACPI PM timer for TSC calibration; CPU `max` |
 | aarch64 HVF | `virt,gic-version=3` | `virtio-*-pci`, CPU `host`, console `ttyAMA0` |
 | aarch64 `tcg,thread=multi` | `virt,gic-version=3` | `virtio-*-pci`, CPU `max`, console `ttyAMA0` |

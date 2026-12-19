@@ -15,7 +15,7 @@ function assert(cond: boolean, msg: string): void {
   assert(p.qemuBinary === "qemu-system-x86_64", "qemu binary is x86_64");
   assert(p.cpuFor("kvm") === "host", "cpuFor(kvm) → host (native ISA extensions)");
   assert(p.cpuFor("hvf") === "host", "cpuFor(hvf) → host");
-  assert(p.cpuFor("whpx") === undefined, "cpuFor(whpx) → default (QEMU 9.2.4 rejects host under WHPX; re-verify on pinned 11.1.x)");
+  assert(p.cpuFor("whpx") === "host", "cpuFor(whpx) → host (pinned QEMU 11.1.4 accepts -cpu host under WHPX)");
   assert(p.cpuFor("tcg,thread=multi") === "max", "cpuFor(tcg) → max");
 
   assert(p.rootImage === ROOT, "rootImage from factory");
