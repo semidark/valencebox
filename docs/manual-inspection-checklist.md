@@ -30,7 +30,9 @@ the drift-fix changes executed. The Electron GUI has not been launched at all in
 
 *(Snapshot as of 2026-12-17 — superseded for Linux and macOS by the results in section 7,
 and for Windows by §7.4: the win32 gate is now green, with a named-pipe control plane
-replacing the AF_UNIX assumption flagged below.)*
+replacing the AF_UNIX assumption flagged below. Linux was re-gated at `149c301` after the
+Windows-leg commits — §7.5; macOS re-verification at the same HEAD is tracked in
+`HANDOVER-macos-reverify.md`.)*
 
 ---
 
@@ -362,3 +364,43 @@ it, and recorded `stopped(reaped)`; `vb stop`/`vb rm` clean. No Windows Firewall
 observed (every host↔guest transport is loopback TCP or a named pipe). Not exercised:
 `vb rebuild --force` slow-flush watch and the dirty-overlay gate (both covered by
 `test:cli`), and a full `npm start` Electron session.
+
+### 7.5 Linux re-verification at `149c301` — 2026-12-19 (post-Windows-leg delta)
+
+The Windows-leg commits (`51df115`–`149c301`) touch cross-platform code the Linux
+gate at `7733e8f` never executed: nonce-auth RPC (now enforced on ALL platforms,
+`worker-main.ts` sets `authNonce` unconditionally), `noresume` on both profile
+cmdlines, `PtyChannel` post-connect error handler, `vb ssh -i vm-debug`, and the
+guest Dockerfile fixes (`8757fca`). Full re-gate on this box (Ubuntu 24.04,
+KVM, self-built QEMU 11.1.4), guest images **rebuilt with the new Dockerfile**
+(`root.qcow2` sha256 `ed5d0a59c000e57d07e1fa1d086ae1413776315e217bcac7753b379e392b6e98`):
+
+| Suite | Result |
+|---|---|
+| `npm test` (17 fast suites) | ✅ green (nonce-auth units included) |
+| `test:worker.integration` ×2 | ✅ green — nonce-auth over AF_UNIX |
+| guest-mux cargo unit + `test:guest-mux` integration | ✅ green |
+| `test:egress:integration` (TLS override) | ✅ green |
+| `test:qmp` | ✅ green |
+| `ACCEL=kvm test:boot` | ✅ green — sync round-trips, base image sha guards unchanged |
+| `ACCEL=kvm test:boot:strict` | ✅ green — login **7.2 s** (`noresume` benefit on KVM), tproxy deny **403** |
+| `ACCEL=tcg test:boot:strict` | ✅ green — login 82.2 s, tproxy deny **403** |
+| `GUEST_ARCH=x86_64 ACCEL=kvm test:boot:strict:portable` | ⚠️ see flake below |
+| `test:shutdown` (tsx + electron `--no-sandbox`) | ✅ green |
+| `test:ui:no-sandbox` | ✅ green |
+| `test:multi-vm-isolation` (4 VMs, KVM) | ✅ green |
+
+**Intermittent defect (open): portable host→guest sync stall.** Three early runs
+failed with `host file never appeared in guest /workspace within 180000ms`:
+unison was running and reported "Nothing to do" for the full window, while the
+host side (share server, mux channel, proxy) logged nothing abnormal. A live
+ssh probe during a failing window showed the davfs2 mount serving a stale
+listing (marker visible, new file absent) — consistent with davfs2 dropping
+into cache mode after its keep-alive mux stream stalled; a fresh PROPFIND
+through the relay still answered 401. **29 consecutive reruns afterwards
+passed** (sync lands in ~2–4 s; davfs2 listing verified fresh via `nsenter`
+into the service's private mount namespace). Root cause not pinned; the failure
+is loud (test fails, never silent corruption). `guestSyncDiag` now probes the
+service namespace + dmesg davfs state on failure (`751fea7`) so the next
+occurrence is captured with evidence. macOS/Windows legs should treat a single
+portable-sync failure as this flake and rerun once before filing.

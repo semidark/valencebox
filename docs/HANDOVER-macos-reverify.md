@@ -96,7 +96,7 @@ Expected on green: `ALL * PASSED` per suite; strict boot tproxy-deny prints
 ## 4. Where results live
 
 Write the macOS re-verification back into
-`docs/manual-inspection-checklist.md` as **§7.5 macOS re-verification at
+`docs/manual-inspection-checklist.md` as **§7.6 macOS re-verification at
 `149c301`** (environment, matrix table, boot-time comparison vs `b381125`,
 defects found). Update the §1 table if anything changes status. File any
 defect per checklist §6 (platform + accel + exact command + `[vm:<id>]` log
