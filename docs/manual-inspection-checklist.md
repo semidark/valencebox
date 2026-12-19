@@ -16,23 +16,27 @@ simplifications as bugs.
 
 | Check | Linux (KVM) | macOS | Windows |
 |---|---|---|---|
-| Umbrella `npm test` (17 fast suites) | ✅ run | ❌ not run | ✅ run (§7.4) |
-| `test:boot` (strict boot, by-id root) | ✅ run | ❌ not run | ✅ run (whpx, §7.4) |
-| `test:worker.integration` | ✅ run | ❌ not run | ✅ run ×3 (§7.4) |
-| `test:multi-vm-isolation` (4 VMs) | ✅ run | ❌ not run | ⏭️ self-skips by design |
-| `test:egress:integration` | ✅ run (TLS override) | ❌ not run | ✅ run (TLS override, §7.4) |
-| Electron app (`npm start`) | ❌ never run | ❌ never run | ❌ never run (`test:ui` stub ✅) |
-| by-id `root=` on aarch64 | ❌ not run | ❌ not run | n/a |
+| Umbrella `npm test` (17 fast suites) | ✅ run | ✅ run (§7.6) | ✅ run (§7.4) |
+| `test:boot` (strict boot, by-id root) | ✅ run | ⚠️ HVF ✅ / TCG sync ❌ (§7.6) | ✅ run (whpx, §7.4) |
+| `test:worker.integration` | ✅ run | ✅ run (§7.6) | ✅ run ×3 (§7.4) |
+| `test:multi-vm-isolation` (4 VMs) | ✅ run | ⏭️ self-skips by design | ⏭️ self-skips by design |
+| `test:egress:integration` | ✅ run (TLS override) | ✅ run (TLS override, §7.6) | ✅ run (TLS override, §7.4) |
+| Electron app (`npm start`) | ❌ never run | ❌ never run (`test:ui` stub ✅ §7.6) | ❌ never run (`test:ui` stub ✅) |
+| by-id `root=` on aarch64 | ❌ not run | ✅ run (HVF reaches login, §7.6) | n/a |
 
-**Bottom line:** Linux x86-64/KVM is well covered. macOS and Windows have had **none** of
-the drift-fix changes executed. The Electron GUI has not been launched at all in this effort
-(the UI suite is a stub that does not exercise live VM lifecycle).
+**Bottom line (updated 2026-12-19):** Linux x86-64/KVM is well covered (§7.3, re-gated at
+`149c301` — §7.5). The Windows gate is green (§7.4), with the remaining F9 signing blocker.
+macOS has been re-verified at HEAD (§7.6): the aarch64/HVF gate is green and the by-id `root=`
+risk is resolved, but host→guest workspace sync is subject to an intermittent stall once
+unison's mtime-skip arms — confirmed unison×davfs2 deadlock, guest-side, cross-platform
+(§7.5 / §7.6). The Electron GUI has never been launched in this effort (the UI suite is a
+stub that does not exercise the live VM lifecycle).
 
 *(Snapshot as of 2026-12-17 — superseded for Linux and macOS by the results in section 7,
 and for Windows by §7.4: the win32 gate is now green, with a named-pipe control plane
 replacing the AF_UNIX assumption flagged below. Linux was re-gated at `149c301` after the
-Windows-leg commits — §7.5; macOS re-verification at the same HEAD is tracked in
-`HANDOVER-macos-reverify.md`.)*
+Windows-leg commits — §7.5; macOS was re-verified at `b65c294` — §7.6 (earlier macOS legs:
+§7.2 at base `b381125`).)*
 
 ---
 
@@ -390,17 +394,103 @@ KVM, self-built QEMU 11.1.4), guest images **rebuilt with the new Dockerfile**
 | `test:ui:no-sandbox` | ✅ green |
 | `test:multi-vm-isolation` (4 VMs, KVM) | ✅ green |
 
-**Intermittent defect (open): portable host→guest sync stall.** Three early runs
-failed with `host file never appeared in guest /workspace within 180000ms`:
+**Intermittent defect — portable host→guest sync stall (root cause now confirmed; §7.6).**
+Three early runs failed with `host file never appeared in guest /workspace within 180000ms`:
 unison was running and reported "Nothing to do" for the full window, while the
-host side (share server, mux channel, proxy) logged nothing abnormal. A live
-ssh probe during a failing window showed the davfs2 mount serving a stale
-listing (marker visible, new file absent) — consistent with davfs2 dropping
-into cache mode after its keep-alive mux stream stalled; a fresh PROPFIND
-through the relay still answered 401. **29 consecutive reruns afterwards
-passed** (sync lands in ~2–4 s; davfs2 listing verified fresh via `nsenter`
-into the service's private mount namespace). Root cause not pinned; the failure
-is loud (test fails, never silent corruption). `guestSyncDiag` now probes the
-service namespace + dmesg davfs state on failure (`751fea7`) so the next
-occurrence is captured with evidence. macOS/Windows legs should treat a single
-portable-sync failure as this flake and rerun once before filing.
+host side (share server, mux channel, proxy) logged nothing abnormal; a fresh
+PROPFIND through the relay still answered 401. The stall is a confirmed guest-side
+**deadlock between unison 2.53.3 and davfs2 1.7.0** — mechanism, deterministic
+repro and fix status in §7.6 (unison stops `opendir`ing `/host-workspace` once
+its archive matches the directory mtime, so davfs2 never re-PROPFINDs and new
+host files stay invisible; boot timing decides whether the gate's host write
+lands inside the passing window — these early runs were slow boots outside it).
+**29 consecutive reruns afterwards passed** (sync lands in ~2–4 s; davfs2
+listing verified fresh via `nsenter` into the service's private mount
+namespace). The failure is loud (test fails, never silent corruption); the
+earlier "keep-alive mux stream stalled" hypothesis did not hold up.
+`guestSyncDiag` now probes the service namespace + dmesg davfs state on failure
+(`751fea7`) so the next occurrence is captured with evidence. macOS/Windows
+legs should treat a single portable-sync failure as this deadlock (usually
+timing) and rerun once before filing.
+
+### 7.6 macOS re-verification (Apple M4 Pro, aarch64) — 2026-12-19, base `b65c294` (one docs commit past `149c301`)
+
+Full macOS gate re-run per `docs/HANDOVER-macos-reverify.md` on a freshly built tree: `dist`
+rebuilt from HEAD (20:04) after the historical failure window, guest image
+`ubuntu24.04-2026.12.19` rebuilt + sha-verified (root.qcow2 `4f4b4c15…`), base/workspace image
+shas unchanged across every portable boot run. Environment: macOS 27.2.1 (26B131), Apple M4
+Pro, Node v24.24.0, self-built QEMU 11.1.4.
+
+| Suite | Result |
+|---|---|
+| `npm test` (17 fast suites) | ✅ green |
+| guest-mux cargo unit + `test:guest-mux` integration | ✅ green |
+| `test:egress:integration` (TLS override) | ✅ green |
+| `test:qmp` | ✅ green |
+| `test:worker.integration` | ✅ green at HEAD — all phases; the pre-`afdd618` phase-5 `mux open timeout for 'rpc'` hang does not reproduce (verified on a live 5-phase run) |
+| `test:shutdown` | ✅ green |
+| `test:ui` | ✅ green (stub contract; live Electron app still not exercised) |
+| `test:multi-vm-isolation` | ⏭️ self-skips by design (Linux/KVM suite) |
+| `GUEST_ARCH=aarch64 ACCEL=hvf test:boot:strict:portable` | ✅ green ×2 — boot-to-login 2.1 s, `-nic none`, tunnel + share + **sync both directions** (~2–9 s), tproxy deny prints **403**, real ssh login over the mux forward, image shas unchanged |
+| `GUEST_ARCH=aarch64 ACCEL=tcg test:boot:strict:portable` | ❌ **sync phase fails** (defect below); boot/login 33.7 s, containment, mux tunnel, `mount-share` + `workspace-sync` reach `active`, image shas green — then the test aborts at host→guest sync, so the egress/tproxy/ssh checks that follow it never ran |
+
+`npm run test:boot` (x86_64 image names) cannot run on this arm64 host; the aarch64 portable
+gate is the macOS substitute for both accelerators.
+
+**Boot-time comparison vs `b381125`:** the §3 baseline leg measured HVF boot-to-login at **1.7 s**
+(`boot-rerun.log`, 11:35); HEAD measures **2.1 s** (x2 runs) — run-to-run noise, not a
+regression. The aarch64 profile gained `noresume` at `51df115`, but the ~30 s resume-probe
+waste was WHPX-specific (§7.4), so there was no probe time to reclaim on HVF; the handover's
+"faster than the `b381125` leg" condition is moot on aarch64/HVF. TCG boot-to-login ≈ 33.7–33.9 s
+(logged, not gated per §2).
+
+**Manual walkthrough (§4 subset, all on a detached worker VM via `VALENCEBOX_STATE_DIR`):**
+`vb create`/`start`/`ls`/`attach` (nonce-auth over AF_UNIX), `vb ssh <id>` end-to-end with the
+baked `-i vm-debug -o IdentitiesOnly=yes`, hard `kill -9` on the worker → next `vb ls` reaped
+the orphan QEMU and recorded `stopped(reaped)`, `apt-get update` inside the guest (cloud-init
+apt guard holds), workspace sync verified both directions on HVF, `vb stop`/`vb rm` clean.
+
+**Defect — portable host→guest sync stall (root cause confirmed; same deadlock as §7.5).**
+- **Observed on:** macOS 27.2.1, Apple M4 Pro, guest **aarch64**, accelerator **TCG**
+  (aarch64 + `virt` machine); the identical symptom occurred on Linux x86-64/KVM (§7.5).
+  Not a §2 known-simplified item (its only TCG note is boot-time gating, not sync).
+- **Exact command:** `GUEST_ARCH=aarch64 ACCEL=tcg npm run test:boot:strict:portable` →
+  boot 33.7 s, sync reaches `active`, image shas OK, then
+  `FAIL: host file never appeared in guest /workspace within 180000ms` (EXIT 1 — only the
+  host→guest propagation phase fails).
+- **Confirmed root cause (guest-side, cross-platform — unison 2.53.3 × davfs2 1.7.0
+  deadlock):**
+  1. after unison pass 2 (~4 s in), the archive matches `/host-workspace`'s `st_mtime`,
+     so unison skips `opendir` and only `stat`s the directory (1 s mtime granularity);
+  2. davfs2 (`src/cache.c`) never issues a PROPFIND from `dav_getattr` once the node has
+     an inode (`node->utime != 0`) — the listing refreshes only on `dav_open`
+     (`opendir`) or `dav_lookup`;
+  3. result: unison polls `stat` every 2 s → davfs2 returns the cached mtime with **zero
+     HTTP requests** → unison skips `opendir` → davfs2 never refreshes → new host files
+     never reach `/workspace` (also affects real VMs after initial boot, and subdirectories).
+- **Deterministic repro:** wait 8–12 s after unison pass 1 before writing the host file
+  → the stall reproduces every time. `stat /host-workspace` does **not** unstick it; an
+  external `opendir` (`nsenter … ls -la /host-workspace`) forces FUSE_OPENDIR → PROPFIND
+  `207` → mtime update → unison syncs within ~2 s (this supersedes the earlier "`ls` +
+  `stat` poke" phrasing — the revalidation comes from the `opendir`, not the stat).
+- **Why it looked platform/accel-specific:** it is boot timing. The gate writes
+  `host-to-guest.txt` right after sync reaches `active`: fast boots (HVF 2.1 s) write
+  inside pass 1–2 and always passed (5/5); slow boots put the write after the mtime-skip
+  arms → stall (macOS TCG 33.7 s: 4/4 failed; the three Linux early failures were also
+  slow boots, then 29 fast runs passed, §7.5).
+- **Evidence captured (this run):** the share server logged **zero guest requests for the
+  whole 180 s window** (only the test's two host-side probe GETs, `[share] GET
+  /host-to-guest.txt -> 200`); in-guest diag at fail time: unison (pid 414, `S`/`do_select`)
+  cycling `Nothing to do: replicas have not changed since last sync.` every 2 s; the davfs
+  mount present inside unison's ns (`http://127.0.0.1:8081/ /host-workspace fuse`);
+  `mount.davfs` (pid 410) alive/idle; `dmesg` clean of FUSE/mount errors; the `nsenter ls`
+  poke forced a PROPFIND burst and sync completed.
+- **Fix status:** **not yet landed.** It is a guest sync-path change (image rebuild +
+  post-idle sync regression test + TCG re-gate). Candidate directions under investigation:
+  a unison option that disables directory-mtime skipping, a guest-side periodic `opendir`
+  poke of `/host-workspace` (provably unsticks the stall; a bare `stat` is **not**
+  sufficient), or a davfs2-side revalidation change. `dir_refresh 1` does **not** fix it —
+  davfs2.conf(5) explicitly says `dir_refresh` "does not affect opening of files or reading
+  directories by an application" (the guest Dockerfile comment claiming it does is
+  inaccurate). The macOS HVF gate is green only because of its fast boot; a slow HVF boot
+  with a late host write would hit the same deadlock.
