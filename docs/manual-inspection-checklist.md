@@ -17,7 +17,7 @@ simplifications as bugs.
 | Check | Linux (KVM) | macOS | Windows |
 |---|---|---|---|
 | Umbrella `npm test` (17 fast suites) | ✅ run | ✅ run (§7.6) | ✅ run (§7.4) |
-| `test:boot` (strict boot, by-id root) | ✅ run | ⚠️ HVF ✅ / TCG sync ❌ (§7.6) | ✅ run (whpx, §7.4) |
+| `test:boot` (strict boot, by-id root) | ✅ run | ✅ HVF ×2 + TCG re-gate at fix (§7.6) | ✅ run (whpx, §7.4) |
 | `test:worker.integration` | ✅ run | ✅ run (§7.6) | ✅ run ×3 (§7.4) |
 | `test:multi-vm-isolation` (4 VMs) | ✅ run | ⏭️ self-skips by design | ⏭️ self-skips by design |
 | `test:egress:integration` | ✅ run (TLS override) | ✅ run (TLS override, §7.6) | ✅ run (TLS override, §7.4) |
@@ -29,7 +29,7 @@ simplifications as bugs.
 macOS has been re-verified at HEAD (§7.6): the aarch64/HVF gate is green and the by-id `root=`
 risk is resolved, but host→guest workspace sync is subject to an intermittent stall once
 unison's mtime-skip arms — confirmed unison×davfs2 deadlock, guest-side, cross-platform
-(§7.5 / §7.6), fixed by the `workspace-sync.sh` heartbeat in `4249402`. The Electron GUI
+(§7.5 / §7.6), fixed by the `workspace-sync.sh` heartbeat in `b9ca436`. The Electron GUI
 has never been launched in this effort (the UI suite is a stub that does not exercise the
 live VM lifecycle).
 
@@ -38,7 +38,7 @@ and for Windows by §7.4: the win32 gate is now green, with a named-pipe control
 replacing the AF_UNIX assumption flagged below. Linux was re-gated at `149c301` after the
 Windows-leg commits — §7.5; macOS was re-verified at `b65c294` — §7.6 (earlier macOS legs:
 §7.2 at base `b381125`). The portable host→guest sync stall root-caused in §7.5/§7.6 is
-fixed by the davfs2/unison cache-coherence heartbeat in `4249402`.)*
+fixed by the davfs2/unison cache-coherence heartbeat in `b9ca436`.)*
 
 ---
 
@@ -461,7 +461,7 @@ Pro, Node v24.24.0, self-built QEMU 11.1.4.
 | `test:ui` | ✅ green (stub contract; live Electron app still not exercised) |
 | `test:multi-vm-isolation` | ⏭️ self-skips by design (Linux/KVM suite) |
 | `GUEST_ARCH=aarch64 ACCEL=hvf test:boot:strict:portable` | ✅ green ×2 — boot-to-login 2.1 s, `-nic none`, tunnel + share + **sync both directions** (~2–9 s), tproxy deny prints **403**, real ssh login over the mux forward, image shas unchanged |
-| `GUEST_ARCH=aarch64 ACCEL=tcg test:boot:strict:portable` | ❌ **sync phase fails** (defect below); boot/login 33.7 s, containment, mux tunnel, `mount-share` + `workspace-sync` reach `active`, image shas green — then the test aborts at host→guest sync, so the egress/tproxy/ssh checks that follow it never ran |
+| `GUEST_ARCH=aarch64 ACCEL=tcg test:boot:strict:portable` | ❌ at `b65c294` (sync stall — defect below) → ✅ **re-gated green at `b9ca436`** with the rebuilt image: boot/login 31.0 s, **sync both directions**, egress round trip, Fake-DNS, tproxy allow + deny **403**, SSH over mux — the egress/tproxy/ssh checks ran for the first time on TCG macOS and all passed (`ALL PORTABLE STRICT BOOT TESTS PASSED`) |
 
 `npm run test:boot` (x86_64 image names) cannot run on this arm64 host; the aarch64 portable
 gate is the macOS substitute for both accelerators.
@@ -514,16 +514,21 @@ apt guard holds), workspace sync verified both directions on HVF, `vb stop`/`vb 
   mount present inside unison's ns (`http://127.0.0.1:8081/ /host-workspace fuse`);
   `mount.davfs` (pid 410) alive/idle; `dmesg` clean of FUSE/mount errors; the `nsenter ls`
   poke forced a PROPFIND burst and sync completed.
-- **Fix status:** **landed in `4249402`** (the second candidate — a guest-side periodic
+- **Fix status:** **landed in `b9ca436`** (the second candidate — a guest-side periodic
   `opendir` poke). `workspace-sync.sh` now runs a heartbeat loop doing a plain
   `ls /host-workspace` (opendir only, one PROPFIND per cycle) every 2 s, keeping davfs2's
   root mtime honest so unison's `dirFastCheck` can never freeze (bare `stat` is **not**
   sufficient — confirmed by the Linux repro). Linux verification: deterministic repro
   syncs naturally at +4 s; the x86-64/KVM portable gate passed **6/6 consecutive runs** on
-  the rebuilt image. The aarch64/TCG macOS leg below has **not** been re-run at `4249402` —
-  the fix is image-embedded, so this §7.6 TCG failure is expected to go green after one
-  image rebuild + re-gate (fast-boot HVF was already passing pre-fix). `dir_refresh 1`
+  the rebuilt image. **macOS re-gate at `b9ca436` (rebuilt image, root.qcow2
+  `cd5ae321…`): aarch64/TCG green — `ALL PORTABLE STRICT BOOT TESTS PASSED`** — boot/login
+  31.0 s, host→guest sync landed within one poll cycle (share log: 2 s heartbeat PROPFINDs
+  throughout, then a refresh burst after the host write; egress round trip, Fake-DNS, tproxy
+  allow + deny **403**, and SSH over the mux forward ran for the first time on TCG macOS and
+  all passed), and the aarch64/HVF re-gate on the same image also green (boot-to-login 1.9 s,
+  full suite incl. **403** + SSH). No sync stall remains on either accelerator. `dir_refresh 1`
   does **not** fix the stall — davfs2.conf(5) explicitly says `dir_refresh` "does not
   affect opening of files or reading directories by an application" (the guest Dockerfile
-  comment claiming it does is inaccurate). The macOS HVF gate is green only because of its fast boot; a slow HVF boot
-  with a late host write would hit the same deadlock.
+  comment claiming it does is inaccurate). Pre-fix, the macOS HVF gate only looked green
+  because of its fast boot (a slow HVF boot with a late host write would have hit the same
+  deadlock); the heartbeat removes that dependence.
