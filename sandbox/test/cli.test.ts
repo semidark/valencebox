@@ -44,9 +44,34 @@ function vb(stateDir: string, imagesDir: string, args: string[]): Run {
 
 /**
  * Run vb on a REAL pty (the interactive gate path — `stdin.isTTY` must be
- * true). util-linux `script` first, BSD script as fallback; null when neither
- * exists (Windows) so the caller can skip. Output arrives merged on stdout.
+ * true). util-linux `script` first, BSD script next, then a python3
+ * `pty.fork` helper (BSD script calls tcgetattr on the parent's stdin and
+ * chokes on the harness's input pipe; pty.fork does not need one). Null when
+ * nothing is available (Windows) so the caller can skip. Output merged on stdout.
  */
+const PTY_PY = [
+  "import os, pty, select, sys",
+  "argv = sys.argv[1:]",
+  "pid, master = pty.fork()",
+  "if pid == 0:",
+  "    os.execvp(argv[0], argv)",
+  "os.write(master, sys.stdin.buffer.read())",
+  "out = b''",
+  "while True:",
+  "    r, _, _ = select.select([master], [], [], 60)",
+  "    if not r: break",
+  "    try:",
+  "        chunk = os.read(master, 65536)",
+  "    except OSError:",
+  "        break",
+  "    if not chunk: break",
+  "    out += chunk",
+  "_, st = os.waitpid(pid, 0)",
+  "sys.stdout.buffer.write(out)",
+  "sys.stdout.buffer.flush()",
+  "os._exit(os.waitstatus_to_exitcode(st))",
+].join("\n");
+
 function vbPty(stateDir: string, imagesDir: string, args: string[], input: string): Run | null {
   const base = [
     process.execPath, VB,
@@ -57,11 +82,17 @@ function vbPty(stateDir: string, imagesDir: string, args: string[], input: strin
   ];
   const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
   let r = spawnSync("script", ["-qec", base.map(shellQuote).join(" "), "/dev/null"], { input, encoding: "utf8", timeout: 60_000 });
-  if (r.error || r.status === null) {
+  // util-linux accepts -qec; BSD script (macOS) rejects it with a usage error
+  // and exit 1 — that must trigger the fallback too, not just a missing binary.
+  if (r.error || r.status === null || /illegal option|usage: script/i.test(r.stderr ?? "")) {
     r = spawnSync("script", ["-q", "/dev/null", ...base], { input, encoding: "utf8", timeout: 60_000 });
   }
-  if (r.error || r.status === null) return null;
-  return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? ""), err: "" };
+  if (!r.error && r.status !== null && !/tcgetattr/i.test(r.stderr ?? "")) {
+    return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? ""), err: "" };
+  }
+  const py = spawnSync("python3", ["-c", PTY_PY, ...base], { input, encoding: "utf8", timeout: 60_000 });
+  if (py.error || py.status === null) return null;
+  return { code: py.status, out: (py.stdout ?? "") + (py.stderr ?? ""), err: "" };
 }
 
 function mkFakeImages(qemuImg: string): string {
@@ -125,7 +156,7 @@ async function main(): Promise<void> {
     const wsPty = path.join(SCRATCH, "ws-pty");
     const pDecline = vbPty(S, IMG, ["create", "tpty", "--workspace", wsPty], "n\n");
     if (!pDecline) {
-      console.log("SKIP: no `script` utility for the pty gate test");
+      console.log("SKIP: no pty helper (script/python3) for the gate test");
     } else {
       assert(
         pDecline.code === 1 && pDecline.out.includes("[y/N]") && pDecline.out.includes("declined"),
