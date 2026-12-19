@@ -87,6 +87,7 @@ async function main(): Promise<void> {
     assert(r.code === 4, `create with SAME workspace: exit 4 (got ${r.code}: ${r.err})`);
     r = vb(S, IMG, ["create", "t2", "--workspace", path.join(ws1, "nested"), "--yes"]);
     assert(r.code === 4, `create with NESTED workspace: exit 4 (got ${r.code}: ${r.err})`);
+    assert(!fs.existsSync(path.join(ws1, "nested")), "refused create leaves no directory behind");
     assert(!fs.existsSync(path.join(S, "vms", "t2")), "refused create left no vm dir");
 
     // ---- gate fails closed on non-TTY without --yes ----
@@ -161,6 +162,21 @@ async function main(): Promise<void> {
     assert(pc.includes("__sshbridge t9 ssh"), `ssh ProxyCommand names the bridge verb (got: ${pc})`);
     assert(pc.includes("/opt/vb/dist/cli/vb.js"), "ProxyCommand names the vb entry script");
     assert(pc.includes(process.execPath), "ProxyCommand invokes this node binary");
+    const pcFlags = buildSshProxyCommand("t9", "ssh", "/opt/vb/dist/cli/vb.js", ["--runtime-dir", "/tmp/my run"]);
+    assert(
+      pcFlags.includes("vb.js --runtime-dir '/tmp/my run' __sshbridge t9 ssh"),
+      `ProxyCommand forwards global dir flags before the verb, quoted (got: ${pcFlags})`,
+    );
+    if (process.platform === "win32") {
+      // cmd.exe: single quotes are literal, so spaces need double quotes.
+      const pcWin = buildSshProxyCommand("t9", "ssh", "/opt/vb/dist/cli/vb.js", ["--state-dir", "C:\\Users\\Jane Doe\\vb"]);
+      assert(pcWin.includes('"C:\\Users\\Jane Doe\\vb"'), `win32 ProxyCommand double-quotes spaced paths (got: ${pcWin})`);
+    } else {
+      // sh: metacharacters without whitespace must still be quoted; % doubled
+      // for OpenSSH token expansion.
+      const pcMeta = buildSshProxyCommand("t9", "ssh", "/opt/vb/dist/cli/vb.js", ["--state-dir", "/tmp/it's $(x) %h"]);
+      assert(pcMeta.includes(`'/tmp/it'\\''s $(x) %%h'`), `POSIX ProxyCommand quotes shell metachars and doubles % (got: ${pcMeta})`);
+    }
 
     // ---- pure helpers ----
     assert(egressSummary({ policy: "allowlist", allowHosts: ["a"] }) === "allowlist(1)", "egressSummary allowlist(N)");

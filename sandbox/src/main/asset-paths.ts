@@ -3,10 +3,22 @@
 // `Paths` with explicit roots — no `__dirname`-relative resolution (that was
 // the relocation trap: it silently broke whenever engine code moved), and no
 // plain-Node fallback (engine code and tests construct `Paths` explicitly).
+//
+// `VALENCEBOX_STATE_DIR` / `VALENCEBOX_RUNTIME_DIR` override the durable and
+// runtime roots here, exactly like the `vb` CLI's env fallbacks, so a shell
+// and the CLI always point at the same registry.
 
 import { app } from "electron";
 import * as path from "path";
 import { Paths } from "../core/paths";
+
+/** Env overrides shared with the vb CLI (empty string = unset). */
+function envRoots(): { stateRoot?: string; runtimeRoot?: string } {
+  return {
+    stateRoot: process.env.VALENCEBOX_STATE_DIR || undefined,
+    runtimeRoot: process.env.VALENCEBOX_RUNTIME_DIR || undefined,
+  };
+}
 
 export function discoverPaths(): Paths {
   if (app.isPackaged) {
@@ -14,6 +26,7 @@ export function discoverPaths(): Paths {
     return new Paths({
       resourceRoot: process.resourcesPath,
       imagesRoot: path.join(process.resourcesPath, "images"),
+      ...envRoots(),
     });
   }
   // Dev: app root is <sandbox>/ (the directory with package.json).
@@ -21,6 +34,7 @@ export function discoverPaths(): Paths {
   return new Paths({
     resourceRoot: path.join(appRoot, "resources"),
     imagesRoot: path.join(appRoot, "images"),
+    ...envRoots(),
   });
 }
 

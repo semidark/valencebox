@@ -84,6 +84,9 @@ async function main(): Promise<void> {
   // reaches it directly (no orphaned grandchild).
   fs.writeFileSync(path.join(qemuDir, "qemu-system-x86_64"), "#!/bin/sh\nexec sleep 3600\n", { mode: 0o755 });
   fs.copyFileSync(realQemuImg, path.join(qemuDir, "qemu-img"));
+  // macOS/Windows builds load bundled libs relative to the executable.
+  const realLib = path.join(path.dirname(realQemuImg), "lib");
+  if (fs.existsSync(realLib)) fs.symlinkSync(realLib, path.join(qemuDir, "lib"));
 
   const paths = new Paths({
     resourceRoot: path.join(tmp, "res"),

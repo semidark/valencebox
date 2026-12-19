@@ -94,7 +94,9 @@ dev	stopped(user-stop)	OPEN (policy none)	4096MiB/2cpu	/home/you/src/dev
 Enumeration is also the v1 **reconcile trigger**: each `vb ls` (and each
 Electron refresh) reaps orphaned QEMUs whose worker died (recording
 `stopped(worker-crash)`) and reports `foreign-qemu` processes it must never
-kill. `vb doctor` runs the same pass plus overlay/base checks.
+kill. `vb doctor` runs the same pass plus overlay/base checks. A VM that was
+created but never booted shows plain `stopped` — nothing ever ran, so no
+crash reason applies.
 
 ### Workspace rules
 

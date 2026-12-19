@@ -350,8 +350,9 @@ struct Stream {
     out_buf: Vec<u8>,
     /// Host-granted send credit (bytes we may send in DATA frames).
     credit: u32,
-    /// Bytes from `sock` already credited back to the host.
-    unacked: u32,
+    /// Bytes from `sock` already credited back to the host. u64: a single
+    /// long-lived stream can pass more than 4 GiB (u32 would wrap).
+    unacked: u64,
     /// Total bytes received from the host for this stream.
     received: u64,
     /// Waiting for OPEN_OK (no reads until the peer accepts).
@@ -1008,10 +1009,11 @@ fn handle_host_open(
 /// Grant credit back for bytes actually written into the destination socket,
 /// in batches of at least MUX_CREDIT_BATCH (mirrors the host side).
 fn maybe_grant(s: &mut Stream, id: u32, out: &mut OutQueue) {
-    let consumed = s.received.saturating_sub(s.out_buf.len() as u64) as u32;
-    let grantable = consumed - s.unacked;
+    let consumed = s.received.saturating_sub(s.out_buf.len() as u64);
+    // Clamp to u32 (frame field width); the remainder is granted next batch.
+    let grantable = ((consumed - s.unacked).min(u32::MAX as u64)) as u32;
     if grantable >= MUX_CREDIT_BATCH {
-        s.unacked += grantable;
+        s.unacked += grantable as u64;
         out.push_frame(MT_CREDIT, id, &grantable.to_be_bytes());
     }
 }

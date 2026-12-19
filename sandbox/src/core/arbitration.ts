@@ -55,11 +55,22 @@ export const defaultHostProbe: HostProbe = {
 
 /** Canonical comparison key: realpath + (on case-insensitive FS) lowercase. */
 export function canonicalWorkspace(p: string): string {
-  let canonical = p;
-  try {
-    canonical = fs.realpathSync(p);
-  } catch {
-    /* dir may not exist yet (create-time default); compare as given */
+  let canonical = path.resolve(p);
+  // The dir may not exist yet (create-time default): resolve the deepest
+  // existing ancestor and re-append the missing tail, so a not-yet-created
+  // dir under a symlinked parent (macOS /var → /private/var) still compares
+  // equal/nested against already-resolved registry entries.
+  const tail: string[] = [];
+  for (let cur = canonical; ; ) {
+    try {
+      canonical = path.join(fs.realpathSync(cur), ...tail.reverse());
+      break;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
   }
   if (process.platform === "darwin" || process.platform === "win32") canonical = canonical.toLowerCase();
   return path.resolve(canonical);
