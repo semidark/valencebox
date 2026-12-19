@@ -550,8 +550,13 @@ Since auth is handled via Basic + token, configure `/etc/davfs2/davfs2.conf`:
 - [x] systemd `workspace-sync.service` runs `workspace-sync.sh`:
        1. wait for `/workspace`, mount/retry WebDAV at `/host-workspace`
        2. wait for `.valence-sync-marker`, clear unison archives on each start
-       3. `unison -batch -auto -prefer /host-workspace -repeat 2` mirrors both directions by polling; host wins conflicts
-       4. ignore `node_modules`, `.git`, `.DS_Store`, `lost+found`, `.valence-sync-marker` at any depth
+       3. heartbeat: plain `ls /host-workspace` every 2 s (opendir → one PROPFIND) —
+          unison's `dirFastCheck` skips `opendir` when a dir's stat matches its
+          archive, and davfs2 only refreshes a dir's cached mtime on opendir/lookup,
+          so without this a host file created after unison's last full scan stays
+          invisible forever
+       4. `unison -batch -auto -prefer /host-workspace -repeat 2` mirrors both directions by polling; host wins conflicts
+       5. ignore `node_modules`, `.git`, `.DS_Store`, `lost+found`, `.valence-sync-marker` at any depth
 - [x] systemd serial-getty root autologin on `ttyS0` (x86) and `ttyAMA0` (ARM)
 - [x] Rewrite `scripts/build-guest.sh`: root qcow2 + kernel/initramfs + empty workspace qcow2; honor `WORKSPACE_MB`
 
