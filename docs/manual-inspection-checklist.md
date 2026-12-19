@@ -1,7 +1,7 @@
 # Manual Inspection Checklist — engine-decoupling / multi-VM
 
-Branch: `feat/engine-decoupling-multi-vm` (34 commits ahead of `origin/main`, not pushed).
-Date: 2026-12-17.
+Branch: `feat/engine-decoupling-multi-vm` (pushed; results in section 7).
+Date: 2026-12-17, results written back 2026-12-19.
 Companion docs: `docs/designs/engine-decoupling-multi-vm.md` (design + P2 implementation
 amendments), `2026-12-17_DRIFT_REPORT.md` (the 19 findings), `egm-artifacts/` (the EGM
 review that produced them).
@@ -27,6 +27,8 @@ simplifications as bugs.
 **Bottom line:** Linux x86-64/KVM is well covered. macOS and Windows have had **none** of
 the drift-fix changes executed. The Electron GUI has not been launched at all in this effort
 (the UI suite is a stub that does not exercise live VM lifecycle).
+
+*(Snapshot as of 2026-12-17 — superseded for Linux and macOS by the results in section 7.)*
 
 ---
 
@@ -160,3 +162,57 @@ Use the `vb` CLI and the Electron app as the two peer clients of the per-VM work
 - Whether it reproduces on Linux (the only platform with automated coverage) — a Linux repro
   is far more actionable than macOS/Windows-only.
 - Whether it maps to a section-2 known-simplified item (if so, it is expected, not a bug).
+
+---
+
+## 7. Results (written back 2026-12-19)
+
+### 7.1 Linux walkthrough (x86-64, KVM) — 2026-12-18, base `7b7083f`
+All of §4.1–§4.5 executed by hand and **passed**: egress allowlist enforcement, `-nic none`
+verified, PID-1-clean mountinfo (after `7b7083f` PrivateMounts fix), sync both directions,
+exit-5 refusal contracts, rebuild flush, orphan reap, `vb doctor`, Electron as peer client
+(quit never stops a VM). Five consecutive graceful stops: `stopped(user-stop)` at ~7.1 s
+with workspace flush intact, no `workspace-sync` timeout.
+
+Defects the walkthrough uncovered — all fixed, all with regression tests:
+- `vb create` refused in a TTY instead of prompting at the workspace-conflict gate →
+  now prompts (`8d32741`).
+- `vb __sshbridge` dumped a Node stack trace on failure → clean one-line error (`8d32741`).
+- **Blocked curl killed the whole worker** (dropped every ssh forward + share): a peer
+  RESET for an already-detached stream hit `destroy(err)` with no `'error'` listener →
+  unhandled `'error'` (`6fc3a4f`, host + guest fix; guest fix needs the image rebuild).
+- tproxy-path policy denies reset silently; plaintext-HTTP clients now get a real
+  `403` + reason body (`6fc3a4f`). TLS/raw clients keep the reset (correct).
+- The `stopped(user-stop)` seen once during the walkthrough was traced to a Stop-button
+  click (Electron quit never stops VMs) — not a defect.
+
+### 7.2 macOS leg (Apple M4 Pro, aarch64/HVF) — 2026-12-19, base `b381125`
+Full gate green — matrix and details in `docs/HANDOVER-linux-retest.md` §3. Two fixes
+landed there: `afdd618` (worker accepted `worker.sock` connections before the RPC listener
+was registered → dropped frames → `mux open timeout for 'rpc'`; queued pre-listener
+connections instead — real product bug, macOS-reproducible 3/3) and `b381125`
+(test-only pty fallback chain for the interactive-gate test).
+
+### 7.3 Linux retest gate — 2026-12-19, base `7733e8f`
+Guest image rebuilt with both daemon fixes (`unacked` u64 + POLLHUP-after-FIN):
+`root.qcow2` sha256 `a1065de0…`.
+
+| Suite | Result |
+|---|---|
+| `npm test` (17 fast suites) | ✅ green |
+| guest-mux cargo unit + `test:guest-mux` integration | ✅ green |
+| `test:egress:integration` (TLS override) | ✅ green |
+| `test:qmp` | ✅ green |
+| `test:worker.integration` ×3 (`afdd618` race check) | ✅ 3/3 green |
+| `test:shutdown` (tsx part) | ✅ green |
+| `test:shutdown.electron.js` | ✅ green via `--no-sandbox` (dev box lacks the SUID helper; use `sudo chown root:root … && chmod 4755` to run the plain script) |
+| `test:multi-vm-isolation` (4 VMs, KVM) | ✅ green — mux RTT under 8-way load ≤ 2× baseline, crash-reap survived |
+| `test:ui:no-sandbox` | ✅ green |
+| `test:boot` (default tcg) | ✅ green |
+| `ACCEL=kvm test:boot:strict` | ✅ green — tproxy deny prints **403** |
+| `ACCEL=tcg test:boot:strict` | ✅ green — pc mapping boots, tproxy deny prints **403** |
+| `GUEST_ARCH=x86_64 ACCEL=kvm test:boot:strict:portable` | ✅ green — base + workspace image sha guards unchanged |
+
+**Windows: not attempted** — section-2 blockers (SAC/signing, no control-socket fallback)
+stand. After the last two boot paths go green, the branch is release-candidate material for
+Linux + macOS; rebuild + re-hash guest images as the last step before tagging.
