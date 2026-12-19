@@ -223,14 +223,32 @@ async function main() {
     // Best-effort state dump for sync-failure messages (sentinel split so the
     // echoed command cannot satisfy anything; we just read the raw tail).
     const guestSyncDiag = async () => {
+      // Ordered so that potentially-hanging davfs I/O comes last (a wedged
+      // FUSE read would block the serial shell and hide everything after it;
+      // `timeout` bounds it but a D-state process survives SIGTERM).
+      // ps wchan distinguishes "cycles complete but blind" (unison S, fresh
+      // log lines) from "stuck on I/O" (unison D + fuse/davfs wchan).
+      // PrivateMounts=yes on workspace-sync.service: the serial shell's
+      // /proc/mounts and ls /host-workspace show the OUTSIDE namespace, not
+      // what unison sees. Reach into unison's namespace via /proc/<pid>/mounts
+      // + nsenter, and pull dmesg for FUSE abort/unmount messages.
+      const diag =
+        "echo DIAG-START; date; " +
+        "systemctl is-active workspace-sync; " +
+        "tail -n 20 /var/log/unison.log 2>&1; " +
+        "UPID=$(pgrep -f 'unison /host-workspace' | head -1); echo UNISON_PID=$UPID; " +
+        "grep -E 'davfs|host-workspace' /proc/$UPID/mounts || echo NO-DAVFS-IN-UNISON-NS; " +
+        "nsenter -t $UPID -m -- ls -la /host-workspace 2>&1 | head -10; " +
+        "nsenter -t $UPID -m -- stat -c '%s %n' /host-workspace/host-to-guest.txt 2>&1; " +
+        "ps -eo pid,stat,wchan:24,args | grep -E 'unison|davfs' | grep -v grep; " +
+        "dmesg 2>/dev/null | grep -iE 'davfs|reachable' | tail -4; " +
+        "dmesg 2>/dev/null | tail -8; " +
+        "echo DIAG-DONE";
       try {
-        // Probe inside the workspace-sync service's mount namespace (the davfs
-        // mount is private there — PrivateMounts=yes): shows whether davfs2
-        // still sees host changes (fresh PROPFIND) or froze in cache mode.
-        vm!.sendInput("PID=$(systemctl show workspace-sync -p MainPID --value); systemctl is-active workspace-sync; nsenter -t $PID -m ls -la /host-workspace | head -n 8; nsenter -t $PID -m grep host-workspace /proc/mounts; dmesg | grep -i 'davfs\\|reachable' | tail -n 4; tail -n 4 /var/log/unison.log 2>&1; echo DIAG-DONE\n");
+        vm!.sendInput(diag + "\n");
       } catch { /* serial may be wedged */ }
-      await sleep(5000);
-      return "[serial tail]\n" + vm!.serialLog.slice(-2500);
+      await sleep(15000);
+      return "[serial tail]\n" + vm!.serialLog.slice(-6000);
     };
 
     await run("hostname", /sandbox/);
@@ -281,7 +299,23 @@ async function main() {
     // Host→guest sync direction: drop a nonce file in the host workspace, it
     // must appear in the guest /workspace over the tunnel (unison poll cycle).
     // Each direction gets its own SYNC_TIMEOUT budget.
+    console.log(`[test] T0=${new Date().toISOString()} wrote host-to-guest.txt (nonce ${SYNC_NONCE})`);
     fs.writeFileSync(path.join(workspaceDir, "host-to-guest.txt"), SYNC_NONCE + "\n");
+    // Host-side proof that the share serves the file (rules out the share
+    // when the guest-side sync fails): direct WebDAV GET, no guest involved.
+    const probeShare = async (tag: string) => {
+      try {
+        const cred = Buffer.from(`valence:${shareCfg.token}`).toString("base64");
+        const r = await fetch(`http://127.0.0.1:${share.port}/host-to-guest.txt`, {
+          headers: { Authorization: `Basic ${cred}` },
+        });
+        const body = r.ok ? (await r.text()).trim() : "";
+        console.log(`[share-probe ${tag}] GET host-to-guest.txt -> ${r.status} ${body === SYNC_NONCE ? "(nonce ok)" : `(body: ${body.slice(0, 40)})`}`);
+      } catch (e) {
+        console.log(`[share-probe ${tag}] failed: ${(e as Error).message}`);
+      }
+    };
+    await probeShare("t0");
     let sawHostFile = false;
     const h2gDeadline = Date.now() + SYNC_TIMEOUT;
     while (!sawHostFile) {
@@ -293,7 +327,10 @@ async function main() {
         await sleep(2000);
       }
     }
-    if (!sawHostFile) throw new Error(`host file never appeared in guest /workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
+    if (!sawHostFile) {
+      await probeShare("fail");
+      throw new Error(`host file never appeared in guest /workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
+    }
     console.log("✓ host→guest sync (file written on host visible in guest)");
 
     // Guest→host direction (same nonce, opposite way).
