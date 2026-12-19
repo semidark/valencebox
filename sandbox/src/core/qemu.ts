@@ -128,11 +128,13 @@ export class QemuProcess extends EventEmitter {
     // a Node script, the staged "QEMU binary" runs as `node <script> <args>`.
     // win32 cannot exec a shell-less script as a process image (EINVAL since
     // CVE-2024-27980 hardening), so the worker integration suite stages a copy
-    // of node.exe as the binary and routes execution through this hook.
+    // of node.exe as the binary and routes execution through this hook. On
+    // win32 the staged copy IS the spawn target: the process image keeps the
+    // qemu-system-* name that reconcile's CIM enumeration matches.
     // Production never sets it; a caller able to set worker env already controls
     // the resource roots, so this adds no attack surface.
     const nodeScript = process.env.VALENCEBOX_TEST_QEMU_NODE_SCRIPT;
-    const spawnBin = nodeScript ? process.execPath : binPath;
+    const spawnBin = nodeScript && process.platform !== "win32" ? process.execPath : binPath;
     const spawnArgs = nodeScript ? [nodeScript, ...args] : args;
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -148,6 +150,14 @@ export class QemuProcess extends EventEmitter {
     this.proc = spawn(spawnBin, spawnArgs, {
       stdio: ["ignore", "pipe", "pipe"],
       env: spawnEnv,
+      // win32: a non-detached child shares the worker's console job and is
+      // killed with it when the worker is force-killed (TerminateProcess).
+      // The orphan-reap design requires the QEMU to OUTLIVE a crashed worker
+      // so reconcile can find and reap it — matching POSIX semantics.
+      // windowsHide keeps the new console from flashing. POSIX keeps the
+      // current process-group semantics (detached false).
+      detached: process.platform === "win32",
+      windowsHide: true,
     });
 
     const stderrChunks: Buffer[] = [];
@@ -496,21 +506,38 @@ export class QemuProcess extends EventEmitter {
     return { name: "tcg", available: true };
   }
 
-  /** Probe WHPX by briefly starting QEMU with `-accel whpx`. */
+  /**
+   * Probe WHPX by briefly starting QEMU with `-accel whpx`.
+   *
+   * Do NOT probe with `-machine none`: the x86 target aborts on the
+   * X86_MACHINE cast (fail-fast, ~320-390 ms) without ever initializing the
+   * accelerator, so "still alive at N ms" there just measures process startup
+   * — it raced the 300 ms timeout by ~15 ms and flipped to a false negative
+   * (silent TCG fallback) on warm caches. Instead start a real machine held
+   * in prelaunch with `-incoming defer`: accelerator init happens during
+   * machine creation, so a working WHPX parks QEMU indefinitely (only our
+   * timeout ends it) while an unavailable accelerator exits non-zero in
+   * ~150 ms.
+   */
+  private static whpxProbe: boolean | undefined;
   private static checkWhpx(paths: Paths): boolean {
+    if (QemuProcess.whpxProbe !== undefined) return QemuProcess.whpxProbe;
     try {
       const qemu = paths.qemuBinaryPath("x86_64");
-      // Spawn QEMU with WHPX + minimal config.
-      // If WHPX is available and working, QEMU will start running and time out (ETIMEDOUT).
-      // If WHPX is not available, QEMU will exit immediately with an error (status !== 0).
       const res = spawnSync(
         qemu,
-        ["-accel", "whpx", "-machine", "none", "-display", "none"],
-        { timeout: 300, windowsHide: true }
+        [
+          "-accel", "whpx",
+          "-machine", "pc", "-m", "512",
+          "-display", "none", "-nodefaults",
+          "-L", paths.firmwareDir(),
+          "-incoming", "defer",
+        ],
+        { timeout: 1500, windowsHide: true }
       );
-      return (res.error as any)?.code === "ETIMEDOUT" || res.status === 0;
+      return (QemuProcess.whpxProbe = (res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT");
     } catch {
-      return false;
+      return (QemuProcess.whpxProbe = false);
     }
   }
 

@@ -16,19 +16,21 @@ simplifications as bugs.
 
 | Check | Linux (KVM) | macOS | Windows |
 |---|---|---|---|
-| Umbrella `npm test` (17 fast suites) | ✅ run | ❌ not run | ❌ not run |
-| `test:boot` (strict boot, by-id root) | ✅ run | ❌ not run | ❌ not run |
-| `test:worker.integration` | ✅ run | ❌ not run | ❌ not run |
-| `test:multi-vm-isolation` (4 VMs) | ✅ run | ❌ not run | ❌ not run |
-| `test:egress:integration` | ✅ run (TLS override) | ❌ not run | ❌ not run |
-| Electron app (`npm start`) | ❌ never run | ❌ never run | ❌ never run |
+| Umbrella `npm test` (17 fast suites) | ✅ run | ❌ not run | ✅ run (§7.4) |
+| `test:boot` (strict boot, by-id root) | ✅ run | ❌ not run | ✅ run (whpx, §7.4) |
+| `test:worker.integration` | ✅ run | ❌ not run | ✅ run ×3 (§7.4) |
+| `test:multi-vm-isolation` (4 VMs) | ✅ run | ❌ not run | ⏭️ self-skips by design |
+| `test:egress:integration` | ✅ run (TLS override) | ❌ not run | ✅ run (TLS override, §7.4) |
+| Electron app (`npm start`) | ❌ never run | ❌ never run | ❌ never run (`test:ui` stub ✅) |
 | by-id `root=` on aarch64 | ❌ not run | ❌ not run | n/a |
 
 **Bottom line:** Linux x86-64/KVM is well covered. macOS and Windows have had **none** of
 the drift-fix changes executed. The Electron GUI has not been launched at all in this effort
 (the UI suite is a stub that does not exercise live VM lifecycle).
 
-*(Snapshot as of 2026-12-17 — superseded for Linux and macOS by the results in section 7.)*
+*(Snapshot as of 2026-12-17 — superseded for Linux and macOS by the results in section 7,
+and for Windows by §7.4: the win32 gate is now green, with a named-pipe control plane
+replacing the AF_UNIX assumption flagged below.)*
 
 ---
 
@@ -43,6 +45,8 @@ Do **not** file these as new bugs; they are deliberate or already documented.
 - **Windows — control socket has no fallback.** The worker binds AF_UNIX on win32, which the
   design itself flags as *unverified for this use*; the loopback-TCP fallback was never built
   (deferred, section 5). If AF_UNIX misbehaves there is no path and no diagnostic.
+  **Resolved 2026-12-19:** Node/libuv has no AF_UNIX on Windows at all (§7.4); the control
+  plane now uses named pipes on win32 via `core/sock.ts`.
 
 ### Known-simplified (documented in the design amendments)
 - **Lock protocol:** the `worker.sock` bind + pidfile + liveness ping is the lock. The design's
@@ -122,6 +126,10 @@ Node script + staged symlinks need elevation); `test:multi-vm-isolation` self-sk
 design. Verify `worker.sock` behaviour explicitly (section 2 blocker note predates the
 transports split — the QEMU-side transports do have a win32 path; the control plane is the
 open question).
+**Update (2026-12-19):** the "AF_UNIX since 1803" claim is false for Node/libuv — bind/connect
+on `.sock` paths fails `EACCES` on win32. The control plane now uses named pipes
+(`core/sock.ts`, §7.4), `test:worker.integration` runs on win32 (no self-skip), and the
+paragraph above is kept as historical context only.
 
 ---
 
@@ -236,6 +244,121 @@ Guest image rebuilt with both daemon fixes (`unacked` u64 + POLLHUP-after-FIN):
 | `ACCEL=tcg test:boot:strict` | ✅ green — pc mapping boots, tproxy deny prints **403** |
 | `GUEST_ARCH=x86_64 ACCEL=kvm test:boot:strict:portable` | ✅ green — base + workspace image sha guards unchanged |
 
-**Windows: not attempted** — section-2 blockers (SAC/signing, no control-socket fallback)
-stand. After the last two boot paths go green, the branch is release-candidate material for
-Linux + macOS; rebuild + re-hash guest images as the last step before tagging.
+**Windows gate green — §7.4.** The remaining Windows release blocker is spike F9 signing
+(SAC was disabled for the §7.4 run and must be re-enabled; a release needs Authenticode on
+the staged `resources/qemu/win32/` tree). Rebuild + re-hash guest images as the last step
+before tagging.
+
+### 7.4 Windows leg (win32 x86-64, WHPX) — 2026-12-19, base `3325546` + win32 fixes
+
+Environment: Windows build 26300, Windows Hypervisor Platform, self-built QEMU 11.1.4
+(`resources/qemu/win32`, WHPX init verified), Node 24.24.0 (scoop `nodejs-lts` is 26 —
+unusable per spike F4, re-confirmed), SAC disabled for the run, guest images rebuilt at
+HEAD via Docker Desktop (`vb create` base `0338bc6061c0`).
+
+**Headline — the §4 AF_UNIX unknown: answered, and the named-pipe fallback (the deferred
+"Plan B") is now implemented.** Node/libuv has **no AF_UNIX support on Windows**: `net`
+listen/connect on a filesystem `.sock` path fails `EACCES` on every path tried (Node
+24.24.0 and 26.5.0, libuv 1.52.1). Root cause: libuv `src/win/pipe.c` `uv_pipe_bind2`
+maps the bind to `CreateNamedPipeW`; a filesystem path yields
+`ERROR_PATH_NOT_FOUND`/`ERROR_INVALID_NAME` → `UV_EACCES`. ("Node supports AF_UNIX since
+Win10 1803" is an OS/.NET capability, not a libuv one — the OS does support AF_UNIX; Node
+does not surface it.) The control plane now uses `controlSocket()` (`src/core/sock.ts`):
+POSIX `<runtimeDir>/<name>.sock`; win32 `\\.\pipe\valencebox-<sha256(runtimeDir)[0:16]>-<name>`.
+Lock semantics preserved: libuv binds with `FILE_FLAG_FIRST_PIPE_INSTANCE` (second bind →
+`EADDRINUSE`), and pipes vanish with the process — no stale-file case. All call sites
+repointed: worker lock + RPC, port-forward sockets, `vb __sshbridge`, reconcile probe and
+stale-socket cleanup.
+
+| Suite | Result |
+|---|---|
+| `npm test` (17 fast suites) | ✅ green (win32 skips: `reconcile.unit` by design; pty-gate test has no win32 pty helper) |
+| `test:worker.integration` ×3 | ✅ 3/3 green — first win32 runs; needed the fixes below (it no longer self-skips) |
+| guest-mux cargo unit | ✅ green in `rust:1-alpine` (the crate is POSIX-only — cannot compile on a win32 host) |
+| `test:guest-mux` integration | ⏭️ self-skips (Linux daemon binary); covered end-to-end by the boot suite |
+| `test:egress:integration` (TLS override + Git-bash openssl) | ✅ green |
+| `test:qmp` | ✅ green (whpx detected, QMP handshake, clean stop) |
+| `ACCEL=whpx test:boot:strict:portable` | ✅ green — microvm/WHPX boot to login 45.9 s, `-nic none`, tunnel + share + sync, tproxy deny prints **403**, real ssh login over the mux forward, base/workspace image shas unchanged |
+| `test:boot` (`ACCEL=whpx`) | ✅ green — login 44.1 s, fw_cfg share read, sync round-trips |
+| `test:shutdown` | ✅ green |
+| `test:ui` | ✅ green (stub contract; live Electron app still not exercised) |
+| `test:multi-vm-isolation` | ⏭️ self-skips by design (Linux/KVM suite) |
+
+Defects found and fixed on win32 (product code):
+- **AF_UNIX control plane** — see headline; win32-only.
+- **`findNodeBinary` missed `Path`** (win32 env-key case): a spread copy of `process.env`
+  keeps the stored casing, so the strict `env.PATH` lookup found nothing and workers
+  refused to spawn. PATH is now resolved case-insensitively (`core/client.ts`). win32-only.
+- **`PtyChannel` dropped its socket error handler on connect** and never installed a
+  replacement → force-killing QEMU on win32 (TCP loopback delivers RST where POSIX unix
+  sockets deliver a clean EOF) crashed the worker with an unhandled `'error'` ECONNRESET
+  before it could record `failed(qemu-exit)`. Latent on all platforms; win32-reproducible.
+- **QEMU spawn is now `detached: true` (+`windowsHide`) on win32**: a non-detached child
+  dies with the worker on `TerminateProcess`, so the orphan-reap design could never fire
+  on win32 and reconcile's CIM enumeration never saw the QEMU. win32-only.
+- **`enumerateQemuWindows` strips the double quotes** CIM keeps in `CommandLine`, so
+  argv[0] matches the staged-QEMU reap guard. win32-only.
+- **WHPX auto-detect probe was a startup-speed race → silent TCG fallback** (found in the
+  first live `npm start`/`vb` session, not by the suites — every gate run passed `ACCEL`
+  explicitly, which bypasses the probe). `checkWhpx` ran `-accel whpx -machine none` and
+  read "alive at 300 ms" as available; but `-machine none` never initializes the accel
+  (x86 fail-fast aborts the X86_MACHINE cast at 317–394 ms), so the probe measured process
+  startup and flipped to a false negative on warm caches — the VM then booted under
+  `tcg,thread=multi` (multi-minute boot) with only a log line to show for it. Fixed: probe a
+  real machine held in prelaunch with `-incoming defer` (working accel → never exits;
+  unavailable accel → non-zero exit in ~150 ms). win32-only; Linux-repro: n/a.
+- **WHPX boot spent ~30 s in the initramfs resume probe** (found via the live app: ~45 s to
+  login even with WHPX active; `systemd-analyze` said 32.9 s "kernel", but dmesg showed the
+  kernel silent from `Run /init` (1.2 s) to root mount (32.5 s) — the initramfs counts as
+  "kernel" time). `break=mountroot` on the serial console localized it:
+  `scripts/local-premount/resume` (Ubuntu hibernation probe) burned 31 s
+  (`Gave up waiting for suspend/resume device`) while `wait-for-root`, `fsck` and the mount
+  itself all measured 0 s. The guest has no swap and no `resume=` cmdline, but the script
+  still runs its device-wait loop; on KVM the same probe gives up in ~2 s, on WHPX it burns
+  the full timeout. Fixed: `noresume` added to the profile `kernelCmdline`
+  (`core/guest-profile.ts`) — verified in the break-shell (`RESUME_TOOK=0`) and end-to-end:
+  `mytest1` boot 37.6 s → **7.1 s** (kernel phase 32.9 s → 2.2 s). All platforms benefit;
+  the VM can never hibernate-resume anyway (disposable disks).
+- **`vb ssh` never passed the debug key**: it relied on ssh's default identity search, so
+  with no `~/.ssh/config` entry for `<vm-id>` the guest rejected publickey auth (the manual
+  walkthrough had used the explicit `-i images/vm-debug` recipe). `verbSsh` now passes
+  `-i <imagesDir>/vm-debug -o IdentitiesOnly=yes`. All platforms.
+
+Review follow-ups (post-gate review, same day): win32 rebind after a dead-worker
+`EADDRINUSE` now retries with backoff (the pipe name can stay registered briefly after
+`TerminateProcess`; a single immediate re-listen could fail with no recovery); `checkWhpx`
+memoizes its probe per process (was up to 2×1.5 s of blocked event loop per start);
+`enumerateQemuWindows` now splits CommandLine with a CommandLineToArgvW-equivalent parser
+(whitespace split mangled quoted paths containing spaces); `noresume` also added to the
+aarch64 profile cmdline. **Named-pipe DACL exposure closed with protocol auth, not docs:**
+every control connection must present the worker's 0600-pidfile nonce in `vm.hello` before
+ANY request (`authNonce` in `core/mux-rpc.ts`, timing-safe compare, `vm.stop` included —
+the mismatch escape hatch survives because mismatch is only reachable post-auth). On win32
+this is the actual boundary (libuv has no per-pipe SDDL hook); on POSIX it is
+defense-in-depth behind the 0600 socket. Measured cost: ~330 ns per connection, zero
+per-byte crypto on streams. Unit + worker-integration coverage added; `HARDENING.md`
+rewritten accordingly.
+
+Test-side win32 fixes: `registry.unit` (NTFS ignores mkdir mode → skip the 0700 assert; no
+`sleep` binary → spawn `node -e`; fake worker socket via `controlSocket`); `cli.test`
+(`qemu-img.exe`, pty-gate skip, cmd.exe ProxyCommand quoting); both boot tests
+(`forwardSocketPath` for the ssh forward, and the ProxyCommand was built with
+`JSON.stringify`, which doubles the backslashes of `\\.\pipe\` paths → ssh
+`Connection closed by UNKNOWN port 65535`; now cmd.exe-style double quotes);
+`worker.integration` (pipe-aware liveness probes, `qemu-img.exe` + sibling-DLL staging,
+scratch-cleanup retry against lingering file handles).
+
+One timing note (not a defect): right after `TerminateProcess`, `kill(pid, 0)` can briefly
+answer `EPERM`, which the registry's `pidAlive` reads as *alive* (fail-safe). The suite now
+waits for the registry itself to stop reporting a live worker before demanding the reap —
+the same eventual consistency a real client's reconcile-on-touch has.
+
+Manual walkthrough (§4.1 + §4.3–§4.5 spot checks) — all passed over named pipes:
+`vb create/start/ls`; the worker outlived the spawning CLI process; `vb attach` gave an
+interactive serial console (`root@m1:~#`); a plain `ssh` login via the `__sshbridge`
+ProxyCommand worked; workspace sync verified both directions (host→guest and guest→host);
+`taskkill /F` on the worker → the next `vb ls` enumerated the orphan QEMU via CIM, reaped
+it, and recorded `stopped(reaped)`; `vb stop`/`vb rm` clean. No Windows Firewall prompt was
+observed (every host↔guest transport is loopback TCP or a named pipe). Not exercised:
+`vb rebuild --force` slow-flush watch and the dirty-overlay gate (both covered by
+`test:cli`), and a full `npm start` Electron session.

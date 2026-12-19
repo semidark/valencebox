@@ -18,6 +18,7 @@ import { GuestArch } from "./guest-profile";
 import { Paths } from "./paths";
 import { buildSeedImage, defaultSeedFiles } from "./seed";
 import { META_SCHEMA_VERSION, VmMeta, VmSpec, assertVmId } from "./spec";
+import { controlSocket } from "./sock";
 import { LastExit, StopReason, VmStatus, deriveState, isTerminalState, parseLastExit } from "./state";
 
 const execFileAsync = promisify(execFile);
@@ -211,6 +212,54 @@ async function enumerateQemuPs(): Promise<QemuProcess[]> {
   return out;
 }
 
+/**
+ * Split a Windows command line into argv the way CommandLineToArgvW does:
+ * double-quoted runs may contain spaces; `\"` is a literal quote; runs of
+ * backslashes before a quote halve (odd count escapes the quote). A naive
+ * whitespace split mangles quoted paths that contain spaces, which would
+ * defeat the staged-binary guard on installs under e.g. `C:\Program Files`.
+ */
+function splitWinCmdline(cmdline: string): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  let hasArg = false;
+  let slashes = 0;
+  for (let i = 0; i < cmdline.length; i++) {
+    const c = cmdline[i];
+    if (c === "\\") {
+      slashes++;
+      continue;
+    }
+    if (c === '"') {
+      cur += "\\".repeat(Math.floor(slashes / 2));
+      if (slashes % 2 === 1) {
+        cur += '"';
+      } else {
+        inQuotes = !inQuotes;
+        hasArg = true;
+      }
+      slashes = 0;
+      continue;
+    }
+    cur += "\\".repeat(slashes);
+    slashes = 0;
+    if (!inQuotes && /\s/.test(c)) {
+      if (hasArg) {
+        args.push(cur);
+        cur = "";
+        hasArg = false;
+      }
+      continue;
+    }
+    cur += c;
+    hasArg = true;
+  }
+  cur += "\\".repeat(slashes);
+  if (hasArg) args.push(cur);
+  return args;
+}
+
 async function enumerateQemuWindows(): Promise<QemuProcess[]> {
   const script =
     "Get-CimInstance Win32_Process -Filter \"Name LIKE 'qemu-system-%'\" " +
@@ -223,7 +272,7 @@ async function enumerateQemuWindows(): Promise<QemuProcess[]> {
       .filter((r) => r.CommandLine)
       .map((r) => {
         const cmdline = String(r.CommandLine);
-        return { pid: r.ProcessId, cmdline, args: cmdline.split(/\s+/) };
+        return { pid: r.ProcessId, cmdline, args: splitWinCmdline(cmdline) };
       });
   } catch {
     return [];
@@ -520,7 +569,7 @@ export class Registry {
     } catch {
       /* no pidfile */
     }
-    const socketReachable = await probeSocket(path.join(this.paths.vmRuntimeDir(id), "worker.sock"));
+    const socketReachable = await probeSocket(controlSocket(this.paths.vmRuntimeDir(id), "worker"));
     workerAlive = workerAlive || socketReachable;
     entry.workerPid = workerPid;
 
@@ -629,6 +678,9 @@ export class Registry {
         at: new Date().toISOString(),
       }) + "\n");
       // Cleared runtime dir (worker is dead here; remove any stale lock files).
+      // On win32 the control lock is a named pipe, not a file: unlinkSync on
+      // the literal `worker.sock` path just misses (caught below) — pipes die
+      // with the process, so there is nothing stale to clear there.
       const rt = this.paths.vmRuntimeDir(id);
       for (const f of ["worker.sock", "worker.pid"]) {
         try {
@@ -783,9 +835,10 @@ export class Registry {
       const live = e.status.state === "starting" || e.status.state === "running" || e.status.state === "stopping";
       if (live) continue;
       const rt = this.paths.vmRuntimeDir(e.id);
-      // Stale socket: only remove when nothing answers on it.
-      const sock = path.join(rt, "worker.sock");
-      if (fs.existsSync(sock) && !(await probeSocket(sock))) {
+      // Stale socket: only remove when nothing answers on it. win32 named
+      // pipes vanish with the server process — no stale-file case exists.
+      const sock = controlSocket(rt, "worker");
+      if (process.platform !== "win32" && fs.existsSync(sock) && !(await probeSocket(sock))) {
         try {
           fs.unlinkSync(sock);
           report.cleaned.push(sock);

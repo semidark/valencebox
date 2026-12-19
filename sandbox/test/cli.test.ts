@@ -15,7 +15,7 @@ import { buildSshProxyCommand, egressSummary, parseEgressFlag } from "../src/cli
 
 const SANDBOX = path.resolve(__dirname, "..");
 const VB = path.join(SANDBOX, "dist", "cli", "vb.js");
-const STAGED_IMG = path.join(SANDBOX, "resources", "qemu", process.platform, "qemu-img");
+const STAGED_IMG = path.join(SANDBOX, "resources", "qemu", process.platform, process.platform === "win32" ? "qemu-img.exe" : "qemu-img");
 
 let failures = 0;
 function assert(cond: boolean, msg: string): void {
@@ -73,6 +73,10 @@ const PTY_PY = [
 ].join("\n");
 
 function vbPty(stateDir: string, imagesDir: string, args: string[], input: string): Run | null {
+  // win32 has no pty helper: `script` is absent and python's pty module is
+  // POSIX-only (and a `python3` on PATH may be the Microsoft Store stub, which
+  // exits 9009 rather than ENOENT).
+  if (process.platform === "win32") return null;
   const base = [
     process.execPath, VB,
     "--state-dir", stateDir,
@@ -240,8 +244,9 @@ async function main(): Promise<void> {
     assert(pc.includes("/opt/vb/dist/cli/vb.js"), "ProxyCommand names the vb entry script");
     assert(pc.includes(process.execPath), "ProxyCommand invokes this node binary");
     const pcFlags = buildSshProxyCommand("t9", "ssh", "/opt/vb/dist/cli/vb.js", ["--runtime-dir", "/tmp/my run"]);
+    const flagsQuote = process.platform === "win32" ? '--runtime-dir "/tmp/my run"' : "--runtime-dir '/tmp/my run'";
     assert(
-      pcFlags.includes("vb.js --runtime-dir '/tmp/my run' __sshbridge t9 ssh"),
+      pcFlags.includes(`vb.js ${flagsQuote} __sshbridge t9 ssh`),
       `ProxyCommand forwards global dir flags before the verb, quoted (got: ${pcFlags})`,
     );
     if (process.platform === "win32") {

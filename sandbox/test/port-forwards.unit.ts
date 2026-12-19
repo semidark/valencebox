@@ -14,6 +14,7 @@ import {
   forwardSocketPath,
   startForwardSockets,
 } from "../src/core/port-forwards";
+import { controlSocket } from "../src/core/sock";
 import { PortForward } from "../src/config";
 
 function assert(cond: boolean, msg: string): void {
@@ -64,10 +65,17 @@ async function testNaming(): Promise<void> {
   assert(forwardSocketName(named) === "dev", "explicit name wins");
   assert(forwardSocketName(ssh) === "ssh", "guestPort 22 defaults to ssh");
   assert(forwardSocketName(other) === "fwd-3000", "other ports get fwd-<port>");
-  assert(
-    forwardSocketPath("/rt", named) === path.join("/rt", "dev.sock"),
-    "socket path is <runtimeDir>/<name>.sock",
-  );
+  if (process.platform === "win32") {
+    assert(
+      forwardSocketPath("/rt", named).startsWith("\\\\.\\pipe\\") && forwardSocketPath("/rt", named).endsWith("-dev"),
+      "win32: named pipe scoped to the runtime dir",
+    );
+  } else {
+    assert(
+      forwardSocketPath("/rt", named) === path.join("/rt", "dev.sock"),
+      "socket path is <runtimeDir>/<name>.sock",
+    );
+  }
 }
 
 async function testDuplicateName(): Promise<void> {
@@ -91,11 +99,19 @@ async function testBridgeAndStale(): Promise<void> {
   const fwd: PortForward = { guestPort: 22 };
   const sockPath = forwardSocketPath(tmp, fwd);
   // Stale socket from a "crashed previous worker": must be taken over.
-  fs.writeFileSync(sockPath, "");
+  // win32 named pipes have no stale-file case (they die with the server).
+  if (process.platform !== "win32") fs.writeFileSync(sockPath, "");
   const handle = startForwardSockets(mux as any, tmp, [fwd]);
   await sleep(100); // let listen() callbacks run
-  assert(fs.existsSync(sockPath), "socket bound over the stale file");
-  if (process.platform !== "win32") {
+  if (process.platform === "win32") {
+    const bound = await new Promise<boolean>((res) => {
+      const c = net.connect(sockPath);
+      c.once("connect", () => { c.destroy(); res(true); });
+      c.once("error", () => res(false));
+    });
+    assert(bound, "socket bound (named pipe live)");
+  } else {
+    assert(fs.existsSync(sockPath), "socket bound over the stale file");
     assert((fs.statSync(sockPath).mode & 0o777) === 0o600, "socket mode 0600");
   }
 
@@ -118,7 +134,7 @@ async function testBridgeStdio(): Promise<void> {
   // bridgeSocketToStdio as a real child (the ProxyCommand shape): spawn via
   // `node --import tsx` so the real module is exercised, not a copy.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pf-stdio-"));
-  const sockPath = path.join(tmp, "b.sock");
+  const sockPath = controlSocket(tmp, "b");
   const server = net.createServer((s) => {
     s.write("hello-from-server\n");
     s.on("data", (d: Buffer) => {

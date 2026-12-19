@@ -76,7 +76,7 @@ export function x86_64Profile(
     // kernel enumeration order (design item 27); rootwait lets initramfs udev
     // create the by-id symlink before the root mount.
     kernelCmdline:
-      "console=ttyS0 root=/dev/disk/by-id/virtio-vbroot rootwait rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0",
+      "console=ttyS0 root=/dev/disk/by-id/virtio-vbroot rootwait rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0 noresume",
 
     rootImage,
     workspaceImage,
@@ -114,7 +114,7 @@ export function aarch64Profile(
     },
 
     kernelCmdline:
-      "console=ttyAMA0 root=/dev/disk/by-id/virtio-vbroot rootwait rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0",
+      "console=ttyAMA0 root=/dev/disk/by-id/virtio-vbroot rootwait rootfstype=ext4 rw quiet systemd.show_status=0 systemd.log_level=err systemd.journald.forward_to_console=0 noresume",
 
     rootImage,
     workspaceImage,
