@@ -9,6 +9,7 @@ import * as path from "path";
 import { spawn, execFileSync } from "child_process";
 import { Paths } from "../src/core/paths";
 import { Registry, BOOT_NEVER, computeBaseHash, verifyBaseImage, uncleanStartBlock } from "../src/core/registry";
+import { controlSocket } from "../src/core/sock";
 import { resolveVmSpec } from "../src/core/spec";
 
 function assert(cond: boolean, msg: string): void {
@@ -83,7 +84,10 @@ async function main(): Promise<void> {
   }
   assert(fs.existsSync(path.join(vmDir, "logs")) && fs.existsSync(path.join(vmDir, "state")), "logs/ + state/ dirs");
   assert(fs.readFileSync(path.join(vmDir, "boot-generation"), "utf8").trim() === BOOT_NEVER, "boot marker starts 'never'");
-  assert((fs.statSync(vmDir).mode & 0o077) === 0, "vm dir is 0700");
+  // win32: mkdir mode bits are ignored (NTFS ACLs don't map to 0700); skip.
+  if (process.platform !== "win32") {
+    assert((fs.statSync(vmDir).mode & 0o077) === 0, "vm dir is 0700");
+  }
   assert(!fs.readdirSync(paths.vmsDir()).some((n) => n.startsWith(".tmp-")), "no tmp dirs left behind");
 
   // Overlay: relative backing path resolving to the content-addressed base.
@@ -119,11 +123,12 @@ async function main(): Promise<void> {
   fs.writeFileSync(path.join(vmDir, "boot-generation"), `${BOOT_NEVER}\n`);
 
   // Fake a live worker: pidfile with a live foreign pid + live worker.sock.
-  const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });
+  // (node timer instead of `sleep`: win32 has no sleep binary.)
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
   const rtDir = paths.vmRuntimeDir("dev1");
   fs.mkdirSync(rtDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(rtDir, "worker.pid"), JSON.stringify({ pid: sleeper.pid, nonce: "n", startedAt: "", protocolVersion: 1 }));
-  const fakeSockPath = path.join(rtDir, "worker.sock");
+  const fakeSockPath = controlSocket(rtDir, "worker");
   const fakeServer = net.createServer();
   await new Promise<void>((r) => fakeServer.listen(fakeSockPath, r));
   const live = await reg.status("dev1");

@@ -41,6 +41,7 @@ import {
 } from "./mux-rpc";
 import { VmInstance } from "./vm-instance";
 import { Paths } from "./paths";
+import { controlSocket } from "./sock";
 import { aarch64Profile, x86_64Profile } from "./guest-profile";
 import {
   HostConfig,
@@ -220,7 +221,7 @@ async function main(): Promise<void> {
   fs.mkdirSync(args.runtimeDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(args.runtimeDir, 0o700);
   const pidFile = path.join(args.runtimeDir, "worker.pid");
-  const sockPath = path.join(args.runtimeDir, "worker.sock");
+  const sockPath = controlSocket(args.runtimeDir, "worker");
   try {
     const existing = JSON.parse(fs.readFileSync(pidFile, "utf8")) as PidFile;
     if (existing.pid !== process.pid && pidAlive(existing.pid)) {
@@ -255,8 +256,25 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       log(`stale socket ${sockPath} — unlinking and rebinding`);
-      fs.unlinkSync(sockPath);
-      await listen(server, sockPath);
+      // win32 named pipes vanish with the server process — nothing to unlink —
+      // but after TerminateProcess the pipe name can stay registered for a
+      // moment while the dying process's handle closes, so the rebind retries
+      // briefly (re-probing each round in case a rival worker won the race).
+      const retries = process.platform === "win32" ? 10 : 1;
+      for (let attempt = 1; ; attempt++) {
+        if (process.platform !== "win32") fs.unlinkSync(sockPath);
+        try {
+          await listen(server, sockPath);
+          break;
+        } catch (err2) {
+          if ((err2 as NodeJS.ErrnoException).code !== "EADDRINUSE" || attempt >= retries) throw err2;
+          if (await probeSocket(sockPath)) {
+            logger.error(`worker already running for vm '${args.vmId}' (${sockPath} is live)`);
+            process.exit(1);
+          }
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
     } else {
       throw err;
     }
@@ -264,7 +282,8 @@ async function main(): Promise<void> {
   try {
     fs.chmodSync(sockPath, 0o600);
   } catch {
-    /* Windows AF_UNIX: ACLs are the boundary (design Host Layout) */
+    /* win32 named pipes are not files — chmod always fails here; the pipe's
+       default DACL is the access boundary (see HARDENING.md). */
   }
 
   // ---- 2. pidfile + identity nonce (host-side only; never in QEMU argv) ----
@@ -481,6 +500,10 @@ async function main(): Promise<void> {
       protocolVersion: PROTOCOL_VERSION,
       buildVersion: buildVersion(),
       pid: process.pid,
+      // The pidfile nonce is the control-plane access boundary (see
+      // mux-rpc.ts header): required on every connection, win32 especially,
+      // where named pipes carry the token's default DACL.
+      authNonce: nonce,
       methods,
       onStream,
       // Operation-id trail (design: Per-VM observability): one greppable

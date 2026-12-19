@@ -12,10 +12,10 @@
 
 import * as fs from "fs";
 import * as net from "net";
-import * as path from "path";
 import { PortForward } from "../config";
 import { MuxChannel } from "./mux-channel";
 import { fwdTarget } from "./mux-rpc";
+import { controlSocket } from "./sock";
 import { VmCondition } from "../shared/ipc";
 import { createLogger } from "./logger";
 
@@ -35,7 +35,7 @@ export function forwardSocketName(fwd: PortForward): string {
 }
 
 export function forwardSocketPath(runtimeDir: string, fwd: PortForward): string {
-  return path.join(runtimeDir, `${forwardSocketName(fwd)}.sock`);
+  return controlSocket(runtimeDir, forwardSocketName(fwd));
 }
 
 /**
@@ -80,7 +80,8 @@ export function startForwardSockets(
     const sockPath = forwardSocketPath(runtimeDir, fwd);
     const label = fwd.label ?? `${forwardSocketName(fwd)}→guest:${fwd.guestPort}`;
     try {
-      if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
+      // win32 named pipes have no stale-file case (they die with the server).
+      if (process.platform !== "win32" && fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
     } catch {
       /* platform quirk; the bind below will report it */
     }

@@ -80,6 +80,7 @@ interface Pair {
 async function makePair(
   workerMuxOpts: { pingIntervalMs?: number; pongTimeoutMs?: number } = {},
   onStream?: RpcStreamHandler,
+  serverOpts: { authNonce?: string } = {},
 ): Promise<Pair> {
   const worker = new MuxChannel("host", undefined, workerMuxOpts);
   new RpcServer({
@@ -88,6 +89,7 @@ async function makePair(
     pid: 4242,
     methods,
     onStream,
+    authNonce: serverOpts.authNonce,
   }).attach(worker);
 
   const server = net.createServer((sock) => worker.attachSocket(sock));
@@ -156,6 +158,33 @@ async function main(): Promise<void> {
     assert((await rpc.call("vm.stop")) === "stopping", "pre-handshake vm.stop allowed");
     close();
     console.log("✓ pre-handshake gating + stop exemption");
+  }
+
+  // ---- 2b. nonce auth: every request (stop included) needs the pidfile nonce ----
+  {
+    const nonce = "a".repeat(32);
+    const { rpc, close } = await makePair({}, undefined, { authNonce: nonce });
+    await expectRpcError(() => rpc.call("vm.get"), "auth-required", "pre-auth vm.get refused");
+    await expectRpcError(() => rpc.call("vm.stop"), "auth-required", "pre-auth stop refused");
+    await expectRpcError(() => rpc.hello("v"), "auth-required", "hello without nonce refused");
+    await expectRpcError(() => rpc.hello("v", undefined, "b".repeat(32)), "auth-required", "wrong nonce refused");
+    // A refused hello must not poison the session: the correct nonce still works.
+    const hello = await rpc.hello("v", undefined, nonce);
+    assert(hello.protocolVersion === PROTOCOL_VERSION, "hello with nonce ok");
+    const got = (await rpc.call("vm.get")) as { state: string };
+    assert(got.state === "running", "post-auth vm.get ok");
+    close();
+
+    // Authenticated-but-mismatched keeps the stop escape hatch.
+    const pair2 = await makePair({}, undefined, { authNonce: nonce });
+    await expectRpcError(
+      () => pair2.rpc.call("vm.hello", { protocolVersion: PROTOCOL_VERSION + 9, nonce }),
+      "protocol-mismatch",
+      "mismatch after auth",
+    );
+    assert((await pair2.rpc.call("vm.stop")) === "stopping", "stop allowed on authenticated mismatched session");
+    pair2.close();
+    console.log("✓ nonce auth gating + mismatch escape hatch intact");
   }
 
   // ---- 3. version mismatch: actionable error, only stop remains ----

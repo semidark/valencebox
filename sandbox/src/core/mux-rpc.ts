@@ -22,7 +22,15 @@
 // actionable error, not a live console. The one exemption is `stop`: the
 // worker always answers it, pre-handshake or not, so a mismatched worker is
 // never unkillable (design: version handshake).
+//
+// When the server is constructed with `authNonce`, every request — `stop`
+// included — must first pass authentication: `vm.hello` carries the nonce
+// the worker wrote to its 0600 pidfile, which only the owning user can read.
+// This is the actual access boundary on win32, where named pipes inherit the
+// token's default DACL and libuv exposes no per-pipe SDDL hook; on POSIX it
+// is defense-in-depth behind the 0600 socket.
 
+import * as crypto from "crypto";
 import { MuxChannel, MuxStream } from "./mux-channel";
 
 /** Bumped on any breaking change to this RPC contract. */
@@ -62,6 +70,7 @@ export interface RpcRequest {
 export type RpcErrorCode =
   | "protocol-mismatch"
   | "handshake-required"
+  | "auth-required"
   | "unknown-method"
   | "bad-request"
   | "method-error";
@@ -78,6 +87,11 @@ export interface RpcResponse {
 export interface HelloParams {
   protocolVersion: number;
   clientVersion?: string;
+  /**
+   * Worker pidfile nonce. Required when the server was constructed with
+   * `authNonce`; see the module header.
+   */
+  nonce?: string;
 }
 
 export interface HelloResult {
@@ -100,6 +114,8 @@ export class RpcSession {
   handshaked = false;
   /** True after a `vm.hello` version mismatch (only `stop` remains). */
   mismatched = false;
+  /** True after the pidfile-nonce check passed (when the server requires one). */
+  authenticated = false;
 }
 
 export type RpcMethod = (params: unknown, session: RpcSession) => unknown | Promise<unknown>;
@@ -115,6 +131,13 @@ export interface RpcServerOptions {
   /** Worker pid, named in mismatch errors as the manual fallback. */
   pid: number;
   methods: Record<string, RpcMethod>;
+  /**
+   * Shared secret every client must present in `vm.hello` (the worker's
+   * pidfile nonce). When set, no request — `vm.stop` included — is served on
+   * an unauthenticated session. When unset, the protocol stays unauthenticated
+   * (POSIX deployments rely on the 0600 socket file).
+   */
+  authNonce?: string;
   /** Handler for `attach` / `fwd:<port>` streams. */
   onStream?: RpcStreamHandler;
   /**
@@ -173,6 +196,16 @@ export class RpcServer {
     );
   }
 
+  /** Timing-safe comparison of the presented nonce against the required one. */
+  private nonceMatches(candidate: unknown): boolean {
+    const expected = this.opts.authNonce;
+    if (expected === undefined) return true;
+    if (typeof candidate !== "string" || candidate.length === 0) return false;
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(candidate, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
   private handleRpcStream(session: RpcSession, stream: MuxStream): void {
     let buf = "";
     let handled = false;
@@ -226,6 +259,14 @@ export class RpcServer {
 
     if (req.method === "vm.hello") {
       const params = (req.params ?? {}) as HelloParams;
+      // Authentication precedes everything, including the version check: an
+      // unauthenticated peer learns nothing, not even the worker's version.
+      if (this.opts.authNonce !== undefined) {
+        if (!this.nonceMatches(params.nonce)) {
+          return errRes(req.id, "auth-required", "authentication required: present the worker pidfile nonce in vm.hello");
+        }
+        session.authenticated = true;
+      }
       if (params.protocolVersion !== this.opts.protocolVersion) {
         session.mismatched = true;
         return errRes(req.id, "protocol-mismatch", this.mismatchMessage(params.protocolVersion));
@@ -240,10 +281,19 @@ export class RpcServer {
       return okRes(req.id, result);
     }
 
-    // `vm.stop` is always answered — pre-handshake and post-mismatch — so a
-    // version-mismatched worker is never unkillable. (The worker registers
-    // `vm.stop`; bare `stop` is accepted too so the exemption cannot drift
-    // from the registered method name unnoticed.)
+    // When the server requires a nonce, it gates `stop` too: the nonce is in
+    // the owner-only pidfile, so the legitimate operator always has it (the
+    // version-mismatch escape hatch stays intact — mismatch is only reached
+    // after authentication passes).
+    if (this.opts.authNonce !== undefined && !session.authenticated) {
+      return errRes(req.id, "auth-required", "authentication required: call vm.hello with the worker pidfile nonce first");
+    }
+
+    // `vm.stop` is always answered to an *authenticated* session —
+    // pre-handshake and post-mismatch — so a version-mismatched worker is
+    // never unkillable. (The worker registers `vm.stop`; bare `stop` is
+    // accepted too so the exemption cannot drift from the registered method
+    // name unnoticed.)
     const isStop = req.method === "vm.stop" || req.method === "stop";
     if (!session.handshaked && !session.mismatched && !isStop) {
       return errRes(req.id, "handshake-required", "handshake required: call vm.hello first");
@@ -283,9 +333,12 @@ export class RpcClient {
   }
 
   /** Perform the app-level handshake. Throws `RpcError` with code
-   * `protocol-mismatch` (message names the worker pid) on version mismatch. */
-  hello(clientVersion?: string, timeoutMs?: number): Promise<HelloResult> {
+   * `protocol-mismatch` (message names the worker pid) on version mismatch,
+   * or `auth-required` when the worker demands a nonce and `nonce` is
+   * missing or wrong. */
+  hello(clientVersion?: string, timeoutMs?: number, nonce?: string): Promise<HelloResult> {
     const params: HelloParams = { protocolVersion: PROTOCOL_VERSION, clientVersion };
+    if (nonce !== undefined) params.nonce = nonce;
     return this.call("vm.hello", params, timeoutMs) as Promise<HelloResult>;
   }
 

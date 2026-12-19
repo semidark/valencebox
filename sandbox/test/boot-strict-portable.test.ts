@@ -29,7 +29,7 @@ import * as path from "path";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
-import { startForwardSockets } from "../src/core/port-forwards";
+import { startForwardSockets, forwardSocketPath } from "../src/core/port-forwards";
 import { Paths } from "../src/core/paths";
 
 // Explicit asset roots (design P1 item 9): tests construct Paths directly,
@@ -148,7 +148,7 @@ async function main() {
     // runtime dir, not host TCP ports; ssh reaches the guest through a
     // ProxyCommand bridge (mirrors bridgeSocketToStdio).
     const sshForward = { guestPort: 22, name: "ssh", label: "SSH debug (mux)" };
-    const sshSockPath = path.join(tmpDir, "ssh.sock");
+    const sshSockPath = forwardSocketPath(tmpDir, sshForward);
     const bridgeJs = path.join(tmpDir, "ssh-bridge.js");
     fs.writeFileSync(
       bridgeJs,
@@ -385,20 +385,30 @@ async function main() {
     // channel and forward listeners must keep serving while ssh runs;
     // execFileSync would freeze the event loop and starve the tunnel.
     const keyPath = path.join(paths.imagesDir(), "vm-debug");
-    const proxyCmd =
-      `${JSON.stringify(process.execPath)} ${JSON.stringify(bridgeJs)} ${JSON.stringify(sshSockPath)}`;
+    // cmd.exe (ssh's ProxyCommand shell on win32) takes plain double quotes;
+    // JSON.stringify would double the backslashes of \\.\pipe\ paths.
+    const q = (s: string): string =>
+      process.platform === "win32" ? `"${s}"` : JSON.stringify(s);
+    const proxyCmd = `${q(process.execPath)} ${q(bridgeJs)} ${q(sshSockPath)}`;
     const sshOut = await new Promise<string>((res, rej) => {
       execFile(
         "ssh",
         [
-          "-q", "-o", "StrictHostKeyChecking=no", "-o", `UserKnownHostsFile=${DEV_NULL}`,
+          "-o", "StrictHostKeyChecking=no", "-o", `UserKnownHostsFile=${DEV_NULL}`,
           "-o", `ProxyCommand=${proxyCmd}`,
           "-o", "ConnectTimeout=10",
           "-i", keyPath, "root@127.0.0.1", "echo SSH_OVER_MUX",
         ],
         { encoding: "utf8", timeout: 45000 },
         (err, stdout, stderr) => {
-          if (err) rej(new Error(`ssh failed: ${String(stderr || err.message).slice(0, 200)}`));
+          if (err)
+            rej(
+              new Error(
+                `ssh failed (exit ${(err as { code?: number }).code}): ${
+                  String(stderr).trim().slice(0, 600) || err.message.slice(0, 200)
+                }`,
+              ),
+            );
           else res(String(stdout));
         },
       );

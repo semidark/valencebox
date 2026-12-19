@@ -29,6 +29,7 @@ import {
   bridgeSocketToStdio,
 } from "../core/client";
 import { GuestArch, selectGuest } from "../core/guest-profile";
+import { controlSocket } from "../core/sock";
 import { stateLine } from "../core/state";
 import { VmCondition } from "../shared/ipc";
 
@@ -521,6 +522,10 @@ async function verbSsh(f: Args): Promise<number> {
     ])}`,
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", `UserKnownHostsFile=${path.join(paths.stateRoot, "known_hosts")}`,
+    // The baked debug key is the only credential the guest trusts; without
+    // -i/IdentitiesOnly ssh may exhaust the agent's offers and fail publickey.
+    "-i", path.join(paths.imagesDir(), "vm-debug"),
+    "-o", "IdentitiesOnly=yes",
     `root@${id}`,
     ...f.passthrough,
   ];
@@ -541,7 +546,7 @@ async function verbSshBridge(f: Args): Promise<number> {
   const name = f.needPos(1, "<forward-name>");
   const paths = makePaths(f);
   try {
-    await bridgeSocketToStdio(path.join(paths.vmRuntimeDir(id), `${name}.sock`));
+    await bridgeSocketToStdio(controlSocket(paths.vmRuntimeDir(id), name));
   } catch (err) {
     // ProxyCommand data path: one clean line on stderr (ssh relays it to the
     // user) instead of a raw stack for a missing socket or a mid-session drop.

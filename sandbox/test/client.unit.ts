@@ -51,7 +51,7 @@ async function main(): Promise<void> {
     try {
       (process.versions as Record<string, unknown>).electron = "0.0-test";
       const found = findNodeBinary({ ...process.env, VALENCEBOX_NODE: undefined });
-      assert(/(^|\/)node(\.exe)?$/.test(found), `electron mode: PATH search resolves node (got ${found})`);
+      assert(/(^|[\\/])node(\.exe)?$/.test(found), `electron mode: PATH search resolves node (got ${found})`);
     } finally {
       delete (process.versions as Record<string, unknown>).electron;
     }
@@ -80,10 +80,32 @@ async function main(): Promise<void> {
   }).qemuImgPath();
   const qemuDir = path.join(tmp, "res", "qemu", process.platform);
   fs.mkdirSync(path.join(qemuDir, "pc-bios"), { recursive: true });
-  // exec → the sleep replaces the script process, so the worker's kill
-  // reaches it directly (no orphaned grandchild).
-  fs.writeFileSync(path.join(qemuDir, "qemu-system-x86_64"), "#!/bin/sh\nexec sleep 3600\n", { mode: 0o755 });
-  fs.copyFileSync(realQemuImg, path.join(qemuDir, "qemu-img"));
+  if (process.platform === "win32") {
+    // win32 cannot exec a shell-less script: stage node.exe as the QEMU binary
+    // and route execution through the test-only node-script hook (same pattern
+    // as worker.integration). The fake must stay SILENT (no QMP) so the VM
+    // remains `starting`, exactly like the POSIX `exec sleep` below.
+    fs.copyFileSync(process.execPath, path.join(qemuDir, "qemu-system-x86_64.exe"));
+    const sleepScript = path.join(qemuDir, "sleep-qemu.js");
+    fs.writeFileSync(
+      sleepScript,
+      'if (process.argv.includes("--version")) { console.log("QEMU emulator version 11.1.4 (fake-qemu-sleep)"); process.exit(0); }\n' +
+        "setTimeout(() => {}, 3_600_000);\n",
+    );
+    process.env.VALENCEBOX_TEST_QEMU_NODE_SCRIPT = sleepScript;
+    fs.copyFileSync(realQemuImg, path.join(qemuDir, "qemu-img.exe"));
+    // qemu-img.exe loads its sibling DLLs from its own directory.
+    for (const f of fs.readdirSync(path.dirname(realQemuImg))) {
+      if (f.toLowerCase().endsWith(".dll")) {
+        fs.copyFileSync(path.join(path.dirname(realQemuImg), f), path.join(qemuDir, f));
+      }
+    }
+  } else {
+    // exec → the sleep replaces the script process, so the worker's kill
+    // reaches it directly (no orphaned grandchild).
+    fs.writeFileSync(path.join(qemuDir, "qemu-system-x86_64"), "#!/bin/sh\nexec sleep 3600\n", { mode: 0o755 });
+    fs.copyFileSync(realQemuImg, path.join(qemuDir, "qemu-img"));
+  }
   // macOS/Windows builds load bundled libs relative to the executable.
   const realLib = path.join(path.dirname(realQemuImg), "lib");
   if (fs.existsSync(realLib)) fs.symlinkSync(realLib, path.join(qemuDir, "lib"));
