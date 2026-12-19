@@ -54,9 +54,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the fallback so a seed-less boot stays fast and clean. NoCloud discovers
 # the seed by the CIDATA label on any block device — the fixed device order
 # (root=vda, ws=vdb, seed=vdc, item 27) makes discovery deterministic.
+# apt_preserve_sources_list keeps the base image's apt sources (correct
+# `noble` suites baked into ubuntu.sources) untouched: cloud-init's
+# sources.list.ubuntu.deb822.tmpl renders `Suites:` from util.lsb_release(),
+# which returns the literal string "UNAVAILABLE" for every field when the
+# lsb-release binary is missing (this minimal image does not ship it) —
+# without the guard, first boot overwrites every suite with UNAVAILABLE and
+# all Release fetches 404 through the egress proxy. manage_etc_hosts keeps
+# /etc/hosts mapping the per-VM hostname: cloud-init renames the guest from
+# the seed, but the baked /etc/hosts only knows `localhost sandbox`, so
+# self-resolution of the hostname (java getLocalHost, ansible, ...) fails.
 RUN apt-get update && apt-get install -y --no-install-recommends cloud-init && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    printf 'datasource_list: [ NoCloud, None ]\n' > /etc/cloud/cloud.cfg.d/90_valencebox.cfg
+    printf 'datasource_list: [ NoCloud, None ]\napt_preserve_sources_list: true\nmanage_etc_hosts: localhost\n' > /etc/cloud/cloud.cfg.d/90_valencebox.cfg
 
 # Extra kernel modules. Two in-tree modules the base linux-virtual metapackage
 # omits live in linux-modules-extra, and the version-locked install forces a
@@ -160,11 +170,15 @@ RUN mkdir -p /etc/davfs2 && \
 # virt) so auto-login works regardless of which console is active. agetty
 # positional args are `baud_rate[,...] port [term]` — the baud list comes
 # first, then %I (systemd instance name = the tty device).
+# TERM=xterm-256color, not vt100: the console is consumed by xterm.js (the UI
+# terminal) and modern host terminals, never a real VT100; vt100 forces TUI
+# apps (btop, htop, ...) into monochrome/ASCII fallback. ncurses-base ships
+# the xterm-256color terminfo, so the guest resolves it locally.
 RUN mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d && \
-    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty -a root --keep-baud 115200,57600,38400,9600 %%I vt100\nType=idle\n' \
+    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty -a root --keep-baud 115200,57600,38400,9600 %%I xterm-256color\nType=idle\n' \
     > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf && \
     mkdir -p /etc/systemd/system/serial-getty@ttyAMA0.service.d && \
-    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty -a root --keep-baud 115200,57600,38400,9600 %%I vt100\nType=idle\n' \
+    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty -a root --keep-baud 115200,57600,38400,9600 %%I xterm-256color\nType=idle\n' \
     > /etc/systemd/system/serial-getty@ttyAMA0.service.d/autologin.conf
 
 # Mask unneeded systemd units that could stall in a VM with no hardware.
@@ -184,6 +198,11 @@ RUN systemctl mask \
 # (Docker overlayfs prevents in-place editing of /etc/hosts in the base image).
 RUN echo sandbox > /etc/hostname
 
+# Container-image hygiene: never ship a machine-id. systemd generates one per
+# VM on first boot (into the overlay), so each VM gets a unique id; a
+# baked-in id would be shared by every VM built from this base.
+RUN rm -f /etc/machine-id /var/lib/dbus/machine-id
+
 # motd
 RUN printf '\nsandbox login ready (Ubuntu 24.04)\n' > /etc/motd
 
@@ -195,9 +214,22 @@ RUN printf '\nsandbox login ready (Ubuntu 24.04)\n' > /etc/motd
 # SSH: lightweight host key (ed25519-only), fast ciphers, root key auth
 # authorized_keys is injected at build time (build-guest.sh) so the same
 # keypair works for host SSH access without manual setup.
+# UsePAM yes is load-bearing, not decoration: sshd's compiled default is no,
+# and without PAM the session never runs pam_env, so LANG from
+# /etc/default/locale (-> /etc/locale.conf, LANG=C.UTF-8 shipped by the base
+# image) never reaches ssh sessions — TUI apps refuse to start (btop:
+# "No UTF-8 locale detected"). Console logins get it through login's PAM
+# stack; sshd has to opt in the same way.
 RUN rm -f /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub && \
     ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N '' && \
-    printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nPasswordAuthentication no\nPermitRootLogin prohibit-password\nClientAliveInterval 30\nCiphers chacha20-poly1305@openssh.com\nKexAlgorithms curve25519-sha256\nMACs umac-64-etm@openssh.com\nSubsystem sftp internal-sftp\n' > /etc/ssh/sshd_config
+    printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nUsePAM yes\nPasswordAuthentication no\nPermitRootLogin prohibit-password\nClientAliveInterval 30\nCiphers chacha20-poly1305@openssh.com\nKexAlgorithms curve25519-sha256\nMACs umac-64-etm@openssh.com\nSubsystem sftp internal-sftp\n' > /etc/ssh/sshd_config
+
+# debconf: preseed the Noninteractive frontend. The image ships neither
+# `dialog` nor perl's Term::ReadLine, so debconf's default frontend chain
+# (Dialog -> Readline -> Teletype) prints init warnings on every
+# debconf-touching postinst, and Teletype can block on a prompt nobody
+# answers. Noninteractive answers defaults silently.
+RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections
 
 # DHCP on eth0 via dhcpcd (systemd-networkd is masked)
 RUN systemctl enable dhcpcd
