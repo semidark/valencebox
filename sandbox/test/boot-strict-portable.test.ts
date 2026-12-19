@@ -20,7 +20,8 @@
 // Requires images for the selected arch (npm run images / images:all) and an
 // ssh client on PATH. This test sets strictNet directly — it does NOT go
 // through the app's platform gate, so no VALENCEBOX_FORCE_STRICT is needed.
-import { execFile } from "child_process";
+import { execFile, spawnSync } from "child_process";
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
@@ -60,14 +61,35 @@ const LOGIN_TIMEOUT = Number(process.env.LOGIN_TIMEOUT ?? 300000);
 // Unison polls every 2s, but the first cycle scans both replicas over davfs
 // (slow on TCG hosts). Give sync generous room.
 const SYNC_TIMEOUT = Number(process.env.SYNC_TIMEOUT ?? 180000);
-// Unique per run: the workspace qcow2 is used in place (no overlay), so
-// leftover files from an earlier run could otherwise satisfy a sync check
-// with stale content even if sync were broken.
+// Unique per run so a stale file could never satisfy a sync check even if
+// sync were broken.
 const SYNC_NONCE = `sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 const ARCH_SUFFIX = GUEST_ARCH === "aarch64" ? "-arm64" : "";
 // ssh on Windows wants NUL, POSIX wants /dev/null.
 const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Staged qemu-img only (paths.qemuImgPath() throws if the build is missing). */
+function qemuImg(args: string[]): void {
+  const res = spawnSync(paths.qemuImgPath(), args, { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`qemu-img ${args.join(" ")} failed (exit ${res.status}): ${(res.stderr ?? res.error?.message ?? "").toString().trim()}`);
+  }
+}
+
+/** Stream-hashed sha256 (root.qcow2 is hundreds of MB; never buffer it whole). */
+function sha256File(file: string): string {
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    let n: number;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) hash.update(buf.subarray(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
+}
 
 async function main() {
   console.log(`[spike] host=${process.platform}/${process.arch} guest=${GUEST_ARCH} accel=${ACCEL}`);
@@ -77,15 +99,26 @@ async function main() {
   let share: HttpShare | undefined;
   let proxy: EgressProxy | undefined;
   let forwards: { close(): void } | undefined;
+  let baseDigestsBefore: Array<[string, string]> | undefined;
 
   try {
     const kernel = path.join(paths.imagesDir(), `vmlinuz${ARCH_SUFFIX}.bin`);
     const initrd = path.join(paths.imagesDir(), `initramfs${ARCH_SUFFIX}.bin`);
-    const rootImage = paths.rootQcow2Path(GUEST_ARCH);
-    const workspaceImage = paths.workspaceQcow2Path(GUEST_ARCH);
-    for (const f of [kernel, initrd, rootImage, workspaceImage]) {
+    // Throwaway disks (test hygiene, same as boot-strict.test.ts): booting
+    // sets the qcow2 dirty bit and the guest writes the workspace disk, so
+    // neither may be the shared asset under images/ — a mutated base desyncs
+    // it from base-manifest.json and breaks Registry.importBase() consumers.
+    const baseRootImage = paths.rootQcow2Path(GUEST_ARCH);
+    const baseWorkspaceImage = paths.workspaceQcow2Path(GUEST_ARCH);
+    for (const f of [kernel, initrd, baseRootImage, baseWorkspaceImage]) {
       if (!fs.existsSync(f)) throw new Error(`missing image: ${f}`);
     }
+    const rootImage = path.join(tmpDir, "root-overlay.qcow2");
+    const workspaceImage = path.join(tmpDir, "workspace-overlay.qcow2");
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseRootImage, rootImage]);
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseWorkspaceImage, workspaceImage]);
+    // Regression guard: the VM must write only to the tmpDir overlays.
+    baseDigestsBefore = [baseRootImage, baseWorkspaceImage].map((f) => [f, sha256File(f)]);
     const profile = GUEST_ARCH === "aarch64"
       ? aarch64Profile(rootImage, workspaceImage, kernel, initrd)
       : x86_64Profile(rootImage, workspaceImage, kernel, initrd);
@@ -373,14 +406,25 @@ async function main() {
     if (!sshOut.includes("SSH_OVER_MUX")) throw new Error(`ssh over mux forward failed: ${sshOut}`);
     console.log("✓ SSH debug access over host-initiated mux forward");
 
-    console.log("ALL PORTABLE STRICT BOOT TESTS PASSED");
   } finally {
     if (vm) await vm.stop();
     forwards?.close();
     await proxy?.stop();
     await share?.stop();
-    fs.rmSync(SCRATCH, { recursive: true, force: true });
+    try {
+      if (baseDigestsBefore) {
+        for (const [f, before] of baseDigestsBefore) {
+          if (sha256File(f) !== before) throw new Error(`boot must not mutate the base image: ${f}`);
+        }
+        console.log("✓ base root + workspace images unchanged (sha256)");
+      }
+    } finally {
+      // Nested finally: a failed digest check must neither leak SCRATCH nor
+      // mask the original failure from the try block.
+      fs.rmSync(SCRATCH, { recursive: true, force: true });
+    }
   }
+  console.log("ALL PORTABLE STRICT BOOT TESTS PASSED");
 }
 
 main().catch((e) => {

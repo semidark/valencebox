@@ -530,7 +530,16 @@ export class Registry {
     } catch {
       /* no hint */
     }
-    entry.status = deriveState({ workerAlive, qemuAlive: false, socketReachable, lastExit });
+    // Created-but-never-booted: the BOOT_NEVER marker distinguishes a fresh
+    // VM (plain `stopped`) from a worker that died before recording an exit
+    // (both lack a hint). A missing marker fails closed to worker-crash.
+    let neverStarted = false;
+    try {
+      neverStarted = fs.readFileSync(path.join(vmDir, "boot-generation"), "utf8").trim() === BOOT_NEVER;
+    } catch {
+      /* marker missing */
+    }
+    entry.status = deriveState({ workerAlive, qemuAlive: false, socketReachable, lastExit, neverStarted });
     return entry;
   }
 

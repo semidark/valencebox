@@ -71,6 +71,8 @@ export interface StateInputs {
   stopInProgress?: boolean;
   /** Parsed `state/last-exit` hint; reconcile may overwrite it. */
   lastExit?: LastExit;
+  /** `boot-generation` marker is `never`: the VM was created but never booted. */
+  neverStarted?: boolean;
 }
 
 /** Derived status: the state enum plus the reason/failure detail. */
@@ -98,14 +100,17 @@ export function stateLine(s: VmStatus): string {
  * | `running`  | worker alive + QEMU alive + HELLO recorded            |
  * | `stopping` | worker alive, stop in progress                      |
  * | `stopped`  | no worker, no nonce-matched QEMU; reason recorded   |
+ * | `stopped` (plain) | created, never booted, no exit hint          |
  * | `orphaned` | QEMU found with nonce, worker dead                  |
  * | `failed`   | recorded failure + no live processes                |
  *
  * Precedence: worker-side facts win while the worker is alive (it owns the
  * truth); a live nonce-matched QEMU without a worker is `orphaned` even if a
  * stale last-exit exists (reconcile reaps it and rewrites the reason); with
- * no live processes, a recorded failure outranks a recorded stop; with no
- * hint at all, a dead worker with no exit record is `worker-crash`.
+ * no live processes, a recorded failure outranks a recorded stop; a VM that
+ * was created but never booted (BOOT_NEVER marker, no hint) is plain
+ * `stopped` — nothing ever ran, so no crash reason applies; with no hint at
+ * all, a dead worker with no exit record is `worker-crash`.
  */
 export function deriveState(inputs: StateInputs): VmStatus {
   if (inputs.workerAlive) {
@@ -117,6 +122,7 @@ export function deriveState(inputs: StateInputs): VmStatus {
   }
   if (inputs.qemuAlive) return { state: "orphaned" };
   const last = inputs.lastExit;
+  if (inputs.neverStarted && !last) return { state: "stopped" };
   if (last && last.kind === "failed") {
     return { state: "failed", failure: last.failure, exitCode: last.exitCode };
   }

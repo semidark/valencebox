@@ -153,6 +153,40 @@ async function main() {
     console.log("✓ flow control: credit window blocks stalled consumer, resumes on drain");
   }
 
+  // ---- 4b. Deadlock regression: resume after a FULL-window stall ----
+  // The stall above pauses before the window fills. Here the consumer stalls
+  // with the readable buffer completely full (credit exhausted): Node then
+  // calls _read() exactly once at the full buffer and never again while the
+  // resumed consumer drains it, so credit granting must also hang off
+  // read(). Before that fix this deadlocked deterministically (peer waits
+  // for credit that is never granted).
+  {
+    const { host, guest, close } = await makePair();
+    guestDaemon(guest);
+    const st = await host.openStream("echo", 5000);
+    const total = 4 * MUX_WINDOW;
+    const chunk = Buffer.alloc(64 * 1024, 0x42);
+    let received = 0;
+    let sent = 0;
+    st.on("data", (c: Buffer) => { received += c.length; });
+    st.pause();
+    const pump = () => {
+      while (sent < total) {
+        sent += chunk.length;
+        if (!st.write(chunk)) { st.once("drain", pump); return; }
+      }
+    };
+    pump();
+    await sleep(300);
+    assert(received === 0, `stalled consumer received nothing (got ${received})`);
+    st.resume();
+    const t0 = Date.now();
+    while (received < total && Date.now() - t0 < 5000) await sleep(25);
+    assert(received >= total, `resume after full-window stall completes (got ${received}/${total})`);
+    close();
+    console.log("✓ deadlock regression: resume after full-window stall re-opens credit");
+  }
+
   // ---- 5. RESET propagation ----
   {
     const { host, guest, close } = await makePair();

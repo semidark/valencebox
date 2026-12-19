@@ -98,6 +98,13 @@ async function main(): Promise<void> {
         return false;
       }
     }
+    if (process.platform === "darwin") {
+      try {
+        return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)]).toString().trim().startsWith("Z");
+      } catch {
+        return false;
+      }
+    }
     return true;
   };
   const settle = () => new Promise((r) => setTimeout(r, 300));

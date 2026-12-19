@@ -107,7 +107,16 @@ async function main(): Promise<void> {
   // ---- list / status derivation ----
   let entries = await reg.list();
   assert(entries.length === 1 && entries[0].id === "dev1", "list enumerates the VM");
-  assert(entries[0].status.state === "stopped" && entries[0].status.reason === "worker-crash", "no hints → stopped(worker-crash)");
+  // Created but never booted (BOOT_NEVER marker, no hint): plain stopped.
+  assert(entries[0].status.state === "stopped" && entries[0].status.reason === undefined, "never booted → plain stopped");
+  // Marker missing (fail closed): no hint + no marker stays worker-crash.
+  fs.rmSync(path.join(vmDir, "boot-generation"));
+  const noMarker = await reg.status("dev1");
+  assert(noMarker.status.reason === "worker-crash", "no marker, no hint → stopped(worker-crash)");
+  fs.writeFileSync(path.join(vmDir, "boot-generation"), "gen-x:boot-1\n");
+  const bootedNoHint = await reg.status("dev1");
+  assert(bootedNoHint.status.reason === "worker-crash", "booted marker, no hint → stopped(worker-crash)");
+  fs.writeFileSync(path.join(vmDir, "boot-generation"), `${BOOT_NEVER}\n`);
 
   // Fake a live worker: pidfile with a live foreign pid + live worker.sock.
   const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });

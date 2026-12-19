@@ -196,9 +196,21 @@ export class MuxStream extends Duplex {
   // ---- readable side (fed by the channel) ----
 
   /**
-   * Data is pushed as DATA frames arrive; _read is the consumption hook —
-   * a good moment to grant credit for bytes the consumer just drained.
+   * Consumption hook: every byte the consumer pops out of the readable
+   * buffer frees credit. _read alone is NOT sufficient: Node calls _read
+   * once when the buffer refills below the high-water mark and never again
+   * while state.reading stays set, so a consumer that stalls with a full
+   * window and later resumes drains to empty without ever re-triggering
+   * _read — the peer waits for credit forever (deadlock). read() is the
+   * single choke point every consumption path goes through (pipe, flowing
+   * mode, 'readable' + read(), for-await), so grant there too.
    */
+  read(size?: number): any {
+    const chunk = super.read(size);
+    if (chunk !== null) this.maybeGrant();
+    return chunk;
+  }
+
   _read(_size: number): void {
     this.maybeGrant();
   }
@@ -236,13 +248,19 @@ export class MuxStream extends Duplex {
    * Return credit for bytes the consumer has actually drained out of the
    * readable buffer. While the consumer stalls, credit stays outstanding and
    * the peer's sends block — this is the end-to-end backpressure path.
+   * Called from read()/_read(), i.e. potentially per chunk, so grants are
+   * only emitted once the accumulated drained amount reaches the batch size.
    */
   private maybeGrant(): void {
+    // A data listener may destroy the stream synchronously inside read()
+    // (RESET already sent), and handleFin() runs after finReceived is set —
+    // never emit CREDIT frames for a stream whose data direction is over.
+    if (this.destroyed || this.finReceived || this.resetReceived) return;
     const outstanding = this.received - this.granted;
     if (outstanding < MUX_CREDIT_BATCH) return;
     if (this.readableLength > MUX_WINDOW / 2) return; // consumer behind; hold credit
     const grant = outstanding - this.readableLength;
-    if (grant > 0) {
+    if (grant >= MUX_CREDIT_BATCH) {
       this.granted += grant;
       const payload = Buffer.alloc(4);
       payload.writeUInt32BE(grant, 0);

@@ -65,7 +65,8 @@
   "allowScripts": {
     "@mongodb-js/zstd@2.0.1": true,
     "bufferutil@4.1.0": true,
-    "electron@37.10.3": true,
-    "esbuild@0.28.1": true
+    "electron@38.8.6": true,
+    "esbuild@0.28.1": true,
+    "fsevents@2.3.3": false
   }
 }

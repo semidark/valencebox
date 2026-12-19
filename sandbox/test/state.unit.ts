@@ -107,6 +107,15 @@ for (const reason of ["user-stop", "grace-timeout", "worker-crash", "reaped"] as
 // No hint at all: worker died without recording an exit → worker-crash.
 eq(derive({}), { state: "stopped", reason: "worker-crash" }, "no hint → worker-crash");
 
+// Created but never booted (BOOT_NEVER marker): nothing ever ran → plain stopped.
+eq(derive({ neverStarted: true }), { state: "stopped" }, "never started → plain stopped");
+// A real hint outranks the marker (rebuild resets the marker AND writes a hint).
+eq(
+  derive({ neverStarted: true, lastExit: { kind: "stopped", reason: "user-stop", at: "2026-12-16T00:00:00Z" } }),
+  { state: "stopped", reason: "user-stop" },
+  "hint outranks never-started",
+);
+
 // failed: recorded failure + no live processes; subtypes from the table.
 eq(
   derive({ lastExit: { kind: "failed", failure: "boot-timeout", at: "2026-12-16T00:00:00Z" } }),

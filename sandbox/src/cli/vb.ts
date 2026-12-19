@@ -202,10 +202,27 @@ export function parseEgressFlag(v: string): EgressConfig {
 /**
  * The ssh ProxyCommand string (asserted by test/cli.test.ts). `nc -U` is
  * absent on Windows and not default on macOS, so the bridge is `vb` itself.
+ *
+ * Quoting rules (ssh executes ProxyCommand through a shell):
+ * - OpenSSH expands %h/%p/... tokens in ProxyCommand BEFORE the shell runs,
+ *   so every literal `%` in a path must be doubled (`%%`).
+ * - POSIX (/bin/sh): single-quote anything a shell would touch — whitespace
+ *   AND metacharacters (`'`, `"`, `$`, `(`, `;`, ...), not just whitespace.
+ * - win32 (cmd.exe): single quotes are literal characters there, so use
+ *   Win32 argument quoting (double quotes, `\"` for embedded quotes).
  */
-export function buildSshProxyCommand(id: string, forwardName = "ssh", vbPath = process.argv[1] ?? "vb"): string {
-  const q = (s: string): string => (/\s/.test(s) ? `'${s.replace(/'/g, `'\\''`)}'` : s);
-  return `${q(process.execPath)} ${q(vbPath)} __sshbridge ${id} ${forwardName}`;
+export function buildSshProxyCommand(
+  id: string,
+  forwardName = "ssh",
+  vbPath = process.argv[1] ?? "vb",
+  globalFlags: string[] = [],
+): string {
+  const pct = (s: string): string => s.replace(/%/g, "%%");
+  const q = process.platform === "win32"
+    ? (s: string): string => pct(/[\s"]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s)
+    : (s: string): string => pct(/[^A-Za-z0-9_@+=:,./-]/.test(s) ? `'${s.replace(/'/g, `'\\''`)}'` : s);
+  const flags = globalFlags.map((a) => ` ${q(a)}`).join("");
+  return `${q(process.execPath)} ${q(vbPath)}${flags} __sshbridge ${id} ${forwardName}`;
 }
 
 // ---- verbs -------------------------------------------------------------------
@@ -281,7 +298,6 @@ async function verbCreate(f: Args): Promise<number> {
   if (f.num("cpus") !== undefined) spec.smp = f.num("cpus")!;
   if (f.str("egress") !== undefined) spec.egress = parseEgressFlag(f.str("egress")!);
   const workspaceDir = expandHome(f.str("workspace") ?? defaultWorkspaceDir(paths, id));
-  fs.mkdirSync(workspaceDir, { recursive: true });
   const imp = await reg.importBase(paths.imagesDir(), arch);
   await runArbitration({
     paths,
@@ -293,6 +309,9 @@ async function verbCreate(f: Args): Promise<number> {
     stdinIsTty: !!process.stdin.isTTY,
     yes: f.yes(),
   });
+  // Only after arbitration: a refused create must not leave a directory
+  // behind (it may sit inside another VM's workspace and get synced there).
+  fs.mkdirSync(workspaceDir, { recursive: true });
   const userDataPath = f.str("user-data");
   const userData = userDataPath ? fs.readFileSync(expandHome(userDataPath), "utf8") : undefined;
   const meta = await reg.create({
@@ -486,7 +505,12 @@ async function verbSsh(f: Args): Promise<number> {
     throw new CliError(`vm '${id}' is ${stateLine(entry.status)} — start it first`);
   }
   const sshArgs = [
-    "-o", `ProxyCommand=${buildSshProxyCommand(id)}`,
+    // The bridge is a separate process: it must resolve the same dirs as this
+    // invocation (--state-dir/--runtime-dir overrides), not the defaults.
+    "-o", `ProxyCommand=${buildSshProxyCommand(id, "ssh", undefined, [
+      "--state-dir", paths.stateRoot,
+      "--runtime-dir", paths.runtimeRoot,
+    ])}`,
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", `UserKnownHostsFile=${path.join(paths.stateRoot, "known_hosts")}`,
     `root@${id}`,

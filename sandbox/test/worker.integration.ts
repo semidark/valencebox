@@ -170,6 +170,9 @@ async function main(): Promise<void> {
   fs.copyFileSync(fake, path.join(QDIR, "qemu-system-x86_64"));
   fs.chmodSync(path.join(QDIR, "qemu-system-x86_64"), 0o755);
   fs.copyFileSync(realQemuImg, path.join(QDIR, "qemu-img"));
+  // macOS/Windows builds load bundled libs relative to the executable.
+  const realLib = path.join(path.dirname(realQemuImg), "lib");
+  if (fs.existsSync(realLib)) fs.symlinkSync(realLib, path.join(QDIR, "lib"));
   fs.writeFileSync(path.join(IMAGES, "vmlinuz.bin"), "fake-kernel");
   fs.writeFileSync(path.join(IMAGES, "initramfs.bin"), "fake-initramfs");
   fs.writeFileSync(HOST_CFG, JSON.stringify(resolveHostConfig({ stopGraceMs: 1500 })));

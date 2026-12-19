@@ -14,7 +14,7 @@ const deadline = setTimeout(() => { console.error("FAIL: Electron shutdown deadl
 
 app.whenReady().then(async () => {
   delete process.env.WORKSPACE_DIR;
-  const workspace = resolveWorkspaceDir({}, dir);
+  const workspace = resolveWorkspaceDir({}, dir, "shutdown-test");
   const legacy = fs.mkdtempSync(path.join(dir, "qemu-"));
   const project = path.join(legacy, "workspace", "project");
   fs.mkdirSync(project, { recursive: true });
