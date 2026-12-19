@@ -29,14 +29,16 @@ simplifications as bugs.
 macOS has been re-verified at HEAD (§7.6): the aarch64/HVF gate is green and the by-id `root=`
 risk is resolved, but host→guest workspace sync is subject to an intermittent stall once
 unison's mtime-skip arms — confirmed unison×davfs2 deadlock, guest-side, cross-platform
-(§7.5 / §7.6). The Electron GUI has never been launched in this effort (the UI suite is a
-stub that does not exercise the live VM lifecycle).
+(§7.5 / §7.6), fixed by the `workspace-sync.sh` heartbeat in `4249402`. The Electron GUI
+has never been launched in this effort (the UI suite is a stub that does not exercise the
+live VM lifecycle).
 
 *(Snapshot as of 2026-12-17 — superseded for Linux and macOS by the results in section 7,
 and for Windows by §7.4: the win32 gate is now green, with a named-pipe control plane
 replacing the AF_UNIX assumption flagged below. Linux was re-gated at `149c301` after the
 Windows-leg commits — §7.5; macOS was re-verified at `b65c294` — §7.6 (earlier macOS legs:
-§7.2 at base `b381125`).)*
+§7.2 at base `b381125`). The portable host→guest sync stall root-caused in §7.5/§7.6 is
+fixed by the davfs2/unison cache-coherence heartbeat in `4249402`.)*
 
 ---
 
@@ -389,29 +391,56 @@ KVM, self-built QEMU 11.1.4), guest images **rebuilt with the new Dockerfile**
 | `ACCEL=kvm test:boot` | ✅ green — sync round-trips, base image sha guards unchanged |
 | `ACCEL=kvm test:boot:strict` | ✅ green — login **7.2 s** (`noresume` benefit on KVM), tproxy deny **403** |
 | `ACCEL=tcg test:boot:strict` | ✅ green — login 82.2 s, tproxy deny **403** |
-| `GUEST_ARCH=x86_64 ACCEL=kvm test:boot:strict:portable` | ⚠️ see flake below |
+| `GUEST_ARCH=x86_64 ACCEL=kvm test:boot:strict:portable` | ⚠️ 4/7 early runs stalled — root-caused and fixed below |
 | `test:shutdown` (tsx + electron `--no-sandbox`) | ✅ green |
 | `test:ui:no-sandbox` | ✅ green |
 | `test:multi-vm-isolation` (4 VMs, KVM) | ✅ green |
 
-**Intermittent defect — portable host→guest sync stall (root cause now confirmed; §7.6).**
-Three early runs failed with `host file never appeared in guest /workspace within 180000ms`:
-unison was running and reported "Nothing to do" for the full window, while the
-host side (share server, mux channel, proxy) logged nothing abnormal; a fresh
-PROPFIND through the relay still answered 401. The stall is a confirmed guest-side
-**deadlock between unison 2.53.3 and davfs2 1.7.0** — mechanism, deterministic
-repro and fix status in §7.6 (unison stops `opendir`ing `/host-workspace` once
-its archive matches the directory mtime, so davfs2 never re-PROPFINDs and new
-host files stay invisible; boot timing decides whether the gate's host write
-lands inside the passing window — these early runs were slow boots outside it).
-**29 consecutive reruns afterwards passed** (sync lands in ~2–4 s; davfs2
-listing verified fresh via `nsenter` into the service's private mount
-namespace). The failure is loud (test fails, never silent corruption); the
-earlier "keep-alive mux stream stalled" hypothesis did not hold up.
-`guestSyncDiag` now probes the service namespace + dmesg davfs state on failure
-(`751fea7`) so the next occurrence is captured with evidence. macOS/Windows
-legs should treat a single portable-sync failure as this deadlock (usually
-timing) and rerun once before filing.
+**Intermittent defect (fixed): portable host→guest sync stall — root cause pinned.**
+Early runs failed with `host file never appeared in guest /workspace within 180000ms`:
+unison was running and logged "Nothing to do" for the whole window, and the share
+server logged **zero PROPFINDs** after the initial passes. (The earlier note here
+claimed a Run-4 ssh probe saw a stale davfs2 listing — that probe ran in the **init
+mount namespace**, where `/host-workspace` is not mounted at all (`PrivateMounts=yes`),
+so the davfs2 "cache mode after keep-alive stall" theory it fed was invalid.)
+
+The cause is a **cache-coherence deadlock between unison 2.53.3 `dirFastCheck`
+and davfs2 1.7.0's attribute cache** — independently root-caused on macOS
+aarch64/TCG in §7.6:
+
+1. From its 2nd pass, unison skips `opendir()` on a directory whose `stat()`
+   mtime+inode match its archive (`update.ml:dirContentsClearlyUnchanged`; the
+   dirChangeFlag is dirStamp+inode, `props.ml`). Pass 2 is therefore the **last full
+   scan** of `/host-workspace`.
+2. davfs2 `dav_getattr` never refreshes a directory's cached mtime on `stat` (it
+   only issues a PROPFIND when `node->utime == 0`, or on `opendir`/`lookup`).
+3. Deadlock: unison won't `opendir` because davfs2's frozen stat says "unchanged";
+   davfs2 never PROPFINDs because nobody `opendir`s. A host file created after
+   pass 2 is invisible **forever**.
+
+Evidence: deterministic repro (write 8 s after pass 1's "Nothing to do" → stalls
+with zero PROPFINDs; `nsenter -t $(systemctl show workspace-sync -p MainPID --value)
+-m ls -la /host-workspace` unstucks it in 2 s — opendir → PROPFIND → mtime refresh →
+unison rescans). A Docker stealth test (create file + restore parent dir mtime)
+showed stock unison misses it while `-fastcheck false` catches it, isolating the
+mechanism. The original 4-fail/29-pass pattern was a race: whether the test's
+`host-to-guest.txt` write landed before unison's pass 2 finished; slow boots
+(7.2–7.6 s) lost. This was a **real product bug** — any host file edit after boot
+was invisible to the guest until something touched the davfs dir.
+
+**Fix** (`guest/usr/local/libexec/workspace-sync.sh`): a heartbeat loop that runs a
+plain `ls /host-workspace` (opendir only) every 2 s, forcing one cheap PROPFIND per
+cycle so davfs2's root mtime stays honest and unison's dirFastCheck can never
+freeze. Plain `ls` (not `ls -la`) keeps it O(1): `ls -la` stats every child and
+davfs2 PROPFINDs each one — O(n) per cycle on large workspaces. `-fastcheck false`
+was rejected: it re-digests every file every pass over WebDAV. `shutdown-flush.sh`
+is unaffected (one-shot unison with a rebuilt archive = full scan). Host→guest
+sync latency is now bounded at ~4 s (2 s heartbeat + 2 s unison repeat).
+
+Verified: the deterministic repro now syncs naturally at +4 s with no rescue, and
+`GUEST_ARCH=x86_64 ACCEL=kvm test:boot:strict:portable` passed **6/6 consecutive
+runs** on the rebuilt image. `guestSyncDiag` (`751fea7`) remains in the test as
+failure-time evidence.
 
 ### 7.6 macOS re-verification (Apple M4 Pro, aarch64) — 2026-12-19, base `b65c294` (one docs commit past `149c301`)
 
@@ -485,12 +514,16 @@ apt guard holds), workspace sync verified both directions on HVF, `vb stop`/`vb 
   mount present inside unison's ns (`http://127.0.0.1:8081/ /host-workspace fuse`);
   `mount.davfs` (pid 410) alive/idle; `dmesg` clean of FUSE/mount errors; the `nsenter ls`
   poke forced a PROPFIND burst and sync completed.
-- **Fix status:** **not yet landed.** It is a guest sync-path change (image rebuild +
-  post-idle sync regression test + TCG re-gate). Candidate directions under investigation:
-  a unison option that disables directory-mtime skipping, a guest-side periodic `opendir`
-  poke of `/host-workspace` (provably unsticks the stall; a bare `stat` is **not**
-  sufficient), or a davfs2-side revalidation change. `dir_refresh 1` does **not** fix it —
-  davfs2.conf(5) explicitly says `dir_refresh` "does not affect opening of files or reading
-  directories by an application" (the guest Dockerfile comment claiming it does is
-  inaccurate). The macOS HVF gate is green only because of its fast boot; a slow HVF boot
+- **Fix status:** **landed in `4249402`** (the second candidate — a guest-side periodic
+  `opendir` poke). `workspace-sync.sh` now runs a heartbeat loop doing a plain
+  `ls /host-workspace` (opendir only, one PROPFIND per cycle) every 2 s, keeping davfs2's
+  root mtime honest so unison's `dirFastCheck` can never freeze (bare `stat` is **not**
+  sufficient — confirmed by the Linux repro). Linux verification: deterministic repro
+  syncs naturally at +4 s; the x86-64/KVM portable gate passed **6/6 consecutive runs** on
+  the rebuilt image. The aarch64/TCG macOS leg below has **not** been re-run at `4249402` —
+  the fix is image-embedded, so this §7.6 TCG failure is expected to go green after one
+  image rebuild + re-gate (fast-boot HVF was already passing pre-fix). `dir_refresh 1`
+  does **not** fix the stall — davfs2.conf(5) explicitly says `dir_refresh` "does not
+  affect opening of files or reading directories by an application" (the guest Dockerfile
+  comment claiming it does is inaccurate). The macOS HVF gate is green only because of its fast boot; a slow HVF boot
   with a late host write would hit the same deadlock.

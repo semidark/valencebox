@@ -7,8 +7,13 @@ HOME=/root; export HOME
 mkdir -p /root/.unison
 
 unison_pid=""
+readdir_pid=""
 cleanup() {
   trap '' TERM INT
+  if [ -n "$readdir_pid" ]; then
+    kill "$readdir_pid" 2>/dev/null || true
+    readdir_pid=""
+  fi
   if [ -n "$unison_pid" ]; then
     kill "$unison_pid" 2>/dev/null || true
     wait "$unison_pid" 2>/dev/null || true
@@ -62,6 +67,21 @@ done
 # Rebuild unison archive on each start (qcow2 is a host-canonical cache)
 rm -f /root/.unison/*
 
+# davfs2/unison cache-coherence heartbeat. From its 2nd pass, unison skips
+# opendir() on a directory whose stat() mtime+inode match its archive
+# (dirFastCheck, update.ml:dirContentsClearlyUnchanged). davfs2 never
+# refreshes a directory's cached mtime on stat (only opendir/lookup issue a
+# PROPFIND), so without a periodic readdir, a host-side file created after
+# unison's last full scan is invisible forever. This loop's plain `ls`
+# (opendir only, no child stats) forces one cheap PROPFIND every 2s, keeping the
+# davfs2 root mtime honest so unison's dirFastCheck can never freeze.
+# (Unmounted by cleanup below.)
+( while :; do
+    sleep 2
+    ls /host-workspace >/dev/null 2>&1 || true
+  done ) &
+readdir_pid=$!
+
 # Repeat sync loop — run as a tracked child so SIGTERM (via KillMode=mixed)
 # triggers our trap to stop unison and cleanly unmount /host-workspace inside
 # this unit's private mount namespace before mount.davfs is signaled.
@@ -83,6 +103,10 @@ set +e
 wait "$unison_pid"
 rc=$?
 unison_pid=""
+if [ -n "$readdir_pid" ]; then
+  kill "$readdir_pid" 2>/dev/null || true
+  readdir_pid=""
+fi
 umount /host-workspace 2>/dev/null || umount -l /host-workspace 2>/dev/null || true
 rm -f /var/run/mount.davfs/host-workspace.pid
 exit "$rc"

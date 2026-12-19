@@ -215,6 +215,11 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   sync or protection against mount loss after sync starts.
 - Never synced at any depth: `node_modules`, `.git`, `.DS_Store`,
   `lost+found`. Run `npm install` inside the guest.
+- `workspace-sync.sh` runs a 2 s heartbeat (`ls /host-workspace`, opendir only):
+  unison's `dirFastCheck` skips `opendir` when a dir's stat matches its archive,
+  and davfs2 only refreshes a dir's cached mtime on opendir/lookup — without the
+  heartbeat, a host file created after unison's last full scan is invisible to the
+  guest forever (see `docs/manual-inspection-checklist.md` §7.5).
 - Workspace disk sizing via `WORKSPACE_MB=<n> npm run images`.
 
 ## Egress config (sandbox.config.json)
