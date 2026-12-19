@@ -1,19 +1,37 @@
-# Handover: macOS re-verification at `149c301`
+# Handover: macOS re-verification — COMPLETED at `b65c294`, TCG re-gate pending at `4249402`
 
 **Branch:** `feat/engine-decoupling-multi-vm`
-**HEAD at handover:** `149c301`
-**You are here to:** re-run the macOS gate at this HEAD. The original macOS
-leg (Apple M4 Pro, aarch64/HVF) went green at `b381125` — see
-`HANDOVER-linux-retest.md` §3 for that baseline and environment. Since then
-the **Windows leg** landed three commits that touch cross-platform code, and
-macOS has not executed any of them. This is a re-verification, not an
-exploration: everything here has a green POSIX reference (Linux at `7733e8f`,
-Windows at `149c301`), your job is to prove no POSIX/macOS regression.
+
+**Status (2026-12-19, evening):** the macOS gate re-run completed at base
+`b65c294` (§7.6 in `docs/manual-inspection-checklist.md`): every fast suite
+green, aarch64/**HVF** portable strict boot green **×2** (boot-to-login 2.1 s),
+manual walkthrough clean, and the host→guest sync stall observed on
+aarch64/**TCG** was **independently root-caused as the same unison × davfs2
+deadlock** found on Linux. The stall is fixed by the heartbeat in `4249402`
+(2 s davfs `opendir` poke in `workspace-sync.sh`; Linux portable gate 6/6
+after the fix), but **macOS has not yet executed the fixed image**.
+
+**Remaining action — aarch64/TCG re-gate at `4249402`:** rebuild the arm64
+guest image (`./scripts/build-guest.sh --arch arm64`) and run
+`GUEST_ARCH=aarch64 ACCEL=tcg npm run test:boot:strict:portable` (boot ≈ 34 s;
+the sync phase was the only failure at `b65c294` — expect it to pass
+deterministically now, then egress/tproxy/ssh checks that follow it will run
+for the first time on TCG macOS). Optionally rerun the HVF gate once too.
+Record the result in checklist §7.6.
+
+**Do NOT run at `149c301`:** that HEAD contains the host→guest sync stall
+(unison `dirFastCheck` × davfs2 attribute-cache deadlock, root-caused in
+checklist §7.5) which makes `test:boot:strict:portable` fail intermittently
+(host file never reaches `/workspace`, zero PROPFINDs in the share log).
+`4249402` fixes it with a 2 s davfs heartbeat in `workspace-sync.sh`.
+If a portable run still stalls at `4249402`, your guest image is stale:
+rebuild it.
 
 ## 0. The delta you are verifying (newest first)
 
 | Commit | What | macOS relevance |
 |---|---|---|
+| `4249402` | **Sync-stall fix**: `workspace-sync.sh` heartbeat (`ls /host-workspace` every 2 s keeps davfs2's dir mtime fresh so unison's dirFastCheck can never freeze); checklist §7.5 rewrite | guest-image-only change — covered by the mandatory image rebuild below; the portable gate is now expected to pass deterministically |
 | `149c301` | `-cpu host` under WHPX (pinned QEMU 11.1.4 accepts it); golden-args + guest-profile mapping updates | golden-args/guest-profile unit coverage only (HVF mapping unchanged) |
 | `8757fca` | **Guest Dockerfile fixes**: cloud-init `apt_preserve_sources_list` + `manage_etc_hosts` (cloud-init 26.2 rendered `Suites: UNAVAILABLE` without lsb-release → apt 404s), `UsePAM yes` (pam_env → `LANG=C.UTF-8` reaches ssh sessions; btop needs it), debconf Noninteractive preseed, `TERM=xterm-256color` on agetty + pty-daemon, never ship a `machine-id` | **you MUST rebuild the guest images** — the old images do not contain these fixes and the base digest changed |
 | `51df115` | win32 named-pipe control plane + **nonce-auth RPC** + boot-time + misc | see below — this is the big one |
@@ -95,9 +113,10 @@ Expected on green: `ALL * PASSED` per suite; strict boot tproxy-deny prints
 
 ## 4. Where results live
 
-Write the macOS re-verification back into
-`docs/manual-inspection-checklist.md` as **§7.6 macOS re-verification at
-`149c301`** (environment, matrix table, boot-time comparison vs `b381125`,
-defects found). Update the §1 table if anything changes status. File any
-defect per checklist §6 (platform + accel + exact command + `[vm:<id>]` log
+The completed leg is recorded in
+`docs/manual-inspection-checklist.md` **§7.6 macOS re-verification**
+(environment, matrix table, boot-time comparison vs `b381125`, the sync-stall
+defect with evidence). Append the aarch64/TCG re-gate outcome at `4249402`
+into that same §7.6 (update the `ACCEL=tcg` row + fix-status bullet). File any
+new defect per checklist §6 (platform + accel + exact command + `[vm:<id>]` log
 lines + Linux-repro status).
