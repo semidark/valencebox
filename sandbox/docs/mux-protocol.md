@@ -86,7 +86,10 @@ exerts backpressure on the original TCP client. Batching keeps the per-frame
 credit round-trip cost negligible (benchmarks: ~0.1 ms per 64 KiB round trip).
 
 Initial credit is implicit: both sides start every stream with a full
-`MUX_WINDOW` of send credit (no handshake frame needed).
+`MUX_WINDOW` of send credit (no handshake frame needed). Granting stops with
+the stream's data direction: a receiver never sends `CREDIT` for a stream it
+has reset or after the peer's `FIN` has been received — no further data can
+arrive, so a grant would be meaningless.
 
 ## Stream ids
 
