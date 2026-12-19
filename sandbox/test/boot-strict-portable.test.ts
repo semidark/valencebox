@@ -224,10 +224,13 @@ async function main() {
     // echoed command cannot satisfy anything; we just read the raw tail).
     const guestSyncDiag = async () => {
       try {
-        vm!.sendInput("systemctl is-active workspace-sync; tail -n 5 /var/log/unison.log 2>&1; echo DIAG-DONE\n");
+        // Probe inside the workspace-sync service's mount namespace (the davfs
+        // mount is private there — PrivateMounts=yes): shows whether davfs2
+        // still sees host changes (fresh PROPFIND) or froze in cache mode.
+        vm!.sendInput("PID=$(systemctl show workspace-sync -p MainPID --value); systemctl is-active workspace-sync; nsenter -t $PID -m ls -la /host-workspace | head -n 8; nsenter -t $PID -m grep host-workspace /proc/mounts; dmesg | grep -i 'davfs\\|reachable' | tail -n 4; tail -n 4 /var/log/unison.log 2>&1; echo DIAG-DONE\n");
       } catch { /* serial may be wedged */ }
-      await sleep(3000);
-      return "[serial tail]\n" + vm!.serialLog.slice(-600);
+      await sleep(5000);
+      return "[serial tail]\n" + vm!.serialLog.slice(-2500);
     };
 
     await run("hostname", /sandbox/);
