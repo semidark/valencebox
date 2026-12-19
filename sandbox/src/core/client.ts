@@ -122,6 +122,8 @@ export function spawnWorker(opts: WorkerSpawnOptions): { pid: number; logFile: s
   const nodeBinary = opts.nodeBinary ?? findNodeBinary(opts.env ?? process.env);
   const child = spawn(nodeBinary, args, {
     detached: true,
+    // win32: detached spawns would otherwise flash a console window per VM op.
+    windowsHide: true,
     stdio: ["ignore", fd, fd],
     env: sanitizeWorkerEnv(opts.env ?? process.env),
   });

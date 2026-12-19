@@ -90,15 +90,33 @@ initramfs. If `test:boot` reaches the login prompt, that risk is retired.
 
 ### Windows
 ```powershell
+# SAC must be OFF for the self-built toolchain + QEMU (spike F9). WARNING: toggling SAC
+# off is one-way — re-enabling requires a clean Windows install.
+# Enable Windows Hypervisor Platform (optional feature) for whpx.
+# Node must be 24.x (engines >=24 <25, engine-strict — Node 26 fails npm install).
+# Git Bash + MSYS2 UCRT64 (with git and diffutils) for the build scripts.
 scripts\build-qemu.ps1              # via MSYS2
-# Resolve the SAC/signing question FIRST (section 2) or nothing will launch.
-cd sandbox; npm install; npm run images:all; npm run build
+# Do NOT run npm run images:all on Windows — host-side steps fail (spike F2–F4).
+# Copy sandbox/images/ from the Linux box instead (x86-64 assets are host-independent);
+# it MUST contain the current root.qcow2 (sha256 a1065de0…) — older images lack both
+# guest-daemon fixes and reproduce the blocked-curl worker crash.
+cd sandbox; npm install; npm run build
 npm test
 # strict boot is parameterized by GUEST_ARCH/ACCEL:
-#   $env:ACCEL="whpx"; npm run test:boot:strict:portable
+$env:ACCEL="whpx"; npm run test:boot:strict:portable   # the Windows gate; tproxy deny must print 403
+npm run test:qmp; npm run test:shutdown; npm run test:ui
 ```
-Expect the control socket to use loopback-TCP transports on Windows; verify `worker.sock`
-behaviour explicitly (section 2 blocker).
+Expect loopback-TCP transports for all QEMU chardevs (serial/QMP/pty/mux — named-pipe
+chardev bug workaround, `core/transports.ts`). The **key unverified item** is the worker-era
+AF_UNIX control plane: `worker.sock` (lock + RPC) and the port-forward sockets are plain
+Unix sockets on win32 (Node supports AF_UNIX since Win10 1803, never exercised here). If
+`vb start` hangs with `mux open timeout for 'rpc'` or worker.sock bind errors, capture
+`worker.log` — that is the AF_UNIX boundary; the fallback would be named pipes (Node↔Node
+only, unlike QEMU chardevs). `test:worker.integration` self-skips on win32 (fake QEMU is a
+Node script + staged symlinks need elevation); `test:multi-vm-isolation` self-skips by
+design. Verify `worker.sock` behaviour explicitly (section 2 blocker note predates the
+transports split — the QEMU-side transports do have a win32 path; the control plane is the
+open question).
 
 ---
 
