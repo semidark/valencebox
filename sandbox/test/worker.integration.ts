@@ -149,6 +149,15 @@ async function rawRpc(vmId: string): Promise<{ rpc: RpcClient; close: () => void
 }
 
 async function main(): Promise<void> {
+  // win32: the fake QEMU is a Node script staged as the QEMU binary — QemuProcess
+  // spawns the binary directly (no shell), and Node cannot exec a shell-less
+  // script or .cmd shim on Windows (EINVAL since the CVE-2024-27980 hardening).
+  // Staging also symlinks bundled libs, which needs an elevated token by default.
+  // Worker lifecycle on Windows is covered by the manual vb walkthrough instead.
+  if (process.platform === "win32") {
+    console.log("SKIP: worker integration is POSIX-only (fake-QEMU spawn + staged symlinks) — see comment in main()");
+    return;
+  }
   // ---- staged fake-QEMU tree + assets (skip when the real qemu-img is absent) ----
   let realQemuImg: string;
   try {
