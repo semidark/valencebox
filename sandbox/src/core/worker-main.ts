@@ -233,6 +233,19 @@ async function main(): Promise<void> {
   }
 
   const server = net.createServer();
+  // worker.sock doubles as the instance lock, so it must bind before the RPC
+  // surface exists — but meta/arbitration awaits below mean the real handler
+  // is registered later. Node emits 'connection' exactly once and DROPS the
+  // event when no listener is attached yet: a client that connects during
+  // setup (connect() succeeds from the kernel backlog) would sit on a zombie
+  // socket until its open timeout. Queue early sockets and serve them the
+  // moment the handler is ready; their bytes buffer on the socket meanwhile.
+  const earlySockets: net.Socket[] = [];
+  let serveConnection: ((sock: net.Socket) => void) | undefined;
+  server.on("connection", (sock) => {
+    if (serveConnection) serveConnection(sock);
+    else earlySockets.push(sock);
+  });
   try {
     await listen(server, sockPath);
   } catch (err) {
@@ -461,7 +474,7 @@ async function main(): Promise<void> {
     throw new Error(`unsupported target '${target}'`);
   };
 
-  server.on("connection", (sock) => {
+  serveConnection = (sock) => {
     const channel = new MuxChannel("host");
     channel.on("error", (err) => log(`control channel error: ${err.message}`));
     new RpcServer({
@@ -475,7 +488,9 @@ async function main(): Promise<void> {
       onRequest: (m, op) => log(`rpc${op ? ` op=${op}` : ""} ${m}`),
     }).attach(channel);
     channel.attachSocket(sock);
-  });
+  };
+  // Drain clients that connected while setup was still awaiting.
+  for (const sock of earlySockets.splice(0)) serveConnection(sock);
   server.on("error", (err) => log(`control server error: ${(err as Error).message}`));
 
   // ---- 5. boot + lifecycle ----
