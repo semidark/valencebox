@@ -124,6 +124,17 @@ export class QemuProcess extends EventEmitter {
     const args = this.buildArgs(opts, fwDir);
     log.info(`machine: ${this.machineType}`);
 
+    // Test-only spawn override: when VALENCEBOX_TEST_QEMU_NODE_SCRIPT points at
+    // a Node script, the staged "QEMU binary" runs as `node <script> <args>`.
+    // win32 cannot exec a shell-less script as a process image (EINVAL since
+    // CVE-2024-27980 hardening), so the worker integration suite stages a copy
+    // of node.exe as the binary and routes execution through this hook.
+    // Production never sets it; a caller able to set worker env already controls
+    // the resource roots, so this adds no attack surface.
+    const nodeScript = process.env.VALENCEBOX_TEST_QEMU_NODE_SCRIPT;
+    const spawnBin = nodeScript ? process.execPath : binPath;
+    const spawnArgs = nodeScript ? [nodeScript, ...args] : args;
+
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     if (process.platform === "darwin") {
       const libDir = path.join(paths.qemuPlatformDir(), "lib");
@@ -131,9 +142,10 @@ export class QemuProcess extends EventEmitter {
         spawnEnv.DYLD_LIBRARY_PATH = [libDir, spawnEnv.DYLD_LIBRARY_PATH].filter(Boolean).join(":");
       }
     }
-    this.logBinaryIdentity(binPath, spawnEnv);
+    const probeArgs = nodeScript ? [nodeScript] : [];
+    this.logBinaryIdentity(spawnBin, probeArgs, spawnEnv);
 
-    this.proc = spawn(binPath, args, {
+    this.proc = spawn(spawnBin, spawnArgs, {
       stdio: ["ignore", "pipe", "pipe"],
       env: spawnEnv,
     });
@@ -508,10 +520,10 @@ export class QemuProcess extends EventEmitter {
    * is a warning, not a boot failure: the binary is authoritative, the
    * manifest is provenance.
    */
-  private logBinaryIdentity(binPath: string, env?: NodeJS.ProcessEnv): void {
+  private logBinaryIdentity(binPath: string, prefixArgs: string[] = [], env?: NodeJS.ProcessEnv): void {
     try {
       // Same env as the real spawn (DYLD_LIBRARY_PATH for bundled dylibs).
-      const res = spawnSync(binPath, ["--version"], { timeout: 5000, windowsHide: true, env });
+      const res = spawnSync(binPath, [...prefixArgs, "--version"], { timeout: 5000, windowsHide: true, env });
       // spawnSync reports exec failures (EACCES, ETIMEDOUT, missing loader)
       // on res.error rather than throwing.
       if (res.error) {

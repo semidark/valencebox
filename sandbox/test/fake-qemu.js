@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Fake QEMU for the worker integration suite (design item 33). Placed at
 // <fake-resource-root>/qemu/<platform>/qemu-system-x86_64 and spawned by the
-// real QemuProcess code path: it binds the unix transports named in argv
-// (-qmp/-serial/-chardev), speaks just enough QMP and mux framing for
+// real QemuProcess code path: it binds the transports named in argv
+// (-qmp/-serial/-chardev — unix sockets on POSIX, loopback TCP on win32),
+// speaks just enough QMP and mux framing for
 // VmInstance to reach `running`, and honors system_powerdown and the mux
 // `shutdown` channel open (exit 0) unless FAKE_QEMU_STALL=1 (grace-timeout
 // fixture: answers both but never exits, so the worker's stop grace must
@@ -31,36 +32,62 @@ function argAfter(flag) {
 function unixPathOf(spec) {
   return spec && spec.startsWith('unix:') ? spec.slice(5).split(',')[0] : undefined;
 }
-function chardevPath(id) {
+// win32 transports are loopback TCP (core/transports.ts): tcp:127.0.0.1:PORT,...
+function tcpPortOf(spec) {
+  if (!spec || !spec.startsWith('tcp:')) return undefined;
+  const hostport = spec.slice(4).split(',')[0];
+  const port = hostport.split(':').pop();
+  return port && /^\d+$/.test(port) ? Number(port) : undefined;
+}
+function chardevTarget(id) {
   for (let i = 0; i < argv.length - 1; i++) {
     if (argv[i] === '-chardev' && argv[i + 1].startsWith(`socket,id=${id},`)) {
       const m = /(?:^|,)path=([^,]+)/.exec(argv[i + 1]);
-      if (m) return m[1];
+      if (m) return { path: m[1] };
+      const p = /(?:^|,)port=([^,]+)/.exec(argv[i + 1]);
+      if (p) return { port: Number(p[1]) };
     }
   }
   return undefined;
 }
 
-const qmpPath = unixPathOf(argAfter('-qmp'));
-const serialPath = unixPathOf(argAfter('-serial'));
-const ptyPath = chardevPath('pty');
-const muxPath = chardevPath('mux');
+const qmpTarget = (() => {
+  const spec = argAfter('-qmp');
+  const p = unixPathOf(spec);
+  return p ? { path: p } : (() => { const port = tcpPortOf(spec); return port ? { port } : undefined; })();
+})();
+const serialTarget = (() => {
+  const spec = argAfter('-serial');
+  const p = unixPathOf(spec);
+  return p ? { path: p } : (() => { const port = tcpPortOf(spec); return port ? { port } : undefined; })();
+})();
+const ptyTarget = chardevTarget('pty');
+const muxTarget = chardevTarget('mux');
 const STALL = process.env.FAKE_QEMU_STALL === '1';
 
 if (process.env.FAKE_QEMU_SPAWN_LOG) {
   fs.appendFileSync(process.env.FAKE_QEMU_SPAWN_LOG, `${process.pid}\n`);
 }
 
-function bindUnix(p, onConn) {
-  if (!p) return;
-  try { fs.unlinkSync(p); } catch { /* fresh */ }
+// Bind the server side of a transport: a unix socket path (POSIX) or a loopback
+// TCP port (win32). QEMU chardevs use server=on, so the fake accepts — the
+// host side (QemuProcess/VmInstance) connects out in both cases.
+function bind(target, onConn) {
+  if (!target) return;
+  if (target.port) {
+    const srv = net.createServer(onConn);
+    srv.on('error', (err) => { console.error(`fake-qemu: bind :${target.port}: ${err.message}`); });
+    srv.listen(target.port, '127.0.0.1');
+    return;
+  }
+  try { fs.unlinkSync(target.path); } catch { /* fresh */ }
   const srv = net.createServer(onConn);
-  srv.on('error', (err) => { console.error(`fake-qemu: bind ${p}: ${err.message}`); });
-  srv.listen(p);
+  srv.on('error', (err) => { console.error(`fake-qemu: bind ${target.path}: ${err.message}`); });
+  srv.listen(target.path);
 }
 
 // ---- QMP: greeting, capabilities, query-status, powerdown/quit ----
-bindUnix(qmpPath, (sock) => {
+bind(qmpTarget, (sock) => {
   sock.write(JSON.stringify({
     QMP: { version: { qemu: { major: 11, minor: 1, micro: 0 }, package: 'fake-qemu' }, capabilities: [] },
   }) + '\n');
@@ -91,13 +118,13 @@ bindUnix(qmpPath, (sock) => {
 });
 
 // ---- Serial: a login prompt satisfies the boot detector ----
-bindUnix(serialPath, (sock) => {
+bind(serialTarget, (sock) => {
   sock.write('\r\nUbuntu 24.04.1 LTS\r\n\r\nsandbox login: ');
   sock.on('error', () => {});
 });
 
 // ---- PTY: accepted, silent ----
-bindUnix(ptyPath, (sock) => sock.on('error', () => {}));
+bind(ptyTarget, (sock) => sock.on('error', () => {}));
 
 // ---- Mux: guest-role HELLO, then PING→PONG (frame: u32 len, u8 type, u32 id)
 // and OPEN handling: the real guest answers OPEN_OK and powers off on the
@@ -114,7 +141,7 @@ function frame(type, id, payload) {
   h.writeUInt32BE(id, 5);
   return payload && payload.length ? Buffer.concat([h, payload]) : h;
 }
-bindUnix(muxPath, (sock) => {
+bind(muxTarget, (sock) => {
   sock.write(frame(1, 0, Buffer.from('1'))); // MT_HELLO "1"
   let buf = Buffer.alloc(0);
   sock.on('data', (d) => {

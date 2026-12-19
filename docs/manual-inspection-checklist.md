@@ -90,16 +90,21 @@ initramfs. If `test:boot` reaches the login prompt, that risk is retired.
 
 ### Windows
 ```powershell
-# SAC must be OFF for the self-built toolchain + QEMU (spike F9). WARNING: toggling SAC
-# off is one-way — re-enabling requires a clean Windows install.
+# SAC must be OFF for the self-built toolchain + QEMU (spike F9). Current Windows updates
+# (spike host: 26H2) allow re-enabling SAC afterwards WITHOUT a clean install — the
+# historical one-way penalty no longer applies (RESULTS-windows.md F9). Plan on
+# temporarily disabling SAC during development; re-enable it when done.
 # Enable Windows Hypervisor Platform (optional feature) for whpx.
-# Node must be 24.x (engines >=24 <25, engine-strict — Node 26 fails npm install).
+# Node must be 24.x (engines >=24 <25, engine-strict). Node 26 is NOT usable:
+# electron's install script silently produces a broken dist on Node 26 (spike F4;
+# re-confirmed on Node 26.15.1 + electron 38.8.6 — only locales/ extracts, the
+# electron binary is missing). Install 24 via scoop (nodejs-lts) or nvm-windows.
 # Git Bash + MSYS2 UCRT64 (with git and diffutils) for the build scripts.
 scripts\build-qemu.ps1              # via MSYS2
-# Do NOT run npm run images:all on Windows — host-side steps fail (spike F2–F4).
-# Copy sandbox/images/ from the Linux box instead (x86-64 assets are host-independent);
-# it MUST contain the current root.qcow2 (sha256 a1065de0…) — older images lack both
-# guest-daemon fixes and reproduce the blocked-curl worker crash.
+# npm run images:all now works on Windows (Docker Desktop only) — the rootfs→qcow2
+# pipeline moved entirely into a container (spike F2/F3 fixed: no host tar, no
+# host qemu-img, atomic image replacement). Copying sandbox/images/ from the Linux
+# box remains a valid shortcut; it MUST contain the current root.qcow2.
 cd sandbox; npm install; npm run build
 npm test
 # strict boot is parameterized by GUEST_ARCH/ACCEL:

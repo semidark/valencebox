@@ -68,6 +68,9 @@ const HOST_CFG = path.join(SCRATCH, "host-config.json");
 const workerEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
   ...process.env,
   FAKE_QEMU_SPAWN_LOG: SPAWN_LOG,
+  ...(process.platform === "win32"
+    ? { VALENCEBOX_TEST_QEMU_NODE_SCRIPT: path.join(QDIR, "fake-qemu.js") }
+    : {}),
   ...extra,
 });
 
@@ -149,15 +152,6 @@ async function rawRpc(vmId: string): Promise<{ rpc: RpcClient; close: () => void
 }
 
 async function main(): Promise<void> {
-  // win32: the fake QEMU is a Node script staged as the QEMU binary — QemuProcess
-  // spawns the binary directly (no shell), and Node cannot exec a shell-less
-  // script or .cmd shim on Windows (EINVAL since the CVE-2024-27980 hardening).
-  // Staging also symlinks bundled libs, which needs an elevated token by default.
-  // Worker lifecycle on Windows is covered by the manual vb walkthrough instead.
-  if (process.platform === "win32") {
-    console.log("SKIP: worker integration is POSIX-only (fake-QEMU spawn + staged symlinks) — see comment in main()");
-    return;
-  }
   // ---- staged fake-QEMU tree + assets (skip when the real qemu-img is absent) ----
   let realQemuImg: string;
   try {
@@ -176,12 +170,29 @@ async function main(): Promise<void> {
   fs.mkdirSync(IMAGES, { recursive: true });
   fs.mkdirSync(path.join(QDIR, "pc-bios"));
   const fake = path.join(SANDBOX, "test", "fake-qemu.js");
-  fs.copyFileSync(fake, path.join(QDIR, "qemu-system-x86_64"));
-  fs.chmodSync(path.join(QDIR, "qemu-system-x86_64"), 0o755);
-  fs.copyFileSync(realQemuImg, path.join(QDIR, "qemu-img"));
+  if (process.platform === "win32") {
+    // Windows cannot exec a shell-less Node script as a process image. Stage a
+    // copy of node.exe as the QEMU binary (satisfies the staged-binary
+    // resolver) and route the spawn through the fake script via the test-only
+    // VALENCEBOX_TEST_QEMU_NODE_SCRIPT hook (see core/qemu.ts).
+    fs.copyFileSync(process.execPath, path.join(QDIR, "qemu-system-x86_64.exe"));
+    fs.copyFileSync(fake, path.join(QDIR, "fake-qemu.js"));
+    fs.copyFileSync(realQemuImg, path.join(QDIR, "qemu-img.exe"));
+  } else {
+    fs.copyFileSync(fake, path.join(QDIR, "qemu-system-x86_64"));
+    fs.chmodSync(path.join(QDIR, "qemu-system-x86_64"), 0o755);
+    fs.copyFileSync(realQemuImg, path.join(QDIR, "qemu-img"));
+  }
   // macOS/Windows builds load bundled libs relative to the executable.
+  // win32 unprivileged shells may lack symlink rights — the fake needs no libs.
   const realLib = path.join(path.dirname(realQemuImg), "lib");
-  if (fs.existsSync(realLib)) fs.symlinkSync(realLib, path.join(QDIR, "lib"));
+  if (fs.existsSync(realLib)) {
+    try {
+      fs.symlinkSync(realLib, path.join(QDIR, "lib"));
+    } catch {
+      /* best effort */
+    }
+  }
   fs.writeFileSync(path.join(IMAGES, "vmlinuz.bin"), "fake-kernel");
   fs.writeFileSync(path.join(IMAGES, "initramfs.bin"), "fake-initramfs");
   fs.writeFileSync(HOST_CFG, JSON.stringify(resolveHostConfig({ stopGraceMs: 1500 })));
