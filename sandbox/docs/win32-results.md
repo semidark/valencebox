@@ -1,7 +1,7 @@
 # win32 P0 gate — RESULTS (titan, Windows/x64, 2026-12-20)
 
 Executed top-to-bottom per `docs/win32-handover.md` on branch `p0-dir-packaging`
-(commit `83f8218`). **Verdict: PASS.** The P0 directory package builds, validates,
+(commit `c3193b6`). **Verdict: PASS.** The P0 directory package builds, validates,
 smokes and ran a full VM lifecycle on win32/x64. No packaging defects found.
 SAC was disabled locally for the test run only — this does **not** close the
 spike-F9 release blocker.
