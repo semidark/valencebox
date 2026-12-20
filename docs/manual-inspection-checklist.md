@@ -371,6 +371,16 @@ observed (every host↔guest transport is loopback TCP or a named pipe). Not exe
 `vb rebuild --force` slow-flush watch and the dirty-overlay gate (both covered by
 `test:cli`), and a full `npm start` Electron session.
 
+**Post-gate delta (merged without a Windows re-run, decision recorded 2026-12-20):**
+since this leg passed at `149c301`, the only non-doc changes to land are (a) the
+host→guest sync-stall fix in `workspace-sync.sh` (`b9ca436` — guest-side heartbeat,
+host-agnostic: verified Linux 6/6 + macOS TCG/HVF re-gates at the fix HEAD, §7.5/§7.6)
+and (b) failure-path diagnostics in `test/boot-strict-portable.test.ts` (`751fea7`/
+`082df5d` — pass-path behavior unchanged). No win32 host-side code changed. This pass
+also ran the **pre-fix image**, so its sync-green was subject to the same pass-2 timing
+race §7.5 root-causes; the fix removes that race, making the Windows sync evidence
+structurally stronger at `e74207e` than at `149c301`.
+
 ### 7.5 Linux re-verification at `149c301` — 2026-12-19 (post-Windows-leg delta)
 
 The Windows-leg commits (`51df115`–`149c301`) touch cross-platform code the Linux
