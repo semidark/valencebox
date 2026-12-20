@@ -129,6 +129,9 @@ configurable per VM (`vb create --mem/--cpus`) or host-wide (`memMb`, `smp`).
 | `src/core/vm-manager.ts` | QEMU subprocess wrapper (serial, QMP, lifecycle) |
 | `src/core/http-share.ts` | WebDAV host share server |
 | `src/core/egress-proxy.ts` | HTTP CONNECT forward proxy with MITM TLS interception |
+| `src/core/qemu.ts` | QEMU launch + strict-network kernel cmdline (`-nic none`, mux chardev, proxy/share ports + token, secrets) |
+| `src/core/mux-channel.ts` | Framed multiplexed tunnel, host end (`docs/mux-protocol.md`) |
+| `src/core/port-forwards.ts` | Per-VM forward sockets bridged over mux streams (socket inversion) |
 | `src/core/registry.ts` | Directory-as-truth registry: create/list/destroy/reconcile/doctor |
 | `src/core/state.ts` | Derived VM state machine (`running`/`stopped(reason)`/…) |
 | `src/core/client.ts` | The one client: spawn-and-connect, RPC, attach, env sanitization |
@@ -227,6 +230,9 @@ to a readable PEM bundle.
 | `allowPorts` | `[80, 443]` | Enforced for proxied forwarding and CONNECT, even with `policy: "none"` or `allowAll: true`; `[]` removes the port restriction |
 | `allowAll` | `false` | Bypass host filtering only; authentication and port checks remain |
 | `enableMitm` | `false` | When `true`, TLS connections to secret hosts are intercepted, placeholders replaced with real secrets, and re-encrypted upstream |
+| `upstreamProxy` | — | Optional host-side chaining: dial all upstreams (CONNECT, plain forwarding, MITM re-encryption) through this corporate proxy via HTTP CONNECT; credentials in the URL become the upstream `Proxy-Authorization`. Host/port policy still applies before chaining; only `http://` supported |
+| `upstreamNoProxy` | — | no_proxy-style exceptions honored when `upstreamProxy` is set (hostnames, `.suffix.domains`, IP literals, CIDR ranges, `*`) — matching targets are dialed directly. Loopback is always direct and cannot be removed |
+| `guestCaFile` | — | PEM bundle delivered to the guest via fw_cfg and installed with `update-ca-certificates` (corporate inspection CAs / internal roots). Independent of `enableMitm`; takes precedence for guest delivery when both are set |
 | `secrets` | `[]` | List of credential specs: `env` (guest var name), `value` / `fromFile` / `fromEnv` (source), `hosts` (which hosts trigger MITM). Priority: `value` > `fromFile` > `fromEnv` |
 | `caCertFile` | — | PEM bundle used to verify upstream TLS servers in addition to the system trust store (for internal/self-signed upstreams). Supports `~` |
 | `maxConnections` | `256` | Reject over-limit TCP connections with `503`; accounting recovery has a known gap (see HARDENING.md) |
@@ -239,6 +245,8 @@ are rejected at config load with removal messages.
 
 Runtime MITM CA and leaf generation uses pure Node (`selfsigned` →
 `@peculiar/x509`), without host `openssl`. Integration fixtures still use it.
+A configured `guestCaFile` is delivered to the guest independently of MITM and
+takes precedence for guest CA delivery when both are set.
 
 ### How MITM works
 
@@ -281,8 +289,8 @@ curl --silent --show-error --output /dev/null https://pypi.org
 
 ## Tests
 
-The umbrella `npm test` runs the fast suites (`test:unit`, `test:egress`,
-`test:share`, `test:cli`). VM-dependent suites run individually:
+The umbrella `npm test` runs the fast suites (`test:typecheck`, `test:unit`,
+`test:egress`, `test:share`, `test:cli`). VM-dependent suites run individually:
 
 ```sh
 npm run test:unit     # guest profiles, golden QEMU args, fail-closed config, state machine,
