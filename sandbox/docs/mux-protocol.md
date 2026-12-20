@@ -53,7 +53,10 @@ the stream is unrecoverable.
   with FIN too; the stream is then complete and both sides release it
   without RESET.
 - `RESET` aborts the stream immediately (dial failure, application error,
-  consumer abort). A side that received RESET must not echo RESET.
+  consumer abort). A side that received RESET must not echo RESET. A side
+  that already sent `FIN` must not follow a peer hangup with RESET either —
+  the exchange is complete, and a RESET landing after the peer's consumer
+  detached is at best noise (the host destroys such streams quietly).
 - Frame order on the wire is the delivery order for all streams (single
   FIFO byte stream); interleaving across streams is arbitrary.
 
@@ -65,6 +68,7 @@ the stream is unrecoverable.
 | `tproxy:<host>:<port>` | Host `EgressProxy` transparent stream (redirected via Fake-DNS + `SO_ORIGINAL_DST`) | guest |
 | `share` | Host WebDAV share (workspace sync) | guest |
 | `fwd:<guestPort>` | Guest loopback service (e.g. `fwd:22` → sshd) | host |
+| `shutdown` | Control: ask the guest to power off gracefully. The guest replies `OPEN_OK`, then runs its systemd shutdown (which fires `shutdown-flush.service` for the final workspace sync). No data flows; the tunnel dies with the guest. This is the stop path that works on `microvm`, where QMP `system_powerdown` is a no-op (no ACPI power button). | host |
 
 Host-side injection: an accepted `proxy` stream is handed to
 `EgressProxy.injectConnection()`, a `tproxy:<host>:<port>` stream to
@@ -85,7 +89,10 @@ exerts backpressure on the original TCP client. Batching keeps the per-frame
 credit round-trip cost negligible (benchmarks: ~0.1 ms per 64 KiB round trip).
 
 Initial credit is implicit: both sides start every stream with a full
-`MUX_WINDOW` of send credit (no handshake frame needed).
+`MUX_WINDOW` of send credit (no handshake frame needed). Granting stops with
+the stream's data direction: a receiver never sends `CREDIT` for a stream it
+has reset or after the peer's `FIN` has been received — no further data can
+arrive, so a grant would be meaningless.
 
 ## Stream ids
 

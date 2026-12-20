@@ -9,6 +9,9 @@ import * as os from "os";
 import * as path from "path";
 import { generate as selfsignedGenerate } from "selfsigned";
 import { EgressPolicy, EgressRuntimeConfig, ResolvedSecret, UpstreamProxy, UpstreamNoProxySet, parseUpstreamProxy, parseUpstreamNoProxy, matchesUpstreamNoProxy, UPSTREAM_NO_PROXY_LOOPBACK } from "../config";
+import { createLogger } from "./logger";
+
+const elog = createLogger({ subsystem: "egress-proxy" });
 
 // ---- Helpers ----
 
@@ -124,19 +127,19 @@ export function resolveSecrets(secrets: { env: string; value?: string; fromFile?
         value = fs.readFileSync(filePath, "utf-8").trimEnd();
       } catch (err: any) {
         const msg = `egress secret '${spec.env}': failed to read file '${filePath}': ${err.message}`;
-        console.error("[egress-proxy]", msg);
+        elog.error(msg);
         throw new Error(msg);
       }
       if (value === "") {
         const msg = `egress secret '${spec.env}': file '${filePath}' is empty`;
-        console.error("[egress-proxy]", msg);
+        elog.error(msg);
         throw new Error(msg);
       }
     } else if (spec.fromEnv !== undefined) {
       value = process.env[spec.fromEnv];
       if (value === undefined || value === "") {
         const msg = `egress secret '${spec.env}': host environment variable '${spec.fromEnv}' is not set or empty`;
-        console.error("[egress-proxy]", msg);
+        elog.error(msg);
         throw new Error(msg);
       }
     } else {
@@ -278,7 +281,7 @@ export async function ensureMitmCa(caDir: string): Promise<MitmCa> {
   fs.writeFileSync(certPath, ca.cert, { mode: 0o644 });
   fs.writeFileSync(keyPath, ca.private, { mode: 0o600 });
 
-  console.log(`[egress-proxy] Generated MITM CA: ${certPath}`);
+  elog.info(`Generated MITM CA: ${certPath}`);
   return { cert: certPath, key: keyPath };
 }
 
@@ -328,7 +331,7 @@ export async function ensureLeafCertificate(
   fs.writeFileSync(certPath, leaf.cert, { mode: 0o644 });
   fs.writeFileSync(keyPath, leaf.private, { mode: 0o600 });
 
-  console.log(`[egress-proxy] Generated leaf cert for ${normalized}`);
+  elog.info(`Generated leaf cert for ${normalized}`);
   return { cert: certPath, key: keyPath };
 }
 
@@ -385,13 +388,22 @@ export class EgressProxy {
   private stopPromise: Promise<void> | null = null;
   private rateBuckets = new Map<string, { count: number; windowStart: number }>();
   private byteCounters = new Map<string, { in: number; out: number }>();
+  private statsTimer: NodeJS.Timeout | null = null;
+  private statsIntervalMs: number;
 
   constructor(
     config: EgressRuntimeConfig,
     caDir?: string,
     logFile?: string,
+    /**
+     * Period for the observability stats log line (design P1 item 14).
+     * Default 30 000 ms; 0 disables (tests). The P2 worker additionally
+     * surfaces getStats() as a `vm.get` field.
+     */
+    statsLogIntervalMs?: number,
   ) {
     this.config = config;
+    this.statsIntervalMs = statsLogIntervalMs ?? 30_000;
     const up = config.upstreamProxy as UpstreamProxy | string | undefined;
     this.upstream = up
       ? (typeof up === "string" ? parseUpstreamProxy(up) : up)
@@ -422,7 +434,12 @@ export class EgressProxy {
     return this.mitmCa;
   }
 
-  /** Snapshot of live connection count and per-host byte counters. */
+  /**
+   * Snapshot of live connection count and per-host byte counters. Surfaced as
+   * a periodic log line (start()) and, from P2 on, as a `vm.get` field.
+   * Caveat (carried from the source): these counters cover proxied traffic
+   * only — they are not a complete resource-accounting guarantee.
+   */
   getStats(): { activeConnections: number; hosts: Record<string, { in: number; out: number }> } {
     const hosts: Record<string, { in: number; out: number }> = {};
     for (const [h, v] of this.byteCounters) hosts[h] = { ...v };
@@ -449,7 +466,7 @@ export class EgressProxy {
       });
 
       this.server.on("error", (err) => {
-        console.error("[egress-proxy] server error:", err);
+        elog.error(`server error: ${err}`);
       });
 
       // Idle keep-alive protection. requestTimeout is disabled (0) so long-lived
@@ -468,16 +485,48 @@ export class EgressProxy {
       this.tproxyHttpServer.requestTimeout = 0;
 
       const port = this.config.port;
-      const host = this.config.listenHost || "0.0.0.0";
+      // Strict-only (design P1 item 14): the proxy ALWAYS binds loopback.
+      // The guest has no NIC and reaches the proxy through mux injection; a
+      // non-loopback bind would just be an open LAN proxy. There is no
+      // configurable bind host anymore.
+      const host = "127.0.0.1";
       this.server.listen(port, host, () => {
         const addr = this.server!.address();
         if (addr && typeof addr === "object") {
           this.config.port = addr.port;
         }
-        console.log(`[egress-proxy] listening on ${host}:${this.config.port} (policy=${this.config.policy}, mitm=${this.config.enableMitm})`);
+        elog.info(`listening on ${host}:${this.config.port} (policy=${this.config.policy}, mitm=${this.config.enableMitm})`);
+        this.startStatsLog();
         resolve();
       });
     });
+  }
+
+  /**
+   * Periodic stats line (design P1 item 14): makes the getStats() counters
+   * observable in the per-VM proxy log without a client. The P2 worker also
+   * exposes them via `vm.get`.
+   */
+  private startStatsLog(): void {
+    if (this.statsIntervalMs <= 0 || this.statsTimer) return;
+    this.statsTimer = setInterval(() => {
+      const s = this.getStats();
+      let inBytes = 0;
+      let outBytes = 0;
+      for (const h of Object.values(s.hosts)) {
+        inBytes += h.in;
+        outBytes += h.out;
+      }
+      this.log(
+        "INFO",
+        "STATS",
+        "egress",
+        `active_connections=${s.activeConnections} hosts=${Object.keys(s.hosts).length} ` +
+          `bytes_in=${inBytes} bytes_out=${outBytes} ` +
+          `(proxied traffic only — not a complete resource-accounting guarantee)`,
+      );
+    }, this.statsIntervalMs);
+    this.statsTimer.unref();
   }
 
   /**
@@ -495,6 +544,40 @@ export class EgressProxy {
   }
 
   /**
+   * Deny a transparent stream. Plaintext-HTTP clients get a real 403 response
+   * (curl/wget print it); TLS and raw-protocol clients cannot consume an HTTP
+   * response, so they get a bare reset — indistinguishable from a firewall
+   * drop, which is the honest answer there. The peek window matches the
+   * dispatch peek below (server-speaks-first clients never send a first
+   * chunk, so waiting for one would hang the deny).
+   */
+  private denyTransparentStream(socket: Duplex, reason: string): void {
+    let done = false;
+    const reset = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.removeListener("data", onData);
+      socket.destroy();
+    };
+    const onData = (chunk: Buffer): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (looksLikePlainHttp(chunk)) {
+        socket.write(`HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nEgress denied: ${reason}\n`);
+        socket.end();
+      } else {
+        socket.destroy();
+      }
+    };
+    const timer = setTimeout(reset, 150);
+    timer.unref?.();
+    socket.once("error", reset);
+    socket.on("data", onData);
+  }
+
+  /**
    * Inject a transparent connection (`tproxy:<host>:<port>` mux stream) from a
    * guest client that ignored HTTP_PROXY and was redirected via Fake-DNS +
    * netfilter OUTPUT REDIRECT. Enforces the same connection, rate, host, and
@@ -508,7 +591,7 @@ export class EgressProxy {
     const clientIp = (socket as net.Socket).remoteAddress || "?";
     if (!this.checkRateLimit(clientIp)) {
       this.log("DENY", "TPROXY", clientIp, "rate limit exceeded");
-      socket.destroy();
+      this.denyTransparentStream(socket, "rate limit exceeded");
       return;
     }
 
@@ -521,13 +604,13 @@ export class EgressProxy {
 
     if (!this.config.allowAll && !hostAllowed(targetHost, this.config.policy, this.config.allowHosts, this.config.denyHosts)) {
       this.log("DENY", "TPROXY", `${targetHost}:${targetPort}`, "host blocked by policy");
-      socket.destroy();
+      this.denyTransparentStream(socket, `host '${targetHost}' is not allowed`);
       return;
     }
 
     if (this.config.allowPorts.length > 0 && !this.config.allowPorts.includes(targetPort)) {
       this.log("DENY", "TPROXY", `${targetHost}:${targetPort}`, "port blocked by policy");
-      socket.destroy();
+      this.denyTransparentStream(socket, `port ${targetPort} is not allowed`);
       return;
     }
 
@@ -647,12 +730,16 @@ export class EgressProxy {
 
   stop(): Promise<void> {
     this.stopping = true;
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
     if (this.stopPromise) return this.stopPromise;
     const server = this.server;
     this.stopPromise = new Promise((resolve) => {
       if (!server) { this.forceStop(); resolve(); return; }
       server.close(() => {
-        console.log("[egress-proxy] stopped");
+        elog.info("stopped");
         this.server = null;
         resolve();
       });
@@ -736,7 +823,7 @@ export class EgressProxy {
         }
       }
     } catch (err: any) {
-      console.error("[egress-proxy] failed to init log file:", err.message);
+      elog.error(`failed to init log file: ${err.message}`);
     }
   }
 
@@ -1449,8 +1536,14 @@ export class EgressProxy {
   private log(type: string, method: string, target: string, detail: string): void {
     if (type === "DEBUG" && process.env.VERBOSE !== "1") return;
     const timestamp = new Date().toISOString();
+    // Structured access-log line for the per-VM proxy.log file (defined format:
+    // `[egress-proxy] <iso> <TYPE> <method> <target> <detail>`).
     const line = `[egress-proxy] ${timestamp} ${type} ${method} ${target} ${detail}`;
-    console.log(line);
+    // Console goes through the tagged logger (level-mapped), not raw console.
+    const tagged = `${timestamp} ${type} ${method} ${target} ${detail}`;
+    if (type === "ERROR") elog.error(tagged);
+    else if (type === "DEBUG") elog.debug(tagged);
+    else elog.info(tagged);
     if (this.logFile) {
       try {
         fs.appendFileSync(this.logFile, line + "\n");

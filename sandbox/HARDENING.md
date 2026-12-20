@@ -23,8 +23,7 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
   `workspaceDir` as the Nephele `FileSystemAdapter` root, binds the plain-HTTP
   server to `127.0.0.1`, and uses Basic authentication with username `valence`
   and a random per-instance token. The guest reaches it at `127.0.0.1:<relay>`
-  through the mux tunnel in strict mode, or at `10.0.2.2` through SLIRP in legacy
-  mode. `test/share.test.ts` contains auth and WebDAV CRUD assertions, raw
+  through the mux tunnel. `test/share.test.ts` contains auth and WebDAV CRUD assertions, raw
   traversal PUT/GET error assertions, and checks that selected encoded PUT
   paths do not create the specified files/directories outside the share root.
   Encoded paths are not all required to return errors. These are selected path
@@ -54,8 +53,8 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
 
 ## Network and proxy policy
 
-- **Strict mode (default on Linux) mediates all guest egress by construction,
-  not by convention.** `egress.enforce` (default true) boots the VM with
+- **Strict containment mediates all guest egress by construction,
+  not by convention — and is the only mode.** The VM always boots with
   `-nic none`: there is no SLIRP device, no guest NIC, and therefore no UDP or
   ICMP path at all. The only guest↔host channel is the virtio-serial mux
   tunnel (`src/main/mux-channel.ts` + `guest/guest-mux/`), whose streams are
@@ -74,20 +73,17 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
   only reach the two services the host routes. `test:boot:strict` asserts the
   no-NIC state, daemon liveness, share-over-tunnel sync, a proxied HTTP round
   trip, and SSH over a host-initiated mux forward on microvm/KVM and pc/TCG.
-- **Legacy SLIRP mode (egress.enforce: false) is NOT egress enforcement.**
-  `src/main/qemu.ts` creates an unrestricted `-netdev user,id=net0` SLIRP
-  backend with a virtio NIC; it does not set `restrict=on` or install a firewall
-  forcing traffic through the proxy. `mount-share.sh` sets HTTP(S) proxy
-  environment variables for cooperating clients. They do not constrain clients
-  that ignore them or other protocols. The proxy's policy applies to requests
-  that reach it; in this mode that is not all guest egress.
+- **The legacy SLIRP mode was deleted** (design P1): there is no
+  `egress.enforce` opt-out, no `-netdev user` emission, and no platform
+  fallback. Configs that still set `enforce`/`listenPort`/`listenHost` fail at
+  config load instead of booting a less-contained network.
 - **WebDAV is separate from the egress proxy.** `NO_PROXY`/`no_proxy` includes
-  `127.0.0.1,localhost,10.0.2.2,::1`. The share and proxy are separate HTTP
+  `127.0.0.1,localhost,::1`. The share and proxy are separate HTTP
   servers. This configures proxy bypass for cooperating clients accessing the
-  share in legacy mode (in strict mode there is no bypass — the guest has no
-  NIC). The proxy's host-side TCP listener defaults to `127.0.0.1` in strict mode
-  and `0.0.0.0` in legacy mode (`egress.listenHost` can override), unlike the
-  loopback share.
+  local relays; it is not an isolation mechanism — the guest has no NIC, so
+  every external request reaches the host through the tunnel regardless of
+  these variables. The proxy's host-side TCP listener is always `127.0.0.1`
+  (not configurable), like the loopback share.
 - **Basic proxy authentication, not bearer authentication.** `main.ts` generates
   a per-start token using `generatePlaceholder()` (`psbx-sec-` plus 12 random
   bytes as hex). `qemu.ts` delivers proxy port/token and `ENV=placeholder`
@@ -107,16 +103,17 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
   nonempty `allowPorts`; an empty array disables port filtering. `main.ts`
   defaults to policy `"none"`, `allowAll: false`, and ports `[80, 443]` even
   when `egress` is absent. That default is open host policy at the proxy, not
-  unrestricted proxy ports and not a SLIRP restriction.
+  unrestricted proxy ports and not a network restriction.
   `test/egress-proxy.unit.ts` contains host-policy/normalization assertions;
   integration tests contain CONNECT host allow/deny assertions. Port enforcement
   and bypass semantics above are source observations, not a claim of dedicated
   test coverage for all combinations.
-- **Host forwards default to loopback.** `qemu.ts` defaults each `hostIp` to
+- **Host forwards default to loopback.** `src/core/port-forwards.ts` defaults each `hostIp` to
   `127.0.0.1`; explicit overrides can expose the listener on another interface.
+  Forwards are host listeners bridged over the mux tunnel, not QEMU arguments.
   `main.ts` defaults to SSH host port 2222 → guest port 22; `portForwards: []`
-  disables forwards. `test/golden-args.unit.ts` asserts loopback, custom IP,
-  TCP/UDP, multiple, and empty forward argument cases without booting a VM.
+  disables forwards. `test/config.unit.ts` asserts the default and empty-list
+  resolution; UDP forwards are rejected at validation.
 - **Limits exist, with a connection accounting gap.** `main.ts` defaults
   `maxConnections` to 256 and `rateLimitPerMin` to 0 (off).
   `EgressProxy.trackConnection()` increments the count and rejects over-limit
@@ -179,6 +176,37 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
   Unit assertions cover stripping and nonmutation. Opaque CONNECT tunnels
   cannot sanitize encrypted headers. This is not general content filtering.
 
+## Control-plane transport access control
+
+The per-VM control plane (`worker.sock`, forward sockets) is the trust
+boundary for root-equivalent operations: serial-console attach, VM start/stop,
+port-forward bridging.
+
+- **Protocol-level authentication (all platforms):** every control connection
+  must present the worker's **pidfile nonce** in `vm.hello` before ANY
+  request is served — `vm.stop` included. The nonce is 128 bits of CSPRNG,
+  written to the 0600 `worker.pid` in the owner-only runtime dir, and
+  compared with `crypto.timingSafeEqual` (`core/mux-rpc.ts`, `authNonce`).
+  A process that cannot read the owner's pidfile cannot drive the worker,
+  regardless of transport-level permissions. Cost: one ~330 ns comparison per
+  connection (measured); streams (serial console, SSH forwards) ride the
+  authenticated session with no per-byte crypto.
+- **POSIX:** additionally, AF_UNIX socket files are `chmod 0600`
+  (`worker-main.ts`) — the nonce is defense-in-depth.
+- **win32:** Node/libuv has no AF_UNIX, so the control plane uses named pipes
+  (`core/sock.ts`). libuv calls `CreateNamedPipeW` with
+  `lpSecurityAttributes = NULL`, so each pipe instance gets the process
+  token's default DACL and libuv exposes no per-pipe SDDL hook. **The nonce
+  handshake is therefore the actual access boundary on win32**: a stranger
+  who can open a pipe instance at most consumes one (and can DoS by instance
+  exhaustion on a multi-user host) but gets zero protocol responses — no
+  console, no control, not even the version string. The pipe name embeds
+  `sha256(runtimeDir)[0:16]`; that scopes the machine-global pipe namespace
+  per state root, it is not an access boundary.
+- **Residual win32 multi-user note:** instance-exhaustion (a local user
+  holding pipe instances open) remains a local-DoS surface inherent to named
+  pipes; control and observation of another user's VM traffic are not.
+
 ## Persistence and resource sizing
 
 ## QEMU process containment (deferred — maintainer decision)
@@ -224,14 +252,16 @@ stay unprivileged (user namespaces, no root helper, no setuid).
   `locks: "disallow"` to prevent `.nephelemeta` metadata sidecars from being
   created in the host workspace. No current end-to-end durability
   test was found in `test/`.
-- **Snapshots are unimplemented.** The renderer button calls preload
-  `saveSnapshot`, but `main.ts` registers a no-op IPC handler. Current
+- **Snapshots are unimplemented.** The v86-era `saveSnapshot` renderer button,
+  preload bridge, and no-op IPC handler were deleted (design P1 item 16).
+  Current
   `VmManager` has no snapshot backend manager, save/restore, cadence, or atomic
   snapshot writer. Generic QMP command support is not an implemented snapshot
   lifecycle. Snapshot crash safety, encryption, size, and restore timings are
   not current guarantees.
-- **Application RAM defaults to 4096 MB**, with 2 vCPUs (`main.ts`); the boot
+- **Application RAM defaults to 4096 MB**, with 2 vCPUs (`core/spec.ts`); the boot
   test fixture explicitly uses **512 MB** and 1 vCPU. Fixture sizing is not
-  the app default. `VmManager` defaults the balloon floor to 2048 MB and keeps
-  the serial log to the last 65536 characters; these are specific source
+  the app default. The balloon floor defaults to 512 MB (`balloonFloorMb`,
+  design decision C18) and the serial log keeps
+  the last 65536 characters; these are specific source
   bounds, not proof that all process buffers or resource usage are bounded.

@@ -5,7 +5,7 @@ import * as http from "http";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { HttpShare } from "../src/main/http-share";
+import { HttpShare } from "../src/core/http-share";
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);

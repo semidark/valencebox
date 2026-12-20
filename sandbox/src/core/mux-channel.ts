@@ -19,11 +19,21 @@
 // Liveness: the host role sends PING every 10 s and expects PONG within 30 s.
 // The guest daemon sends HELLO on every start; a repeated HELLO means the
 // daemon restarted and all previous streams are dead — host state is reset.
+//
+// Reuse as worker control transport (design item 26): the worker binds
+// worker.sock and attaches each accepted client socket here in the **host**
+// role (worker owns PING/PONG and the pong-drop); the client attaches in the
+// guest role. The app-level protocol on top is core/mux-rpc.ts (`vm.hello`
+// handshake, `rpc`/`attach`/`fwd:<port>` targets). There is no per-stream
+// idle timeout anywhere in this channel — control streams stay open while
+// the channel's PING/PONG proves liveness, so an idle CLI client is never
+// timed out.
 
 import { Duplex } from "stream";
 import * as net from "net";
 import { EventEmitter } from "events";
-import { VmTransport } from "./asset-paths";
+import { VmTransport } from "./transports";
+import { createLogger } from "./logger";
 
 // ---- Protocol constants ----
 
@@ -57,7 +67,10 @@ const PONG_TIMEOUT_MS = 30_000;
 
 // Dev/test affordances (never set in production).
 const MUX_DEBUG = !!process.env.MUX_DEBUG;
-const mts = () => new Date().toISOString().slice(11, 23);
+const mts = (): string => new Date().toISOString().slice(11, 23);
+// MUX_DEBUG forces frame-level debug lines even without VERBOSE; the logger's
+// own level gate then applies (debug shows under MUX_DEBUG or VERBOSE=1).
+const log = createLogger({ subsystem: "mux", level: MUX_DEBUG ? "debug" : undefined });
 const ENV_PING = process.env.MUX_PING_INTERVAL_MS ? Number(process.env.MUX_PING_INTERVAL_MS) : undefined;
 const ENV_PONG = process.env.MUX_PONG_TIMEOUT_MS ? Number(process.env.MUX_PONG_TIMEOUT_MS) : undefined;
 
@@ -137,7 +150,7 @@ export class MuxStream extends Duplex {
     if (this.finCb) { const f = this.finCb; this.finCb = null; f(err); }
     if (!this.resetSent && !this.resetReceived && !this.quietAbort && !(this.finSent && this.finReceived)) {
       this.resetSent = true;
-      if (MUX_DEBUG) console.log(`[mux ${mts()}] RESET sent id=${this.id}`);
+      log.debug(`${mts()} RESET sent id=${this.id}`);
       this.channel.sendFrame(MT_RESET, this.id);
     }
     cb(err);
@@ -162,7 +175,7 @@ export class MuxStream extends Duplex {
 
   private sendFin(): void {
     this.finSent = true;
-    if (MUX_DEBUG) console.log(`[mux ${mts()}] FIN sent id=${this.id}`);
+    log.debug(`${mts()} FIN sent id=${this.id}`);
     this.channel.sendFrame(MT_FIN, this.id);
     const cb = this.finCb;
     this.finCb = null;
@@ -183,9 +196,21 @@ export class MuxStream extends Duplex {
   // ---- readable side (fed by the channel) ----
 
   /**
-   * Data is pushed as DATA frames arrive; _read is the consumption hook —
-   * a good moment to grant credit for bytes the consumer just drained.
+   * Consumption hook: every byte the consumer pops out of the readable
+   * buffer frees credit. _read alone is NOT sufficient: Node calls _read
+   * once when the buffer refills below the high-water mark and never again
+   * while state.reading stays set, so a consumer that stalls with a full
+   * window and later resumes drains to empty without ever re-triggering
+   * _read — the peer waits for credit forever (deadlock). read() is the
+   * single choke point every consumption path goes through (pipe, flowing
+   * mode, 'readable' + read(), for-await), so grant there too.
    */
+  read(size?: number): any {
+    const chunk = super.read(size);
+    if (chunk !== null) this.maybeGrant();
+    return chunk;
+  }
+
   _read(_size: number): void {
     this.maybeGrant();
   }
@@ -209,8 +234,17 @@ export class MuxStream extends Duplex {
 
   /** @internal */
   handleReset(): void {
+    if (this.resetReceived) return;
     this.resetReceived = true;
-    this.destroy(new Error("mux stream reset by peer"));
+    if (this.destroyed) return;
+    // A RESET for a stream whose consumer already detached (e.g. the proxy
+    // wrote a deny response, ended the stream, and the http server dropped
+    // its socket) is protocol-legal. destroy(err) with no 'error' listener
+    // throws ERR_UNHANDLED_ERROR and takes down the whole worker — emit
+    // only when someone is listening, else destroy quietly ('close' still
+    // fires for cleanup paths).
+    if (this.listenerCount("error") > 0) this.destroy(new Error("mux stream reset by peer"));
+    else this.destroy();
   }
 
   /** @internal */
@@ -223,13 +257,19 @@ export class MuxStream extends Duplex {
    * Return credit for bytes the consumer has actually drained out of the
    * readable buffer. While the consumer stalls, credit stays outstanding and
    * the peer's sends block — this is the end-to-end backpressure path.
+   * Called from read()/_read(), i.e. potentially per chunk, so grants are
+   * only emitted once the accumulated drained amount reaches the batch size.
    */
   private maybeGrant(): void {
+    // A data listener may destroy the stream synchronously inside read()
+    // (RESET already sent), and handleFin() runs after finReceived is set —
+    // never emit CREDIT frames for a stream whose data direction is over.
+    if (this.destroyed || this.finReceived || this.resetReceived) return;
     const outstanding = this.received - this.granted;
     if (outstanding < MUX_CREDIT_BATCH) return;
     if (this.readableLength > MUX_WINDOW / 2) return; // consumer behind; hold credit
     const grant = outstanding - this.readableLength;
-    if (grant > 0) {
+    if (grant >= MUX_CREDIT_BATCH) {
       this.granted += grant;
       const payload = Buffer.alloc(4);
       payload.writeUInt32BE(grant, 0);
@@ -259,6 +299,11 @@ export class MuxChannel extends EventEmitter {
   private socket: net.Socket | null = null;
   private accum: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private streams = new Map<number, MuxStream>();
+
+  /** Number of currently open streams (worker self-stats surface). */
+  streamCount(): number {
+    return this.streams.size;
+  }
   private pendingOpens = new Map<number, PendingOpen>();
   private readyWaiters: ReadyWaiter[] = [];
   private nextId: number;
@@ -283,9 +328,16 @@ export class MuxChannel extends EventEmitter {
     return this.socket !== null && !this.socket.destroyed;
   }
 
-  /** True once the peer's HELLO was received (safe to open streams). */
+  /**
+   * True once opening streams to the peer is safe. For the host role that is
+   * the peer's HELLO (daemon up); the guest role never receives HELLO (it is
+   * a one-directional daemon-restart signal), so a guest-role channel is
+   * ready by construction — it connected to a listening peer (the
+   * guest↔host chardev, or a worker's worker.sock in the control-plane
+   * reuse, item 26).
+   */
   get ready(): boolean {
-    return this.hello;
+    return this.hello || this.role === "guest";
   }
 
   onStream(handler: MuxStreamHandler): void {
@@ -361,7 +413,9 @@ export class MuxChannel extends EventEmitter {
       this.pingTimer.unref?.();
     } else {
       // The guest daemon sends HELLO on every start (see docs/mux-protocol.md);
-      // the guest-role channel mirrors that on attach.
+      // the guest-role channel mirrors that on attach. Readiness for the
+      // guest role is by construction (see the `ready` getter) — no HELLO is
+      // expected back from a host.
       this.sendFrame(MT_HELLO, 0, Buffer.from("1"));
     }
     this.emit("connected");
@@ -397,13 +451,13 @@ export class MuxChannel extends EventEmitter {
       }, timeoutMs);
       timer.unref?.();
       this.pendingOpens.set(id, { resolve, reject, timer });
-      if (MUX_DEBUG) console.log(`[mux ${mts()}] OPEN sent id=${id} target='${target}'`);
+      log.debug(`${mts()} OPEN sent id=${id} target='${target}'`);
       this.sendFrame(MT_OPEN, id, Buffer.from(target, "utf8"));
     }));
   }
 
   waitReady(): Promise<void> {
-    if (this.hello) return Promise.resolve();
+    if (this.ready) return Promise.resolve();
     if (this.stopped) return Promise.reject(new Error("mux channel stopped"));
     return new Promise<void>((resolve, reject) => {
       this.readyWaiters.push({ resolve, reject });
@@ -434,7 +488,7 @@ export class MuxChannel extends EventEmitter {
     }
     if (Date.now() - this.lastPong > timeout) {
       this.pingFails++;
-      console.error(`[mux] peer unresponsive for ${Date.now() - this.lastPong}ms — dropping channel`);
+      log.error(`peer unresponsive for ${Date.now() - this.lastPong}ms — dropping channel`);
       const s = this.socket;
       this.socket = null;
       s.destroy();
@@ -497,9 +551,21 @@ export class MuxChannel extends EventEmitter {
       case MT_DATA:
         this.streams.get(id)?.handleData(payload);
         break;
-      case MT_FIN:
+      case MT_FIN: {
         this.streams.get(id)?.handleFin();
+        // A FIN for a stream still awaiting OPEN_OK means the peer closed
+        // without accepting (frames are ordered, so a real OPEN_OK would
+        // have arrived first). Fail fast — a retry is cheaper than the full
+        // open timeout — instead of hanging until the pending-open timer.
+        const p = this.pendingOpens.get(id);
+        if (p) {
+          clearTimeout(p.timer);
+          this.pendingOpens.delete(id);
+          this.streams.delete(id);
+          p.reject(new Error(`mux stream ${id} closed by peer before open`));
+        }
         break;
+      }
       case MT_RESET: {
         const st = this.streams.get(id);
         if (st) {
@@ -518,11 +584,11 @@ export class MuxChannel extends EventEmitter {
         if (payload.length >= 4) this.streams.get(id)?.addCredit(payload.readUInt32BE(0));
         break;
       case MT_PING:
-        if (MUX_DEBUG) console.log(`[mux ${mts()}] PING received`);
+        log.debug(`${mts()} PING received`);
         this.sendFrame(MT_PONG, id);
         break;
       case MT_PONG:
-        if (MUX_DEBUG) console.log(`[mux ${mts()}] PONG received`);
+        log.debug(`${mts()} PONG received`);
         this.lastPong = Date.now();
         this.pingFails = 0;
         break;
@@ -535,7 +601,7 @@ export class MuxChannel extends EventEmitter {
   private handleHello(): void {
     if (this.hello) {
       // Guest daemon restarted: every previous stream is dead on the peer side.
-      console.log("[mux] HELLO re-received — peer restarted, resetting all streams");
+      log.warn("HELLO re-received — peer restarted, resetting all streams");
       this.resetAll("mux peer restarted");
     }
     this.hello = true;
@@ -573,7 +639,10 @@ export class MuxChannel extends EventEmitter {
   private resetAll(msg: string): void {
     for (const st of this.streams.values()) {
       st.markPeerGone();
-      st.destroy(new Error(msg));
+      // Same unhandled-'error' guard as handleReset: a stream whose consumer
+      // detached must not crash the worker on channel teardown.
+      if (st.listenerCount("error") > 0) st.destroy(new Error(msg));
+      else st.destroy();
     }
     this.streams.clear();
     for (const p of this.pendingOpens.values()) {

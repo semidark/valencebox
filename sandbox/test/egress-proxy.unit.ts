@@ -7,11 +7,20 @@ import {
   sanitizeResponseHeaders,
   PlaceholderViolation,
   EgressProxy,
-} from "../src/main/egress-proxy";
+} from "../src/core/egress-proxy";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { EgressRuntimeConfig, EgressConfig, ResolvedSecret } from "../src/config";
+
+// Spike F1: no hardcoded /tmp (absent on Windows). Same SCRATCH convention as
+// the boot tests: SCRATCH=<dir> reuses a caller-provided root; otherwise a
+// short temp dir is created and deleted at exit.
+const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "vb-egress-"));
+fs.mkdirSync(SCRATCH, { recursive: true });
+process.on("exit", () => {
+  if (!process.env.SCRATCH) { try { fs.rmSync(SCRATCH, { recursive: true, force: true }); } catch { /* best effort */ } }
+});
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -236,7 +245,7 @@ function assertThrows(fn: () => void, msg: string): void {
 
 {
   // fromFile reads correctly
-  const tmpFile = "/tmp/test-secret-" + Math.random().toString(36).slice(2);
+  const tmpFile = path.join(SCRATCH, "test-secret-" + Math.random().toString(36).slice(2));
   try {
     fs.writeFileSync(tmpFile, "file-secret-value\n", "utf-8");
     const resolved = resolveSecrets([
@@ -273,14 +282,14 @@ function assertThrows(fn: () => void, msg: string): void {
 {
   // fromFile missing throws
   assertThrows(() => {
-    resolveSecrets([{ env: "MISSING_FILE", fromFile: "/tmp/nonexistent-" + Math.random().toString(36).slice(2), hosts: ["x.com"] }]);
+    resolveSecrets([{ env: "MISSING_FILE", fromFile: path.join(SCRATCH, "nonexistent-" + Math.random().toString(36).slice(2)), hosts: ["x.com"] }]);
   }, "missing fromFile throws");
   console.log("✓ resolveSecrets: fromFile missing throws");
 }
 
 {
   // fromFile empty throws
-  const tmpFile = "/tmp/test-empty-" + Math.random().toString(36).slice(2);
+  const tmpFile = path.join(SCRATCH, "test-empty-" + Math.random().toString(36).slice(2));
   try {
     fs.writeFileSync(tmpFile, "", "utf-8");
     assertThrows(() => {
@@ -295,7 +304,7 @@ function assertThrows(fn: () => void, msg: string): void {
 {
   // fromFile takes priority over fromEnv
   process.env.SHOULD_NOT_BE_USED = "env-value";
-  const tmpFile = "/tmp/test-priority-" + Math.random().toString(36).slice(2);
+  const tmpFile = path.join(SCRATCH, "test-priority-" + Math.random().toString(36).slice(2));
   try {
     fs.writeFileSync(tmpFile, "file-value", "utf-8");
     const resolved = resolveSecrets([
@@ -380,6 +389,8 @@ function assertThrows(fn: () => void, msg: string): void {
     secrets: [],
     port: 0,
     authToken: "test-token",
+    maxConnections: 256,
+    rateLimitPerMin: 0,
   };
   assertEq(config.policy, "allowlist", "config allows allowlist");
   assertEq(config.allowHosts[0], "pypi.org", "config has allow hosts");
