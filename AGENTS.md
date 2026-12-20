@@ -107,6 +107,23 @@ npm start
   - Adding renderer deps requires updating `copy-renderer.js` with the exact asset paths
   - No ESLint/Prettier config; match existing code style
 
+## P0 local directory packaging
+
+- `npm run package:dir` (from `sandbox/`) uses the pinned electron-builder
+  config to produce ordinary-file packages under ignored `sandbox/release/`.
+  QEMU/images must be staged first; no runtime download or system-QEMU fallback.
+- Targets: native Linux x64, Windows x64 and macOS arm64. macOS includes both
+  guest architectures. Workers still require external system Node 24.
+- `test:package` builds the compiled tree and runs fixture-based layout,
+  asset, signing-pattern, async smoke-gate and SSH-refusal coverage without
+  staged QEMU/images. `test:package:smoke` validates a supplied package before
+  exercising CLI/worker imports and resource/image path precedence. Neither
+  proves live UI/VM lifecycle, signing, or clean guest credentials. See
+  `sandbox/docs/packaging.md` for acceptance gates.
+- Never bundle `images/vm-debug`, developer configs or prebuilt workspace disks.
+  Packaged SSH needs separate release credential provisioning; P0 is not a
+  public release and does not close Windows SAC or macOS notarization blockers.
+
 ## Linux sandbox note
 
 - Electron's `chrome-sandbox` SUID helper requires root ownership + mode `4755`.
@@ -115,9 +132,10 @@ npm start
 
 ## Testing
 
-- Umbrella `npm test` runs the fast suites (`test:unit`, `test:egress`,
-  `test:share`, `test:cli`); VM-dependent suites run individually. `sandbox/package.json` is
-  the authority for executable script names.
+- Umbrella `npm test` runs `test:typecheck` and the fast suites (`test:unit`,
+  `test:egress`, `test:share`, `test:cli`, `test:package`); VM-dependent suites
+  run individually. `sandbox/package.json` is the authority for executable
+  script names.
 - **Current suites:** `test:unit` (guest-profile + golden-args + config/spec +
   state/registry/reconcile/arbitration/client +
   `test:boundary` engine-boundary check), `test:egress`

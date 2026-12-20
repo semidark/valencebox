@@ -20,6 +20,7 @@ sandbox/images/
 sandbox/snapshots/
 sandbox/workspace/
 sandbox/build/
+sandbox/release/
 
 # QEMU bundled binary + firmware (regenerate: scripts/build-qemu.sh (Linux) or scripts/build-qemu.ps1 (Windows))
 sandbox/resources/qemu/*

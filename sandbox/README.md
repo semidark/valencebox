@@ -85,8 +85,10 @@ node dist/cli/vb.js stop web
 
 Full reference — verbs, exit-code contract, state layout, socket trust model,
 SSH `ProxyCommand` recipes, stop-grace semantics — in
-[docs/vb-cli.md](docs/vb-cli.md). Until packaging exists, `vb` is dev-only
-(`npm link` or `node dist/cli/vb.js`).
+[docs/vb-cli.md](docs/vb-cli.md). Development invocation is `npm link` or
+`node dist/cli/vb.js`. P0 directory packages also support direct system-Node
+invocation; see [docs/packaging.md](docs/packaging.md). P0 does not install `vb`
+on PATH or provide release-ready SSH credentials.
 
 **Node pin:** workers run under a system Node — never the Electron binary.
 The pin is **Node 24 LTS**, enforced via `engines` + `engine-strict=true`.
@@ -160,6 +162,18 @@ Image builds require Docker and `qemu-img`; runtime also needs the staged QEMU
 binary and firmware. `npm run images` builds only the host architecture;
 `npm run images:all` builds both. See [docs/build-from-source.md](docs/build-from-source.md)
 for Apple Silicon build prerequisites and QEMU staging instructions.
+
+### Local directory packages (P0)
+
+`npm run package:dir` builds a native directory package from staged QEMU and
+guest assets. ASAR is disabled for detached system-Node workers; QEMU, images
+and production dependencies are included, but shared debug SSH private keys
+and developer configuration are not. `npm run test:package` builds the compiled
+tree and runs fixture-based layout, asset, signing-pattern, async smoke-gate
+and SSH-refusal regressions without staged QEMU/images; real packaged smoke
+and live OS/VM gates are separate. Signing services,
+notarization, installers and release CI are deferred. Full instructions and
+acceptance blockers: [docs/packaging.md](docs/packaging.md).
 
 ### Pointing `/workspace` at your own project
 
