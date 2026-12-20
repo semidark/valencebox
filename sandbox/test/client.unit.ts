@@ -72,12 +72,18 @@ async function main(): Promise<void> {
   );
 
   // ---- full lifecycle against the real worker + fake staged QEMU ----
-  const realQemuImg = new Paths({
-    resourceRoot: path.join(SANDBOX, "resources"),
-    imagesRoot: path.join(SANDBOX, "images"),
-    stateRoot: tmp,
-    runtimeRoot: tmp,
-  }).qemuImgPath();
+  let realQemuImg: string;
+  try {
+    realQemuImg = new Paths({
+      resourceRoot: path.join(SANDBOX, "resources"),
+      imagesRoot: path.join(SANDBOX, "images"),
+      stateRoot: tmp,
+      runtimeRoot: tmp,
+    }).qemuImgPath();
+  } catch {
+    console.log("staged qemu-img missing — SKIPPING client lifecycle tests");
+    return;
+  }
   const qemuDir = path.join(tmp, "res", "qemu", process.platform);
   fs.mkdirSync(path.join(qemuDir, "pc-bios"), { recursive: true });
   if (process.platform === "win32") {
