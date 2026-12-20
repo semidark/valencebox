@@ -1,0 +1,307 @@
+# Release pipeline — per-platform directory packages (P0 packaging).
+# Runbook: docs/release-pipeline.md · packaging gates: sandbox/docs/packaging.md
+#
+# Cross-host packaging is impossible BY CONSTRUCTION: electron-builder.config.js
+# beforePack throws when the target platform differs from the build host, so
+# every platform gets its own native leg on a matching GitHub-hosted runner.
+# There is no matrix here — three heterogeneous legs are independent jobs, which
+# is the fail-fast: false behaviour by design: one leg failing never cancels
+# the others, and `publish` needs all of them (default `needs` semantics:
+# publish does not run if any leg failed).
+#
+# Every leg stages its own inputs (guest images from the `images` job, QEMU
+# built natively per host); nothing is downloaded at app runtime and nothing
+# crosses between legs except the images artifact (retention-days: 1 to keep
+# the 500 MB artifact quota clean).
+#
+# IMPORTANT invariants:
+# - NEVER set ELECTRON_SKIP_BINARY_DOWNLOAD in this workflow (ci.yml does that
+#   for the fast suites only): package:dir must download the real Electron.
+# - Boot gates (test:boot:strict:portable) stay MANUAL per repo policy —
+#   standard runners have no KVM/VMX. See the runbook for the manual gates.
+# - All three packages ship UNSIGNED today (mac ad-hoc only, win unsigned —
+#   spike F9/SAC open, mac not notarized). See CODE_SIGNING.md.
+# - Working directories are explicit per step: npm scripts and the P0
+#   validators run from sandbox/; scripts/build-qemu.sh resolves its own repo
+#   root, so invoking it via the npm scripts (cwd sandbox/) is correct.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v0.1.1. Defaults to the pushed tag."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+# One release run per tag; never cancel a half-published release. The group
+# resolves the effective tag (dispatch `tag` input wins over the branch ref).
+concurrency:
+  group: publish-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # Tag push: github.ref_name IS the tag. workflow_dispatch: ref_name is the
+  # branch, so the optional `tag` input must name an existing tag. Never use
+  # `git describe` — the tag name is the single source of truth.
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  # ---------------------------------------------------------------- images --
+  # Builds BOTH guest arch sets on Linux (amd64 native docker, arm64 via
+  # buildx + QEMU emulation registered by build-guest.sh). Spike risk noted
+  # in the runbook: arm64-on-x64 emulation is verified on x64 Linux (titan)
+  # and Apple Silicon locally, not yet on a runner — same mechanism.
+  images:
+    name: Guest images (amd64 + arm64)
+    runs-on: ubuntu-24.04 # pinned: guest builds target ubuntu:24.04; ubuntu-latest already moved on
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sandbox/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Build guest images (both arches)
+        run: npm run images:all
+      - name: Pack allowlisted image set
+        # Explicit allowlist — workspace*.qcow2 and vm-debug* SSH keys are
+        # dev-only and must never leave this job (they are gitignored and
+        # never packaged; the tar fails closed if an allowlisted file is gone).
+        run: >
+          tar czf ../guest-images.tar.gz -C images
+          root.qcow2 root-arm64.qcow2
+          vmlinuz.bin vmlinuz-arm64.bin
+          initramfs.bin initramfs-arm64.bin
+          base-manifest.json base-manifest-arm64.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest-images
+          path: sandbox/guest-images.tar.gz
+          archive: false
+          retention-days: 1
+          overwrite: true
+
+  # -------------------------------------------------------------- linux-x64 --
+  linux-x64:
+    name: Linux x64 package
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360 # QEMU docker build is 60-120 min
+    defaults:
+      run:
+        working-directory: sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sandbox/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-images
+          path: images-dl
+      - name: Stage guest images
+        run: |
+          mkdir -p images
+          tar xzf ../images-dl/guest-images.tar.gz -C images
+      - name: Build QEMU (native linux via docker)
+        run: npm run build:qemu
+      - name: Build app
+        run: npm run build
+      - name: Validate staged inputs (fail-closed)
+        run: npm run package:check
+      - name: Package directory build
+        run: npm run package:dir
+      - name: Verify packaged app (fail-closed)
+        run: npm run package:verify -- release/linux-unpacked/resources
+      - name: Packaged smoke test (system Node 24)
+        run: npm run test:package:smoke -- release/linux-unpacked/resources
+      - name: Archive package
+        run: tar czf "valencebox-${RELEASE_TAG}-linux-x64.tar.gz" -C release linux-unpacked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-linux-x64
+          path: sandbox/release/valencebox-*-linux-x64.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # ---------------------------------------------------------------- win-x64 --
+  # Unsigned by design (spike F9 / Smart App Control blocker is OPEN — see
+  # sandbox/docs/win32-results.md and the runbook's signing status table).
+  win-x64:
+    name: Windows x64 package
+    needs: images
+    runs-on: windows-latest
+    timeout-minutes: 360 # QEMU MSYS2 build is 60-120 min
+    defaults:
+      run:
+        working-directory: sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - name: Preserve LF for shell scripts
+        run: git config core.autocrlf input
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sandbox/package-lock.json
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          cache: true
+          # `release: false` deliberately NOT set: the preinstalled C:\msys64
+          # is used as-is and build-qemu.ps1 runs its own double
+          # `pacman -Syuu` + installs; forcing a release reinstall on the
+          # preinstalled image has broken pacman before.
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-images
+          path: images-dl
+      - name: Stage guest images
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force images | Out-Null
+          tar -xzf ..\images-dl\guest-images.tar.gz -C images
+      - name: Build QEMU (native win32 via MSYS2 UCRT64)
+        run: npm run build:qemu:win
+      - name: Build app
+        run: npm run build
+      - name: Validate staged inputs (fail-closed)
+        run: npm run package:check
+      - name: Package directory build
+        run: npm run package:dir
+        # P1/SignPath hook (win signing ordering — see the publish job):
+        # the signing pass goes between package:dir and the archive step.
+      - name: Verify packaged app (fail-closed)
+        run: npm run package:verify -- release/win-unpacked/resources
+      - name: Packaged smoke test (system Node 24)
+        run: npm run test:package:smoke -- release/win-unpacked/resources
+      - name: Archive package
+        # 7-Zip, NOT Compress-Archive (large-file bug). Archive root is
+        # win-unpacked/, mirroring the linux/mac tars.
+        working-directory: sandbox/release
+        run: 7z a -tzip "valencebox-$env:RELEASE_TAG-win-x64.zip" win-unpacked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-win-x64
+          path: sandbox/release/valencebox-*-win-x64.zip
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # -------------------------------------------------------------- mac-arm64 --
+  # macos-latest is now a free M1 (arm64) runner for public repos — the native
+  # leg for the darwin/arm64 target. Ad-hoc signed only, NOT notarized.
+  mac-arm64:
+    name: macOS arm64 package
+    needs: images
+    runs-on: macos-latest
+    timeout-minutes: 360 # QEMU darwin build (x86_64 + aarch64 targets) is slow on 3 cores
+    defaults:
+      run:
+        working-directory: sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sandbox/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-images
+          path: images-dl
+      - name: Stage guest images (both arch sets — mac packages both)
+        run: |
+          mkdir -p images
+          tar xzf ../images-dl/guest-images.tar.gz -C images
+      - name: Build QEMU (native darwin; brew deps auto-installed by the script)
+        run: npm run build:qemu
+      - name: Build app
+        run: npm run build
+      - name: Validate staged inputs (fail-closed)
+        run: npm run package:check
+      - name: Package directory build
+        run: npm run package:dir
+      - name: Verify packaged app (fail-closed)
+        run: npm run package:verify -- "release/mac-arm64/ValenceBox.app/Contents/Resources"
+      - name: Packaged smoke test (system Node 24)
+        run: npm run test:package:smoke -- "release/mac-arm64/ValenceBox.app/Contents/Resources"
+      - name: Archive package
+        run: tar czf "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz" -C release mac-arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-mac-arm64
+          path: sandbox/release/valencebox-*-mac-arm64.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # ---------------------------------------------------------------- publish --
+  # Does not run if any leg failed (needs semantics). Idempotent on re-runs:
+  # artifact uploads use overwrite: true and softprops/action-gh-release
+  # replaces assets on the same tag.
+  publish:
+    name: Publish GitHub release
+    needs: [images, linux-x64, win-x64, mac-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Compute SHA256SUMS
+        run: |
+          cd dist
+          ls valencebox-*          # fails closed if a package is missing
+          sha256sum valencebox-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      # P1/SignPath hook (see CODE_SIGNING.md): once the SignPath Foundation
+      # certificate is approved, the Windows signing pass runs INSIDE the
+      # win-x64 leg, before archiving — ordering is mandatory:
+      #   package:dir -> SignPath sign pass over release/win-unpacked
+      #   (ValenceBox.exe + staged QEMU binaries/DLLs) -> regenerate
+      #   sandbox/resources/qemu/win32/MANIFEST.json to match the signed
+      #   binaries -> re-run package:verify -> archive + upload.
+      # Signing changes file hashes, so MANIFEST.json must be regenerated
+      # after signing and before verify/archive, or the fail-closed
+      # validators reject the package. macOS notarization needs an Apple
+      # Developer ID (outside the SignPath OSS program) and stays out of
+      # scope until then.
+      - name: Create draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/valencebox-*
+            dist/SHA256SUMS.txt
+      # Draft-then-flip guards against "Immutable Releases" edit failures on
+      # re-runs: the draft is created/updated freely, then flipped public in
+      # one atomic edit. Fallback if this step fails: scripts/release/finalize.sh
+      - name: Flip release public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$RELEASE_TAG" --draft=false
