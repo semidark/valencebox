@@ -1,23 +1,19 @@
-# Handover: macOS re-verification — COMPLETED at `b65c294`, TCG re-gate pending at `b9ca436`
+# Handover: macOS re-verification — COMPLETED at `b65c294`, re-gates green at `b9ca436`
 
 **Branch:** `feat/engine-decoupling-multi-vm`
 
-**Status (2026-12-19, evening):** the macOS gate re-run completed at base
-`b65c294` (§7.6 in `docs/manual-inspection-checklist.md`): every fast suite
-green, aarch64/**HVF** portable strict boot green **×2** (boot-to-login 2.1 s),
-manual walkthrough clean, and the host→guest sync stall observed on
-aarch64/**TCG** was **independently root-caused as the same unison × davfs2
-deadlock** found on Linux. The stall is fixed by the heartbeat in `b9ca436`
-(2 s davfs `opendir` poke in `workspace-sync.sh`; Linux portable gate 6/6
-after the fix), but **macOS has not yet executed the fixed image**.
-
-**Remaining action — aarch64/TCG re-gate at `b9ca436`:** rebuild the arm64
-guest image (`./scripts/build-guest.sh --arch arm64`) and run
-`GUEST_ARCH=aarch64 ACCEL=tcg npm run test:boot:strict:portable` (boot ≈ 34 s;
-the sync phase was the only failure at `b65c294` — expect it to pass
-deterministically now, then egress/tproxy/ssh checks that follow it will run
-for the first time on TCG macOS). Optionally rerun the HVF gate once too.
-Record the result in checklist §7.6.
+**Status (2026-12-20):** fully complete. The macOS gate re-run at base
+`b65c294` (§7.6 in `docs/manual-inspection-checklist.md`) went green on every
+fast suite and the aarch64/**HVF** portable strict boot (×2, boot-to-login
+2.1 s); the host→guest sync stall it caught on aarch64/**TCG** was
+**independently root-caused as the same unison × davfs2 deadlock** found on
+Linux and is fixed by the heartbeat in `b9ca436` (2 s davfs `opendir` poke in
+`workspace-sync.sh`; Linux portable gate 6/6 after the fix). The follow-up re-gate is
+**done**: rebuilt arm64 image + `GUEST_ARCH=aarch64 ACCEL=tcg` at `b9ca436` →
+`ALL PORTABLE STRICT BOOT TESTS PASSED` (boot/login 31.0 s; egress/Fake-DNS/
+tproxy 403/SSH-over-mux checks ran for the first time on TCG macOS and all
+passed), and the HVF re-gate on the same image also green (boot-to-login
+1.9 s). The sync-stall defect is **closed on all three platforms**.
 
 **Do NOT run at `149c301`:** that HEAD contains the host→guest sync stall
 (unison `dirFastCheck` × davfs2 attribute-cache deadlock, root-caused in
@@ -113,10 +109,9 @@ Expected on green: `ALL * PASSED` per suite; strict boot tproxy-deny prints
 
 ## 4. Where results live
 
-The completed leg is recorded in
+The completed leg and both re-gates are recorded in
 `docs/manual-inspection-checklist.md` **§7.6 macOS re-verification**
 (environment, matrix table, boot-time comparison vs `b381125`, the sync-stall
-defect with evidence). Append the aarch64/TCG re-gate outcome at `b9ca436`
-into that same §7.6 (update the `ACCEL=tcg` row + fix-status bullet). File any
+defect with evidence, and the `ACCEL=tcg` re-gate outcome at `b9ca436`). File any
 new defect per checklist §6 (platform + accel + exact command + `[vm:<id>]` log
 lines + Linux-repro status).
