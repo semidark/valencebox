@@ -382,7 +382,7 @@ Two versioned, serializable objects replace today's split policy between `main.t
 * **Cons**: binds a TCP listener per VM (loopback is still a network-reachable attack surface on a machine with other users/browsers), needs its own auth story (bearer tokens) where Unix-socket permissions give same-uid enforcement for free, and re-introduces the port-collision class the socket inversion removes.
 * **Reason for Rejection**: The mux-framed Unix socket reuses tested framing and the OS's own permission model; the Windows transport gap is handled by the per-platform table (P2 verification gate) rather than by making every platform pay a TCP listener.
 
-*Attribution note: "Rejected by author (2026-12-15)" and "by brainstorm review" above refer to the decision ledger and review record in `egm-artifacts/concepts_brief.md` (decisions 1–9); each rejection's concrete trade-off is stated first, the attribution is provenance only.*
+*Attribution note: "Rejected by author (2026-12-15)" and "by brainstorm review" above refer to the decision ledger and review record in `docs/archive/egm-artifacts/concepts_brief.md` (decisions 1–9); each rejection's concrete trade-off is stated first, the attribution is provenance only.*
 
 ## Non-Functional Requirements
 
@@ -409,7 +409,7 @@ Two versioned, serializable objects replace today's split policy between `main.t
 
 ### Additional Resources
 
-* `egm-artifacts/concepts_brief.md` — brainstorm review record, author decision interview, and the 9-item decision ledger this design implements.
+* `docs/archive/egm-artifacts/concepts_brief.md` — brainstorm review record, author decision interview, and the 9-item decision ledger this design implements.
 * `sandbox/docs/qemu.md` — current architecture vs. historical plan.
 * `sandbox/docs/NET-CONTAINMENT.md` — strict networking architecture and status; `sandbox/docs/mux-protocol.md` — tunnel wire protocol (reused for the worker socket).
 * `docs/spike-strict-portability/` — HANDOVER + per-platform RESULTS (strict-mode verification evidence, F1/F2/F3/F4/F-M1/F-M3/F-M4/F9/L3 findings).

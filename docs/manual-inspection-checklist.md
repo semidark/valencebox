@@ -3,8 +3,9 @@
 Branch: `feat/engine-decoupling-multi-vm` (pushed; results in section 7).
 Date: 2026-12-17, results written back 2026-12-19.
 Companion docs: `docs/designs/engine-decoupling-multi-vm.md` (design + P2 implementation
-amendments), `2026-12-17_DRIFT_REPORT.md` (the 19 findings), `egm-artifacts/` (the EGM
-review that produced them).
+amendments), `docs/archive/2026-12-17_DRIFT_REPORT.md` (the 19 findings),
+`docs/archive/egm-artifacts/` (the EGM review that produced them). The pre-merge
+handovers live in `docs/archive/HANDOVER-*.md` (results folded into section 7).
 
 This is a pre-flight + walkthrough for a **human** to manually inspect the QEMU/multi-VM
 rework on Linux, macOS, and Windows. Read section 2 first so you do not file documented
@@ -226,7 +227,7 @@ Defects the walkthrough uncovered — all fixed, all with regression tests:
   click (Electron quit never stops VMs) — not a defect.
 
 ### 7.2 macOS leg (Apple M4 Pro, aarch64/HVF) — 2026-12-19, base `b381125`
-Full gate green — matrix and details in `docs/HANDOVER-linux-retest.md` §3. Two fixes
+Full gate green — matrix and details in `docs/archive/HANDOVER-linux-retest.md` §3. Two fixes
 landed there: `afdd618` (worker accepted `worker.sock` connections before the RPC listener
 was registered → dropped frames → `mux open timeout for 'rpc'`; queued pre-listener
 connections instead — real product bug, macOS-reproducible 3/3) and `b381125`
@@ -454,7 +455,7 @@ failure-time evidence.
 
 ### 7.6 macOS re-verification (Apple M4 Pro, aarch64) — 2026-12-19, base `b65c294` (one docs commit past `149c301`)
 
-Full macOS gate re-run per `docs/HANDOVER-macos-reverify.md` on a freshly built tree: `dist`
+Full macOS gate re-run per `docs/archive/HANDOVER-macos-reverify.md` on a freshly built tree: `dist`
 rebuilt from HEAD (20:04) after the historical failure window, guest image
 `ubuntu24.04-2026.12.19` rebuilt + sha-verified (root.qcow2 `4f4b4c15…`), base/workspace image
 shas unchanged across every portable boot run. Environment: macOS 27.2.1 (26B131), Apple M4
