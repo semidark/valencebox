@@ -8,11 +8,9 @@
 //   S3  npm-shape           500 × 64 KiB HTTPS, concurrency 16, p50/p99
 //   S4  interference        S2 while unison churns the workspace share
 //   S5  stability           N rounds of S3 (default 3) — desync/stall guard
-//   S6  legacy comparison   S2 over SLIRP (separate boot with strictNet:false)
 //
-// Usage: npx tsx test/bench-tunnel.ts [--accel kvm|tcg] [--legacy] [--quick] [--rounds N]
+// Usage: npx tsx test/bench-tunnel.ts [--accel kvm|tcg] [--quick] [--rounds N]
 //   --quick   S2 + S3 only (skip churn/stability)
-//   --legacy  boot SLIRP mode instead (comparison run)
 // Images must exist (npm run images). NEVER run with SCRATCH pointing at a
 // real directory (cleanup deletes its SCRATCH root, like the boot tests).
 import * as fs from "fs";
@@ -23,17 +21,23 @@ import * as os from "os";
 import * as path from "path";
 import { execFile } from "child_process";
 import { generate as selfsignedGenerate } from "selfsigned";
-import { VmManager } from "../src/main/vm-manager";
-import { HttpShare } from "../src/main/http-share";
-import { EgressProxy } from "../src/main/egress-proxy";
-import { startTcpPortForwards } from "../src/main/port-forwards";
-import { imagesDir, rootQcow2Path, workspaceQcow2Path, getRandomFreePort } from "../src/main/asset-paths";
-import { x86_64Profile } from "../src/main/guest-profile";
+import { VmManager } from "../src/core/vm-manager";
+import { HttpShare } from "../src/core/http-share";
+import { EgressProxy } from "../src/core/egress-proxy";
+import { startForwardSockets } from "../src/core/port-forwards";
+import { Paths } from "../src/core/paths";
+
+// Explicit asset roots (design P1 item 9): tools construct Paths directly,
+// exactly like the future `vb` CLI will — no Electron discovery involved.
+const paths = new Paths({
+  resourceRoot: path.resolve(__dirname, "..", "resources"),
+  imagesRoot: path.resolve(__dirname, "..", "images"),
+});
+import { x86_64Profile } from "../src/core/guest-profile";
 import { EgressRuntimeConfig } from "../src/config";
 
 const args = process.argv.slice(2);
 const ACCEL = (args.includes("--accel") ? args[args.indexOf("--accel") + 1] : process.env.ACCEL ?? "kvm");
-const LEGACY = args.includes("--legacy");
 const QUICK = args.includes("--quick");
 const ROUNDS = args.includes("--rounds") ? Number(args[args.indexOf("--rounds") + 1]) : 3;
 
@@ -56,7 +60,7 @@ const stats = (xs: number[]) => {
 };
 
 async function main() {
-  const tag = LEGACY ? `legacy/${ACCEL}` : `strict/${ACCEL}`;
+  const tag = `strict/${ACCEL}`;
   console.log(`\n==== bench run: ${tag} (rounds=${QUICK ? 1 : ROUNDS}, quick=${QUICK}) ====`);
   const tmpDir = fs.mkdtempSync(path.join(SCRATCH, "bench-"));
   const workspaceDir = fs.mkdtempSync(path.join(SCRATCH, "ws-"));
@@ -78,8 +82,8 @@ async function main() {
         res.end(big);
       } else { res.writeHead(404); res.end(); }
     });
-    await new Promise<void>((r) => rawServer.listen(0, "127.0.0.1", r));
-    const rawPort = (rawServer.address() as net.AddressInfo).port;
+    await new Promise<void>((r) => rawServer!.listen(0, "127.0.0.1", r));
+    const rawPort = (rawServer!.address() as net.AddressInfo).port;
 
     const kp = await selfsignedGenerate([{ name: "commonName", value: "127.0.0.1" }], {
       keySize: 2048,
@@ -95,8 +99,8 @@ async function main() {
         else { res.writeHead(404); res.end(); }
       }
     });
-    await new Promise<void>((r) => tlsServer.listen(0, "127.0.0.1", r));
-    const tlsPort = (tlsServer.address() as net.AddressInfo).port;
+    await new Promise<void>((r) => tlsServer!.listen(0, "127.0.0.1", r));
+    const tlsPort = (tlsServer!.address() as net.AddressInfo).port;
 
     share = new HttpShare();
     const shareCfg = await share.start(workspaceDir);
@@ -106,7 +110,6 @@ async function main() {
       policy: "none", allowHosts: [], denyHosts: [], allowPorts: [],
       allowAll: false, enableMitm: false, secrets: [], port: 0,
       authToken: TOKEN, maxConnections: 512, rateLimitPerMin: 0,
-      listenHost: LEGACY ? "0.0.0.0" : "127.0.0.1",
     };
     proxy = new EgressProxy(proxyCfg, path.join(tmpDir, "ca"), path.join(tmpDir, "proxy.log"));
     await proxy.start();
@@ -117,18 +120,18 @@ async function main() {
     // Host-side switch: during S1 the "proxy" stream goes to the raw server
     // (isolates tunnel+relay), afterwards to EgressProxy (full chain).
     let sink: "raw" | "proxy" = "proxy";
-    const sshPort = await getRandomFreePort();
+    const sshSock = path.join(tmpDir, "ssh.sock");
 
     // ---- boot VM ----
-    const kernel = path.join(imagesDir(), "vmlinuz.bin");
-    const initrd = path.join(imagesDir(), "initramfs.bin");
-    const rootImage = rootQcow2Path();
-    const workspaceImage = workspaceQcow2Path();
+    const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
+    const initrd = path.join(paths.imagesDir(), "initramfs.bin");
+    const rootImage = paths.rootQcow2Path();
+    const workspaceImage = paths.workspaceQcow2Path();
     const profile = x86_64Profile(rootImage, workspaceImage, kernel, initrd);
 
     const shareConfigFile = path.join(tmpDir, "share-config.json");
     fs.writeFileSync(shareConfigFile, JSON.stringify({
-      port: LEGACY ? shareCfg.port : 8081,
+      port: 8081,
       token: shareCfg.token,
     }), { mode: 0o600 });
 
@@ -136,35 +139,31 @@ async function main() {
       memoryMB: 1024,
       smp: 2,
       tmpDir,
+      paths,
       accel: ACCEL as any,
       guestProfile: profile,
       kernel, initrd, rootImage, workspaceImage,
       kernelCmdline: profile.kernelCmdline,
       shareConfigFile,
-      proxyPort: LEGACY ? proxyPort : GUEST_PROXY_RELAY,
-      sharePort: LEGACY ? undefined : 8081,
+      proxyPort: GUEST_PROXY_RELAY,
+      sharePort: 8081,
       proxyToken: TOKEN,
-      portForwards: LEGACY
-        ? [{ hostPort: sshPort, guestPort: 22, label: "bench ssh (hostfwd)" }]
-        : [{ hostPort: sshPort, guestPort: 22, label: "bench ssh (mux)" }],
-      strictNet: !LEGACY,
+      portForwards: [{ guestPort: 22, name: "ssh", label: "bench ssh (mux)" }],
     });
-    console.log(`booting (${LEGACY ? "SLIRP" : "strict, -nic none"})...`);
+    console.log("booting (strict, -nic none)...");
     const t0 = Date.now();
     await vm.start();
 
-    if (!LEGACY) {
-      const mux = vm.mux!;
-      mux.onStream((target, stream) => {
-        if (target === "proxy") {
-          if (sink === "raw") rawServer.emit("connection", stream);
-          else proxy!.injectConnection(stream);
-        } else if (target === "share" && share) {
-          share.injectConnection(stream);
-        } else throw new Error(`unknown mux target '${target}'`);
-      });
-      forwards = startTcpPortForwards(mux, [{ hostPort: sshPort, guestPort: 22, label: "bench ssh (mux)" }]);
-    }
+    const mux = vm.mux!;
+    mux.onStream((target, stream) => {
+      if (target === "proxy") {
+        if (sink === "raw") rawServer!.emit("connection", stream);
+        else proxy!.injectConnection(stream);
+      } else if (target === "share" && share) {
+        share.injectConnection(stream);
+      } else throw new Error(`unknown mux target '${target}'`);
+    });
+    forwards = startForwardSockets(mux, tmpDir, [{ guestPort: 22, name: "ssh", label: "bench ssh (mux)" }]);
 
     await vm.waitSerial(/login:/, 180000);
     (globalThis as any).__benchVm = vm;
@@ -173,8 +172,8 @@ async function main() {
     const matter = await new Promise<string>((res, rej) => {
       execFile("ssh", [
         "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "IdentitiesOnly=yes", "-i", path.join(imagesDir(), "vm-debug"),
-        "-p", String(sshPort), "root@127.0.0.1", "echo READY",
+        "-o", "IdentitiesOnly=yes", "-i", path.join(paths.imagesDir(), "vm-debug"),
+        "-o", `ProxyCommand=nc -U ${sshSock}`, "root@bench-guest", "echo READY",
       ], { timeout: 30000 }, (e, out) => (e ? rej(e) : res(String(out))));
     });
     if (!matter.includes("READY")) throw new Error("ssh into guest failed");
@@ -184,8 +183,8 @@ async function main() {
       new Promise((res, rej) => {
         execFile("ssh", [
           "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-          "-o", "IdentitiesOnly=yes", "-i", path.join(imagesDir(), "vm-debug"),
-          "-p", String(sshPort), "root@127.0.0.1", `bash -lc '${cmd.replace(/'/g, `'\\''`)}'`,
+          "-o", "IdentitiesOnly=yes", "-i", path.join(paths.imagesDir(), "vm-debug"),
+          "-o", `ProxyCommand=nc -U ${sshSock}`, "root@bench-guest", `bash -lc '${cmd.replace(/'/g, `'\\''`)}'`,
         ], { timeout, maxBuffer: 64 * 1024 * 1024 }, (e, out, err) => {
           if (e) rej(new Error(`ssh cmd failed killed=${(e as any).killed} code=${(e as any).code} signal=${(e as any).signal}: ${e.message} | stderr: ${String(err).slice(0, 400)}`));
           else res(String(out));
@@ -209,7 +208,7 @@ async function main() {
         .trim().split(/\s+/).map(Number).filter((x) => Number.isFinite(x) && x > 0);
 
     // ---- S1: tunnel ceiling (raw sink) ----
-    if (!LEGACY) {
+    {
       sink = "raw";
       const t = (await run(`for i in 1 2 3; do curl -s -o /dev/null -w '%{time_total} ' --max-time 90 'http://127.0.0.1:${GUEST_PROXY_RELAY}/big'; done`))
         .trim().split(/\s+/).map(Number).filter((x) => Number.isFinite(x) && x > 0);
@@ -219,7 +218,7 @@ async function main() {
 
       // Probe: is the HOST LISTENER still accepting?
       const tcpProbe = await new Promise<string>((res) => {
-        const c = net.createConnection(sshPort, "127.0.0.1");
+        const c = net.createConnection(sshSock);
         c.setTimeout(3000);
         c.on("connect", () => { c.destroy(); res("listener accepts"); });
         c.on("error", (e: any) => res("listener connect error: " + e.code));
@@ -245,10 +244,6 @@ async function main() {
       // Daemon state after the flood (plain ssh works; curl's exit code was the red herring).
       const st = await run("ss -tlnp | grep -E '3128|8081'; pgrep -a valencebox-mux; systemctl show valencebox-mux -p NRestarts,SubState,ExecMainStatus,MainPID --no-pager; journalctl -b -t valencebox-mux --no-pager | tail -8; echo STATE_DONE", 20000);
       console.log("S1 daemon state:\n" + st.split("STATE_DONE")[0]);
-    } else {
-      // Legacy comparison point for S1: direct HTTP via proxy (no TLS)
-      const t = await dl(`http://127.0.0.1:${tlsPort}/big`, false);
-      results.S1_note = "legacy boot does not use the tunnel; S1 skipped (no relay exists)";
     }
 
     // ---- S2: full chain ----
@@ -279,7 +274,7 @@ async function main() {
     }
 
     // ---- S4: interference (S2 with unison churn) ----
-    if (!QUICK && !LEGACY) {
+    if (!QUICK) {
       let churning = true;
       let churned = 0;
       const churner = (async () => {

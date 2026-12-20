@@ -5,27 +5,43 @@
 //   - valencebox-mux daemon active; HELLO seen; share+proxy injected streams work
 //   - WebDAV sync reaches active state over the tunnel (mount-share + unison)
 //   - HTTP through the guest proxy relay reaches a host-side service
-//   - SSH debug access over a host-initiated mux forward
+//   - SSH debug access over a host-initiated mux forward, exposed as a
+//     per-VM Unix socket (ssh.sock) bridged via ProxyCommand (item 28)
 //
 // Requires images/root.qcow2 with valencebox-mux (npm run images) and cargo
 // artifacts are not needed here. ACCEL defaults to tcg.
-import { execFile } from "child_process";
+import { execFile, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
-import { VmManager } from "../src/main/vm-manager";
-import { HttpShare } from "../src/main/http-share";
-import { EgressProxy, parseTransparentTarget } from "../src/main/egress-proxy";
-import { startTcpPortForwards } from "../src/main/port-forwards";
-import { imagesDir, rootQcow2Path, workspaceQcow2Path, getRandomFreePort } from "../src/main/asset-paths";
-import { x86_64Profile } from "../src/main/guest-profile";
+import { VmManager } from "../src/core/vm-manager";
+import { HttpShare } from "../src/core/http-share";
+import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
+import { startForwardSockets, forwardSocketPath } from "../src/core/port-forwards";
+import { Paths } from "../src/core/paths";
+
+// Explicit asset roots (design P1 item 9): tests construct Paths directly,
+// exactly like the future `vb` CLI will — no Electron discovery involved.
+const paths = new Paths({
+  resourceRoot: path.resolve(__dirname, "..", "resources"),
+  imagesRoot: path.resolve(__dirname, "..", "images"),
+});
+import { x86_64Profile } from "../src/core/guest-profile";
 import { EgressRuntimeConfig } from "../src/config";
 
 const VERBOSE = !!process.env.VERBOSE;
 const SCRATCH = process.env.SCRATCH ?? fs.mkdtempSync(path.join(os.tmpdir(), "boot-strict-"));
 const ACCEL = process.env.ACCEL;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Staged qemu-img only (paths.qemuImgPath() throws if the build is missing). */
+function qemuImg(args: string[]): void {
+  const res = spawnSync(paths.qemuImgPath(), args, { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`qemu-img ${args.join(" ")} failed (exit ${res.status}): ${(res.stderr ?? res.error?.message ?? "").toString().trim()}`);
+  }
+}
 
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(SCRATCH, "boot-strict-"));
@@ -36,13 +52,21 @@ async function main() {
   let forwards: { close(): void } | undefined;
 
   try {
-    const kernel = path.join(imagesDir(), "vmlinuz.bin");
-    const initrd = path.join(imagesDir(), "initramfs.bin");
-    const rootImage = rootQcow2Path();
-    const workspaceImage = workspaceQcow2Path();
-    for (const f of [kernel, initrd, rootImage, workspaceImage]) {
+    const kernel = path.join(paths.imagesDir(), "vmlinuz.bin");
+    const initrd = path.join(paths.imagesDir(), "initramfs.bin");
+    // Throwaway disks (test hygiene, same as boot.test.ts): booting sets the
+    // qcow2 dirty bit and the guest writes the workspace disk, so neither may
+    // be the shared asset under images/ — a mutated base desyncs it from
+    // base-manifest.json and breaks Registry.importBase() consumers.
+    const baseRootImage = paths.rootQcow2Path();
+    const baseWorkspaceImage = paths.workspaceQcow2Path();
+    const rootImage = path.join(tmpDir, "root-overlay.qcow2");
+    const workspaceImage = path.join(tmpDir, "workspace-overlay.qcow2");
+    for (const f of [kernel, initrd, baseRootImage, baseWorkspaceImage]) {
       if (!fs.existsSync(f)) throw new Error(`missing image: ${f}`);
     }
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseRootImage, rootImage]);
+    qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", baseWorkspaceImage, workspaceImage]);
     const profile = x86_64Profile(rootImage, workspaceImage, kernel, initrd);
 
     // Host-side share + proxy (policy none; loopback listeners).
@@ -55,7 +79,6 @@ async function main() {
       policy: "denylist", allowHosts: [], denyHosts: ["blocked.valencebox.test"], allowPorts: [],
       allowAll: false, enableMitm: false, secrets: [], port: 0,
       authToken: "testtoken123", maxConnections: 64, rateLimitPerMin: 0,
-      listenHost: "127.0.0.1",
     };
     proxy = new EgressProxy(proxyCfg, path.join(tmpDir, "ca"), path.join(tmpDir, "proxy.log"));
     await proxy.start();
@@ -67,12 +90,29 @@ async function main() {
     const shareConfigFile = path.join(tmpDir, "share-config.json");
     fs.writeFileSync(shareConfigFile, JSON.stringify({ port: GUEST_SHARE_RELAY_PORT, token: shareCfg.token }), { mode: 0o600 });
 
-    const sshHostPort = await getRandomFreePort();
+    // Item 28 (socket inversion): forwards are per-VM Unix sockets in the
+    // runtime dir, not host TCP ports. ssh reaches the guest through a
+    // ProxyCommand bridge (mirrors bridgeSocketToStdio; standalone so ssh can
+    // spawn it without the dist build).
+    const sshForward = { guestPort: 22, name: "ssh", label: "SSH debug (mux)" };
+    const sshSockPath = forwardSocketPath(tmpDir, sshForward);
+    const bridgeJs = path.join(tmpDir, "ssh-bridge.js");
+    fs.writeFileSync(
+      bridgeJs,
+      'const net = require("net");\n' +
+        "const sock = net.createConnection(process.argv[2]);\n" +
+        "sock.pipe(process.stdout);\n" +
+        "process.stdin.pipe(sock);\n" +
+        'sock.on("error", () => process.exit(1));\n' +
+        'sock.on("close", () => process.exit(0));\n' +
+        'process.stdin.on("end", () => sock.end());\n',
+    );
 
     vm = new VmManager({
       memoryMB: 512,
       smp: 1,
       tmpDir,
+      paths,
       accel: (ACCEL as any) ?? "tcg",
       guestProfile: profile,
       kernel,
@@ -84,8 +124,7 @@ async function main() {
       proxyPort: GUEST_PROXY_RELAY_PORT,
       sharePort: GUEST_SHARE_RELAY_PORT,
       proxyToken: proxyCfg.authToken,
-      portForwards: [{ hostPort: sshHostPort, guestPort: 22, label: "SSH debug (mux)" }],
-      strictNet: true,
+      portForwards: [sshForward],
     });
 
     if (VERBOSE) {
@@ -118,7 +157,7 @@ async function main() {
         proxy.injectTransparentConnection(stream, dialHost, parsed.port);
       } else throw new Error(`unknown mux target '${target}'`);
     });
-    forwards = startTcpPortForwards(mux, [{ hostPort: sshHostPort, guestPort: 22, label: "SSH debug (mux)" }]);
+    forwards = startForwardSockets(mux, tmpDir, [sshForward]);
 
     await vm.waitSerial(/login:/, 180000);
     console.log(`✓ boot to login prompt in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
@@ -229,10 +268,10 @@ async function main() {
     }
     console.log(`✓ transparent proxy policy: denied host blocked (${tDenyCode})`);
 
-    // Raw TCP probe of the SSH forward (captures the mux failure reason).
+    // Raw probe of the SSH forward socket (captures the mux failure reason).
     console.log("[probe] starting; state:", mux.connected, (mux as any).stopped);
     const probe = await new Promise<string>((res) => {
-      const s = net.createConnection(sshHostPort, "127.0.0.1");
+      const s = net.createConnection(sshSockPath);
       let buf = "";
       s.on("connect", () => { buf += "connected;"; });
       s.on("data", (c: Buffer) => { buf += c.toString(); if (buf.includes("SSH-")) { s.destroy(); res(buf); } });
@@ -244,21 +283,34 @@ async function main() {
     if (!probe.includes("SSH-")) throw new Error(`ssh forward probe failed: ${probe}`);
     console.log("✓ SSH banner received over host-initiated mux forward");
 
-    // Full ssh login over the forward. execFile (async) — the mux channel and
-    // forward listeners must keep serving while ssh runs; execFileSync would
-    // freeze the event loop and starve the tunnel.
-    const keyPath = path.join(imagesDir(), "vm-debug");
+    // Full ssh login over the forward socket. execFile (async) — the mux
+    // channel and forward listeners must keep serving while ssh runs;
+    // execFileSync would freeze the event loop and starve the tunnel.
+    const keyPath = path.join(paths.imagesDir(), "vm-debug");
+    // cmd.exe (ssh's ProxyCommand shell on win32) takes plain double quotes;
+    // JSON.stringify would double the backslashes of \\.\pipe\ paths.
+    const q = (s: string): string =>
+      process.platform === "win32" ? `"${s}"` : JSON.stringify(s);
+    const proxyCmd = `${q(process.execPath)} ${q(bridgeJs)} ${q(sshSockPath)}`;
     const sshOut = await new Promise<string>((res, rej) => {
       execFile(
         "ssh",
         [
           "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-          "-o", "ProxyCommand=none", "-o", "ConnectTimeout=10",
-          "-i", keyPath, "-p", String(sshHostPort), "root@127.0.0.1", "echo SSH_OVER_MUX",
+          "-o", `ProxyCommand=${proxyCmd}`,
+          "-o", "ConnectTimeout=10",
+          "-i", keyPath, "root@127.0.0.1", "echo SSH_OVER_MUX",
         ],
         { encoding: "utf8", timeout: 45000 },
         (err, stdout, stderr) => {
-          if (err) rej(new Error(`ssh failed: ${String(stderr || err.message).slice(0, 200)}`));
+          if (err)
+            rej(
+              new Error(
+                `ssh failed (exit ${(err as { code?: number }).code}): ${
+                  String(stderr).trim().slice(0, 600) || err.message.slice(0, 200)
+                }`,
+              ),
+            );
           else res(String(stdout));
         },
       );

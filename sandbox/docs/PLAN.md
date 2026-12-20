@@ -7,6 +7,12 @@ follow-on aarch64/FEX work.
 architecture and invariants. This file is the working checklist for the next
 phases.
 
+> **Historical record.** Phases 1–9 below are completed history. Behavior
+> described here that has since been superseded — notably the legacy SLIRP
+> network mode and the platform gate — was deleted by the engine-decoupling
+> design (`docs/designs/engine-decoupling-multi-vm.md`, design P1): strict
+> mux-tunnel containment is now the only mode.
+
 ## Execution order
 
 Phases 1–9 are complete. Phases 10 and 11 are deferred.

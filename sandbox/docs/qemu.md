@@ -33,9 +33,8 @@ Electron main (Node)
  ├─ QEMU subprocess: qemu-system-x86_64 or qemu-system-aarch64
  │    ├─ machine/profile: x86 microvm (HW or bare tcg), pc (tcg,thread=multi); ARM virt
  │    ├─ drives: root + workspace qcow2 via virtio-blk
- │    ├─ net (strict, default on Linux): -nic none; the only guest↔host path is
+ │    ├─ net (strict-only): -nic none; the only guest↔host path is
  │    │    a multiplexed virtio-serial tunnel (docs/mux-protocol.md)
- │    ├─ net (legacy, egress.enforce:false): -netdev user (SLIRP) + virtio-net
  │    ├─ serial + QMP + PTY: Unix sockets on Linux/macOS; loopback TCP on Windows
  │    └─ QMP client: lifecycle/events + balloon control (not a snapshot backend)
  ├─ WebDAV server: plain HTTP, Basic auth with per-session token
@@ -48,8 +47,8 @@ Electron main (Node)
 Guest (Ubuntu 24.04, x86-64 or aarch64, systemd)
  ├─ / on /dev/vda (root qcow2)
  ├─ /workspace on /dev/vdb (native ext4, formatted on first boot)
- ├─ workspace-sync mounts WebDAV at /host-workspace (legacy: SLIRP 10.0.2.2;
- │    strict: the local mux relay at 127.0.0.1:<share relay>)
+ ├─ workspace-sync mounts WebDAV at /host-workspace (the local mux relay
+ │    at 127.0.0.1:<share relay>)
  ├─ unison -repeat 2: /host-workspace ⇄ /workspace (poll-based)
  ├─ PTY daemon on /dev/virtio-ports/pty
  ├─ valencebox-mux daemon on /dev/virtio-ports/mux (strict mode; relays the
@@ -80,13 +79,13 @@ x86 guests on Intel Macs.
 
 | Topic | Implementation |
 |---|---|
-| Emulator | `qemu-system-x86_64` or `qemu-system-aarch64`; bundled binary preferred, `$PATH` fallback in the resolver |
+| Emulator | `qemu-system-x86_64` or `qemu-system-aarch64`; bundled, staged binary only — the resolver throws when the build is missing and never consults `$PATH` |
 | Guest | Ubuntu 24.04, `linux-image-virtual`, initramfs, virtio devices, systemd |
-| Host↔guest share | Plain-HTTP WebDAV, authenticated with a per-session token, reached over the mux tunnel (strict) or loopback SLIRP (legacy) |
+| Host↔guest share | Plain-HTTP WebDAV, authenticated with a per-session token, reached over the mux tunnel |
 | Working tree | Native qcow2 (`/dev/vdb`), mirrored by in-guest **unison**, not rsync/inotify |
 | Source of truth | Host dir is canonical; qcow2 is a synced cache, but still mutable disk state relevant to any future RAM restore |
-| Egress | Strict (Linux default): no NIC; all guest egress is forced through `EgressProxy` over the mux tunnel (configuration, not just steering). Legacy (`egress.enforce: false`): proxy-aware clients use `EgressProxy`; direct SLIRP bypass is not blocked |
-| Snapshots | **Unimplemented in the QEMU app.** Legacy `saveSnapshot` IPC handler in `main.ts` is a no-op; no QEMU save/restore backend |
+| Egress | Strict-only: no NIC; all guest egress is forced through `EgressProxy` over the mux tunnel (configuration, not just steering). The legacy SLIRP mode was deleted (design P1) |
+| Snapshots | **Unimplemented in the QEMU app.** No QEMU save/restore backend; the v86-era `saveSnapshot` IPC surface was deleted (design P1 item 16) |
 | Terminal | PTY channel over virtio-serial + Python daemon, serial fallback |
 | Platforms | Linux/macOS/Windows code paths and packaging targets; no claim that every host/arch/accelerator combination has been tested |
 
@@ -99,9 +98,9 @@ x86 guests on Intel Macs.
 - `test:boot`: x86 serial login, hostname, workspace disk and systemd unit state,
   fw_cfg share config reading, and host-guest sync round-trip. Details are in Phases 1–2.
 - `test:share`: host WebDAV auth/CRUD/traversal checks without a guest (Phase 3).
-- `test:ui`: existing **legacy renderer-stub** script (`ui-smoke.js` plus
-  `fake-preload.js`), replaying old restored/sync/conflict/Wisp and serial/input
-  events. It does not exercise QEMU, snapshots or the full current PTY API.
+- `test:ui`: existing **renderer-stub** script (`ui-smoke.js` plus
+  `fake-preload.js`), replaying status/sync/conflict and serial/input
+  events. It does not exercise QEMU or the full current PTY API.
   Hidden/offscreen Electron still needs a usable display session (`DISPLAY` /
   Xvfb on Linux). The harness disables context isolation and enables Node
   integration, unlike the app: it is not a renderer security audit.
@@ -120,7 +119,7 @@ mappings are:
 
 | Guest / resolved accel | Machine | Virtio transport / details |
 |---|---|---|
-| x86-64 hardware-accel branch (KVM / WHPX when resolved available) | `microvm` | `virtio-*-device` (MMIO); adds `reboot=t`; CPU `host` on KVM/HVF, default on WHPX |
+| x86-64 hardware-accel branch (KVM / WHPX when resolved available) | `microvm` | `virtio-*-device` (MMIO); adds `reboot=t`; CPU `host` on KVM/HVF/WHPX (9.2.4 rejected host under WHPX; the pinned 11.1.4 accepts it) |
 | x86-64 `tcg,thread=multi` (including forced `accel=tcg`) | `pc` (i440fx) | `virtio-*-pci`; HPET + ACPI PM timer for TSC calibration; CPU `max` |
 | aarch64 HVF | `virt,gic-version=3` | `virtio-*-pci`, CPU `host`, console `ttyAMA0` |
 | aarch64 `tcg,thread=multi` | `virt,gic-version=3` | `virtio-*-pci`, CPU `max`, console `ttyAMA0` |
@@ -159,7 +158,7 @@ Under TCG the guest CPU is emulated, so SSH encryption adds software-crypto
 cost. SSH cannot disable
 encryption (`none` cipher removed from OpenSSH), so every synced byte pays a
 software-crypto tax for a channel that never leaves the host. Plain HTTP over
-loopback SLIRP has zero crypto cost and needs no extra host binaries (pure Node
+the host↔guest tunnel has zero crypto cost and needs no extra host binaries (pure Node
 server).
 
 ### Why WebDAV (not a custom HTTP REST API)
@@ -209,7 +208,8 @@ We close this gap with a **per-session random token**:
    The guest reads them from
    `/sys/firmware/qemu_fw_cfg/by_name/opt/org.valencebox.config/raw`,
    writes them into `/etc/davfs2/secrets`, and mounts the share with
-   `mount -t davfs http://10.0.2.2:<PORT> /host-workspace`.
+   `mount -t davfs http://127.0.0.1:<share relay port>/ /host-workspace`
+   (the port in fw_cfg is the guest's local mux relay port; strict-only).
 
 | Threat | Mitigation |
 |---|---|
@@ -229,24 +229,24 @@ Electron/QEMU/the guest can access the underlying host directory. Its owner's
 other processes and privileged host users remain outside that protection.
 
 `EgressProxy` enforces auth, host policy and configured ports for traffic sent
-to it. In **strict mode** (Linux default) every guest request reaches the proxy
+to it. Strict mode is the **only** mode: every guest request reaches the proxy
 through the virtio-serial tunnel — there is no NIC, so this "sent to the proxy"
-condition covers all guest egress. In **legacy SLIRP mode** guest
-`HTTP_PROXY`/`HTTPS_PROXY` variables configure cooperating clients, and
-`no_proxy=127.0.0.1,localhost,10.0.2.2,::1` lets local/WebDAV traffic bypass the
-proxy; QEMU uses unrestricted user-mode SLIRP and there is no rule forcing
-arbitrary guest sockets through the proxy. The proxy's host-side TCP listener
-defaults to `127.0.0.1` in strict mode (the guest reaches it through the tunnel,
-not TCP) and `0.0.0.0` in legacy mode (configurable), unlike the loopback-only
-share. Neither these controls nor the smoke tests constitute a security audit.
+condition covers all guest egress. Guest `HTTP_PROXY`/`HTTPS_PROXY` variables
+point at the local mux relay (`127.0.0.1:3128`), and
+`no_proxy=127.0.0.1,localhost,::1` covers the loopback relays; there is no
+route that bypasses the host-side policy check. The proxy's host-side TCP
+listener is always `127.0.0.1` (the guest reaches it through the tunnel, not
+TCP); the bind host is not configurable. Neither these controls nor the smoke
+tests constitute a security audit.
 
 ---
 
 ## Historical cleanup plan: what gets deleted vs. kept
 
 The lists below preserve the Phase 9 cleanup intentions, not an inventory of
-files confirmed absent today. Legacy IPC/dependencies may remain; in particular,
-remaining snapshot references do not implement QEMU snapshots.
+files confirmed absent today. The design P1 pass deleted the v86-era snapshot
+IPC surface and the legacy SLIRP paths; remaining snapshot references describe
+the future QMP proposal, not an implementation.
 
 **Planned deletion (Phase 9)**
 - `v86/` submodule, `scripts/build-v86.sh`, `scripts/Dockerfile.v86`, the `max_cache_bytes` fork
@@ -524,7 +524,9 @@ TOKEN=$(echo "$CONFIG" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
 
 **Guest-side WebDAV client:** [`davfs2`](https://packages.ubuntu.com/noble/davfs2)
 (`apt install davfs2`). It mounts a WebDAV resource as a FUSE filesystem and works
-with plain HTTP (no TLS). The guest mounts the host's Nephele server via SLIRP:
+with plain HTTP (no TLS). The guest mounts the host's share server through its
+local mux relay (historical sketch below predates strict-only; current code
+uses `127.0.0.1:<share relay>`, never `10.0.2.2`):
 
 ```sh
 # Historical mount sketch; current scripts write secrets with mode 0600 first
@@ -548,8 +550,13 @@ Since auth is handled via Basic + token, configure `/etc/davfs2/davfs2.conf`:
 - [x] systemd `workspace-sync.service` runs `workspace-sync.sh`:
        1. wait for `/workspace`, mount/retry WebDAV at `/host-workspace`
        2. wait for `.valence-sync-marker`, clear unison archives on each start
-       3. `unison -batch -auto -prefer /host-workspace -repeat 2` mirrors both directions by polling; host wins conflicts
-       4. ignore `node_modules`, `.git`, `.DS_Store`, `lost+found`, `.valence-sync-marker` at any depth
+       3. heartbeat: plain `ls /host-workspace` every 2 s (opendir → one PROPFIND) —
+          unison's `dirFastCheck` skips `opendir` when a dir's stat matches its
+          archive, and davfs2 only refreshes a dir's cached mtime on opendir/lookup,
+          so without this a host file created after unison's last full scan stays
+          invisible forever
+       4. `unison -batch -auto -prefer /host-workspace -repeat 2` mirrors both directions by polling; host wins conflicts
+       5. ignore `node_modules`, `.git`, `.DS_Store`, `lost+found`, `.valence-sync-marker` at any depth
 - [x] systemd serial-getty root autologin on `ttyS0` (x86) and `ttyAMA0` (ARM)
 - [x] Rewrite `scripts/build-guest.sh`: root qcow2 + kernel/initramfs + empty workspace qcow2; honor `WORKSPACE_MB`
 
@@ -563,7 +570,8 @@ first guest boot. See `build-from-source.md` for the Apple Silicon commands.
 ### Phase 5 — Snapshots via QMP (future proposal, unimplemented)
 
 **Current status:** the QEMU app has no snapshot save/restore implementation.
-`main.ts` retains only a no-op legacy `saveSnapshot` IPC handler. `QmpClient`
+The v86-era `saveSnapshot` IPC surface was deleted (design P1 item 16);
+`QmpClient`
 provides generic QMP commands/lifecycle and balloon helpers, not migration
 or snapshot orchestration.
 
@@ -605,10 +613,9 @@ a placeholder. App `ready` reflects QEMU/QMP startup, not completed guest boot
 or a successful sync round-trip.
 
 The proxy has auth, host/port filtering and optional MITM secret injection
-(`mitm-plan.md`). In strict mode (Linux default) the guest has no NIC and all
+(`mitm-plan.md`). Strict mode is the only mode: the guest has no NIC and all
 egress is injected into `EgressProxy` over the virtio-serial tunnel, so host
-policy applies to every request. In legacy SLIRP mode clients can bypass proxy
-environment variables; WebDAV/local addresses are in `no_proxy`. See
+policy applies to every request. See
 `NET-CONTAINMENT.md`.
 
 Current quit ordering is VM stop → proxy stop → share stop → runtime cleanup.
@@ -775,10 +782,12 @@ restart interval. No device dependency: the daemon retries `open()` internally
 4. **Sync latency** is poll-bound in both directions (`unison -repeat 2`),
    with additional davfs/network caching effects. No inotify bridge is used;
    the polling interval is not a measured end-to-end latency guarantee.
-5. **Proxy bypass remains possible.** `EgressProxy` implements authenticated
-   HTTP/CONNECT forwarding, host/port filtering and optional MITM secret
-   injection for traffic sent to it. Guest proxy variables do not enforce
-   routing; direct SLIRP sockets and `no_proxy` traffic bypass it. See
+5. **Proxy coverage is total under strict-only networking.** `EgressProxy`
+   implements authenticated HTTP/CONNECT forwarding, host/port filtering and
+   optional MITM secret injection. The guest has no NIC: every egress stream is
+   injected into the proxy over the mux tunnel, so there is no direct route
+   that bypasses it (the legacy SLIRP bypass mode was deleted). MITM is
+   implemented but not security-audited. See
    `mitm-plan.md` and `../HARDENING.md` for related design/security context;
    historical no-bypass assertions are not guarantees of the current code.
 6. **qcow2 double disk usage** (host canonical copy + guest qcow2 mirror) is

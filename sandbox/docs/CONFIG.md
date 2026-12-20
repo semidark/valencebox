@@ -1,19 +1,27 @@
 # Configuring the Sandbox — `sandbox.config.json`
 
-The sandbox is configured with a single JSON file in the Electron user-data
-directory. All keys are optional; anything absent falls back to the defaults
-documented here.
+The sandbox is configured with a single JSON file. All keys are optional;
+anything absent falls back to the defaults documented here.
 
-- **Linux:** `~/.config/valencebox/sandbox.config.json`
-- **macOS:** `~/Library/Application Support/valencebox/sandbox.config.json`
-- **Windows:** `%APPDATA%\valencebox\sandbox.config.json`
+**Location precedence** (identical for `vb` and the Electron shell):
 
-> **The file must be strict JSON** — no comments, no trailing commas. The
-> loader silently falls back to an empty config if parsing fails, so a syntax
-> error silently restores defaults. Validate with `python3 -m json.tool
-> sandbox.config.json` (or an editor) before saving.
+1. `--config <file>` flag (`vb`)
+2. `VALENCEBOX_CONFIG` environment variable
+3. `<state-dir>/sandbox.config.json` — e.g. `~/.local/share/valencebox/sandbox.config.json` on Linux
 
-Restart the app after changing the file — config is read at startup only.
+The Electron user-data location (`~/.config/valencebox/`,
+`~/Library/Application Support/valencebox/`, `%APPDATA%\valencebox\`) remains
+a **compatibility fallback read only by the Electron shell** when nothing above
+exists. Prefer the state-dir location: it is the one `vb` reads.
+
+> **The file must be strict JSON** — no comments, no trailing commas. Loading
+> is **fail-closed**: a syntax error, an unknown key, or a dropped knob aborts
+> startup with a clear error instead of silently restoring defaults. Validate
+> with `python3 -m json.tool sandbox.config.json` (or an editor) before saving.
+
+The config is read when a client starts a VM: the resolved `HostConfig` is
+written to the VM's runtime dir and handed to the worker at spawn. Changing
+the file affects **new starts**, not running VMs.
 
 ## Full annotated example
 
@@ -22,23 +30,21 @@ Restart the app after changing the file — config is read at startup only.
   // ── VM ────────────────────────────────────────────────────────────────
   "guest": "x86_64",              // "x86_64" | "aarch64" (default: auto-select)
   "accel": "auto",                // "auto" | "kvm" | "hvf" | "whpx" | "tcg"
-  "memMb": 4096,                  // guest RAM
+  "memMb": 4096,                  // guest RAM (default for new VMs; per-VM meta.json wins)
   "smp": 2,                       // guest vCPUs
-  "balloonMinMb": 2048,           // memory-balloon floor
-  "workspaceDir": "/home/you/src/project", // absolute path (JSON: no ~ expansion)
+  "stopGraceMs": 120000,          // graceful stop grace before QEMU is killed (1s–600s)
+  "balloonFloorMb": 512,          // memory-balloon floor
+  "workspaceDir": "/home/you/src/project", // default workspace for new VMs (absolute path; JSON: no ~)
   "gpuEnabled": true,             // false disables Chromium GPU accel (broken GLX hosts)
   "swapCtrlCmd": false,           // macOS: swap physical Ctrl/Cmd for terminal control
 
   // ── Egress / networking ───────────────────────────────────────────────
   "egress": {
-    "enforce": true,              // strict containment (default true on Linux)
     "policy": "allowlist",        // "allowlist" | "denylist" | "none"
     "allowHosts": ["pypi.org", "*.pythonhosted.org"],
     "denyHosts": [],
     "allowPorts": [80, 443],      // [] = any port
     "allowAll": false,            // bypass host filtering (policy only)
-    "listenPort": 0,              // host proxy port; 0 = OS-assigned
-    "listenHost": "127.0.0.1",    // strict mode defaults to 127.0.0.1
     "enableMitm": false,          // TLS interception for secret injection
     "maxConnections": 256,
     "rateLimitPerMin": 0,         // per client IP; 0 = unlimited
@@ -51,10 +57,10 @@ Restart the app after changing the file — config is read at startup only.
     "upstreamNoProxy": "localhost, 127.0.0.0/8, ::1, .corp.example" // direct-dial exceptions
   },
 
-  // ── Port forwarding (host → guest) ────────────────────────────────────
+  // ── Port forwarding (host → guest; exposed as per-VM Unix sockets) ─────
   "portForwards": [
-    { "hostPort": 2223, "guestPort": 22, "label": "SSH debug access" },
-    { "hostPort": 8080, "guestPort": 3000, "label": "dev server" }
+    { "guestPort": 22, "name": "ssh", "label": "SSH debug access" },
+    { "guestPort": 3000, "name": "dev", "label": "dev server" }
   ]
 }
 ```
@@ -65,34 +71,36 @@ Restart the app after changing the file — config is read at startup only.
 |---|---|---|
 | `guest` | auto | `x86_64` or `aarch64`. Auto-selects aarch64 only on Apple Silicon with ARM assets installed. |
 | `accel` | `"auto"` | `kvm` (Linux), `hvf` (Apple Silicon), `whpx` (Windows); `tcg,thread=multi` is appended last as a candidate. Hardware accel on x86-64 runs the `microvm` machine; TCG runs `pc`. Fallback is a candidate, not a guaranteed working boot: machine and CPU arguments are chosen before launch, so macOS auto mode maps bare `tcg` to `microvm` (a mapping gap, not a verified boot path) and HVF startup failure may still fail launch. See `docs/qemu.md`. |
-| `memMb` / `smp` | 4096 / 2 | Guest RAM and vCPUs. |
-| `balloonMinMb` | 2048 | The host may reclaim guest memory down to this floor. |
-| `workspaceDir` | userData dir | Host directory served to the guest as `/workspace` (canonical side of the sync). Use an **absolute path in JSON** — `~` is not expanded for this config value (set it via the shell `WORKSPACE_DIR=~/…` env instead). `node_modules` and `.git` are never synced — run package managers inside the guest. |
+| `memMb` / `smp` | 4096 / 2 | Default guest RAM and vCPUs for **new VMs**; each VM's `meta.json` spec is authoritative once created (`vb create --mem/--cpus` overrides). |
+| `stopGraceMs` | 120000 | Graceful stop window (QMP powerdown → guest shutdown with final sync flush → kill). Past the grace the QEMU process is killed and the stop records `stopped(grace-timeout)`. |
+| `balloonFloorMb` | 512 | The host may reclaim guest memory down to this floor. (The old name `balloonMinMb` is rejected with a rename message.) |
+| `workspaceDir` | `<state-dir>/workspaces/<id>` | Default host workspace for new VMs (each VM's `meta.json` `workspaceDir` is authoritative afterwards; set per-VM with `vb create --workspace`). Use an **absolute path in JSON** — `~` is not expanded for this config value. `node_modules` and `.git` are never synced — run package managers inside the guest. |
 | `gpuEnabled` | `true` | Set `false` on hosts with broken GLX (e.g. SSH-forwarded X) to silence GPU-process errors. |
 | `swapCtrlCmd` | `false` | macOS terminal key handling. |
 
-## Network mode: `egress.enforce`
+## Network mode: strict containment (the only mode)
 
-- **`true` (default on Linux)** — strict containment: the VM boots with
-  `-nic none`. There is no guest NIC, no SLIRP, **no UDP, no ICMP**. The only
-  guest↔host path is the virtio-serial mux tunnel (see `docs/NET-CONTAINMENT.md`,
-  protocol in `docs/mux-protocol.md`); all guest egress is forced through
-  `EgressProxy`, where host policy applies. TCP port forwards are implemented
-  as host listeners bridged over the tunnel.
-- **`false`** — legacy SLIRP networking: unrestricted guest network; proxy
-  environment variables steer cooperating clients only (they are not
-  enforcement).
-- On platforms where the tunnel is unverified (macOS, Windows), a requested
-  strict mode falls back to legacy with a console warning — it never boots
-  silently half-contained.
-- **`protocol: "udp"` port forwards are rejected at startup in strict mode**
-  (fail-closed). UDP forwards keep working only in legacy mode.
+The VM always boots with `-nic none`. There is no guest NIC, no SLIRP,
+**no UDP, no ICMP**. The only guest↔host path is the virtio-serial mux tunnel
+(see `docs/NET-CONTAINMENT.md`, protocol in `docs/mux-protocol.md`); all guest
+egress is forced through `EgressProxy`, where host policy applies. TCP port
+forwards are implemented as host listeners bridged over the tunnel.
+
+The legacy opt-out was deleted (design P1): `egress.enforce`,
+`egress.listenPort`, and `egress.listenHost` are **rejected at config load**
+with removal messages, and the platform fallback (strict requested on an
+unverified platform → SLIRP with a warning) no longer exists — the tunnel is
+boot-verified on Linux, macOS and Windows.
+
+**`protocol: "udp"` port forwards are always rejected at startup**
+(fail-closed).
 
 ## Egress proxy
 
-The proxy runs in the Electron main process. The guest reaches it through the
-mux tunnel (`127.0.0.1:3128` relay in strict mode; `10.0.2.2:<port>` in legacy
-mode). Requests must speak the standard proxy dialect — most tools do this via
+The proxy runs **inside the VM's worker process** (one worker per running VM;
+see `docs/vb-cli.md`). The guest reaches it through the
+mux tunnel (its local relay at `127.0.0.1:3128`). Requests must speak the
+standard proxy dialect — most tools do this via
 `HTTP_PROXY`/`HTTPS_PROXY`, which the guest sets automatically.
 
 | Key | Default | Notes |
@@ -101,7 +109,6 @@ mode). Requests must speak the standard proxy dialect — most tools do this via
 | `allowHosts` / `denyHosts` | `[]` | Hostname patterns: `example.com`, `*.example.com`, `*`. `denyHosts` wins over `allowHosts`. |
 | `allowPorts` | `[80, 443]` | Destination ports allowed through the proxy (CONNECT + plain HTTP). |
 | `allowAll` | `false` | Skips host filtering only — ports, auth and rate limits still apply. |
-| `listenPort` / `listenHost` | 0 / `127.0.0.1` in strict mode | Host-side TCP listener (for debugging; the guest does not use it in strict mode). Legacy mode defaults to `0.0.0.0`. |
 | `maxConnections` / `rateLimitPerMin` | 256 / 0 | Concurrency cap and per-client-IP request rate (0 = unlimited). |
 | `secrets` | `[]` | See below. |
 | `enableMitm` | `false` | TLS interception on secret hosts for placeholder→secret rewriting. Experimental — see `HARDENING.md`. |
@@ -154,35 +161,46 @@ its own requests).
 
 ## Port forwards
 
-Host → guest TCP forwards. In strict mode these are host listeners bridged
-over the mux tunnel (the guest dials `127.0.0.1:<guestPort>`); in legacy mode
-they are SLIRP `hostfwd` rules.
+Host → guest TCP forwards bridged over the mux tunnel (the guest dials
+`127.0.0.1:<guestPort>`). Forwards are exposed on the host via **socket
+inversion**: no host TCP listener. Each named forward binds a per-VM Unix
+socket `<vm runtime dir>/<name>.sock` (mode 0600). Reach it with the `vb`
+bridge (`ProxyCommand='vb __sshbridge <vm-id> ssh'`, used by `vb ssh`) —
+`nc -U` does not exist on Windows, hence the bridge. The Electron app uses the
+same worker path; its in-process TCP listener was deleted with the P3 repoint.
 
 | Key | Default | Notes |
 |---|---|---|
-| `hostPort` / `guestPort` | required | 1–65535. |
-| `hostIp` | `"127.0.0.1"` | Bind address for the host listener (`0.0.0.0` exposes to the network). |
-| `protocol` | `"tcp"` | `"udp"` is **rejected in strict mode** (fail-closed). |
+| `guestPort` | required | 1–65535. |
+| `name` | `ssh` for 22, else `fwd-<guestPort>` | Socket name; `^[a-z0-9-]{1,64}$`, unique per VM. |
+| `hostPort` | — | **Ignored** (legacy key from the deleted in-process TCP path; still accepted). |
+| `hostIp` | — | **Ignored** (same). |
+| `protocol` | `"tcp"` | `"udp"` is **rejected** (fail-closed; strict-only has no UDP path). |
 | `label` | — | Display/log label. |
 
 Default when the key is absent:
-`[{ "hostPort": 2222, "guestPort": 22, "label": "SSH debug access" }]`.
-Set `[]` to disable all forwards. If another VM or service already owns the
-host port, pick a different one (e.g. 2223):
+`[{ "hostPort": 2222, "guestPort": 22, "name": "ssh", "label": "SSH debug access" }]`.
+Set `[]` to disable all forwards.
 
-```jsonc
-{ "portForwards": [{ "hostPort": 2223, "guestPort": 22, "label": "SSH debug" }] }
+SSH into a running VM with the baked-in debug key — via `vb`:
+
+```sh
+vb ssh <vm-id>
 ```
 
-SSH into the running VM with the baked-in debug key:
+or with a plain `ssh` client through the bridge (see `docs/vb-cli.md` for a
+full `~/.ssh/config` recipe):
 
 ```sh
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -i sandbox/images/vm-debug -p 2223 root@127.0.0.1
+    -i sandbox/images/vm-debug \
+    -o ProxyCommand='vb __sshbridge <vm-id> ssh' root@<vm-id>
 ```
 
 ## Not configurable (fixed by design)
 
 - Mux relay ports inside the guest: `3128` (egress proxy), `8081` (share).
-- The WebDAV share token and proxy token are per-run random values.
-- Snapshot save/restore is not implemented (`IPC.saveSnapshot` is a no-op).
+- The WebDAV share token and proxy token are per-run random values; the proxy
+  always binds `127.0.0.1` on the host side (OS-assigned port).
+- Snapshot save/restore is not implemented (the v86-era `saveSnapshot` IPC
+  surface was deleted; a QMP-based proposal is the future path).

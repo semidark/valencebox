@@ -1,20 +1,21 @@
 # Network Containment — Strict Egress via virtio-serial Tunnel
 
-Status: **Phase 1 + Phase 2 implemented** (strict mode default on Linux; SLIRP
-is the opt-out). See "Implementation status" at the end for verified behavior
-and known gaps. Paths are relative to `sandbox/`.
+Status: **implemented and strict-only** (design P1 deleted the legacy SLIRP
+opt-out; strict is the only mode on all platforms). See "Implementation status"
+at the end for verified behavior and known gaps. Paths are relative to
+`sandbox/`.
 
 ## Problem and motivation
 
-This documents the strict-mode design now implemented on Linux, and why it was
-introduced. In **legacy** mode the VM runs QEMU with an unrestricted SLIRP user
-network (`-netdev user,id=net0` plus a virtio NIC). Proxy environment variables
-steer cooperating clients to the host-side `EgressProxy`, but any guest process
-can ignore them and egress directly through SLIRP, so there is no enforced
-boundary: legacy networking cannot guarantee that guest traffic passes host
-policy. **Strict mode (the Linux default) closes this by construction** — no
-NIC means every guest egress must pass through the tunnel and therefore host
-policy.
+This documents the strict-mode design and why it was introduced. In the
+**legacy** mode (deleted in design P1) the VM ran QEMU with an unrestricted
+SLIRP user network (`-netdev user,id=net0` plus a virtio NIC). Proxy
+environment variables steered cooperating clients to the host-side
+`EgressProxy`, but any guest process could ignore them and egress directly
+through SLIRP, so there was no enforced boundary: legacy networking could not
+guarantee that guest traffic passes host policy. **Strict mode closes this by
+construction** — no NIC means every guest egress must pass through the tunnel
+and therefore host policy.
 
 ## Non-negotiable requirements
 
@@ -24,8 +25,9 @@ policy.
    proxy (CONNECT and plain-HTTP forwarding), with allowlist/denylist host
    policy, port policy, rate limits and MITM secret injection unchanged.
 3. UDP port forwards are rejected (fail-closed), not silently dropped.
-4. Legacy SLIRP mode remains available as an explicit opt-out while the new
-   path is proven; once proven, **strict is the default and SLIRP is opt-in.**
+4. Legacy SLIRP mode was an explicit opt-out while the new path was proven.
+   Once proven (spike PR #9 verified the tunnel on Linux, macOS and Windows),
+   **the opt-out was deleted: strict is the only mode** (design P1).
 
 ## Architecture (Phase 1)
 
@@ -71,8 +73,9 @@ host → 127.0.0.1:2222 (SSH debug) ─────── OPEN fwd:22 → guest 
   cannot reach it. It is **not** a guest-compartment boundary: a compromised
   root guest can open arbitrary streams into the proxy either way. Hostname
   and port policy at `EgressProxy` is the actual boundary.
-- In strict mode the proxy listener binds `127.0.0.1` (legacy mode keeps
-  `0.0.0.0` for SLIRP reachability). The proxy/share tokens are still delivered
+- The proxy's host-side TCP listener always binds `127.0.0.1` (strict-only:
+  the guest reaches it through the tunnel, not TCP; the bind host is not
+  configurable). The proxy/share tokens are still delivered
   to the guest on the kernel cmdline today; moving delivery to the mux handshake
   (so tokens do not appear in the world-readable guest `/proc/cmdline`) is a
   noted follow-up, not yet done.
@@ -122,7 +125,6 @@ Windows and TCG are unmeasured; TCG coverage is required by the M3 gate.
 ```jsonc
 {
   "egress": {
-    "enforce": true,             // default true on Linux; false = legacy SLIRP
     "upstreamProxy": "http://user:pass@proxy.corp.example:8080",  // optional
     // … existing policy knobs unchanged …
   },
@@ -132,12 +134,11 @@ Windows and TCG are unmeasured; TCG coverage is required by the M3 gate.
 }
 ```
 
-- `egress.enforce?: boolean` — strict mode. Default `true` on Linux (the M3 gate
-  passed: strict boot is verified on KVM and TCG). `false` selects the legacy
-  SLIRP path unchanged. The tunnel itself is now also boot-verified on macOS and
-  Windows via the portability spike (`docs/spike-strict-portability/RESULTS-*.md`),
-  but the shipped platform gate still falls back to legacy with a warning there
-  (see below) until the rework removes it.
+- Strict containment is unconditional: there is no `egress.enforce` knob
+  anymore (design P1 deleted the legacy SLIRP opt-out, the platform gate, and
+  the `VALENCEBOX_FORCE_STRICT` escape hatch). Setting `enforce`,
+  `listenPort`, or `listenHost` in the config is a config-load error with a
+  removal message — never silently ignored.
 - `egress.upstreamProxy?: string` — **host-side** proxy chaining for
   corporate networks. `EgressProxy` outbound connections dial through the
   upstream proxy: CONNECT tunnels use HTTP CONNECT to the upstream, while plain
@@ -151,18 +152,12 @@ Windows and TCG are unmeasured; TCG coverage is required by the M3 gate.
   literals, CIDR ranges, `*`) are dialed **directly** — internal hosts that
   are not reachable through the corporate proxy stay on the normal network.
   Loopback is always direct. Full configuration reference: `docs/CONFIG.md`.
-- Validation is fail-closed: `enforce: true` with any `protocol: "udp"`
-  port forward is a config-load error and the VM refuses to start with a
-  clear message. (Validation runs on the loaded config; it does not rely on
-  the silent `JSON.parse` → `{}` fallback for correctness.)
-- Platform gating follows the standing decision: strict requested but the
-  tunnel path unverified on a platform → warning + SLIRP fallback, never a
-  silent strict boot. The spike gate has since verified the tunnel on macOS
-  HVF and Windows (see `docs/spike-strict-portability/`), so the gate's
-  "unverified" premise no longer holds there; the fallback stays in the
-  shipped code until the rework removes the platform gate.
+- Validation is fail-closed: any `protocol: "udp"` port forward is a
+  config-load error and the VM refuses to start with a
+  clear message. (Validation runs on the loaded config; config loading itself
+  is fail-closed — invalid JSON or unknown knobs abort startup.)
 
-## Milestones
+## Milestones (historical — M1–M4 shipped; the P1 rework then deleted the legacy path)
 
 | # | Deliverable | Gate |
 |---|---|---|
@@ -183,7 +178,8 @@ Windows and TCG are unmeasured; TCG coverage is required by the M3 gate.
   workspace-sync active over the tunnel, curl through the relay. Keeps the
   non-blocking-read regression check (blocking reads caused 1–2 s stalls
   and frame desyncs in benchmarks).
-- **Legacy suites unchanged.** SLIRP mode stays fully tested while it exists.
+- **Legacy suites removed with the legacy path** (design P1): the SLIRP
+  variants of the boot/golden tests are gone; strict is the only tested mode.
 
 ## Out of scope / follow-ups
 
@@ -206,7 +202,9 @@ Measured against the **shipped stack** — real `valencebox-mux` daemon (256 KiB
 credit windows, batched grants), real `MuxChannel` demux, streams injected
 into `EgressProxy` / the WebDAV share — from a guest curl over SSH-on-mux.
 TLS terminates on a host-local server (no WAN/proxy variance); each measured
-value is the best of 3 runs on a shared workstation (load 3–6).
+value is the best of 3 runs on a shared workstation (load 3–6). The
+`legacy SLIRP` column is historical: that mode was deleted afterwards
+(design P1), and `bench-tunnel` no longer has a `--legacy` mode.
 
 | Scenario | strict / KVM (microvm) | strict / TCG (pc) | legacy SLIRP / KVM |
 |---|---|---|---|
@@ -234,11 +232,14 @@ Reading the numbers:
 
 Implemented and verified on Linux x86-64 (KVM/microvm and TCG/pc):
 
-- **Config:** `egress.enforce` (default true), `egress.upstreamProxy`
+- **Config:** strict containment unconditional (the `egress.enforce` knob was
+  deleted with the legacy path; setting it is a config error),
+  `egress.upstreamProxy`
   (host-side chaining), UDP-portForward rejection at config load
-  (`validateNetworkConfig`), strict proxy listener defaults to `127.0.0.1`.
-- **QEMU args:** `-nic none` + mux chardev/virtserialport in strict mode
-  (golden-args cases 14–18); SLIRP path unchanged for legacy.
+  (`validateNetworkConfig`), strict proxy listener always `127.0.0.1`.
+- **QEMU args:** `-nic none` + mux chardev/virtserialport are the only
+  emitted network shape (golden-args strict cases); the SLIRP branch was
+  deleted (design P1 item 13).
 - **Host tunnel:** `src/main/mux-channel.ts` (framing, credit flow control,
   HELLO reset, PING/PONG liveness) injecting streams into `EgressProxy` and
   `HttpShare` via `server.emit("connection", …)`; TCP port forwards via
@@ -268,8 +269,8 @@ Verified by: `test:unit` (config validation + strict golden args),
 dial, 4 MiB roundtrip, Fake-DNS + `tproxy:` mapping), `test:boot:strict` (full
 gate: no NIC, daemon active, WebDAV-over-tunnel sync active, explicit proxy
 relay roundtrip, Fake-DNS resolution, env-stripped transparent `curl` allowed +
-denied host checks, SSH over a mux forward) on **both microvm/KVM and pc/TCG**,
-and the legacy `test:boot` (SLIRP path unchanged).
+denied host checks, SSH over a mux forward) on **both microvm/KVM and pc/TCG**.
+`test:boot` itself is strict-only since design P1 item 13.
 
 Gaps / notes:
 

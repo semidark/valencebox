@@ -3,12 +3,12 @@
 The original plan added a host-process HTTP CONNECT/forward proxy with
 allowlist/denylist policy and optional TLS interception for secret injection.
 In the current implementation this proxy is the enforcement point for guest
-egress, and on Linux it is a **mandatory** egress gate by default: strict mode
-(`egress.enforce`, default true) boots the VM with `-nic none` so every guest
-request reaches the proxy over the virtio-serial tunnel. In legacy mode
-(`egress.enforce: false`) the VM keeps unrestricted SLIRP and guest proxy
-environment variables configure cooperating clients only — they do not force
-all guest traffic through the proxy.
+egress, and it is a **mandatory** egress gate: strict containment is the only
+mode — the VM boots with `-nic none` so every guest
+request reaches the proxy over the virtio-serial tunnel. The legacy SLIRP
+opt-out (`egress.enforce: false`) was deleted (design P1); guest proxy
+environment variables are no longer the enforcement mechanism because there
+is no route that avoids the proxy.
 
 ## Current status — implementation evidence and verification scope
 
@@ -21,16 +21,14 @@ is separate from current verification.
 
 ### Wiring and policy
 
-- `src/main/main.ts` starts `EgressProxy` in Electron's main process, resolves
-  secrets, generates a per-start auth token, and passes proxy config to
-  `VmManager`/`QemuProcess`. In strict mode (`egress.enforce`, default true on
-  Linux) `src/main/qemu.ts` boots the VM with `-nic none` and no SLIRP device;
-  guest streams are injected into the proxy/share over the mux tunnel. In legacy
-  mode it emits an unrestricted `-netdev user,id=net0` SLIRP plus a virtio NIC:
-  no `restrict=on` or firewall enforcing proxy-only egress is configured.
+- `src/main/main.ts` starts `EgressProxy` in Electron's main process (policy
+  resolved in `src/core/spec.ts`), and passes proxy config to
+  `VmManager`/`QemuProcess`. `src/core/qemu.ts` boots the VM with `-nic none`
+  and no SLIRP device — the only emitted network shape;
+  guest streams are injected into the proxy/share over the mux tunnel.
 - `guest/usr/local/libexec/mount-share.sh` writes HTTP(S) proxy environment
   variables with URL credentials `valencebox:<token>` and a `no_proxy` list
-  including `127.0.0.1,localhost,10.0.2.2,::1`. The share server is separate from
+  including `127.0.0.1,localhost,::1`. The share server is separate from
   the egress proxy. `src/main/http-share.ts` serves the host directory as
   plain-HTTP WebDAV on loopback; `workspace-sync.sh` mounts it with davfs at
   `/host-workspace` and mirrors it with unison to native `/workspace`.
@@ -49,10 +47,10 @@ is separate from current verification.
   CONNECT and forwarding; `[]` disables the port check. App defaults are
   policy `"none"`, ports `[80, 443]`, `allowAll: false`, and MITM off. Absent
   `egress` therefore means no host filtering, not all proxy ports allowed.
-- The proxy binds `127.0.0.1` in strict mode (the guest reaches it through the
-  mux tunnel, never over TCP) and defaults to `0.0.0.0` in legacy mode
-  (configurable `listenHost`); the WebDAV share binds to `127.0.0.1` in both.
-  QEMU host forwards default to `127.0.0.1` unless explicitly overridden; the
+- The proxy binds `127.0.0.1` always (the guest reaches it through the
+  mux tunnel, never over TCP; the bind host is not configurable); the WebDAV
+  share also binds to `127.0.0.1`.
+  Host forwards default to `127.0.0.1` unless explicitly overridden; the
   app defaults to SSH 2222 → 22, with `[]` disabling forwards. These listener
   choices are distinct from guest egress enforcement.
 
@@ -169,8 +167,10 @@ Secret specs support `env`, one of `value` / `fromFile` / `fromEnv`, and `hosts`
 Review the credential limitations above before adding real values. Secret host
 patterns do not automatically add entries to the global allowlist.
 
-Additional current fields include `listenPort`, `listenHost`, `caCertFile`,
-`maxConnections`, `rateLimitPerMin`, and secret `fromFile`. Config type comments
+Additional current fields include `caCertFile`,
+`maxConnections`, `rateLimitPerMin`, and secret `fromFile`. The former
+`listenPort`/`listenHost` knobs were dropped with the legacy bind mode (setting
+them is a config error). Config type comments
 are not substitutes for the handler semantics described above.
 
 ## Historical implementation task record

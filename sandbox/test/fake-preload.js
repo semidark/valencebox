@@ -3,13 +3,18 @@
 const { contextBridge } = require("electron");
 const cbs = {};
 globalThis.__cbs = cbs;
+globalThis.__calls = [];
 const api = {
-  getStatus: async () => ({ phase: "boot" }),
-  saveSnapshot: async () => {},
-  sendInput: (d) => { globalThis.__lastInput = (globalThis.__lastInput || "") + d; },
+  getStatus: async () => globalThis.__status ?? { vms: [], attached: false },
+  refresh: async () => globalThis.__status ?? { vms: [], attached: false },
+  select: async (id) => { globalThis.__calls.push(["select", id]); return { ok: true }; },
+  start: async (id) => { globalThis.__calls.push(["start", id]); return { ok: true }; },
+  stop: async (id) => { globalThis.__calls.push(["stop", id]); return { ok: true }; },
   onStatus: (cb) => { cbs.status = cb; },
   onSerial: (cb) => { cbs.serial = cb; },
-  onConflict: (cb) => { cbs.conflict = cb; },
+  sendInput: (d) => { globalThis.__lastInput = (globalThis.__lastInput || "") + d; },
+  clipboardRead: async () => "",
+  clipboardWrite: () => {},
 };
 // contextIsolation is off in the smoke harness, so a plain assignment works
 window.sandbox = api;

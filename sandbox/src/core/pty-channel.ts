@@ -1,6 +1,6 @@
 import { EventEmitter } from "events";
 import * as net from "net";
-import { VmTransport } from "./asset-paths";
+import { VmTransport } from "./transports";
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB sanity cap
 const MAX_ACCUM = 65536;
@@ -37,6 +37,10 @@ export class PtyChannel extends EventEmitter {
 
       client.on("connect", () => {
         client.removeListener("error", onError);
+        // Post-connect socket errors (peer killed → ECONNRESET on win32 TCP
+        // loopback) must surface as channel events, never as an unhandled
+        // 'error' on the raw socket (that kills the worker).
+        client.on("error", (err) => this.emit("error", err));
         this.client = client;
         this.emit("connected");
       });

@@ -6,12 +6,12 @@ import * as os from "os";
 import * as path from "path";
 import { once } from "events";
 import { spawn } from "child_process";
-import { QmpClient } from "../src/main/qmp";
-import { QemuProcess } from "../src/main/qemu";
-import { ShutdownCoordinator, withTimeout } from "../src/main/shutdown";
-import { cleanupRuntimeDir, resolveWorkspaceDir } from "../src/main/workspace";
-import { EgressProxy } from "../src/main/egress-proxy";
-import { HttpShare } from "../src/main/http-share";
+import { QmpClient } from "../src/core/qmp";
+import { QemuProcess } from "../src/core/qemu";
+import { ShutdownCoordinator, withTimeout } from "../src/core/shutdown";
+import { cleanupRuntimeDir, resolveWorkspaceDir } from "../src/core/workspace";
+import { EgressProxy } from "../src/core/egress-proxy";
+import { HttpShare } from "../src/core/http-share";
 
 async function fakeQmp(test: (client: QmpClient, peer: net.Socket) => Promise<void>, greeting = true) {
   const peers = new Set<net.Socket>();
@@ -135,9 +135,9 @@ async function testWorkspace() {
   const previous = process.env.WORKSPACE_DIR;
   delete process.env.WORKSPACE_DIR;
   try {
-    const workspace = resolveWorkspaceDir({}, dir);
+    const workspace = resolveWorkspaceDir({}, dir, "shutdown-test");
     fs.writeFileSync(path.join(workspace, "project.txt"), "keep");
-    assert.equal(resolveWorkspaceDir({}, dir), workspace);
+    assert.equal(resolveWorkspaceDir({}, dir, "shutdown-test"), workspace);
     const runtime = fs.mkdtempSync(path.join(dir, "qemu-"));
     fs.writeFileSync(path.join(runtime, "share-config.json"), "runtime only");
     await cleanupRuntimeDir(runtime);
@@ -169,7 +169,7 @@ async function testServerStops() {
   const proxy = new EgressProxy({
     policy: "none", allowHosts: [], denyHosts: [], allowPorts: [], allowAll: true,
     enableMitm: false, secrets: [], port: 0, authToken: "",
-    maxConnections: 256, rateLimitPerMin: 0, listenHost: "127.0.0.1",
+    maxConnections: 256, rateLimitPerMin: 0,
   });
   const share = new HttpShare();
   let tunnel: net.Socket | undefined;

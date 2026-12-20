@@ -29,6 +29,8 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 // ---- libc externs (no crates) ----
 
@@ -95,6 +97,23 @@ const MT_RESET: u8 = 7;
 const MT_CREDIT: u8 = 8;
 const MT_PING: u8 = 9;
 const MT_PONG: u8 = 10;
+
+// ---- tunnel-loss detector (design item 30) ----
+// The daemon PINGs the host every PING_INTERVAL and tracks the last PONG.
+// Sustained loss (3× the interval, mirroring the host-side contract) means
+// the worker is gone while QEMU lives — POLLHUP on the virtio port is NOT
+// relied upon (server=on,wait=off behavior is unverified; loss detection via
+// PONG absence works regardless). On loss the configured action runs
+// (v1: "poweroff"). The detector lives INSIDE the daemon and survives the
+// Restart=always loop: an instance that never receives a PONG (host died
+// before/at handshake, or the daemon restarted into a dead tunnel) fires
+// after the wider startup grace instead.
+const PING_INTERVAL_MS: u64 = 10_000;
+const PONG_DEADLINE_FACTOR: u64 = 3;
+/// Never-connected backstop: a healthy host PONGs within one interval of
+/// daemon start (the worker is connected long before the guest reaches
+/// multi-user.target), so 6× interval without any PONG is a dead tunnel.
+const STARTUP_PONG_GRACE_MS: u64 = 60_000;
 
 const MUX_WINDOW: u32 = 256 * 1024;
 const MUX_CREDIT_BATCH: u32 = 64 * 1024;
@@ -331,8 +350,9 @@ struct Stream {
     out_buf: Vec<u8>,
     /// Host-granted send credit (bytes we may send in DATA frames).
     credit: u32,
-    /// Bytes from `sock` already credited back to the host.
-    unacked: u32,
+    /// Bytes from `sock` already credited back to the host. u64: a single
+    /// long-lived stream can pass more than 4 GiB (u32 would wrap).
+    unacked: u64,
     /// Total bytes received from the host for this stream.
     received: u64,
     /// Waiting for OPEN_OK (no reads until the peer accepts).
@@ -370,6 +390,23 @@ fn run() -> i32 {
     let dns_port_explicit = cmdline_u32("valencebox.dns_port")
         .or_else(|| std::env::var("VALENCEBOX_DNS_PORT").ok()?.parse().ok());
     let dns_port = dns_port_explicit.unwrap_or(DEFAULT_DNS_PORT);
+    // Tunnel-loss contract (item 30): action + cadence are runtime
+    // parameters, not constants — the host bakes valencebox.tunnel_loss on
+    // the cmdline (item 27). Absent (dev hosts, older images) means log-only.
+    let tunnel_loss = std::env::var("VALENCEBOX_TUNNEL_LOSS")
+        .ok()
+        .or_else(|| cmdline_str("valencebox.tunnel_loss"))
+        .unwrap_or_default();
+    let ping_interval_ms = std::env::var("VALENCEBOX_PING_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| cmdline_u32("valencebox.ping_interval_ms").map(|v| v as u64))
+        .unwrap_or(PING_INTERVAL_MS);
+    let loss_grace_ms = std::env::var("VALENCEBOX_TUNNEL_LOSS_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| cmdline_u32("valencebox.tunnel_loss_grace_ms").map(|v| v as u64))
+        .unwrap_or(0);
     // Dev/test affordance: override target when connecting directly to
     // tproxy_listener without netfilter REDIRECT (e.g. "198.18.0.2:80" or "example.com:80").
     let tproxy_test_dst = std::env::var("VALENCEBOX_TPROXY_DEFAULT_DST").ok();
@@ -485,6 +522,15 @@ fn run() -> i32 {
     let mut mux_read_buf = vec![0u8; 256 * 1024];
     let mut sock_read_buf = vec![0u8; 64 * 1024];
     let mut dns_buf = [0u8; 2048];
+    // Tunnel-loss detector state (item 30).
+    let ping_every = std::time::Duration::from_millis(ping_interval_ms);
+    let pong_deadline = std::time::Duration::from_millis(ping_interval_ms.saturating_mul(PONG_DEADLINE_FACTOR));
+    let startup_grace = std::time::Duration::from_millis(STARTUP_PONG_GRACE_MS);
+    let loss_grace = std::time::Duration::from_millis(loss_grace_ms);
+    let mut next_ping = Instant::now();
+    let mut last_pong = Instant::now();
+    let mut ever_pong = false;
+    let mut loss_since: Option<Instant> = None;
     loop {
         // ---- build poll set ----
         let mut pollfds: Vec<sys::PollFd> = Vec::with_capacity(6 + streams.len());
@@ -568,9 +614,15 @@ fn run() -> i32 {
             }
         }
         if !in_buf.is_empty() {
-            if let Err(e) = process_inbound(&mut in_buf, &mut streams, &mut out) {
+            let mut saw_pong = false;
+            if let Err(e) = process_inbound(&mut in_buf, &mut streams, &mut out, &mut saw_pong) {
                 eprintln!("valencebox-mux: {e} — exiting");
                 return 1;
+            }
+            if saw_pong {
+                last_pong = Instant::now();
+                loss_since = None;
+                ever_pong = true;
             }
             // Flush replies (PONG, CREDIT, DATA) immediately.
             if !out.is_empty() {
@@ -578,6 +630,36 @@ fn run() -> i32 {
                     eprintln!("valencebox-mux: mux write failed: {e} — exiting");
                     return 1;
                 }
+            }
+        }
+
+        // ---- tunnel-loss detector (item 30) ----
+        let now = Instant::now();
+        if now >= next_ping {
+            out.push_frame(MT_PING, 0, &[]);
+            next_ping = now + ping_every;
+        }
+        let deadline = if ever_pong { pong_deadline } else { startup_grace };
+        if now.duration_since(last_pong) >= deadline {
+            let fire = match loss_since {
+                None => {
+                    loss_since = Some(now);
+                    loss_grace.is_zero()
+                }
+                Some(since) => now.duration_since(since) >= loss_grace,
+            };
+            if fire {
+                execute_tunnel_loss(&tunnel_loss);
+                // A non-terminating action (log-only, or v2 wait-for-reconnect)
+                // must not re-fire on every poll cycle: reset the window.
+                last_pong = Instant::now();
+                loss_since = None;
+            }
+        }
+        if !out.is_empty() {
+            if let Err(e) = out.flush(mux_fd) {
+                eprintln!("valencebox-mux: mux write failed: {e} — exiting");
+                return 1;
             }
         }
 
@@ -695,7 +777,13 @@ fn run() -> i32 {
 
             // Errors / hangups
             if re & sys::POLLERR != 0 || (re & sys::POLLHUP != 0 && re & (sys::POLLIN | sys::POLLRDHUP) == 0) {
-                out.push_frame(MT_RESET, *id, &[]);
+                // A hangup after we already FINed is a completed exchange, not
+                // an abort. Sending RESET here races the host's own teardown
+                // and can land after the host consumer detached — a legal but
+                // fatal frame for a worker that no longer watches the stream.
+                if !s.fin_sent {
+                    out.push_frame(MT_RESET, *id, &[]);
+                }
                 dead.push(*id);
                 continue;
             }
@@ -779,6 +867,7 @@ fn process_inbound(
     in_buf: &mut Vec<u8>,
     streams: &mut HashMap<u32, Stream>,
     out: &mut OutQueue,
+    saw_pong: &mut bool,
 ) -> Result<(), String> {
     loop {
         if in_buf.len() < FRAME_HEADER_SIZE {
@@ -859,7 +948,9 @@ fn process_inbound(
             MT_PING => {
                 out.push_frame(MT_PONG, id, &[]);
             }
-            MT_PONG => {}
+            MT_PONG => {
+                *saw_pong = true;
+            }
             _ => {}
         }
     }
@@ -871,6 +962,18 @@ fn handle_host_open(
     streams: &mut HashMap<u32, Stream>,
     out: &mut OutQueue,
 ) {
+    // Control target: the host asks the guest to shut down gracefully. This is
+    // the stop path that works on microvm (no ACPI), and it runs the guest's
+    // systemd shutdown so shutdown-flush.service does the final workspace sync.
+    // Ack first so the host sees the request land, then trigger the same
+    // poweroff path the tunnel-loss detector uses. No stream is inserted: there
+    // is nothing to bridge, and the tunnel dies with the guest.
+    if target == "shutdown" {
+        out.push_frame(MT_OPEN_OK, id, &[]);
+        eprintln!("valencebox-mux: host requested shutdown — powering off");
+        poweroff_now();
+        return;
+    }
     let Some(port_str) = target.strip_prefix("fwd:") else {
         out.push_frame(MT_OPEN_FAIL, id, format!("unknown target '{target}'").as_bytes());
         return;
@@ -912,10 +1015,11 @@ fn handle_host_open(
 /// Grant credit back for bytes actually written into the destination socket,
 /// in batches of at least MUX_CREDIT_BATCH (mirrors the host side).
 fn maybe_grant(s: &mut Stream, id: u32, out: &mut OutQueue) {
-    let consumed = s.received.saturating_sub(s.out_buf.len() as u64) as u32;
-    let grantable = consumed - s.unacked;
+    let consumed = s.received.saturating_sub(s.out_buf.len() as u64);
+    // Clamp to u32 (frame field width); the remainder is granted next batch.
+    let grantable = ((consumed - s.unacked).min(u32::MAX as u64)) as u32;
     if grantable >= MUX_CREDIT_BATCH {
-        s.unacked += grantable;
+        s.unacked += grantable as u64;
         out.push_frame(MT_CREDIT, id, &grantable.to_be_bytes());
     }
 }
@@ -967,6 +1071,83 @@ fn cmdline_u32(key: &str) -> Option<u32> {
         }
     }
     None
+}
+
+fn cmdline_str(key: &str) -> Option<String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+    for part in cmdline.split_whitespace() {
+        if let Some(val) = part.strip_prefix(&format!("{key}=")) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Set once the first poweroff has been launched. The host-initiated `shutdown`
+/// target and the tunnel-loss detector can BOTH fire during a single stop: the
+/// host opens `shutdown` (poweroff #1), then the tunnel drops as the guest
+/// tears down and the loss detector fires (poweroff #2). A second
+/// `systemd-run --unit=valencebox-poweroff` racing the first makes systemd log
+/// "Transaction ... is destructive" and can corrupt the shutdown transaction
+/// (observed as an intermittent `grace-timeout` on idle VMs). First caller
+/// wins; every later caller is a no-op.
+static POWEROFF_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Trigger the guest's graceful poweroff (systemd shutdown, which fires
+/// shutdown-flush.service for the final workspace sync). Shared by the
+/// tunnel-loss detector and the host-initiated `shutdown` mux target. Fires at
+/// most once per boot (see POWEROFF_ARMED).
+///
+/// The poweroff is launched with `systemd-run` into its own transient unit, NOT
+/// as a child of this daemon. The shutdown stops valencebox-mux.service (and
+/// kills its cgroup); a poweroff process living in that cgroup would be killed
+/// mid-transaction and stall the guest until the host force-kills. A detached
+/// transient unit runs the poweroff independently of this service's lifecycle.
+/// `--no-block` returns immediately so nothing lingers to be reaped.
+fn poweroff_now() {
+    // Fire exactly once: a second concurrent trigger would race the first on
+    // the shared transient unit and break the shutdown transaction.
+    if POWEROFF_ARMED.swap(true, Ordering::SeqCst) {
+        eprintln!("valencebox-mux: poweroff already initiated — ignoring duplicate trigger");
+        return;
+    }
+    let candidates: [(&str, &[&str]); 2] = [
+        (
+            "/usr/bin/systemd-run",
+            &["--collect", "--unit=valencebox-poweroff", "/usr/bin/systemctl", "--no-block", "poweroff"],
+        ),
+        ("/usr/bin/systemctl", &["--no-block", "poweroff"]),
+    ];
+    for (prog, args) in candidates {
+        match std::process::Command::new(prog).args(args).spawn() {
+            Ok(_) => return,
+            Err(_) => {
+                // The chosen mechanism is unavailable; allow a later trigger to
+                // retry rather than leaving the guard armed with no poweroff.
+                POWEROFF_ARMED.store(false, Ordering::SeqCst);
+                continue;
+            }
+        }
+    }
+    eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+}
+
+/// Tunnel-loss action (item 30). v1: "poweroff" runs the host's shutdown
+/// path from inside the guest; anything else (including the empty default
+/// when the host provides no parameter) logs only — v2 can add
+/// "wait-for-reconnect" here without touching the detector.
+fn execute_tunnel_loss(action: &str) {
+    match action {
+        "poweroff" => {
+            eprintln!("valencebox-mux: tunnel loss confirmed — powering off");
+            poweroff_now();
+        }
+        other => {
+            eprintln!("valencebox-mux: tunnel loss (action '{other}') — no action taken");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,7 @@
+import { createLogger } from "./logger";
+
+const log = createLogger({ subsystem: "shutdown" });
+
 export interface ShutdownStage {
   name: string;
   timeoutMs: number;
@@ -43,13 +47,13 @@ export class ShutdownCoordinator {
     const finish = (code: number) => {
       if (exited) return;
       exited = true;
-      console.log(`[shutdown] finished after ${Date.now() - startedAt}ms (exit=${code})`);
+      log.info(`finished after ${Date.now() - startedAt}ms (exit=${code})`);
       this.exit(code);
     };
     const watchdog = setTimeout(() => {
-      console.error(`[shutdown] overall deadline reached (${this.deadlineMs}ms)`);
+      log.error(`overall deadline reached (${this.deadlineMs}ms)`);
       try { this.forceStop(); }
-      catch (err) { console.error("[shutdown] emergency stop failed:", err); }
+      catch (err) { log.error(`emergency stop failed: ${err}`); }
       finish(1);
       deadlineReject(new Error("Shutdown deadline reached"));
     }, this.deadlineMs);
@@ -59,14 +63,14 @@ export class ShutdownCoordinator {
       for (const stage of this.stages) {
         if (exited) break;
         const stageStart = Date.now();
-        console.log(`[shutdown] ${stage.name}: starting`);
+        log.info(`${stage.name}: starting`);
         try {
           await withTimeout(Promise.race([Promise.resolve().then(stage.stop), deadline]), stage.timeoutMs, stage.name);
-          console.log(`[shutdown] ${stage.name}: complete (${Date.now() - stageStart}ms)`);
+          log.info(`${stage.name}: complete (${Date.now() - stageStart}ms)`);
         } catch (err) {
           if (exited) break;
           failed = true;
-          console.error(`[shutdown] ${stage.name}: failed (${Date.now() - stageStart}ms)`, err);
+          log.error(`${stage.name}: failed (${Date.now() - stageStart}ms): ${err}`);
         }
       }
       finish(failed ? 1 : 0);

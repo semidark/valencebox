@@ -1,29 +1,46 @@
 // Plain browser script (no imports/exports) so tsc emits no CommonJS wrapper.
 // Terminal + FitAddon come from the xterm.js UMD bundles loaded before this
 // script (globals: window.Terminal, window.FitAddon.FitAddon).
-interface RSyncStats { pushed: number; pulled: number; deleted: number; conflicts: number; bytesOut: number; bytesIn: number; throughput?: { out: number; in: number }; }
-interface RStatus {
-  phase: string;
-  bootMs?: number;
-  restored?: boolean;
-  sync?: RSyncStats;
-  net?: { relayUrl: string; policyHosts: string[]; dataPlane?: boolean };
-  ptyConnected?: boolean;
+//
+// Electron is one client among equals (design item 36): the renderer shows the
+// same VM list `vb ls` prints and drives the selected VM over the worker
+// socket via the main process. The console is the serial attach stream.
+interface RVmCondition {
+  name: string;
+  code: string;
+  message: string;
+  at: number;
+}
+interface RVmRow {
+  id: string;
+  state: string;
+  running: boolean;
+  egress: string;
+  resources: string;
+  workspace: string;
+  conditions?: RVmCondition[];
+  metaError?: string;
+}
+interface RUiStatus {
+  vms: RVmRow[];
+  selected?: string;
+  attached: boolean;
+  error?: string;
   swapCtrlCmd?: boolean;
+}
+interface ROpResult {
+  ok: boolean;
   error?: string;
 }
-interface RConflict { path: string; winner: string; at: number; }
 interface SandboxAPI {
-  getStatus(): Promise<RStatus>;
-  saveSnapshot(): Promise<void>;
-  sendInput(data: string): void;
-  onStatus(cb: (s: RStatus) => void): void;
+  getStatus(): Promise<RUiStatus>;
+  refresh(): Promise<RUiStatus>;
+  select(id: string): Promise<ROpResult>;
+  start(id: string): Promise<ROpResult>;
+  stop(id: string): Promise<ROpResult>;
+  onStatus(cb: (s: RUiStatus) => void): void;
   onSerial(cb: (chunk: string) => void): void;
-  onConflict(cb: (c: RConflict) => void): void;
-  onPtyData(cb: (chunk: Uint8Array) => void): void;
-  onPtyClosed(cb: () => void): void;
-  sendPtyInput(data: Uint8Array): void;
-  sendPtyResize(cols: number, rows: number): void;
+  sendInput(data: string): void;
   clipboardRead(): Promise<string>;
   clipboardWrite(text: string): void;
 }
@@ -31,9 +48,9 @@ declare const Terminal: any;
 declare const FitAddon: any;
 const api: SandboxAPI = (window as unknown as { sandbox: SandboxAPI }).sandbox;
 
-const $ = (id: string) => document.getElementById(id)!;
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-// ---- interactive terminal ----
+// ---- interactive terminal (serial console of the selected VM) ----
 const term = new Terminal({
   fontSize: 13,
   fontFamily: "ui-monospace, Menlo, monospace",
@@ -52,120 +69,159 @@ term.open($("term"));
 fitAddon.fit();
 (window as any).__term = term; // debug hook (same convention as the earlier window.vm)
 
-// guest serial output → terminal (boot/fallback); PTY output → terminal (primary)
-// PTY input is accepted as soon as usingPty is set, bypassing the isReady gate.
-let usingPty = false;
-let pendingPtyInput: string[] = [];
+let attached = false;
+let currentStatus: RUiStatus = { vms: [], attached: false };
+let lastSelected: string | undefined;
 // Which modifier represents the physical Ctrl key, from host config.
 // false (default, standard macOS): ctrlKey. true (swapped): metaKey.
 let swapCtrlCmd = false;
-api.onSerial((chunk) => { if (!usingPty) term.write(chunk); });
-api.onPtyData((chunk) => {
-  if (!usingPty) {
-    usingPty = true;
-    term.reset();
-    api.sendPtyResize(term.cols, term.rows);
-    for (const buf of pendingPtyInput) api.sendPtyInput(new TextEncoder().encode(buf));
-    pendingPtyInput = [];
-  }
-  term.write(chunk);
-});
-api.onPtyClosed(() => {
-  usingPty = false;
-  term.write("\r\n\x1b[33m[pty session ended — serial fallback]\x1b[0m\r\n");
-});
-let isReady = false;
+
+api.onSerial((chunk) => term.write(chunk));
 term.onData((data: string) => {
-  if (usingPty) {
-    api.sendPtyInput(new TextEncoder().encode(data));
-  } else if (isReady) {
-    api.sendInput(data);
-  }
+  if (attached) api.sendInput(data);
 });
 term.focus();
 
 const refit = () => {
   try {
     fitAddon.fit();
-    if (usingPty) api.sendPtyResize(term.cols, term.rows);
   } catch {
     /* container not laid out yet */
   }
 };
 window.addEventListener("resize", refit);
 
-// ---- status bar ----
-let debugMode = false;
-const OVERLAY_MSG: Record<string, string> = {
-  boot: "Booting…",
-  restore: "Restoring snapshot…",
-  hydrating: "Syncing files…",
-  error: "Error",
-  ready: "",
-  stopped: "Stopped",
-};
+// ---- status rendering ----
+function stateBadgeClass(state: string): string {
+  if (state === "running") return "running";
+  if (state === "starting" || state === "stopping") return "starting";
+  if (state.startsWith("failed")) return "failed";
+  return "";
+}
 
-function render(s: RStatus) {
-  swapCtrlCmd = s.swapCtrlCmd ?? false;
-  const phase = $("phase");
-  phase.textContent = s.phase + (s.restored ? " (restored)" : "");
-  phase.className = "badge" + (s.phase === "ready" ? " ready" : s.phase === "error" ? " error" : "");
-  const wasReady = isReady;
-  isReady = s.phase === "ready";
-  // Re-attach to a live PTY after a renderer reload (e.g. via DevTools):
-  // the channel persists in main, but an idle session sends no data, so
-  // without this the terminal would stay on the serial fallback.
-  if (s.ptyConnected && !usingPty) {
-    usingPty = true;
-    term.reset();
-    api.sendPtyResize(term.cols, term.rows);
+let errorTimer: ReturnType<typeof setTimeout> | undefined;
+function showError(msg: string): void {
+  $("error").textContent = msg;
+  if (errorTimer) clearTimeout(errorTimer);
+  errorTimer = setTimeout(() => $("error").textContent = "", 8_000);
+}
+
+function renderVmList(s: RUiStatus): void {
+  const list = $("vm-list");
+  list.textContent = "";
+  if (!s.vms.length) {
+    const div = document.createElement("div");
+    div.className = "empty";
+    div.textContent = "no vms — create one: vb create <id> --workspace <dir>";
+    list.appendChild(div);
+    return;
   }
+  for (const vm of s.vms) {
+    const row = document.createElement("div");
+    row.className = "vm-row" + (vm.id === s.selected ? " selected" : "");
+    const head = document.createElement("div");
+    const idEl = document.createElement("span");
+    idEl.className = "vm-id";
+    idEl.textContent = vm.id;
+    const badge = document.createElement("span");
+    badge.className = "badge " + stateBadgeClass(vm.state);
+    badge.textContent = vm.state;
+    badge.style.marginLeft = "8px";
+    head.appendChild(idEl);
+    head.appendChild(badge);
+    const line1 = document.createElement("div");
+    line1.className = "vm-line";
+    line1.textContent = `${vm.egress} · ${vm.resources}`;
+    const line2 = document.createElement("div");
+    line2.className = "vm-line";
+    line2.textContent = vm.workspace;
+    row.appendChild(head);
+    row.appendChild(line1);
+    row.appendChild(line2);
+    // Structured VM conditions from the worker (design item 4(c)/5): same
+    // shape `vb ls` prints, so host and UI agree on what a VM reports.
+    for (const c of vm.conditions ?? []) {
+      const cond = document.createElement("div");
+      cond.className = "vm-line vm-condition";
+      cond.textContent = `! ${c.name}/${c.code}: ${c.message}`;
+      row.appendChild(cond);
+    }
+    row.addEventListener("click", () => {
+      void api.select(vm.id).then((r) => {
+        if (!r.ok && r.error) showError(r.error);
+      });
+    });
+    list.appendChild(row);
+  }
+}
+
+function render(s: RUiStatus): void {
+  currentStatus = s;
+  swapCtrlCmd = s.swapCtrlCmd ?? false;
+  renderVmList(s);
+
+  const sel = s.vms.find((v) => v.id === s.selected);
+  const badge = $("sel");
+  badge.textContent = sel ? `${sel.id} · ${sel.state}` : "no vm";
+  badge.className = "badge " + (sel ? stateBadgeClass(sel.state) : "");
+  // A newly selected VM starts a clean terminal (the old console is gone).
+  if (s.selected !== lastSelected) {
+    lastSelected = s.selected;
+    term.reset();
+    if (s.selected) term.write(`\x1b[90m[console: ${s.selected}]\x1b[0m\r\n`);
+  }
+  attached = s.attached;
+  $<HTMLButtonElement>("start-btn").disabled = !sel || sel.running;
+  $<HTMLButtonElement>("stop-btn").disabled = !sel || !sel.running;
+
   const overlay = $("overlay");
-  if (isReady) {
+  if (s.attached) {
     overlay.classList.add("hidden");
   } else {
     overlay.classList.remove("hidden");
-    $("overlay-text").textContent = OVERLAY_MSG[s.phase] || "Waiting…";
+    $("overlay-text").textContent = s.error
+      ? s.error
+      : !sel
+        ? "No VM selected"
+        : sel.state === "running"
+          ? "Connecting…"
+          : sel.state === "starting"
+            ? "Booting…"
+            : `VM ${sel.state} — press Start`;
   }
-  if (wasReady && !isReady) {
-    debugMode = false;
-    $("debug-btn").textContent = "Debug";
-  }
-  if (s.bootMs) $("boot").textContent = (s.bootMs / 1000).toFixed(1) + "s";
-  if (s.sync) {
-    $("pushed").textContent = String(s.sync.pushed);
-    $("pulled").textContent = String(s.sync.pulled);
-    $("deleted").textContent = String(s.sync.deleted);
-    $("conflicts-n").textContent = String(s.sync.conflicts);
-    if (s.sync.throughput) {
-      const fmt = (v: number) =>
-        v >= 1_000_000
-          ? (v / 1_000_000).toFixed(1) + " MB/s"
-          : v >= 1_000
-            ? (v / 1_000).toFixed(1) + " KB/s"
-            : v + " B/s";
-      $("sync-speed").textContent = `↑${fmt(s.sync.throughput.out)} ↓${fmt(s.sync.throughput.in)}`;
-    } else {
-      $("sync-speed").textContent = "–";
-    }
-  }
-  $("net").textContent = s.net
-    ? `${s.net.policyHosts.length} hosts${s.net.dataPlane ? " +dp" : ""}`
-    : "off";
-  if (s.error) term.write(`\r\n\x1b[31m[error] ${s.error}\x1b[0m\r\n`);
 }
 
 api.onStatus(render);
-api.onConflict((c) => {
-  const el = $("conflicts");
-  el.textContent = `⚠ conflict: ${c.path} — ${c.winner} won @ ${new Date(c.at).toLocaleTimeString()}\n` + el.textContent;
-});
 
-$("snap").addEventListener("click", () => {
-  if (isReady) api.saveSnapshot();
+$("start-btn").addEventListener("click", () => {
+  const id = currentStatus.selected;
+  if (!id) return;
+  const btn = $<HTMLButtonElement>("start-btn");
+  btn.disabled = true;
+  btn.textContent = "Starting…";
+  void api.start(id).then((r) => {
+    btn.textContent = "Start";
+    if (!r.ok) {
+      showError(r.error ?? "start failed");
+      void api.refresh().then(render);
+    }
+  });
 });
-
-term.focus();
+$("stop-btn").addEventListener("click", () => {
+  const id = currentStatus.selected;
+  if (!id) return;
+  const btn = $<HTMLButtonElement>("stop-btn");
+  btn.disabled = true;
+  btn.textContent = "Stopping…";
+  void api.stop(id).then((r) => {
+    btn.textContent = "Stop";
+    if (!r.ok) {
+      showError(r.error ?? "stop failed");
+      void api.refresh().then(render);
+    }
+  });
+});
+$("refresh-btn").addEventListener("click", () => void api.refresh().then(render));
 
 // Custom key routing. `swapCtrlCmd` (from host config) selects which modifier
 // represents the physical Ctrl key for terminal control:
@@ -197,8 +253,7 @@ term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
   // Terminal control chars: physical Ctrl + A–Z.
   if (termCtrl && !e.shiftKey && e.keyCode >= 65 && e.keyCode <= 90) {
     const ch = String.fromCharCode(e.keyCode - 64);
-    if (usingPty) api.sendPtyInput(new TextEncoder().encode(ch));
-    else if (isReady) api.sendInput(ch);
+    if (attached) api.sendInput(ch);
     return false;
   }
   // Suppress physical Cmd + A–Z so xterm doesn't send control chars for it.
@@ -207,23 +262,6 @@ term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
   }
   // Everything else (arrows, Enter, Tab, Escape, …) → let xterm handle it.
   return true;
-});
-
-$("debug-btn").addEventListener("click", (e) => {
-  e.stopPropagation();
-  debugMode = !debugMode;
-  const overlay = $("overlay");
-  if (debugMode) {
-    overlay.style.backdropFilter = "none";
-    (overlay.style as any).webkitBackdropFilter = "none";
-    overlay.style.background = "transparent";
-    $("debug-btn").textContent = "Hide";
-  } else {
-    overlay.style.backdropFilter = "";
-    (overlay.style as any).webkitBackdropFilter = "";
-    overlay.style.background = "";
-    $("debug-btn").textContent = "Debug";
-  }
 });
 
 api.getStatus().then((s) => s && render(s));

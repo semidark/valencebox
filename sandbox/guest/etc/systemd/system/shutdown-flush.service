@@ -1,0 +1,39 @@
+# Final workspace sync flush on shutdown (design item 31). The running sync
+# loop prefers the HOST (/host-workspace) — correct while it runs, but the
+# final push must prefer the GUEST (/workspace) or conflicts would resolve
+# toward the host and discard exactly the guest edits this flush exists to
+# save. See usr/local/libexec/shutdown-flush.sh for the dedicated profile.
+#
+# Shutdown ordering (systemd stops in reverse of start order):
+#   Before=workspace-sync.service  -> at shutdown, the sync loop stops
+#       FIRST (its stop is synchronous), so the flush never races a second
+#       unison on the same tree. Stopping that unit also kills the davfs
+#       daemon it owns (cgroup kill), so the flush script remounts the share
+#       itself before pushing.
+#   After=mount-share valencebox-mux -> at shutdown, this stops BEFORE the
+#       workspace umount and BEFORE the mux tunnel (the flush's WebDAV I/O
+#       rides the tunnel and both mounts).
+#
+# The worker's stop grace bounds the whole guest shutdown (QMP powerdown ->
+# awaitQemuExit(stopGraceMs) -> force kill). TimeoutStopSec keeps a hung
+# flush strictly inside that budget; if it is cut off, the worker's stop
+# reports "final flush incomplete; host dir may lack the last edits".
+[Unit]
+Description=Final workspace sync flush (guest wins)
+# DefaultDependencies stay ON: the implicit Conflicts=/Before=shutdown.target
+# edges are what make this unit's ExecStop run at shutdown at all.
+After=mount-share.service valencebox-mux.service
+Before=workspace-sync.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Run the flush's temporary davfs mount in a private mount namespace so PID 1
+# never synthesizes or mutates a host\x2dworkspace.mount unit during shutdown.
+PrivateMounts=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/libexec/shutdown-flush.sh
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

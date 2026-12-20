@@ -1,0 +1,35 @@
+# Fast-suite CI (design P0 item 2). VM-dependent suites (test:boot*, test:qmp,
+# test:worker.integration, test:multi-vm-isolation) stay manual until runners
+# get KVM; this job runs exactly the umbrella `npm test` set
+# (test:unit + test:egress + test:share + test:cli — no Electron, no VM).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sandbox
+    env:
+      # Fast suites never launch Electron; skip the binary download.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Node 24 LTS pin (spike F4/F-M3: Node 26 + npm 11 break the
+          # electron install); enforced at install via sandbox/.npmrc.
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sandbox/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Fast tests
+        run: npm test

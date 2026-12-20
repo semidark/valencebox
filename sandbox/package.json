@@ -3,27 +3,41 @@
   "version": "0.1.0",
   "description": "Secure QEMU microVM coding sandbox for an AI agent (Electron)",
   "main": "dist/main/main.js",
+  "bin": {
+    "vb": "dist/cli/vb.js"
+  },
   "private": true,
   "license": "AGPL-3.0-only",
   "scripts": {
     "build": "tsc -p . && node scripts/copy-renderer.js",
     "start": "npm run build && electron .",
     "start:no-sandbox": "npm run build && electron . --no-sandbox",
-    "test:unit": "tsx test/guest-profile.unit.ts && tsx test/golden-args.unit.ts && tsx test/config.unit.ts",
+    "test": "npm run test:typecheck && npm run test:unit && npm run test:egress && npm run test:share && npm run test:cli",
+    "test:typecheck": "tsc -p tsconfig.test.json",
+    "test:unit": "tsx test/guest-profile.unit.ts && tsx test/golden-args.unit.ts && tsx test/config.unit.ts && tsx test/state.unit.ts && tsx test/mux-rpc.unit.ts && tsx test/seed.unit.ts && tsx test/registry.unit.ts && tsx test/reconcile.unit.ts && tsx test/arbitration.unit.ts && tsx test/port-forwards.unit.ts && tsx test/client.unit.ts && tsx test/boundary.unit.ts",
+    "test:boundary": "tsx test/boundary.unit.ts",
     "test:egress": "tsx test/egress-proxy.unit.ts && tsx test/egress-mux.unit.ts && tsx test/mux-channel.unit.ts",
     "test:egress:integration": "tsx test/egress-proxy.integration.ts",
     "test:qmp": "tsx test/qmp.test.ts",
     "test:shutdown": "npm run build && tsx test/shutdown.test.ts && electron test/shutdown.electron.js",
     "test:share": "tsx test/share.test.ts",
+    "test:cli": "npm run build && tsx test/cli.test.ts",
     "test:boot": "tsx test/boot.test.ts",
     "test:boot:strict": "tsx test/boot-strict.test.ts",
     "test:boot:strict:portable": "tsx test/boot-strict-portable.test.ts",
     "test:bench": "tsx test/bench-tunnel.ts",
+    "test:worker.integration": "npm run build && tsx test/worker.integration.ts",
+    "test:multi-vm-isolation": "npm run build && tsx test/multi-vm-isolation.test.ts",
+    "test:guest-mux": "cargo test --release --manifest-path guest/guest-mux/Cargo.toml && tsx test/guest-mux.integration.ts",
     "test:ui": "electron test/ui-smoke.js",
+    "test:ui:no-sandbox": "electron test/ui-smoke.js --no-sandbox",
     "images": "./scripts/build-guest.sh",
     "images:all": "./scripts/build-guest.sh --arch amd64 && ./scripts/build-guest.sh --arch arm64",
     "build:qemu": "bash ../scripts/build-qemu.sh",
     "build:qemu:win": "pwsh ../scripts/build-qemu.ps1"
+  },
+  "engines": {
+    "node": ">=24 <25"
   },
   "dependencies": {
     "@mercuryworkshop/wisp-js": "^0.4.1",
@@ -35,6 +49,7 @@
     "@xterm/xterm": "^6.0.0",
     "blakejs": "^1.2.1",
     "chokidar": "^4.0.0",
+    "express": "^5.2.1",
     "nephele": "^1.0.0-alpha.67",
     "selfsigned": "5.5.0",
     "ws": "^8.18.0"
@@ -50,7 +65,8 @@
   "allowScripts": {
     "@mongodb-js/zstd@2.0.1": true,
     "bufferutil@4.1.0": true,
-    "electron@37.10.3": true,
-    "esbuild@0.28.1": true
+    "electron@38.8.6": true,
+    "esbuild@0.28.1": true,
+    "fsevents@2.3.3": false
   }
 }

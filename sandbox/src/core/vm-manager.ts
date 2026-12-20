@@ -2,15 +2,22 @@ import { EventEmitter } from "events";
 import * as net from "net";
 import { QemuProcess, QemuOptions } from "./qemu";
 import { GuestProfile } from "./guest-profile";
+import { Paths } from "./paths";
 import { PortForward } from "../config";
 import { PtyChannel } from "./pty-channel";
 import { MuxChannel } from "./mux-channel";
+import { createLogger } from "./logger";
+
+const muxLog = createLogger({ subsystem: "mux" });
+const ptyLog = createLogger({ subsystem: "pty" });
 
 
 export interface VmManagerOptions {
   memoryMB: number;
   smp: number;
   tmpDir: string;
+  /** Injected host-location resolver (passed through to QemuProcess). */
+  paths: Paths;
   accel?: "auto" | "kvm" | "hvf" | "whpx" | "tcg";
   guestProfile: GuestProfile;
   kernel?: string;
@@ -25,10 +32,15 @@ export interface VmManagerOptions {
   proxyToken?: string;
   proxySecrets?: string;
   mitmCaFile?: string;
-  balloonMinMb?: number;
+  /** Read-only base under the root overlay (explicit -blockdev base node). */
+  baseImage?: string;
+  /** Cloud-init seed attached as virtio-blk index 2 (item 26a/27). */
+  seedImage?: string;
+  /** Guest tunnel-loss action (cmdline; item 27). */
+  tunnelLoss?: string;
+  /** Cooperative-balloon floor in MB (HostConfig.balloonFloorMb, default 512). */
+  balloonFloorMb?: number;
   portForwards: PortForward[];
-  /** Strict network containment: -nic none + virtio-serial mux tunnel. */
-  strictNet?: boolean;
 }
 
 export class VmManager extends EventEmitter {
@@ -104,13 +116,13 @@ export class VmManager extends EventEmitter {
     return this._serialLog;
   }
 
-  private get balloonMinMb(): number {
-    return this.opts.balloonMinMb ?? 2048;
+  private get balloonFloorMb(): number {
+    return this.opts.balloonFloorMb ?? 512;
   }
 
-  /** Set balloon target in MB. Clamped to [balloonMinMb, memoryMB]. */
+  /** Set balloon target in MB. Clamped to [balloonFloorMb, memoryMB]. */
   async setBalloon(mb: number): Promise<void> {
-    const clamped = Math.max(this.balloonMinMb, Math.min(this.opts.memoryMB, mb));
+    const clamped = Math.max(this.balloonFloorMb, Math.min(this.opts.memoryMB, mb));
     await this.qemu.qmp?.setBalloon(clamped);
   }
 
@@ -135,7 +147,7 @@ export class VmManager extends EventEmitter {
     const transport = this.qemu.muxTransport;
     if (!transport) return;
     this.muxChannel = new MuxChannel("host", transport);
-    this.muxChannel.on("error", (err) => console.error("[mux] channel error:", err));
+    this.muxChannel.on("error", (err) => muxLog.error(`channel error: ${err}`));
     this.muxChannel.on("ready", () => this.emit("mux:ready"));
     this.muxChannel.on("closed", () => this.emit("mux:closed"));
     this.muxChannel.connect();
@@ -145,7 +157,7 @@ export class VmManager extends EventEmitter {
   async getBalloon(): Promise<{ currentMB: number; ceilingMB: number; minMB: number } | null> {
     if (!this.qemu.qmp?.connected) return null;
     const result = await this.qemu.qmp.queryBalloon();
-    return { currentMB: Math.round(result.actual / (1024 * 1024)), ceilingMB: this.opts.memoryMB, minMB: this.balloonMinMb };
+    return { currentMB: Math.round(result.actual / (1024 * 1024)), ceilingMB: this.opts.memoryMB, minMB: this.balloonFloorMb };
   }
 
   /** Wait for a regex match in the serial log. Returns the full matched text. */
@@ -171,7 +183,7 @@ export class VmManager extends EventEmitter {
     this.ptyChannel = new PtyChannel(transport);
     this.ptyChannel.on("data", (chunk: Uint8Array) => this.emit("pty:data", chunk));
     this.ptyChannel.on("closed", () => this.emit("pty:closed"));
-    this.ptyChannel.on("error", (err) => console.error("[pty] channel error:", err));
+    this.ptyChannel.on("error", (err) => ptyLog.error(`channel error: ${err}`));
     this.ptyChannel.connect();
   }
 

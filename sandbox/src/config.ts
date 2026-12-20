@@ -1,5 +1,14 @@
+import * as fs from "fs";
 import * as net from "net";
-import { GuestArch } from "./main/guest-profile";
+import * as path from "path";
+
+/**
+ * Guest architecture. Defined in the config schema layer (not in the engine)
+ * so config loading never depends on the core — the old `config.ts` →
+ * `main/guest-profile` import was a layering inversion (design P1 item 11);
+ * `core/guest-profile` re-exports this type.
+ */
+export type GuestArch = "x86_64" | "aarch64";
 
 // ---- Egress proxy types ----
 
@@ -52,9 +61,6 @@ export interface EgressConfig {
   /** If true, bypass all filtering (open egress). Default false. */
   allowAll?: boolean;
 
-  /** Explicit proxy listen port. Default 0 (OS assigns a random available port). */
-  listenPort?: number;
-
   /** Enable MITM TLS interception for secret injection. Default false. */
   enableMitm?: boolean;
 
@@ -83,30 +89,12 @@ export interface EgressConfig {
   rateLimitPerMin?: number;
 
   /**
-   * Host interface the proxy binds to. Default "0.0.0.0" so the guest can reach
-   * it via the SLIRP gateway (10.0.2.2). Set to "127.0.0.1" to restrict to
-   * loopback only if your SLIRP setup delivers guest connections via loopback.
-   * In strict network mode (egress.enforce, default true on verified platforms)
-   * the default becomes "127.0.0.1": the guest reaches the proxy through the
-   * virtio-serial mux tunnel, not through SLIRP.
+   * DROPPED knobs (strict-only, design P1 item 11): `listenHost` and
+   * `enforce` no longer exist. The proxy always binds 127.0.0.1 (the guest
+   * reaches it through the mux tunnel), and strict containment is the only
+   * mode — there is no SLIRP fallback to opt into. Setting either key is a
+   * config error (validateNetworkConfig) with a removal message.
    */
-  listenHost?: string;
-
-  /**
-   * Strict network containment. When true (the default on verified platforms),
-   * the VM boots with `-nic none`: no SLIRP, no guest NIC, no UDP, no ICMP.
-   * The only guest↔host data path is a multiplexed virtio-serial tunnel, and
-   * all guest egress is forced through EgressProxy where host policy applies.
-   * TCP port forwards are implemented as host-initiated mux streams.
-   *
-   * Set false to opt in to the legacy SLIRP path (unrestricted guest network
-   * with proxy environment variables steering cooperating clients).
-   *
-   * On platforms where the tunnel is not yet verified (macOS, Windows) a
-   * requested strict mode falls back to legacy SLIRP with a warning — never a
-   * silent strict boot.
-   */
-  enforce?: boolean;
 
   /**
    * Optional corporate/parent HTTP proxy (e.g. `http://proxy.corp.example:8080`,
@@ -358,10 +346,9 @@ export interface EgressRuntimeConfig {
   maxConnections: number;
   /** Max requests per client IP per minute; 0 = unlimited. */
   rateLimitPerMin: number;
-  /** Interface the proxy binds to. */
-  listenHost: string;
-  /** Parsed upstream proxy for host-side chaining, or undefined. */
-  upstreamProxy?: UpstreamProxy;
+  /** Parsed upstream proxy for host-side chaining (or raw URL; the proxy
+   *  constructor parses it), or undefined. */
+  upstreamProxy?: UpstreamProxy | string;
   /** Parsed no_proxy exception set (or raw spec); loopback always appended. */
   upstreamNoProxy?: UpstreamNoProxySet | string | string[];
 }
@@ -369,11 +356,21 @@ export interface EgressRuntimeConfig {
 // ---- Port forwarding ----
 
 export interface PortForward {
-  /** Host port to listen on (1–65535). */
-  hostPort: number;
+  /**
+   * Legacy TCP listener port (1–65535) for the Electron in-process path.
+   * Strict-mode workers bind NO TCP listener: forwards are per-VM Unix
+   * sockets in the VM runtime dir (design item 28). Optional; when absent
+   * the socket name is `ssh` for guestPort 22, else `fwd-<guestPort>`.
+   */
+  hostPort?: number;
   /** Guest port to forward to (1–65535). */
   guestPort: number;
-  /** Host bind address. Default "127.0.0.1" for security. */
+  /**
+   * Socket name: the forward binds `<runtimeDir>/<name>.sock`. Must match
+   * ^[a-z0-9-]{1,64}$. Defaults to "ssh" for guestPort 22, else "fwd-<port>".
+   */
+  name?: string;
+  /** Host bind address (legacy TCP path). Default "127.0.0.1" for security. */
   hostIp?: string;
   /** Protocol: "tcp" (default) or "udp". */
   protocol?: "tcp" | "udp";
@@ -389,7 +386,20 @@ export interface SandboxAppConfig {
   workspaceDir?: string;
   memMb?: number;
   smp?: number;
-  balloonMinMb?: number;
+  /**
+   * Cooperative-balloon floor per VM in MB (HostConfig key, default 512).
+   * Replaces the old `balloonMinMb` (which defaulted to 2048 and made dynamic
+   * reclamation impossible); the old key is rejected with a rename message.
+   */
+  balloonFloorMb?: number;
+
+  /**
+   * Outer stop grace in ms (design item 21): QMP powerdown, the guest runs
+   * its final unison flush, and only after this window QEMU is killed with
+   * reason `grace-timeout`. Default 120000 (2 min); accepted range
+   * 1000–600000.
+   */
+  stopGraceMs?: number;
 
   /**
    * Set false to disable Chromium GPU acceleration (app.disableHardwareAcceleration()).
@@ -431,23 +441,136 @@ export interface SandboxAppConfig {
 }
 
 /**
+ * Fail-closed config load error: names the file and, for JSON syntax errors,
+ * the parse position. Surfaced to the user verbatim (dialog + log line).
+ */
+export class ConfigLoadError extends Error {
+  constructor(message: string, readonly filePath: string) {
+    super(message);
+    this.name = "ConfigLoadError";
+  }
+}
+
+/**
+ * Fail-closed app config loader (design P0 item 3).
+ *
+ * A missing file means "no config" (documented defaults). A file that exists
+ * but cannot be read, is not valid JSON, or is not a JSON object THROWS with
+ * the file path and parse position — it never silently returns `{}`, because
+ * `{}` means "open egress, no policy": a typo'd config must not boot a VM
+ * with less containment than the user configured.
+ */
+export function loadAppConfigFile(root: string): SandboxAppConfig {
+  return loadAppConfigFromPath(path.join(root, "sandbox.config.json"));
+}
+
+/** Fail-closed load of an EXPLICIT config file path (missing file = `{}`). */
+export function loadAppConfigFromPath(p: string): SandboxAppConfig {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(p, "utf8");
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return {};
+    throw new ConfigLoadError(
+      `${p}: cannot read config file: ${err.message}`, p,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: any) {
+    // V8 SyntaxErrors carry "in JSON at position N" — keep it: the user needs
+    // the exact spot in the file, not just "invalid JSON".
+    const pos = /position (\d+)/.exec(err.message)?.[1];
+    const where = pos !== undefined ? ` at position ${pos}` : "";
+    throw new ConfigLoadError(
+      `${p}: invalid JSON${where}: ${err.message}`, p,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConfigLoadError(
+      `${p}: config must be a JSON object (got ${Array.isArray(parsed) ? "array" : typeof parsed})`, p,
+    );
+  }
+  const cfg = parsed as SandboxAppConfig;
+  // Light shape checks (full schema validation is P1 item 11's validator).
+  // These catch the dangerous typos: a mangled `egress` block must not boot
+  // with policy=none, and a mangled `portForwards` must not silently drop.
+  if (cfg.egress !== undefined && (cfg.egress === null || typeof cfg.egress !== "object" || Array.isArray(cfg.egress))) {
+    throw new ConfigLoadError(`${p}: "egress" must be an object`, p);
+  }
+  if (cfg.portForwards !== undefined && !Array.isArray(cfg.portForwards)) {
+    throw new ConfigLoadError(`${p}: "portForwards" must be an array`, p);
+  }
+  return cfg;
+}
+
+/**
+ * Host-level config source precedence (design "HostConfig"): `--config` flag >
+ * VALENCEBOX_CONFIG env > `<state-dir>/sandbox.config.json`. Fail-closed like
+ * every other config read; returns the source path for error messages.
+ */
+export function resolveAppConfig(opts: { configFlag?: string; stateDir: string }): {
+  cfg: SandboxAppConfig;
+  source: string;
+} {
+  const p =
+    opts.configFlag ?? process.env.VALENCEBOX_CONFIG ?? path.join(opts.stateDir, "sandbox.config.json");
+  return { cfg: loadAppConfigFromPath(p), source: p };
+}
+
+/**
  * Fail-closed network config validation. Runs on the loaded config (not the
  * silent JSON fallback) before the VM is started. Throws with a clear message
  * when the configuration cannot be honored — the VM refuses to start.
+ *
+ * Strict-only (design P1 item 11): the dropped knobs (`egress.listenPort`,
+ * `egress.listenHost`, `egress.enforce`, `balloonMinMb`) are rejected with
+ * actionable removal/rename messages, and UDP port forwards are always a
+ * config error (strict mode has no UDP path).
  */
 export function validateNetworkConfig(cfg: SandboxAppConfig): void {
-  const egress = cfg.egress ?? {};
-  const enforce = egress.enforce ?? true;
+  const egress = cfg.egress as (EgressConfig & Record<string, unknown>) | undefined ?? {};
 
-  if (enforce) {
-    for (const fwd of cfg.portForwards ?? []) {
-      if ((fwd.protocol ?? "tcp") !== "tcp") {
-        throw new Error(
-          `strict network mode (egress.enforce) does not support protocol: "udp" ` +
-          `port forwards (hostPort ${fwd.hostPort} → guestPort ${fwd.guestPort}). ` +
-          `Remove the rule or set egress.enforce: false for legacy SLIRP networking.`
-        );
-      }
+  for (const dropped of ["listenPort", "listenHost", "enforce"] as const) {
+    if (egress[dropped] !== undefined) {
+      throw new Error(
+        `egress.${dropped} is no longer supported: strict network containment is the only mode ` +
+        `(the proxy binds 127.0.0.1 and all guest egress rides the mux tunnel). ` +
+        `Remove "egress.${dropped}" from sandbox.config.json.`
+      );
+    }
+  }
+
+  if ((cfg as Record<string, unknown>).balloonMinMb !== undefined) {
+    throw new Error(
+      `balloonMinMb was renamed to balloonFloorMb (default 512). ` +
+      `Replace "balloonMinMb": ${JSON.stringify((cfg as Record<string, unknown>).balloonMinMb)} ` +
+      `with "balloonFloorMb" in sandbox.config.json.`
+    );
+  }
+
+  for (const fwd of cfg.portForwards ?? []) {
+    if ((fwd.protocol ?? "tcp") !== "tcp") {
+      throw new Error(
+        `protocol: "udp" port forwards are not supported: strict network containment has no UDP path ` +
+        `(guestPort ${fwd.guestPort}${fwd.hostPort !== undefined ? `, hostPort ${fwd.hostPort}` : ""}). Remove the rule.`
+      );
+    }
+    // Fail-closed shape checks: a mangled forward must abort startup, not
+    // silently bind nothing (item 28: the socket name is the forward's
+    // identity, so it must be a safe file-name component).
+    if (!Number.isInteger(fwd.guestPort) || fwd.guestPort < 1 || fwd.guestPort > 65535) {
+      throw new Error(`portForwards: guestPort must be an integer 1-65535 (got ${JSON.stringify(fwd.guestPort)}).`);
+    }
+    if (fwd.hostPort !== undefined && (!Number.isInteger(fwd.hostPort) || fwd.hostPort < 1 || fwd.hostPort > 65535)) {
+      throw new Error(`portForwards: hostPort must be an integer 1-65535 when present (got ${JSON.stringify(fwd.hostPort)}).`);
+    }
+    if (fwd.name !== undefined && !/^[a-z0-9-]{1,64}$/.test(fwd.name)) {
+      throw new Error(
+        `portForwards: name must match ^[a-z0-9-]{1,64}$ (got ${JSON.stringify(fwd.name)}); ` +
+        `it names the forward's Unix socket in the VM runtime dir.`
+      );
     }
   }
 
