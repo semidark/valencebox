@@ -116,6 +116,11 @@ an unrelated test workspace, then verify:
 The existing portable boot suite tests source/development assets and debug SSH;
 it is **not** a replacement for these packaged lifecycle gates.
 
+Platform gate status: Linux/x64 and macOS/arm64 green. win32/x64 went green on
+2026-12-20 (packaged CLI lifecycle, packaged UI run, WHPX strict boot; SAC
+disabled locally for the test run only) — full evidence in
+`docs/win32-results.md`. Windows signing/SAC (F9) remains a release blocker.
+
 ### SSH credentials
 
 The current guest builder bakes the `vm-debug` public key into images, while
