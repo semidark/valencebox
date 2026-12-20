@@ -543,3 +543,36 @@ apt guard holds), workspace sync verified both directions on HVF, `vb stop`/`vb 
   comment claiming it does is inaccurate). Pre-fix, the macOS HVF gate only looked green
   because of its fast boot (a slow HVF boot with a late host write would have hit the same
   deadlock); the heartbeat removes that dependence.
+
+### 7.7 CI post-merge: typecheck gate + required check — 2026-12-20
+
+**PR #11 merged with red CI** (no required check existed on `main`): all 4 CI
+runs (3 on the PR, 1 post-merge) failed in `npm test` → `test:typecheck`:
+
+```
+test/boot-strict-portable.test.ts(309,51): error TS18048: 'share' is possibly 'undefined'.
+```
+
+- **Root cause:** the host-side share probe from `082df5d` reads `share.port`
+  inside its `probeShare` closure, but `share` is declared
+  `let share: HttpShare | undefined` and TS cannot narrow captured variables
+  across closures. `082df5d` was pushed from the macOS leg without a local
+  `npm test` at that commit (the §7.6 gate ran at base `b65c294`, before it).
+  No platform ever typechecked it; CI caught it every time, but nothing
+  enforced CI.
+- **Fix 1 (`8107840`):** the probe now uses `shareCfg.port` — provably the same
+  value (`HttpShare.start()` resolves `{ port: this.port, token: this.token }`)
+  and typed non-null.
+- **Fix 2 (`5d7e234`):** `client.unit.ts` was the only `test:unit` member that
+  hard-threw on the absent staged QEMU build (`registry`/`reconcile`/
+  `arbitration` already skip). Wrapped in the same try/catch-skip pattern;
+  verified by hiding the local QEMU build (prints "staged qemu-img missing —
+  SKIPPING client lifecycle tests", exit 0). The connect-refusal + RPC
+  contract half of the suite still runs everywhere.
+- **Merge record:** PR #12 (both fixes) merged `f2b16c2`; CI green on the PR
+  and on the post-merge `main` run (run 50600734957).
+- **Protection (now enforced):** `main` requires the `fast` CI check, strict
+  up-to-date base, admins not exempt. The first-config context `CI / fast` did
+  not match the registered check name `fast` — PR #12 showed
+  `mergeStateStatus: BLOCKED` until corrected, which proved the gate actually
+  blocks. Direct pushes to `main` are rejected; all changes go through PRs.
