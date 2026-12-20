@@ -306,7 +306,7 @@ async function main() {
     const probeShare = async (tag: string) => {
       try {
         const cred = Buffer.from(`valence:${shareCfg.token}`).toString("base64");
-        const r = await fetch(`http://127.0.0.1:${share.port}/host-to-guest.txt`, {
+        const r = await fetch(`http://127.0.0.1:${shareCfg.port}/host-to-guest.txt`, {
           headers: { Authorization: `Basic ${cred}` },
         });
         const body = r.ok ? (await r.text()).trim() : "";
