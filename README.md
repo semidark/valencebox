@@ -1,16 +1,18 @@
 # ValenceBox
 
 > [!NOTE]
-> **Experimental**
->
-> ValenceBox runs QEMU-backed x86-64 or aarch64 Linux microVMs as isolated
-> coding sandboxes for an AI agent — native-speed file I/O against a real ext4
-> disk, bidirectional host↔guest file sync, and controlled network egress.
+> **Cross-platform and packaged.** ValenceBox runs QEMU-backed x86-64 or
+> aarch64 Linux microVMs as isolated coding sandboxes for an AI agent —
+> native-speed file I/O against a real ext4 disk, bidirectional host↔guest
+> file sync, and controlled network egress.
 > **Strict network containment is the only mode** on every platform: each VM
 > boots with no NIC at all, and every byte of guest egress is forced through a
-> host-side proxy over a multiplexed virtio-serial tunnel. This is not a
-> security audit; see [`sandbox/HARDENING.md`](sandbox/HARDENING.md) for
-> implementation limits.
+> host-side proxy over a multiplexed virtio-serial tunnel. Directory packaging
+> is verified on Linux (x64), macOS (arm64) and Windows (x64), including
+> strict-mode boot gates on each platform. Windows Authenticode signing is in
+> progress (see [`CODE_SIGNING.md`](CODE_SIGNING.md)). This is not a security
+> audit; see [`sandbox/HARDENING.md`](sandbox/HARDENING.md) for implementation
+> limits.
 
 Each VM is an Ubuntu 24.04 guest under QEMU (KVM / WHPX / HVF / TCG). Several
 named VMs run side by side on one host, driven from the `vb` CLI, scripts, or
@@ -41,6 +43,16 @@ client**, and quitting Electron never stops a VM.
   overlay over a content-addressed base); RAM and device state do not
   survive a stop.
 
+## Releases
+
+- **v0.1.0** (2026-12-20) — first tagged release: P0 directory-packaging
+  milestone. Packaging, validators and strict-mode boot are verified on
+  Linux/x64, macOS/arm64 and Windows/x64 (evidence:
+  [`sandbox/docs/packaging.md`](sandbox/docs/packaging.md),
+  [`sandbox/docs/win32-results.md`](sandbox/docs/win32-results.md)). Source
+  only — no installers or signed binaries yet; Windows Authenticode signing
+  is in progress (see [`CODE_SIGNING.md`](CODE_SIGNING.md)).
+
 ## Requirements
 
 - **Node 24 LTS** (`engine-strict` refuses anything else)
@@ -68,8 +80,9 @@ node dist/cli/vb.js ssh web
 node dist/cli/vb.js stop web
 ```
 
-`vb` is dev-only until packaging exists (`npm link` or
-`node dist/cli/vb.js`). The Electron app (`npm start`) is an optional client
+`vb` is the primary interface and ships inside the packaged app
+(`resources/app/dist/cli/vb.js`); for development use `npm link` or
+`node dist/cli/vb.js`. The Electron app (`npm start`) is an optional client
 that enumerates the registry and shows a serial console — it can always be
 replaced by `vb`. On Linux dev machines without a SUID `chrome-sandbox`
 binary, use `npm run start:no-sandbox`.
@@ -123,6 +136,12 @@ succeeds. See [`sandbox/docs/qemu.md`](sandbox/docs/qemu.md).
 AGPL-3.0-only — see [`LICENSE`](LICENSE). Third-party attributions (xterm.js,
 QEMU firmware blobs) are listed in
 [`sandbox/THIRD_PARTY_LICENSES.md`](sandbox/THIRD_PARTY_LICENSES.md).
+
+## Community
+
+- [Code of Conduct](CODE_OF_CONDUCT.md) — participation guidelines
+- [Code signing policy](CODE_SIGNING.md) — how release artifacts are signed
+  (SignPath.io OSS program)
 
 ## Codeindex
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/semidark/valencebox)

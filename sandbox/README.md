@@ -1,11 +1,15 @@
 # ValenceBox
 
-An experimental multi-VM coding sandbox for AI agents. Each VM is an x86-64 or
-aarch64 Ubuntu guest under QEMU with a local ext4 workspace disk and
-bidirectional host↔guest file sync via WebDAV + unison. Several named VMs run
-side by side on one host, driven from the `vb` CLI, scripts, or the Electron
-app. See [HARDENING.md](HARDENING.md) for implementation limits; VM isolation
-and proxy configuration are not a current security audit.
+A cross-platform multi-VM coding sandbox for AI agents, packaged on Linux
+(x64), macOS (arm64) and Windows (x64). Each VM is an x86-64 or aarch64
+Ubuntu guest under QEMU with a local ext4 workspace disk and bidirectional
+host↔guest file sync via WebDAV + unison. Several named VMs run side by side
+on one host, driven from the `vb` CLI, scripts, or the Electron app. P0
+directory packaging, validators and strict-mode boot gates are verified on
+all three platforms (see [`docs/packaging.md`](docs/packaging.md) and
+[`docs/win32-results.md`](docs/win32-results.md)). See
+[HARDENING.md](HARDENING.md) for implementation limits; VM isolation and
+proxy configuration are not a current security audit.
 
 ## Architecture: engine out of Electron, one worker per VM
 
