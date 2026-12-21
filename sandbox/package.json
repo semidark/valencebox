@@ -1,6 +1,6 @@
 {
   "name": "valencebox",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Secure QEMU microVM coding sandbox for an AI agent (Electron)",
   "main": "dist/main/main.js",
   "bin": {
