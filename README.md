@@ -1,147 +1,156 @@
 # ValenceBox
 
-> [!NOTE]
-> **Cross-platform and packaged.** ValenceBox runs QEMU-backed x86-64 or
-> aarch64 Linux microVMs as isolated coding sandboxes for an AI agent —
-> native-speed file I/O against a real ext4 disk, bidirectional host↔guest
-> file sync, and controlled network egress.
-> **Strict network containment is the only mode** on every platform: each VM
-> boots with no NIC at all, and every byte of guest egress is forced through a
-> host-side proxy over a multiplexed virtio-serial tunnel. Directory packaging
-> is verified on Linux (x64), macOS (arm64) and Windows (x64), including
-> strict-mode boot gates on each platform. Windows Authenticode signing is in
-> progress (see [`CODE_SIGNING.md`](CODE_SIGNING.md)). This is not a security
-> audit; see [`sandbox/HARDENING.md`](sandbox/HARDENING.md) for implementation
-> limits.
+Real Linux VMs on your own machine — isolated sandboxes and coding
+environments that are **contained by construction**.
 
-Each VM is an Ubuntu 24.04 guest under QEMU (KVM / WHPX / HVF / TCG). Several
-named VMs run side by side on one host, driven from the `vb` CLI, scripts, or
-the Electron app. The **engine lives outside Electron**: every running VM is
-owned by its own detached Node worker process that holds that VM's QEMU child,
-tunnel, egress proxy, and file sync. Clients (`vb`, the Electron app) are
-peers that talk to workers over per-VM Unix sockets — **VMs outlive every
-client**, and quitting Electron never stops a VM.
+ValenceBox runs genuine QEMU-backed Linux VMs — Ubuntu 24.04, x86-64 or
+aarch64 — with hardware acceleration where your OS has it (KVM on Linux, WHPX
+on Windows, HVF on Apple Silicon). Each VM lives on its own native ext4
+workspace disk at virtio-blk speed, syncs bidirectionally with a directory on
+your host, and reaches the network only through a policy you control. Not a
+container, not an emulated toy: a real VM on your real hardware, doing real
+work.
 
-## Highlights
+## Why ValenceBox is cool
 
-- **Strict network containment is the only mode** (all platforms): the VM
-  boots with `-nic none` — no guest NIC, no UDP, no ICMP. The only guest↔host
-  data path is a multiplexed virtio-serial tunnel; all guest egress passes a
-  host-side `EgressProxy` with allowlist/denylist policy, optional MITM secret
-  injection, and optional corporate upstream chaining. See
-  [`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md).
-- **One detached worker per VM** (Node 24 LTS, never the Electron binary):
-  holds QEMU, the tunnel, the proxy, the WebDAV share, and sync. No central
-  daemon; the state directory is the registry (one dir per VM, list by
-  enumeration, delete by removal).
-- **Host↔guest file sync over the tunnel**: plain-HTTP WebDAV share mirrored
-  into the guest workspace via unison. The host directory is canonical.
-- **No direct filesystem passthrough** (9p/virtiofs): `/workspace` is a
-  synced qcow2 working tree; `node_modules`, `.git`, `.DS_Store` and
-  `lost+found` are never synced.
-- **Snapshots are not implemented.** Disk state persists per VM (qcow2
-  overlay over a content-addressed base); RAM and device state do not
-  survive a stop.
+**1. Its network is physically impossible to escape.** The VM boots with
+*no NIC at all* — no virtual network device exists, on any platform, ever.
+The only guest↔host data path is a multiplexed virtio-serial tunnel, and
+every byte of guest egress is forced through a host-side proxy where your
+policy applies. There is **no "uncontained" mode**: containment is the
+architecture. Read the design in
+[`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md).
 
-## Releases
+**2. Egress policy is real policy.** Allowlist or denylist hosts and ports;
+optionally intercept TLS ("MITM") to inject secrets into requests without
+putting real credentials in the guest; chain through a corporate proxy when
+that's your world. Even non-proxy-aware guest processes get steered through
+the same proxy, so the policy can't be bypassed by a guest that ignores
+`http_proxy`.
 
-- **v0.1.0** (2026-12-20) — first tagged release: P0 directory-packaging
-  milestone. Packaging, validators and strict-mode boot are verified on
-  Linux/x64, macOS/arm64 and Windows/x64 (evidence:
-  [`sandbox/docs/packaging.md`](sandbox/docs/packaging.md),
-  [`sandbox/docs/win32-results.md`](sandbox/docs/win32-results.md)). Source
-  only — no installers or signed binaries yet; Windows Authenticode signing
-  is in progress (see [`CODE_SIGNING.md`](CODE_SIGNING.md)).
+**3. It's a VM you actually work inside, and your files are in both
+places.** `/workspace` is a real ext4 disk, not a mounted folder — native
+filesystem semantics at near-native speed. Your project lives (canonically)
+in a host directory and is mirrored into the guest over WebDAV + unison;
+`node_modules`, `.git` and friends never cross the wire — run package
+managers inside the guest.
 
-## Requirements
+**4. VMs outlive every client.** Each running VM is owned by a detached
+worker process. Close your terminal, quit the app — the VM keeps running.
+There is no central daemon; the state directory *is* the registry. The
+`vb` CLI and a small optional Electron app are peers that talk to a
+worker when they need it.
 
-- **Node 24 LTS** (`engine-strict` refuses anything else)
-- **Docker** (to build the guest images — Ubuntu rootfs → disks + kernel)
-- **QEMU built from source** (bundled, per-platform; **no system-QEMU
-  fallback**). Version pinned in `scripts/qemu.version`, hashes verified in
-  `scripts/qemu.sha256`, staged under
-  `sandbox/resources/qemu/<platform>/` with a `MANIFEST.json`.
+**5. Many sandboxes, side by side.** Create named VMs (`web`, `ci`,
+`untrusted-script`…) with per-VM workspaces, memory, CPUs and egress rules.
+Isolation is per-VM, so experiments — or untrusted agents — stay in their
+corner.
 
 ## Quick start
 
+Grab the archive for your OS from the
+[**releases page**](https://github.com/semidark/valencebox/releases)
+(v0.1.1+, one archive per platform, each with a `SHA256SUMS.txt`):
+
+| OS | Archive | Extract |
+|---|---|---|
+| Linux (x64) | `valencebox-<tag>-linux-x64.tar.gz` | `tar xzf …` |
+| Windows (x64) | `valencebox-<tag>-win-x64.zip` | Explorer or `tar -xf` |
+| macOS (arm64) | `valencebox-<tag>-mac-arm64.tar.gz` | `tar xzf …` |
+
+Requirements: **system Node.js 24 LTS** (see below). Packages don't install
+`vb` on your PATH — point a shell alias at the bundled CLI:
+
 ```sh
-# from the repo root — build QEMU for this platform (once; mandatory)
-bash scripts/build-qemu.sh            # Windows: pwsh scripts/build-qemu.ps1
-
-cd sandbox
-npm install
-npm run images:all                    # build x86-64 + arm64 guest assets (Docker)
-npm run build                         # compile TS → dist/
-
-# create and boot a VM with `vb` (the primary interface):
-node dist/cli/vb.js create web --workspace ~/src/web
-node dist/cli/vb.js start web
-node dist/cli/vb.js ssh web
-node dist/cli/vb.js stop web
+# Linux
+alias vb='node linux-unpacked/resources/app/dist/cli/vb.js'
+# macOS
+alias vb='node mac-arm64/ValenceBox.app/Contents/Resources/app/dist/cli/vb.js'
+# Windows: node win-unpacked\resources\app\dist\cli\vb.js
 ```
 
-`vb` is the primary interface and ships inside the packaged app
-(`resources/app/dist/cli/vb.js`); for development use `npm link` or
-`node dist/cli/vb.js`. The Electron app (`npm start`) is an optional client
-that enumerates the registry and shows a serial console — it can always be
-replaced by `vb`. On Linux dev machines without a SUID `chrome-sandbox`
-binary, use `npm run start:no-sandbox`.
+Then the whole workflow is four commands:
 
-Full reference — verbs, exit-code contract, state layout, socket trust model,
-SSH recipes — in [`sandbox/docs/vb-cli.md`](sandbox/docs/vb-cli.md).
+```sh
+vb create web --workspace ~/src/web   # create a VM pointed at a real folder
+vb start web                          # boot it (first boot takes a moment)
+vb ssh web                            # you're in — it's a real Ubuntu VM
+vb stop web                           # graceful stop; disk state persists
+```
 
-### Pointing a VM at your own project
+An optional Electron app (`ValenceBox.app` / `ValenceBox.exe`) offers the
+same VM lifecycle with a serial console. Full CLI reference — verbs, exit
+codes, SSH recipes, state layout — in
+[`sandbox/docs/vb-cli.md`](sandbox/docs/vb-cli.md); configuration
+(`workspaceDir`, egress policy, port forwards, …) in
+[`sandbox/docs/CONFIG.md`](sandbox/docs/CONFIG.md).
 
-There is no `WORKSPACE_DIR` environment variable. The host workspace is
-chosen at create time (`vb create <id> --workspace <dir>`), stored in the VM
-spec, and defaults to `<state-dir>/workspaces/<id>`; host-wide defaults live
-in `sandbox.config.json` (`workspaceDir`, `egress`, `accel`, `memMb`, `smp`,
-`portForwards` — see [`sandbox/docs/CONFIG.md`](sandbox/docs/CONFIG.md)).
-Workspaces must be disjoint per VM; `vb rm` never touches the host workspace.
+## Requirements
 
-## Guests
+- **Node.js 24 LTS** — a hard requirement, stated plainly: release packages
+  deliberately bundle no Node runtime, and the engine refuses anything other
+  than Node 24 (`engine-strict`). Without it, `vb` won't run.
+- **macOS:** the app is ad-hoc signed only (not notarized), so clear
+  Gatekeeper quarantine on first run:
+  `xattr -dr com.apple.quarantine mac-arm64`.
+- **Windows:** if Smart App Control is On, it blocks the unsigned bundled
+  QEMU binary — Smart App Control must be off (or signing added later).
 
-| Arch | Default on | Acceleration |
-|------|------------|--------------|
-| **x86-64** | Linux, Windows | KVM / WHPX / TCG (`tcg,thread=multi` → `pc` machine) |
-| **aarch64** | Apple Silicon (macOS) | HVF / TCG |
+## Release status — honest signing table
 
-The aarch64 guest is selected automatically on Apple Silicon when the aarch64
-QEMU binary and arm64 guest images are present. Machine selection maps
-hardware acceleration to `microvm` (x86-64, MMIO virtio), forced
-`tcg,thread=multi` to `pc` (PCI), and aarch64 to `virt`. **Known gap:**
-macOS x86-64 auto mode resolves bare `tcg` first, which the profile maps to
-`microvm` — not a verified boot path. Never assume generic TCG fallback
-succeeds. See [`sandbox/docs/qemu.md`](sandbox/docs/qemu.md).
+Per the project's signing policy
+([`CODE_SIGNING.md`](CODE_SIGNING.md) —
+details in [`docs/release-pipeline.md`](docs/release-pipeline.md)):
 
-## Repository layout
+| Platform | Artifact | Signing status | What that means for you |
+|---|---|---|---|
+| Linux x64 | `valencebox-<tag>-linux-x64.tar.gz` | Unsigned | Runs as-is; no reputation signal |
+| Windows x64 | `valencebox-<tag>-win-x64.zip` | **Not Authenticode-signed** | Smart App Control, when On, blocks the unsigned QEMU; needs SAC off for now |
+| macOS arm64 | `valencebox-<tag>-mac-arm64.tar.gz` | **Ad-hoc signed only, not notarized** | Remove the quarantine attribute manually (see Requirements) |
 
-| Path | What it is |
-|------|------------|
-| [`sandbox/`](sandbox/) | **The product** (TypeScript/Electron: worker-per-VM engine, `vb` CLI, Electron client, guest images, staged QEMU). Start here — see [`sandbox/README.md`](sandbox/README.md). |
-| [`scripts/build-qemu.sh`](scripts/build-qemu.sh) / [`scripts/build-qemu.ps1`](scripts/build-qemu.ps1) | Build QEMU from source. Produces `sandbox/resources/qemu/<platform>/` with binary, firmware, and dylibs. |
-| [`AGENTS.md`](AGENTS.md) | Authoritative current-state reference for the architecture (not end-user docs). |
+There are no installers, no auto-updates, and no bundled Node. Also: packaged
+`vb ssh` **refuses by design** until release credential provisioning lands —
+debug keys are dev-only and never shipped.
 
-### Documentation
+## Honest limits
 
-- [`sandbox/README.md`](sandbox/README.md) — build, test, architecture, egress config
-- [`sandbox/HARDENING.md`](sandbox/HARDENING.md) — security controls, limitations, follow-ups (not an audit)
-- [`sandbox/docs/qemu.md`](sandbox/docs/qemu.md) — QEMU architecture and machine selection
-- [`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md) — strict containment design
-- [`sandbox/docs/CONFIG.md`](sandbox/docs/CONFIG.md) — full `sandbox.config.json` reference
+- **No snapshots of RAM or device state.** Stopping a VM loses running
+  processes (disk state persists per VM). Don't plan around checkpointing a
+  live session.
+- **Not a security audit.** The containment story is real and boot-verified
+  on all three platforms, but the project states its implementation limits —
+  guest processes run as root, host↔guest sync is a preference not a
+  durability guarantee, and the guest itself is not a hardened compartment —
+  in [`sandbox/HARDENING.md`](sandbox/HARDENING.md). Read it before trusting
+  a VM with more than you should.
+- **Synced, not crash-safe.** Host↔guest file sync is poll-based (not an
+  on-write filesystem); the host directory is canonical, but unsynced guest
+  edits can be lost on a hard stop.
+
+## Building from source
+
+Possible, and fully documented — but it's a real build: guest images come
+from Docker builds, and QEMU is compiled from pinned sources per platform
+(no system-QEMU fallback). Start at
+[`sandbox/README.md`](sandbox/README.md), with
+[`sandbox/docs/build-from-source.md`](sandbox/docs/build-from-source.md) for
+per-platform build prerequisites and
+[`sandbox/docs/packaging.md`](sandbox/docs/packaging.md) for packaging.
+
+## Documentation
+
+- [`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md) — the containment design: tunnel, proxy, policy, gaps
 - [`sandbox/docs/vb-cli.md`](sandbox/docs/vb-cli.md) — `vb` CLI reference and SSH recipes
+- [`sandbox/docs/CONFIG.md`](sandbox/docs/CONFIG.md) — full `sandbox.config.json` reference
+- [`sandbox/docs/qemu.md`](sandbox/docs/qemu.md) — QEMU architecture and machine selection
+- [`sandbox/HARDENING.md`](sandbox/HARDENING.md) — security-relevant implementation notes and limitations (not an audit)
+- [`docs/release-pipeline.md`](docs/release-pipeline.md) — how releases are cut and verified
 
-## License
+## License & community
 
-AGPL-3.0-only — see [`LICENSE`](LICENSE). Third-party attributions (xterm.js,
-QEMU firmware blobs) are listed in
-[`sandbox/THIRD_PARTY_LICENSES.md`](sandbox/THIRD_PARTY_LICENSES.md).
+- **AGPL-3.0-only** — see [`LICENSE`](LICENSE).
+- [Code of Conduct](CODE_OF_CONDUCT.md) — participation guidelines.
+- [Code signing policy](CODE_SIGNING.md) — how (and when) release artifacts
+  get signed.
 
-## Community
-
-- [Code of Conduct](CODE_OF_CONDUCT.md) — participation guidelines
-- [Code signing policy](CODE_SIGNING.md) — how release artifacts are signed
-  (SignPath.io OSS program)
-
-## Codeindex
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/semidark/valencebox)
