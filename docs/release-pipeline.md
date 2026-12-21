@@ -54,7 +54,8 @@ inserted once certificates exist (win: package → sign → regenerate
   platform mismatch), then runs `npm run build` → `package:check` →
   `package:dir` → `package:verify` → `test:package:smoke` and uploads the
   archive. Every validator is exit-code-gated: a failed gate fails the leg.
-- **publish** (needs all legs): downloads the three archives, computes
+- **publish** (needs all legs): downloads the three package artifacts, unwraps
+  the Windows transport wrapper back into the distributable zip, computes
   `SHA256SUMS.txt`, publishes via `softprops/action-gh-release` (draft →
   public). A failed leg means no release is created.
 
@@ -96,6 +97,10 @@ installation to make packaged SSH "work". See `sandbox/docs/packaging.md`
   present but its backend is undocumented on the image → **no container
   builds on Windows**; guest images always come from the Linux images leg.
   Zipping uses 7-Zip (`7z a -tzip`), never `Compress-Archive` (large-file bug).
+  The zip is then wrapped in `valencebox-*-win-x64-transport.tar.gz` for
+  artifact upload: `download-artifact@v8` extracts a bare `.zip` artifact blob
+  (the `.tar.gz` blobs arrive as raw files), so the zip must ride inside a tar
+  or it lands unpacked in the publish job's `dist/`.
 - **macos-latest** is now the free M1 arm64 image (3 cores, 7 GB RAM, 14 GB
   SSD) for public repos — the native darwin/arm64 leg. No nested
   virtualization (irrelevant here: the leg never boots a VM). Intel macs are
@@ -123,7 +128,7 @@ installation to make packaged SSH "work". See `sandbox/docs/packaging.md`
 | any leg | `Build app` fails with `TS5108 moduleResolution=node10` | Leg ran without `npm ci`: `tsc` resolved to a global TypeScript (TS6+) from the runner image. The `Install (pinned toolchain)` step (lockfile TS 5.9) must run before `Build app` — never rely on runner globals |
 | linux-x64 / mac-arm64 | upload-artifact warns *"No files were found … valencebox-…tar.gz"* | The `Archive package` step wrote the tar into the job-default cwd (`sandbox/`) instead of `sandbox/release/`. The step must set `working-directory: sandbox/release` (win's proven shape) so the upload glob matches |
 | mac-arm64 | Job "cancelled" with **zero steps listed**, `run_started_at: null` | Hosted arm64 macOS runner was never provisioned (scarce free M1 capacity, ~15 min queue then cancellation). Not a pipeline bug — re-run the job/run; if it repeats, split the run's mac leg into its own rerun window |
-| publish | `gh release edit` fails | Usually "Immutable Releases" or a permissions hiccup; use the fallback below |
+| publish | `gh release edit` fails | Fixed: the flip step passes `-R "$GITHUB_REPOSITORY"` — the job has no checkout, so without it `gh` dies with `fatal: not a git repository`. Historical causes: "Immutable Releases" or a permissions hiccup. Fallback: `scripts/release/finalize.sh <tag>` |
 
 **Re-running:**
 
