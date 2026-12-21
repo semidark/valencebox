@@ -217,10 +217,21 @@ jobs:
         # win-unpacked/, mirroring the linux/mac tars.
         working-directory: sandbox/release
         run: 7z a -tzip "valencebox-$env:RELEASE_TAG-win-x64.zip" win-unpacked
+      - name: Wrap package for artifact transport
+        # download-artifact@v8 treats a bare .zip artifact blob as an
+        # archive and EXTRACTS it into the destination (the .tar.gz blobs
+        # take the "raw file (non-zip)" path and land intact) — proven on
+        # run 50772807248: the win zip was unpacked into dist/ and never
+        # made it into the release. Ship the distributable zip inside a
+        # valencebox-*-transport.tar.gz so it matches the publish job's
+        # download pattern and arrives as a single file; the publish job's
+        # "Unwrap win package" step restores the zip before hashing.
+        working-directory: sandbox/release
+        run: tar -czf "valencebox-$env:RELEASE_TAG-win-x64-transport.tar.gz" "valencebox-$env:RELEASE_TAG-win-x64.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: package-win-x64
-          path: sandbox/release/valencebox-*-win-x64.zip
+          path: sandbox/release/valencebox-*-win-x64-transport.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -299,6 +310,17 @@ jobs:
           pattern: valencebox-*
           merge-multiple: true
           path: dist
+      - name: Unwrap win package
+        # The win zip rides inside a .tar.gz transport wrapper (see the
+        # win-x64 leg); restore the distributable zip and drop the wrapper
+        # BEFORE hashing so SHA256SUMS.txt covers the real package. The
+        # ls fails closed if the transport file is missing.
+        run: |
+          cd dist
+          ls valencebox-*-win-x64-transport.tar.gz
+          tar xzf valencebox-*-win-x64-transport.tar.gz
+          rm valencebox-*-win-x64-transport.tar.gz
+          ls valencebox-*
       - name: Compute SHA256SUMS
         run: |
           cd dist
@@ -330,6 +352,9 @@ jobs:
       # re-runs: the draft is created/updated freely, then flipped public in
       # one atomic edit. Fallback if this step fails: scripts/release/finalize.sh
       - name: Flip release public
+        # This job has no actions/checkout, so `gh` needs the repo spelled
+        # out (-R): without it, gh release edit fails with "fatal: not a
+        # git repository" (this happened on run 50772807248).
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$RELEASE_TAG" --draft=false
+        run: gh release edit "$RELEASE_TAG" --draft=false -R "$GITHUB_REPOSITORY"
