@@ -120,6 +120,7 @@ installation to make packaged SSH "work". See `sandbox/docs/packaging.md`
 | win-x64 | pacman / MSYS2 step | Let `setup-msys2` + the ps1's own sync re-run; do not pre-touch `C:\msys64` |
 | mac-arm64 | brew dependency step | `build-qemu.sh` auto-installs brew deps; a transient brew/network failure is the usual cause |
 | any leg | `package:check` / `package:verify` / smoke | A real fail-closed gate: staged inputs or the package are wrong — fix the inputs, do not bypass the validator |
+| any leg | `Build app` fails with `TS5108 moduleResolution=node10` | Leg ran without `npm ci`: `tsc` resolved to a global TypeScript (TS6+) from the runner image. The `Install (pinned toolchain)` step (lockfile TS 5.9) must run before `Build app` — never rely on runner globals |
 | publish | `gh release edit` fails | Usually "Immutable Releases" or a permissions hiccup; use the fallback below |
 
 **Re-running:**

@@ -115,6 +115,11 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: sandbox/package-lock.json
+      - name: Install (pinned toolchain)
+        # npm ci installs the lockfile-pinned TS 5.9 — without it, `tsc`
+        # resolves to whatever global TypeScript the runner image ships
+        # (TS6 removed moduleResolution=node10 → TS5108). Must shadow it.
+        run: npm ci
       - uses: actions/download-artifact@v8
         with:
           name: guest-images.tar.gz
@@ -166,6 +171,11 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: sandbox/package-lock.json
+      - name: Install (pinned toolchain)
+        # npm ci installs the lockfile-pinned TS 5.9 — without it, `tsc`
+        # resolves to whatever global TypeScript the runner image ships
+        # (TS6 removed moduleResolution=node10 → TS5108). Must shadow it.
+        run: npm ci
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -230,6 +240,11 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: sandbox/package-lock.json
+      - name: Install (pinned toolchain)
+        # npm ci installs the lockfile-pinned TS 5.9 — without it, `tsc`
+        # resolves to whatever global TypeScript the runner image ships
+        # (TS6 removed moduleResolution=node10 → TS5108). Must shadow it.
+        run: npm ci
       - uses: actions/download-artifact@v8
         with:
           name: guest-images.tar.gz
