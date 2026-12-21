@@ -142,8 +142,8 @@ docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
     # Extract kernel + initramfs for direct kernel boot
     KREL=$(ls /stage/lib/modules | head -1)
     [ -n "$KREL" ] || { echo "ERROR: no kernel modules found in exported rootfs" >&2; exit 1; }
-    cp "/stage/boot/vmlinuz-$KREL" "/images/vmlinuz${SUFFIX}.bin"
-    cp "/stage/boot/initrd.img-$KREL" "/images/initramfs${SUFFIX}.bin"
+    install -m 0644 "/stage/boot/vmlinuz-$KREL" "/images/vmlinuz${SUFFIX}.bin"
+    install -m 0644 "/stage/boot/initrd.img-$KREL" "/images/initramfs${SUFFIX}.bin"
     rm -rf /stage/boot/*
 
     # Root image size: rootfs size + 25% slack, floor MIN_ROOT_MB.
