@@ -93,8 +93,8 @@ jobs:
           base-manifest.json base-manifest-arm64.json
       - uses: actions/upload-artifact@v7
         with:
-          name: guest-images
-          path: sandbox/guest-images.tar.gz
+          name: guest-images.tar.gz
+          path: guest-images.tar.gz
           archive: false
           retention-days: 1
           overwrite: true
@@ -117,7 +117,7 @@ jobs:
           cache-dependency-path: sandbox/package-lock.json
       - uses: actions/download-artifact@v8
         with:
-          name: guest-images
+          name: guest-images.tar.gz
           path: images-dl
       - name: Stage guest images
         run: |
@@ -177,7 +177,7 @@ jobs:
           # preinstalled image has broken pacman before.
       - uses: actions/download-artifact@v8
         with:
-          name: guest-images
+          name: guest-images.tar.gz
           path: images-dl
       - name: Stage guest images
         shell: pwsh
@@ -232,7 +232,7 @@ jobs:
           cache-dependency-path: sandbox/package-lock.json
       - uses: actions/download-artifact@v8
         with:
-          name: guest-images
+          name: guest-images.tar.gz
           path: images-dl
       - name: Stage guest images (both arch sets — mac packages both)
         run: |
@@ -273,7 +273,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: package-*
+          pattern: valencebox-*
           merge-multiple: true
           path: dist
       - name: Compute SHA256SUMS
