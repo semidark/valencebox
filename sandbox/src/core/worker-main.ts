@@ -51,7 +51,7 @@ import {
   assertVmId,
   buildProxyConfig,
 } from "./spec";
-import { Registry, verifyBaseImage } from "./registry";
+import { Registry, verifyBaseImage, baseUpgradeHint } from "./registry";
 import { runArbitration } from "./arbitration";
 import { deriveState, parseLastExit } from "./state";
 import { createLogger, setDefaultVmId } from "./logger";
@@ -333,12 +333,17 @@ async function main(): Promise<void> {
       runtimeRoot: path.dirname(args.runtimeDir),
     });
     // Refuse boot on base-hash mismatch (item 22) unless explicitly overridden.
+    // CUJ 4: a shipped image upgrade must not let old VMs silently keep booting
+    // the stale base — the registered base vs current-images comparison is the
+    // same one `vb start` enforces at exit 2; this worker-side check closes the
+    // hole for every client path (incl. the Electron shell).
     const baseCheck = verifyBaseImage(paths.basesDir(), meta.baseHash);
-    if (!baseCheck.ok) {
-      if (!args.allowBaseMismatch) {
-        throw new Error(`base image check failed: ${baseCheck.reason} (override: --allow-base-mismatch)`);
-      }
-      log(`WARNING: base image check failed (${baseCheck.reason}) — proceeding per --allow-base-mismatch`);
+    const upgrade = baseUpgradeHint(paths.imagesDir(), paths.basesDir(), meta.guest, meta.baseHash);
+    if ((!baseCheck.ok || upgrade) && !args.allowBaseMismatch) {
+      throw new Error(`base image check failed: ${baseCheck.reason ?? `base upgrade available (${upgrade})`} (override: --allow-base-mismatch)`);
+    }
+    if (!baseCheck.ok || upgrade) {
+      log(`WARNING: base image mismatch (${baseCheck.reason ?? `upgrade ${upgrade}`}) — proceeding per --allow-base-mismatch`);
     }
     // Boot-generation marker (verb × file matrix: `start` writes it). A value
     // other than the create-time `never` proves at least one boot happened —
