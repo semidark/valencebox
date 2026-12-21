@@ -141,7 +141,11 @@ jobs:
       - name: Packaged smoke test (system Node 24)
         run: npm run test:package:smoke -- release/linux-unpacked/resources
       - name: Archive package
-        run: tar czf "valencebox-${RELEASE_TAG}-linux-x64.tar.gz" -C release linux-unpacked
+        # Archive INTO sandbox/release (upload glob matches
+        # sandbox/release/valencebox-*-linux-x64.tar.gz). Without this the
+        # tar lands in sandbox/ (job default cwd) and upload finds nothing.
+        working-directory: sandbox/release
+        run: tar czf "valencebox-${RELEASE_TAG}-linux-x64.tar.gz" linux-unpacked
       - uses: actions/upload-artifact@v7
         with:
           name: package-linux-x64
@@ -266,7 +270,11 @@ jobs:
       - name: Packaged smoke test (system Node 24)
         run: npm run test:package:smoke -- "release/mac-arm64/ValenceBox.app/Contents/Resources"
       - name: Archive package
-        run: tar czf "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz" -C release mac-arm64
+        # Archive INTO sandbox/release (upload glob matches
+        # sandbox/release/valencebox-*-mac-arm64.tar.gz). Without this the
+        # tar lands in sandbox/ (job default cwd) and upload finds nothing.
+        working-directory: sandbox/release
+        run: tar czf "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz" mac-arm64
       - uses: actions/upload-artifact@v7
         with:
           name: package-mac-arm64

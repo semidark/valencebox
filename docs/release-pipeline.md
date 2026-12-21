@@ -121,6 +121,8 @@ installation to make packaged SSH "work". See `sandbox/docs/packaging.md`
 | mac-arm64 | brew dependency step | `build-qemu.sh` auto-installs brew deps; a transient brew/network failure is the usual cause |
 | any leg | `package:check` / `package:verify` / smoke | A real fail-closed gate: staged inputs or the package are wrong — fix the inputs, do not bypass the validator |
 | any leg | `Build app` fails with `TS5108 moduleResolution=node10` | Leg ran without `npm ci`: `tsc` resolved to a global TypeScript (TS6+) from the runner image. The `Install (pinned toolchain)` step (lockfile TS 5.9) must run before `Build app` — never rely on runner globals |
+| linux-x64 / mac-arm64 | upload-artifact warns *"No files were found … valencebox-…tar.gz"* | The `Archive package` step wrote the tar into the job-default cwd (`sandbox/`) instead of `sandbox/release/`. The step must set `working-directory: sandbox/release` (win's proven shape) so the upload glob matches |
+| mac-arm64 | Job "cancelled" with **zero steps listed**, `run_started_at: null` | Hosted arm64 macOS runner was never provisioned (scarce free M1 capacity, ~15 min queue then cancellation). Not a pipeline bug — re-run the job/run; if it repeats, split the run's mac leg into its own rerun window |
 | publish | `gh release edit` fails | Usually "Immutable Releases" or a permissions hiccup; use the fallback below |
 
 **Re-running:**
