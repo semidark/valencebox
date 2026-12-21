@@ -1,7 +1,7 @@
 # ValenceBox
 
-Real Linux VMs on your own machine — isolated sandboxes and coding
-environments that are **contained by construction**.
+Give your coding agent — or any code you don't fully trust — a real Linux
+machine, not the keys to yours.
 
 ValenceBox runs genuine QEMU-backed Linux VMs — Ubuntu 24.04, x86-64 or
 aarch64 — with hardware acceleration where your OS has it (KVM on Linux, WHPX
@@ -13,13 +13,15 @@ work.
 
 ## Why ValenceBox is cool
 
-**1. Its network is physically impossible to escape.** The VM boots with
-*no NIC at all* — no virtual network device exists, on any platform, ever.
-The only guest↔host data path is a multiplexed virtio-serial tunnel, and
-every byte of guest egress is forced through a host-side proxy where your
-policy applies. There is **no "uncontained" mode**: containment is the
-architecture. Read the design in
-[`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md).
+**1. The guest has no NIC — ever, on any platform.** The VM boots with *no
+network interface at all* — no virtual network device exists, and there is no
+"uncontained" mode: containment is the architecture, not a toggle. The only
+guest↔host data path is a multiplexed virtio-serial tunnel, and every byte of
+guest egress is forced through a host-side proxy where your policy applies.
+Read the design — and the threat model, including what this does *not*
+protect — in
+[`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md) and
+[`sandbox/docs/THREAT-MODEL.md`](sandbox/docs/THREAT-MODEL.md).
 
 **2. Egress policy is real policy.** Allowlist or denylist hosts and ports;
 optionally intercept TLS ("MITM") to inject secrets into requests without
@@ -121,8 +123,11 @@ debug keys are dev-only and never shipped.
   on all three platforms, but the project states its implementation limits —
   guest processes run as root, host↔guest sync is a preference not a
   durability guarantee, and the guest itself is not a hardened compartment —
-  in [`sandbox/HARDENING.md`](sandbox/HARDENING.md). Read it before trusting
-  a VM with more than you should.
+  in [`sandbox/HARDENING.md`](sandbox/HARDENING.md). The threat model and
+  explicit non-goals are in
+  [`sandbox/docs/THREAT-MODEL.md`](sandbox/docs/THREAT-MODEL.md); report
+  issues via [SECURITY.md](SECURITY.md). Read these before trusting a VM
+  with more than you should.
 - **Synced, not crash-safe.** Host↔guest file sync is poll-based (not an
   on-write filesystem); the host directory is canonical, but unsynced guest
   edits can be lost on a hard stop.
@@ -140,6 +145,8 @@ per-platform build prerequisites and
 ## Documentation
 
 - [`sandbox/docs/NET-CONTAINMENT.md`](sandbox/docs/NET-CONTAINMENT.md) — the containment design: tunnel, proxy, policy, gaps
+- [`sandbox/docs/THREAT-MODEL.md`](sandbox/docs/THREAT-MODEL.md) — threat model and explicit non-goals
+- [`SECURITY.md`](SECURITY.md) — vulnerability reporting and security scope
 - [`sandbox/docs/vb-cli.md`](sandbox/docs/vb-cli.md) — `vb` CLI reference and SSH recipes
 - [`sandbox/docs/CONFIG.md`](sandbox/docs/CONFIG.md) — full `sandbox.config.json` reference
 - [`sandbox/docs/qemu.md`](sandbox/docs/qemu.md) — QEMU architecture and machine selection
