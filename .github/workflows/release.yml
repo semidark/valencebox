@@ -80,16 +80,12 @@ jobs:
         # Explicit allowlist — workspace*.qcow2 and vm-debug* SSH keys are
         # dev-only and must never leave this job (they are gitignored and
         # never packaged; the tar fails closed if an allowlisted file is gone).
-        # chmod: build-guest.sh runs as root in-container, so /boot/vmlinuz-*
-        # (mode 0600 in Ubuntu) lands in images/ as 0600 root-owned; the
-        # runner uid cannot read it on native Docker (no uid remap). Explicit
-        # file list — no globs, no chmod -R — so dev-only files are never
-        # touched; chmod on a missing file still fails the step (fail-closed).
+        # NOTE: on Linux runners all images/* outputs are root-owned (container
+        # runs as root on the bind mount) — do NOT chmod them here: a non-owner
+        # cannot chmod, and every earlier 0600 root-owned kernel failed the tar
+        # with EACCES (fail-closed). Readability is instead guaranteed by
+        # build-guest.sh writing outputs world-readable (install -m 0644).
         run: >
-          chmod 0644 images/root.qcow2 images/root-arm64.qcow2
-          images/vmlinuz.bin images/vmlinuz-arm64.bin
-          images/initramfs.bin images/initramfs-arm64.bin
-          images/base-manifest.json images/base-manifest-arm64.json &&
           tar czf ../guest-images.tar.gz -C images
           root.qcow2 root-arm64.qcow2
           vmlinuz.bin vmlinuz-arm64.bin
