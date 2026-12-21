@@ -18,7 +18,7 @@ import * as readline from "readline";
 import { spawn } from "child_process";
 import { Paths } from "../core/paths";
 import { resolveRuntimeLayout, RuntimeLayout } from "../runtime-layout";
-import { Registry, verifyBaseImage, uncleanStartBlock } from "../core/registry";
+import { Registry, verifyBaseImage, uncleanStartBlock, baseUpgradeHint } from "../core/registry";
 import { resolveHostConfig, resolveVmSpec, egressSummary, configGenerationOf, HostConfig } from "../core/spec";
 import { resolveAppConfig, SandboxAppConfig, ConfigLoadError, validateNetworkConfig } from "../config";
 import { EgressConfig } from "../config";
@@ -374,13 +374,21 @@ async function verbStart(f: Args): Promise<number> {
   const entry = await reg.status(id);
   if (!entry.meta) throw new CliError(`cannot start '${id}': ${entry.metaError ?? "no meta"} (create it first)`);
   const base = verifyBaseImage(paths.basesDir(), entry.meta.baseHash);
+  const upgrade = baseUpgradeHint(paths.imagesDir(), paths.basesDir(), entry.meta.guest, entry.meta.baseHash);
   const extraArgs: string[] = [];
-  if (!base.ok) {
-    if (!f.has("allow-base-mismatch")) {
-      throw new CliError(`base image check failed: ${base.reason} (override: --allow-base-mismatch)`, EXIT.BASE_MISMATCH);
-    }
-    extraArgs.push("--allow-base-mismatch");
+  if ((!base.ok || upgrade) && !f.has("allow-base-mismatch")) {
+    // Design CUJ 4: refuse rather than silently booting a stale base after a
+    // shipped image upgrade; --allow-base-mismatch keeps the old base, and
+    // `vb rebuild` now adopts the current base.
+    const reason = !base.ok
+      ? `base image check failed: ${base.reason}`
+      : `base upgrade available (${upgrade}): vm '${id}' is registered to base ${entry.meta.baseHash.slice(0, 12)}`;
+    throw new CliError(
+      `${reason} — run 'vb rebuild ${id}' to adopt the current base, or --allow-base-mismatch to keep the registered base`,
+      EXIT.BASE_MISMATCH,
+    );
   }
+  if (!base.ok || upgrade) extraArgs.push("--allow-base-mismatch");
   if (entry.status.state === "running" || entry.status.state === "starting" || entry.status.state === "stopping") {
     throw new CliError(
       `vm '${id}' is already ${entry.status.state}${entry.workerPid ? ` (worker pid ${entry.workerPid})` : ""}`,
@@ -668,7 +676,7 @@ async function verbRebuild(f: Args): Promise<number> {
     throw new CliError(`vm '${id}' is ${entry.status.state}; refusing to rebuild a running VM (use --force to stop it first)`, EXIT.ALREADY_RUNNING);
   }
   await confirm(
-    `rebuild '${id}': discards the overlay and workspace disk and re-materializes from the base image${running ? " (the VM is running and will be stopped)" : ""}`,
+    `rebuild '${id}': discards the overlay and workspace disk and re-materializes from the current base image (adopts any base upgrade and re-runs cloud-init)${running ? " (the VM is running and will be stopped)" : ""}`,
     f.yes(),
   );
   if (running) {
@@ -676,7 +684,9 @@ async function verbRebuild(f: Args): Promise<number> {
     await gracefulStop(paths, reg, id, host);
   }
   const meta = await reg.rebuild(id, { force: true });
-  console.log(`rebuilt vm '${id}' (generation ${meta.generation})`);
+  console.log(
+    `rebuilt vm '${id}' (generation ${meta.generation}${meta.baseHash !== entry.meta.baseHash ? `, base ${entry.meta.baseHash.slice(0, 12)} → ${meta.baseHash.slice(0, 12)}` : ""})`,
+  );
   return EXIT.OK;
 }
 

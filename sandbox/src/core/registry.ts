@@ -92,6 +92,58 @@ export function computeBaseHash(sourceDir: string, arch: GuestArch): { hash: str
   return { hash: h.digest("hex"), files };
 }
 
+interface BaseManifestLite {
+  version?: string;
+  files?: Record<string, string>;
+}
+
+function readBaseManifestLite(p: string): BaseManifestLite | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8")) as BaseManifestLite;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Design CUJ 4 (base image upgrade): a VM whose registered base differs from
+ * the current images must not keep booting the old image silently. Returns a
+ * short "old → new" upgrade description when they differ, or undefined when
+ * they match or the current images can't be resolved (missing source — the
+ * caller then falls back to integrity-only checking). Cheap in the common
+ * case: when both the images manifest and the registered base manifest carry
+ * per-file digests, equality of those digests short-circuits without any
+ * re-hash of the staged files.
+ */
+export function baseUpgradeHint(
+  imagesDir: string,
+  basesDir: string,
+  arch: GuestArch,
+  baseHash: string,
+): string | undefined {
+  const prev = readBaseManifestLite(path.join(basesDir, baseHash, "base-manifest.json"));
+  const imagesManifestPath = [
+    arch === "aarch64" ? path.join(imagesDir, "base-manifest-arm64.json") : undefined,
+    path.join(imagesDir, "base-manifest.json"),
+  ].find((p) => p !== undefined && fs.existsSync(p));
+  const cur = imagesManifestPath ? readBaseManifestLite(imagesManifestPath) : undefined;
+  if (
+    prev?.files &&
+    cur?.files &&
+    JSON.stringify(prev.files) === JSON.stringify(cur.files)
+  ) {
+    return undefined; // same content per shipped digests
+  }
+  let curHash: string;
+  try {
+    curHash = computeBaseHash(imagesDir, arch).hash;
+  } catch {
+    return undefined; // images unresolvable — integrity-only at the caller
+  }
+  if (curHash === baseHash) return undefined;
+  return `${prev?.version ?? baseHash.slice(0, 12)} → ${cur?.version ?? curHash.slice(0, 12)}`;
+}
+
 export interface BaseCheck {
   ok: boolean;
   reason?: string;
@@ -635,7 +687,24 @@ export class Registry {
       await this.killWorker(id, entry.workerPid);
     }
     const meta = entry.meta;
-    const baseCheck = verifyBaseImage(this.paths.basesDir(), meta.baseHash);
+    // Design CUJ 4: rebuild re-materializes over the CURRENT images base for
+    // this arch (importing it when needed), so a base upgrade is adopted by
+    // rebuild — the verb matrix's "delete + recreate from current base". Fall
+    // back to the registered base only when the current images can't be
+    // resolved (source missing for this arch).
+    let targetBaseHash = meta.baseHash;
+    try {
+      const imp = await this.importBase(this.paths.imagesDir(), meta.guest);
+      if (imp.hash !== meta.baseHash) {
+        this.log(`rebuild '${id}': base upgrade ${meta.baseHash.slice(0, 12)} → ${imp.hash.slice(0, 12)}`);
+      }
+      targetBaseHash = imp.hash;
+    } catch (err) {
+      this.log(
+        `rebuild '${id}': keeping registered base ${meta.baseHash.slice(0, 12)} (could not resolve current base from ${this.paths.imagesDir()}: ${(err as Error).message})`,
+      );
+    }
+    const baseCheck = verifyBaseImage(this.paths.basesDir(), targetBaseHash);
     if (!baseCheck.ok) throw new Error(`cannot rebuild: ${baseCheck.reason}`);
     const vmDir = this.paths.vmDir(id);
     const generation = `gen-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
@@ -646,7 +715,7 @@ export class Registry {
     fs.mkdirSync(tmp, { mode: 0o700 });
     try {
       const backing = path
-        .relative(vmDir, path.join(this.paths.basesDir(), meta.baseHash, "root.qcow2"))
+        .relative(vmDir, path.join(this.paths.basesDir(), targetBaseHash, "root.qcow2"))
         .split(path.sep)
         .join("/");
       await this.qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", backing, path.join(tmp, "overlay.qcow2")]);
@@ -663,7 +732,7 @@ export class Registry {
       }
       fs.writeFileSync(path.join(tmp, "boot-generation"), `${BOOT_NEVER}\n`);
 
-      const next: VmMeta = { ...meta, generation };
+      const next: VmMeta = { ...meta, generation, baseHash: targetBaseHash };
       fs.writeFileSync(path.join(tmp, "meta.json"), JSON.stringify(next, null, 2) + "\n");
 
       for (const f of ["overlay.qcow2", "workspace.qcow2", "seed.img", "boot-generation", "meta.json"]) {

@@ -192,6 +192,23 @@ async function main(): Promise<void> {
     assert(r.err.includes("--allow-base-mismatch"), "mismatch message names the override");
     fs.writeFileSync(manifestPath, manifestOriginal);
 
+    // ---- base upgrade refusal contract (CUJ 4, exit 2) ----
+    // A VM registered against the current images starts fine; once the images
+    // change (a "shipped upgrade"), start must refuse and name `vb rebuild`
+    // as the adoption path and --allow-base-mismatch as the override.
+    r = vb(S, IMG, ["create", "tu", "--workspace", path.join(SCRATCH, "wsu"), "--yes"]);
+    assert(r.code === 0, `create tu: exit 0 (got ${r.code}: ${r.err})`);
+    const vmlOriginal = fs.readFileSync(path.join(IMG, "vmlinuz.bin"));
+    fs.writeFileSync(path.join(IMG, "vmlinuz.bin"), "k-upgraded");
+    r = vb(S, IMG, ["start", "tu"]);
+    assert(
+      r.code === 2 && r.err.includes("vb rebuild") && r.err.includes("--allow-base-mismatch"),
+      `start with newer images: exit 2 + names rebuild/override (got ${r.code}: ${r.err})`,
+    );
+    fs.writeFileSync(path.join(IMG, "vmlinuz.bin"), vmlOriginal);
+    r = vb(S, IMG, ["rm", "tu", "--yes"]);
+    assert(r.code === 0, `cleanup tu: exit 0 (got ${r.code}: ${r.err})`);
+
     // ---- dirty-overlay start gate (design crash-cleanup item 3) ----
     // After an unclean host shutdown (derived reason host-shutdown), start
     // refuses until the overlay passes `qemu-img check` again (i.e. until

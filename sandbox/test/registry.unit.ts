@@ -8,7 +8,7 @@ import * as net from "net";
 import * as path from "path";
 import { spawn, execFileSync } from "child_process";
 import { Paths } from "../src/core/paths";
-import { Registry, BOOT_NEVER, computeBaseHash, verifyBaseImage, uncleanStartBlock } from "../src/core/registry";
+import { Registry, BOOT_NEVER, computeBaseHash, verifyBaseImage, uncleanStartBlock, baseUpgradeHint } from "../src/core/registry";
 import { controlSocket } from "../src/core/sock";
 import { resolveVmSpec } from "../src/core/spec";
 
@@ -152,20 +152,57 @@ async function main(): Promise<void> {
   }
   assert(sleeperDead, "force destroy killed the worker");
 
-  // ---- rebuild ----
-  const meta2 = await reg.create({ id: "rb", guest: "x86_64", baseHash: imp.hash, workspaceDir: ws, spec: resolveVmSpec({}), workspaceMb: 512 });
-  const rebuilt = await reg.rebuild("rb");
+  // ---- rebuild (CUJ 4: re-materializes from the current images base) ----
+  // The registry resolves the base at rebuild from its images root, so run the
+  // rebuild cases against registries whose images root is the (fake) source —
+  // identical content keeps the registered base; a newer source rebases.
+  const rebuildPaths = new Paths({
+    resourceRoot: RESOURCE_ROOT,
+    imagesRoot: src,
+    stateRoot: paths.stateRoot,
+    runtimeRoot: paths.runtimeRoot,
+  });
+  const regRebuild = new Registry({ paths: rebuildPaths });
+  const meta2 = await regRebuild.create({ id: "rb", guest: "x86_64", baseHash: imp.hash, workspaceDir: ws, spec: resolveVmSpec({}), workspaceMb: 512 });
+  const rebuilt = await regRebuild.rebuild("rb");
   assert(rebuilt.generation !== meta2.generation, "rebuild bumps generation (new instance-id)");
+  assert(rebuilt.baseHash === imp.hash, "same images source keeps the registered base");
   assert(fs.readFileSync(path.join(vmDirFor("rb"), "boot-generation"), "utf8").trim() === BOOT_NEVER, "marker reset");
   const exitHint = JSON.parse(fs.readFileSync(path.join(vmDirFor("rb"), "state", "last-exit"), "utf8"));
   assert(exitHint.kind === "stopped" && exitHint.reason === "user-stop", "last-exit updated");
-  const rbInfo = await reg.imageInfo(path.join(vmDirFor("rb"), "overlay.qcow2"));
+  const rbInfo = await regRebuild.imageInfo(path.join(vmDirFor("rb"), "overlay.qcow2"));
   assert(rbInfo["backing-filename"] === `../../bases/${imp.hash}/root.qcow2`, "rebuild keeps relative backing");
-  // rebuild refuses while a worker is live.
+  // rebuild refuses while a worker is live (the live gate fires before any
+  // base re-resolution, so the main registry's real images root is never hit).
   fs.mkdirSync(paths.vmRuntimeDir("rb"), { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(paths.vmRuntimeDir("rb"), "worker.pid"), JSON.stringify({ pid: process.pid, nonce: "n", startedAt: "", protocolVersion: 1 }));
   await assertReject(() => reg.rebuild("rb"), "rebuild refuses on live vm");
   fs.unlinkSync(path.join(paths.vmRuntimeDir("rb"), "worker.pid"));
+
+  // ---- base upgrade (CUJ 4): hint + rebuild rebases onto newer images ----
+  // Matching images → no upgrade hint; a newer source → hint present + rebuild
+  // re-backs the overlay onto the new base.
+  assert(baseUpgradeHint(src, paths.basesDir(), "x86_64", imp.hash) === undefined, "matching images: no upgrade hint");
+  const src2 = path.join(tmp, "base-src-2");
+  fs.mkdirSync(src2, { recursive: true });
+  execFileSync(qemuImg, ["create", "-f", "qcow2", path.join(src2, "root.qcow2"), "64M"]);
+  fs.writeFileSync(path.join(src2, "vmlinuz.bin"), "fake-kernel-2");
+  fs.writeFileSync(path.join(src2, "initramfs.bin"), "fake-initrd-2");
+  assert(baseUpgradeHint(src2, paths.basesDir(), "x86_64", imp.hash) !== undefined, "newer images: upgrade hint present");
+  const paths2 = new Paths({
+    resourceRoot: RESOURCE_ROOT,
+    imagesRoot: src2,
+    stateRoot: paths.stateRoot,
+    runtimeRoot: paths.runtimeRoot,
+  });
+  const reg2 = new Registry({ paths: paths2 });
+  const meta3 = await reg2.create({ id: "rb2", guest: "x86_64", baseHash: (await reg2.importBase(src2, "x86_64", "test-2")).hash, workspaceDir: ws, spec: resolveVmSpec({}), workspaceMb: 512 });
+  const hashBefore = meta3.baseHash;
+  fs.writeFileSync(path.join(src2, "vmlinuz.bin"), "fake-kernel-2-upgraded"); // ship a newer image
+  const rebuilt2 = await reg2.rebuild("rb2");
+  assert(rebuilt2.baseHash !== hashBefore, "rebuild adopts a newer images base");
+  const rb2Info = await reg2.imageInfo(path.join(vmDirFor("rb2"), "overlay.qcow2"));
+  assert(rb2Info["backing-filename"] === `../../bases/${rebuilt2.baseHash}/root.qcow2`, "rebased overlay points at the new base");
 
   // ---- uncleanStartBlock: pure dirty-overlay start gate (item 3) ----
   // Only an unclean derived reason (host-shutdown/unknown) AND a failing
