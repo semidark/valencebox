@@ -60,11 +60,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # which returns the literal string "UNAVAILABLE" for every field when the
 # lsb-release binary is missing (this minimal image does not ship it) —
 # without the guard, first boot overwrites every suite with UNAVAILABLE and
-# all Release fetches 404 through the egress proxy. manage_etc_hosts keeps
+# all Release fetches 404 through the egress proxy. lsb-release is installed
+# alongside as a second layer: if cloud-init is ever asked to render the
+# template (user-data apt config, guard loss), util.lsb_release() then
+# returns noble and the rendered suites are correct rather than UNAVAILABLE.
+# manage_etc_hosts keeps
 # /etc/hosts mapping the per-VM hostname: cloud-init renames the guest from
 # the seed, but the baked /etc/hosts only knows `localhost sandbox`, so
 # self-resolution of the hostname (java getLocalHost, ansible, ...) fails.
-RUN apt-get update && apt-get install -y --no-install-recommends cloud-init && \
+RUN apt-get update && apt-get install -y --no-install-recommends cloud-init lsb-release && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
     printf 'datasource_list: [ NoCloud, None ]\napt_preserve_sources_list: true\nmanage_etc_hosts: localhost\n' > /etc/cloud/cloud.cfg.d/90_valencebox.cfg
 
