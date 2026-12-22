@@ -1,0 +1,1 @@
+{"egress":{"policy":"allowlist","ext":{"l1":{"l2":{"l3":[1,{"k":2}]},"x":[true,false]}}}}

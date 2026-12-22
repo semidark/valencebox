@@ -1,0 +1,47 @@
+{
+  "group": "hash",
+  "recordId": "hash-c2-unknown-omitted",
+  "contractIds": [
+    "HASH-C2",
+    "CD-05"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "155-165 (resolveHostConfig drops unknown top-levels)"
+    }
+  ],
+  "scenario": {
+    "title": "unknown top-level config field omitted by HostConfig resolution => unchanged digest",
+    "input": {
+      "baseline": {
+        "egress": {
+          "policy": "denylist",
+          "denyHosts": [
+            "bad.example"
+          ]
+        }
+      },
+      "withExtra": {
+        "zzz": 123,
+        "egress": {
+          "policy": "denylist",
+          "denyHosts": [
+            "bad.example"
+          ]
+        }
+      }
+    }
+  },
+  "expected": {
+    "digest10": "ef973eed6ecb",
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"denyHosts\":[\"bad.example\"],\"policy\":\"denylist\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+  },
+  "invariants": [
+    "resolveHostConfig only reads known keys; extra top-level keys are ignored",
+    "HostConfig is the digest input, not the raw config"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

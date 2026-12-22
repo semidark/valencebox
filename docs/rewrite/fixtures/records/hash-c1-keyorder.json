@@ -1,0 +1,58 @@
+{
+  "group": "hash",
+  "recordId": "hash-c1-keyorder",
+  "contractIds": [
+    "HASH-C1"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "155-189 (resolveHostConfig, configGenerationOf/stable)"
+    }
+  ],
+  "scenario": {
+    "title": "reordered ordinary egress keys with identical resolved values => unchanged config-generation digest",
+    "input": {
+      "a": {
+        "memMb": 4096,
+        "egress": {
+          "policy": "allowlist",
+          "allowHosts": [
+            "a.com",
+            "b.com"
+          ],
+          "vendor": {
+            "color": "blue",
+            "size": 3
+          }
+        }
+      },
+      "b": {
+        "memMb": 4096,
+        "egress": {
+          "vendor": {
+            "color": "blue",
+            "size": 3
+          },
+          "allowHosts": [
+            "a.com",
+            "b.com"
+          ],
+          "policy": "allowlist"
+        }
+      }
+    }
+  },
+  "expected": {
+    "digest10": "c355ee0477e4",
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"allowHosts\":[\"a.com\",\"b.com\"],\"policy\":\"allowlist\",\"vendor\":{\"color\":\"blue\",\"size\":3}},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+  },
+  "invariants": [
+    "digest10 is first 12 hex of sha256(UTF-8(JSON.stringify(stable(host))))",
+    "key insertion order of ordinary object members is not part of the digest input",
+    "no domain separator in config-generation"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

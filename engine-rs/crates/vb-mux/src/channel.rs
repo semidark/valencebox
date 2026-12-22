@@ -1,0 +1,1014 @@
+//! Mux channel state machine: dispatch, liveness, stream lifecycle.
+//!
+//! Transport-independent mirror of the host-side `MuxChannel` in
+//! `sandbox/src/core/mux-channel.ts`. There is no socket here: bytes go in
+//! via [`MuxChannel::feed`] and outgoing frames come back out via
+//! [`MuxChannel::drain_out`]. Time is injected via [`MuxChannel::tick`]
+//! (no async runtime, no timers) so liveness behavior is deterministic.
+//!
+//! Liveness (host role): PING every [`PING_INTERVAL_MS`] (10 s), PONG
+//! required within [`PONG_TIMEOUT_MS`] (30 s); on timeout the channel drops
+//! (all streams die). A repeated HELLO means the peer restarted: all streams
+//! are destroyed (quietly — no RESET frames) and the channel is fresh.
+//! Before the first HELLO the host must not send OPEN frames.
+
+use crate::frame::{Frame, FrameDecoder, FrameError, FrameType, MAX_FRAME_PAYLOAD};
+use crate::stream::{Stream, StreamRegistry};
+
+/// Host ping interval (oracle: PING_INTERVAL_MS).
+pub const PING_INTERVAL_MS: u64 = 10_000;
+/// Pong timeout (oracle: PONG_TIMEOUT_MS).
+pub const PONG_TIMEOUT_MS: u64 = 30_000;
+/// Default open-stream timeout (guest boot under TCG is slow).
+pub const OPEN_TIMEOUT_MS: u64 = 180_000;
+
+/// Channel role: host allocates odd stream ids and owns PING/PONG liveness;
+/// guest allocates even ids, sends HELLO on start, answers PING with PONG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Host side (client of the chardev socket).
+    Host,
+    /// Guest side (the mux daemon).
+    Guest,
+}
+
+/// What the channel did — drained by the transport adapter via
+/// [`MuxChannel::drain_out`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A frame to write to the transport.
+    Frame(Frame),
+    /// Peer accepted our OPEN (stream id + target echo for the caller).
+    Opened {
+        /// Stream id.
+        id: u32,
+        /// Target the stream was opened for.
+        target: String,
+    },
+    /// Peer refused our OPEN.
+    Refused {
+        /// Stream id.
+        id: u32,
+        /// Refusal reason.
+        reason: String,
+    },
+    /// Peer opened a stream toward us; the handler decided.
+    StreamIncoming {
+        /// Stream id.
+        id: u32,
+        /// Target string.
+        target: String,
+    },
+    /// Stream released (both FINs exchanged, or reset).
+    StreamDone {
+        /// Stream id.
+        id: u32,
+    },
+    /// Liveness timeout: drop the channel and all streams.
+    LivenessTimeout,
+    /// Protocol error: malformed/oversize frame — drop the channel.
+    ProtocolError(&'static str),
+    /// Peer restarted (repeated HELLO): all streams were destroyed.
+    PeerRestarted,
+    /// The channel is ready to open streams (HELLO seen, host role).
+    Ready,
+}
+
+/// Pending host-side open awaiting OPEN_OK/OPEN_FAIL.
+#[derive(Debug)]
+struct PendingOpen {
+    target: String,
+    opened_at_ms: u64,
+}
+
+/// The mux channel state machine.
+#[derive(Debug)]
+pub struct MuxChannel {
+    role: Role,
+    registry: StreamRegistry,
+    decoder: FrameDecoder,
+    out: Vec<Event>,
+    hello_seen: bool,
+    closed: bool,
+    now_ms: u64,
+    last_pong_ms: u64,
+    last_ping_ms: u64,
+    pending_opens: Vec<(u32, PendingOpen)>,
+    open_handler: Option<Box<dyn FnMut(&str) -> Option<String>>>,
+}
+
+impl MuxChannel {
+    /// New channel. The guest role emits its HELLO immediately (the daemon
+    /// sends HELLO on every start); the host role becomes ready on the
+    /// peer's first HELLO.
+    #[must_use]
+    pub fn new(role: Role) -> MuxChannel {
+        let mut ch = MuxChannel {
+            role,
+            registry: StreamRegistry::new(role == Role::Host),
+            decoder: FrameDecoder::new(),
+            out: Vec::new(),
+            hello_seen: false,
+            closed: false,
+            now_ms: 0,
+            last_pong_ms: 0,
+            last_ping_ms: 0,
+            pending_opens: Vec::new(),
+            open_handler: None,
+        };
+        if role == Role::Guest {
+            ch.emit(Frame::new(
+                FrameType::Hello.value(),
+                0,
+                b"1".to_vec(),
+            ));
+        }
+        ch
+    }
+
+    /// Attach an incoming-stream handler (host or guest). The handler
+    /// receives the target string and returns `Some(reason)` to refuse.
+    pub fn set_open_handler(&mut self, handler: impl FnMut(&str) -> Option<String> + 'static) {
+        self.open_handler = Some(Box::new(handler));
+    }
+
+    /// Whether the channel may open streams toward the peer. Host role:
+    /// only after the peer's HELLO (frames before that are silently dropped
+    /// by QEMU while the guest port is closed). Guest role: ready by
+    /// construction.
+    #[must_use]
+    pub const fn ready(&self) -> bool {
+        self.hello_seen || self.role == Role::Guest
+    }
+
+    /// Whether the channel has been closed (liveness timeout or protocol
+    /// error). A closed channel emits nothing further.
+    #[must_use]
+    pub const fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Current injected time in milliseconds.
+    #[must_use]
+    pub const fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Number of live streams.
+    #[must_use]
+    pub fn stream_count(&self) -> usize {
+        self.registry.len()
+    }
+
+    /// Feed transport bytes (possibly fragmented/coalesced). Malformed or
+    /// oversized frames close the channel with a [`Event::ProtocolError`].
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.closed {
+            return;
+        }
+        match self.decoder.push(bytes) {
+            Ok(frames) => {
+                for frame in frames {
+                    self.dispatch(frame);
+                    if self.closed {
+                        break;
+                    }
+                }
+            }
+            Err(FrameError::TooLarge(len)) => {
+                let msg = if len == 0 {
+                    "mux accumulator overflow"
+                } else {
+                    "mux frame too large"
+                };
+                self.protocol_error(msg);
+            }
+            Err(FrameError::Incomplete) | Err(FrameError::BadFraming) => {}
+        }
+    }
+
+    /// Advance injected time and run liveness checks (host role only pings;
+    /// both roles expire pending opens). Deterministic: no real clock.
+    pub fn tick(&mut self, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        self.now_ms = now_ms;
+        self.expire_pending_opens();
+        if self.role == Role::Host && self.hello_seen && !self.closed {
+            if now_ms.saturating_sub(self.last_pong_ms) > PONG_TIMEOUT_MS {
+                self.liveness_timeout();
+                return;
+            }
+            // Ping on interval: emit a PING whenever we are due.
+            // (The adapter drives ticks at >= the ping interval; the oracle
+            // fires checkPing on a 10 s timer.)
+            self.maybe_ping();
+        }
+    }
+
+    /// Emit a PING if the interval has elapsed since the last one. The
+    /// oracle fires this on a 10 s timer; here the adapter drives ticks and
+    /// the channel pings at most once per elapsed interval.
+    pub fn maybe_ping(&mut self) {
+        if self.closed || self.role != Role::Host || !self.hello_seen {
+            return;
+        }
+        if self.now_ms.saturating_sub(self.last_ping_ms) >= PING_INTERVAL_MS {
+            self.last_ping_ms = self.now_ms;
+            self.emit(Frame::control(FrameType::Ping.value(), 0));
+        }
+    }
+
+    /// Deliver data to a stream's receive buffer; returns `false` if the
+    /// stream is unknown or finished.
+    pub fn stream_data(&mut self, id: u32, payload: &[u8]) -> bool {
+        match self.registry.get_mut(id) {
+            Some(s) => s.push_received(payload),
+            None => false,
+        }
+    }
+
+    /// Drain bytes for the consumer of a stream; emits a CREDIT frame when
+    /// the drained amount reaches the batch size (backpressure release).
+    pub fn stream_read(&mut self, id: u32, max: usize) -> Vec<u8> {
+        let Some(s) = self.registry.get_mut(id) else {
+            return Vec::new();
+        };
+        let drained = s.drain(max);
+        if !drained.is_empty() {
+            if let Some(frame) = s.credit_frame() {
+                let n = u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                s.record_grant(n);
+                self.emit(frame);
+            }
+        }
+        drained
+    }
+
+    /// Write data on a stream, honoring send credit and the 256 KiB frame
+    /// cap. Returns the number of bytes accepted into DATA frames (the rest
+    /// stays with the caller — the send side blocks when credit is
+    /// exhausted). Emits FIN-ready state via [`MuxChannel::stream_end`].
+    pub fn stream_write(&mut self, id: u32, data: &[u8]) -> usize {
+        let Some(s) = self.registry.get_mut(id) else {
+            return 0;
+        };
+        if s.fin_sent || s.is_reset() {
+            return 0;
+        }
+        let mut written = 0;
+        while written < data.len() {
+            let n = s.take_credit(data.len() - written);
+            if n == 0 {
+                break;
+            }
+            let frame = Frame::new(
+                FrameType::Data.value(),
+                id,
+                data[written..written + n].to_vec(),
+            );
+            self.emit(frame);
+            written += n;
+        }
+        written
+    }
+
+    /// Half-close our write side: emit FIN (after any queued data — the
+    /// caller is expected to have drained `stream_write` first, matching
+    /// the oracle's write-queue-then-FIN ordering).
+    pub fn stream_fin(&mut self, id: u32) {
+        if let Some(s) = self.registry.get_mut(id) {
+            if !s.fin_sent && !s.is_reset() {
+                s.set_fin_sent();
+                self.emit(Frame::control(FrameType::Fin.value(), id));
+                self.maybe_release(id);
+            }
+        }
+    }
+
+    /// Abort a stream locally: send RESET unless no-echo rules forbid it.
+    pub fn stream_reset(&mut self, id: u32) {
+        let Some(s) = self.registry.get_mut(id) else {
+            return;
+        };
+        if s.should_send_reset() {
+            s.set_reset_sent();
+            self.emit(Frame::control(FrameType::Reset.value(), id));
+        }
+        s.release();
+        self.registry.remove(id);
+        self.out.push(Event::StreamDone { id });
+    }
+
+    /// Open a stream toward the peer (host role requires HELLO first).
+    /// Returns the allocated stream id, or `None` when the channel is not
+    /// ready / closed.
+    pub fn open_stream(&mut self, target: &str) -> Option<u32> {
+        if self.closed || !self.ready() {
+            return None;
+        }
+        let id = self.registry.allocate();
+        self.pending_opens.push((
+            id,
+            PendingOpen {
+                target: target.to_owned(),
+                opened_at_ms: self.now_ms,
+            },
+        ));
+        self.emit(Frame::new(
+            FrameType::Open.value(),
+            id,
+            target.as_bytes().to_vec(),
+        ));
+        Some(id)
+    }
+
+    /// Drain pending events (frames and notifications) for the transport
+    /// adapter.
+    pub fn drain_out(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The underlying registry (read access for tests/diagnostics).
+    #[must_use]
+    pub const fn registry(&self) -> &StreamRegistry {
+        &self.registry
+    }
+
+    fn emit(&mut self, frame: Frame) {
+        if !self.closed {
+            self.out.push(Event::Frame(frame));
+        }
+    }
+
+    fn dispatch(&mut self, frame: Frame) {
+        match FrameType::from_u8(frame.frame_type) {
+            Some(FrameType::Hello) => self.handle_hello(),
+            Some(FrameType::Open) => self.handle_open(frame),
+            Some(FrameType::OpenOk) => self.handle_open_ok(frame.stream_id),
+            Some(FrameType::OpenFail) => self.handle_open_fail(frame),
+            Some(FrameType::Data) => {
+                self.stream_data(frame.stream_id, &frame.payload);
+            }
+            Some(FrameType::Fin) => self.handle_fin(frame.stream_id),
+            Some(FrameType::Reset) => self.handle_reset(frame.stream_id),
+            Some(FrameType::Credit) => self.handle_credit(frame),
+            Some(FrameType::Ping) => {
+                // Guest replies to PING with PONG.
+                self.emit(Frame::control(FrameType::Pong.value(), frame.stream_id));
+            }
+            Some(FrameType::Pong) => {
+                self.last_pong_ms = self.now_ms;
+            }
+            // Unknown frame type: ignore for forward compatibility.
+            None => {}
+        }
+    }
+
+    fn handle_hello(&mut self) {
+        if self.hello_seen {
+            // Guest daemon restarted: every previous stream is dead on the
+            // peer side. Destroy quietly (no RESET frames) and start fresh.
+            self.registry.reset_all();
+            self.pending_opens.clear();
+            self.out.push(Event::PeerRestarted);
+        }
+        self.hello_seen = true;
+        self.last_pong_ms = self.now_ms;
+        self.last_ping_ms = self.now_ms;
+        self.out.push(Event::Ready);
+    }
+
+    fn handle_open(&mut self, frame: Frame) {
+        let id = frame.stream_id;
+        if self.registry.contains(id) {
+            // Duplicate id for a live stream: refuse with RESET.
+            self.emit(Frame::control(FrameType::Reset.value(), id));
+            return;
+        }
+        let target = String::from_utf8_lossy(&frame.payload).into_owned();
+        let mut stream = Stream::new(id);
+        // The handler decides accept/refuse. Without a handler, refuse.
+        let refusal = match self.open_handler.as_mut() {
+            Some(h) => h(&target),
+            None => Some("no handler registered".to_owned()),
+        };
+        match refusal {
+            Some(reason) => {
+                stream.abort_quietly();
+                stream.release();
+                self.emit(Frame::new(
+                    FrameType::OpenFail.value(),
+                    id,
+                    reason.as_bytes().to_vec(),
+                ));
+            }
+            None => {
+                self.registry.insert(stream);
+                self.emit(Frame::control(FrameType::OpenOk.value(), id));
+                self.out.push(Event::StreamIncoming { id, target });
+            }
+        }
+    }
+
+    fn handle_open_ok(&mut self, id: u32) {
+        if let Some(pos) = self.pending_opens.iter().position(|(pid, _)| *pid == id) {
+            let (_, pending) = self.pending_opens.remove(pos);
+            self.out.push(Event::Opened {
+                id,
+                target: pending.target,
+            });
+        }
+    }
+
+    fn handle_open_fail(&mut self, frame: Frame) {
+        let id = frame.stream_id;
+        if let Some(pos) = self.pending_opens.iter().position(|(pid, _)| *pid == id) {
+            self.pending_opens.remove(pos);
+        }
+        if let Some(s) = self.registry.get_mut(id) {
+            s.abort_quietly();
+            s.release();
+        }
+        self.registry.remove(id);
+        let reason = String::from_utf8_lossy(&frame.payload).into_owned();
+        self.out.push(Event::Refused { id, reason });
+        self.out.push(Event::StreamDone { id });
+    }
+
+    fn handle_fin(&mut self, id: u32) {
+        if let Some(s) = self.registry.get_mut(id) {
+            s.set_fin_received();
+            self.maybe_release(id);
+        }
+        // A FIN for a stream still awaiting OPEN_OK: fail fast instead of
+        // hanging until the open timeout (frames are ordered, so a real
+        // OPEN_OK would have arrived first).
+        if let Some(pos) = self.pending_opens.iter().position(|(pid, _)| *pid == id) {
+            self.pending_opens.remove(pos);
+            self.out.push(Event::Refused {
+                id,
+                reason: "closed by peer before open".to_owned(),
+            });
+        }
+    }
+
+    fn handle_reset(&mut self, id: u32) {
+        if let Some(s) = self.registry.get_mut(id) {
+            // Peer sent RESET: do not answer with frames.
+            s.mark_peer_reset();
+            s.release();
+        }
+        self.registry.remove(id);
+        if let Some(pos) = self.pending_opens.iter().position(|(pid, _)| *pid == id) {
+            self.pending_opens.remove(pos);
+        }
+        self.out.push(Event::StreamDone { id });
+    }
+
+    fn handle_credit(&mut self, frame: Frame) {
+        if frame.payload.len() >= 4 {
+            let n = u32::from_be_bytes([
+                frame.payload[0],
+                frame.payload[1],
+                frame.payload[2],
+                frame.payload[3],
+            ]);
+            if let Some(s) = self.registry.get_mut(frame.stream_id) {
+                s.add_credit(n);
+            }
+        }
+        // Short CREDIT payloads are ignored (oracle: payload.length >= 4).
+    }
+
+    /// Release a stream when the exchange is complete (both FINs) or it was
+    /// reset; emit StreamDone and drop it from the registry.
+    fn maybe_release(&mut self, id: u32) {
+        let done = self
+            .registry
+            .get(id)
+            .is_some_and(|s| s.exchange_complete() || s.is_reset());
+        if done {
+            if let Some(s) = self.registry.get_mut(id) {
+                s.release();
+            }
+            self.registry.remove(id);
+            self.out.push(Event::StreamDone { id });
+        }
+    }
+
+    fn expire_pending_opens(&mut self) {
+        let mut expired = Vec::new();
+        self.pending_opens.retain(|(id, p)| {
+            if self.now_ms.saturating_sub(p.opened_at_ms) > OPEN_TIMEOUT_MS {
+                expired.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in expired {
+            if let Some(s) = self.registry.get_mut(id) {
+                s.abort_quietly();
+                s.release();
+            }
+            self.registry.remove(id);
+            self.out.push(Event::Refused {
+                id,
+                reason: format!("mux open timeout ({}ms)", OPEN_TIMEOUT_MS),
+            });
+            self.out.push(Event::StreamDone { id });
+        }
+    }
+
+    fn liveness_timeout(&mut self) {
+        self.closed = true;
+        self.registry.reset_all();
+        self.pending_opens.clear();
+        self.out.clear();
+        self.out.push(Event::LivenessTimeout);
+    }
+
+    fn protocol_error(&mut self, msg: &'static str) {
+        self.closed = true;
+        self.registry.reset_all();
+        self.pending_opens.clear();
+        self.out.clear();
+        self.out.push(Event::ProtocolError(msg));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host() -> MuxChannel {
+        MuxChannel::new(Role::Host)
+    }
+
+    fn guest() -> MuxChannel {
+        MuxChannel::new(Role::Guest)
+    }
+
+    /// Collect Frame events from drained output.
+    fn frames(ch: &mut MuxChannel) -> Vec<Frame> {
+        ch.drain_out()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Frame(f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn guest_sends_hello_on_start() {
+        let mut g = guest();
+        let out = frames(&mut g);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame_type, FrameType::Hello.value());
+        assert_eq!(out[0].payload, b"1");
+        assert_eq!(out[0].stream_id, 0);
+        // Guest role is ready by construction.
+        assert!(g.ready());
+    }
+
+    #[test]
+    fn host_not_ready_before_hello_and_cannot_open() {
+        let mut h = host();
+        assert!(!h.ready());
+        assert!(h.open_stream("proxy").is_none());
+        // Feed a HELLO; host becomes ready and may open.
+        let hello = Frame::control(FrameType::Hello.value(), 0).to_bytes();
+        h.feed(&hello);
+        assert!(h.ready());
+        assert!(h.open_stream("proxy").is_some());
+    }
+
+    #[test]
+    fn repeated_hello_resets_streams_quietly() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.drain_out();
+        assert_eq!(h.stream_count(), 1);
+        // Second HELLO: peer restarted.
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        let events = h.drain_out();
+        assert!(events.contains(&Event::PeerRestarted));
+        assert_eq!(h.stream_count(), 0);
+        // No RESET frames were emitted (quiet destroy).
+        assert!(!events.iter().any(|e| matches!(e, Event::Frame(f) if f.frame_type == FrameType::Reset.value())));
+        assert!(id >= 1);
+    }
+
+    #[test]
+    fn open_ok_completes_pending_open() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("fwd:22").unwrap();
+        let open = frames(&mut h);
+        assert_eq!(open[0].frame_type, FrameType::Open.value());
+        assert_eq!(open[0].payload, b"fwd:22");
+        // Peer accepts.
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        let events = h.drain_out();
+        assert!(events.contains(&Event::Opened {
+            id,
+            target: "fwd:22".to_owned()
+        }));
+    }
+
+    #[test]
+    fn open_fail_aborts_quietly() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(
+            &Frame::new(FrameType::OpenFail.value(), id, b"unknown target".to_vec())
+                .to_bytes(),
+        );
+        let events = h.drain_out();
+        assert!(events.contains(&Event::Refused {
+            id,
+            reason: "unknown target".to_owned()
+        }));
+        // No RESET echo for the aborted stream.
+        assert!(!events.iter().any(|e| matches!(e, Event::Frame(f) if f.frame_type == FrameType::Reset.value())));
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn incoming_open_with_handler() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.set_open_handler(|target| {
+            if target == "share" {
+                None
+            } else {
+                Some("unknown target".to_owned())
+            }
+        });
+        // Guest (even id) opens "share".
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes(),
+        );
+        let events = h.drain_out();
+        assert!(events.contains(&Event::StreamIncoming {
+            id: 2,
+            target: "share".to_owned()
+        }));
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::OpenOk.value() && f.stream_id == 2)));
+        // Refused target -> OPEN_FAIL, no RESET echo.
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 4, b"nope".to_vec()).to_bytes(),
+        );
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::OpenFail.value() && f.stream_id == 4)));
+        assert!(!events.iter().any(|e| matches!(e, Event::Frame(f) if f.frame_type == FrameType::Reset.value())));
+    }
+
+    #[test]
+    fn incoming_open_without_handler_is_refused() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 2, b"proxy".to_vec()).to_bytes(),
+        );
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::OpenFail.value()
+            && f.payload == b"no handler registered")));
+    }
+
+    #[test]
+    fn incoming_open_duplicate_id_gets_reset() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.set_open_handler(|_| None);
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes(),
+        );
+        h.drain_out();
+        assert_eq!(h.stream_count(), 1);
+        // Same id again -> RESET, stream stays.
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes(),
+        );
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::Reset.value() && f.stream_id == 2)));
+        assert_eq!(h.stream_count(), 1);
+    }
+
+    #[test]
+    fn ping_pong_liveness_host() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        // Tick past the pong timeout without a PONG -> channel drops.
+        h.tick(PONG_TIMEOUT_MS + 1);
+        let events = h.drain_out();
+        assert!(events.contains(&Event::LivenessTimeout));
+        assert!(h.closed());
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn pong_refreshes_liveness() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.tick(20_000);
+        // PONG arrives; now last_pong = 20 s.
+        h.feed(&Frame::control(FrameType::Pong.value(), 0).to_bytes());
+        h.drain_out();
+        h.tick(20_000 + PONG_TIMEOUT_MS);
+        assert!(!h.closed());
+        h.tick(20_000 + 2 * PONG_TIMEOUT_MS + 1);
+        assert!(h.closed());
+    }
+
+    #[test]
+    fn guest_answers_ping_with_pong() {
+        let mut g = guest();
+        g.drain_out(); // discard HELLO
+        g.feed(&Frame::control(FrameType::Ping.value(), 0).to_bytes());
+        let out = frames(&mut g);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame_type, FrameType::Pong.value());
+        assert_eq!(out[0].stream_id, 0);
+    }
+
+    #[test]
+    fn host_pings_on_interval() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.tick(PING_INTERVAL_MS);
+        let out = frames(&mut h);
+        assert!(out.iter().any(|f| f.frame_type == FrameType::Ping.value()));
+    }
+
+    #[test]
+    fn liveness_timeout_ignores_pre_hello() {
+        // Before HELLO the host does not ping and does not time out
+        // (guest boot under TCG is slow).
+        let mut h = host();
+        h.tick(10 * PONG_TIMEOUT_MS);
+        assert!(!h.closed());
+    }
+
+    #[test]
+    fn unknown_frame_type_ignored() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.feed(&Frame::new(42, 1, b"junk".to_vec()).to_bytes());
+        let events = h.drain_out();
+        assert!(events.is_empty());
+        assert!(!h.closed());
+    }
+
+    #[test]
+    fn malformed_oversize_frame_closes_channel() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&(MAX_FRAME_PAYLOAD + 1).to_be_bytes());
+        bad.push(FrameType::Data.value());
+        bad.extend_from_slice(&1u32.to_be_bytes());
+        h.feed(&bad);
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::ProtocolError(_))));
+        assert!(h.closed());
+    }
+
+    #[test]
+    fn fin_then_fin_releases_without_reset() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        h.drain_out();
+        // We half-close.
+        h.stream_fin(id);
+        let out = frames(&mut h);
+        assert!(out.iter().any(|f| f.frame_type == FrameType::Fin.value() && f.stream_id == id));
+        assert_eq!(h.stream_count(), 1); // peer FIN not yet seen
+        // Peer FIN: exchange complete -> release, no RESET.
+        h.feed(&Frame::control(FrameType::Fin.value(), id).to_bytes());
+        let events = h.drain_out();
+        assert!(events.contains(&Event::StreamDone { id }));
+        assert_eq!(h.stream_count(), 0);
+        assert!(!events.iter().any(|e| matches!(e, Event::Frame(f) if f.frame_type == FrameType::Reset.value())));
+    }
+
+    #[test]
+    fn peer_reset_does_not_echo() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        h.drain_out();
+        h.feed(&Frame::control(FrameType::Reset.value(), id).to_bytes());
+        let events = h.drain_out();
+        assert!(events.contains(&Event::StreamDone { id }));
+        assert!(!events.iter().any(|e| matches!(e, Event::Frame(f) if f.frame_type == FrameType::Reset.value())));
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn local_reset_sends_reset_once() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        h.drain_out();
+        h.stream_reset(id);
+        let out = frames(&mut h);
+        assert_eq!(
+            out.iter().filter(|f| f.frame_type == FrameType::Reset.value()).count(),
+            1
+        );
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn open_timeout_expires_pending_open() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.tick(OPEN_TIMEOUT_MS + 1);
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Refused { id: i, .. } if *i == id)));
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn fin_before_open_ok_fails_fast() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::Fin.value(), id).to_bytes());
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Refused { id: i, reason }
+            if *i == id && reason == "closed by peer before open")));
+    }
+
+    #[test]
+    fn data_flows_with_credit_backpressure() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.set_open_handler(|_| None);
+        h.feed(&Frame::control(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
+        h.drain_out();
+        // 300 KiB of DATA on stream 2: all accepted into the receive buffer.
+        let chunk = vec![0xAB; 300 * 1024];
+        h.feed(
+            &Frame::new(FrameType::Data.value(), 2, chunk.clone()).to_bytes(),
+        );
+        assert_eq!(h.registry().get(2).unwrap().buffered(), 300 * 1024);
+        // Consumer drains everything -> one 64 KiB-granted CREDIT frame.
+        let drained = h.stream_read(2, 300 * 1024);
+        assert_eq!(drained.len(), 300 * 1024);
+        let out = frames(&mut h);
+        let credit: Vec<&Frame> = out
+            .iter()
+            .filter(|f| f.frame_type == FrameType::Credit.value())
+            .collect();
+        assert_eq!(credit.len(), 1);
+        let grant = u32::from_be_bytes([
+            credit[0].payload[0],
+            credit[0].payload[1],
+            credit[0].payload[2],
+            credit[0].payload[3],
+        ]);
+        // received=300KiB, buffered=0 -> grant = 300KiB (>= batch).
+        assert_eq!(grant, 300 * 1024);
+    }
+
+    #[test]
+    fn stalled_consumer_holds_credit() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.set_open_handler(|_| None);
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes(),
+        );
+        h.drain_out();
+        // Feed 128 KiB, drain only 1 KiB: buffered (127 KiB) > window/2
+        // (128 KiB)? 127 KiB < 128 KiB -> would grant... use 200 KiB feed,
+        // drain 1 KiB -> buffered 199 KiB > 128 KiB -> hold.
+        let chunk = vec![1u8; 200 * 1024];
+        h.feed(
+            &Frame::new(FrameType::Data.value(), 2, chunk).to_bytes(),
+        );
+        let drained = h.stream_read(2, 1024);
+        assert_eq!(drained.len(), 1024);
+        let out = frames(&mut h);
+        assert!(!out.iter().any(|f| f.frame_type == FrameType::Credit.value()));
+    }
+
+    #[test]
+    fn send_credit_blocks_and_credit_frame_unblocks() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        h.drain_out();
+        // Write 300 KiB: only the 256 KiB window goes out.
+        let big = vec![7u8; 300 * 1024];
+        let written = h.stream_write(id, &big);
+        assert_eq!(written, 256 * 1024);
+        let out = frames(&mut h);
+        let data: Vec<&Frame> = out
+            .iter()
+            .filter(|f| f.frame_type == FrameType::Data.value())
+            .collect();
+        let total: usize = data.iter().map(|f| f.payload.len()).sum();
+        assert_eq!(total, 256 * 1024);
+        // Peer grants credit -> remaining 44 KiB flush.
+        h.feed(
+            &Frame::new(
+                FrameType::Credit.value(),
+                id,
+                (64 * 1024).to_be_bytes().to_vec(),
+            )
+            .to_bytes(),
+        );
+        h.drain_out();
+        let written2 = h.stream_write(id, &big[256 * 1024..]);
+        assert_eq!(written2, 44 * 1024);
+    }
+
+    #[test]
+    fn short_credit_payload_ignored() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        h.drain_out();
+        let before = h.registry().get(id).unwrap().send_credit();
+        h.feed(
+            &Frame::new(FrameType::Credit.value(), id, vec![0, 1]).to_bytes(),
+        );
+        h.drain_out();
+        assert_eq!(h.registry().get(id).unwrap().send_credit(), before);
+    }
+
+    #[test]
+    fn data_for_unknown_stream_ignored() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        h.feed(
+            &Frame::new(FrameType::Data.value(), 99, b"x".to_vec()).to_bytes(),
+        );
+        assert!(!h.closed());
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn credit_stops_after_peer_fin() {
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.set_open_handler(|_| None);
+        h.feed(
+            &Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes(),
+        );
+        h.drain_out();
+        let chunk = vec![1u8; MUX_CREDIT_BATCH as usize];
+        h.feed(
+            &Frame::new(FrameType::Data.value(), 2, chunk).to_bytes(),
+        );
+        // Peer FINs first; draining afterwards must NOT emit CREDIT.
+        h.feed(&Frame::control(FrameType::Fin.value(), 2).to_bytes());
+        h.drain_out();
+        h.stream_read(2, MUX_CREDIT_BATCH as usize);
+        let out = frames(&mut h);
+        assert!(!out.iter().any(|f| f.frame_type == FrameType::Credit.value()));
+    }
+}

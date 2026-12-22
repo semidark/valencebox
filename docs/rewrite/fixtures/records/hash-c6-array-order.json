@@ -1,0 +1,47 @@
+{
+  "group": "hash",
+  "recordId": "hash-c6-array-order",
+  "contractIds": [
+    "HASH-C6"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (stable: arrays map in place, never sorted)"
+    }
+  ],
+  "scenario": {
+    "title": "array element order is part of the hash input; arrays are never canonicalized",
+    "input": {
+      "forward": {
+        "egress.allowHosts": [
+          "a.com",
+          "b.com"
+        ]
+      },
+      "reversed": {
+        "egress.allowHosts": [
+          "b.com",
+          "a.com"
+        ]
+      }
+    }
+  },
+  "expected": {
+    "forward": {
+      "digest10": "939d2e0cb1a6",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"allowHosts\":[\"a.com\",\"b.com\"],\"policy\":\"allowlist\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "reversed": {
+      "digest10": "4ccafeec6d1d",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"allowHosts\":[\"b.com\",\"a.com\"],\"policy\":\"allowlist\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    }
+  },
+  "invariants": [
+    "array order preserved verbatim by stable() and JSON.stringify",
+    "equal elements in different order => different digest"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

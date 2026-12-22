@@ -1,0 +1,66 @@
+{
+  "group": "hash",
+  "recordId": "hash-b3-name-order",
+  "contractIds": [
+    "HASH-B3"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/registry.ts",
+      "lines": "52-93 (fixed dst order root, vmlinuz, initramfs with per-file bytes)"
+    }
+  ],
+  "scenario": {
+    "title": "which normalized dst carries which bytes is part of the digest; fixed emission order pins association",
+    "input": {
+      "baseline": {
+        "root.qcow2": "ROOT-X86-BYTES\n",
+        "vmlinuz.bin": "VMLINUZ-X86\n",
+        "initramfs.bin": "INITRD-X86\n"
+      },
+      "swapRootVmlinuz": {
+        "root.qcow2": "VMLINUZ-X86\\n",
+        "vmlinuz.bin": "ROOT-X86-BYTES\\n",
+        "initramfs.bin": "INITRD-X86\\n"
+      },
+      "swapRootInitramfs": {
+        "root.qcow2": "INITRD-X86\\n",
+        "vmlinuz.bin": "VMLINUZ-X86\\n",
+        "initramfs.bin": "ROOT-X86-BYTES\\n"
+      }
+    }
+  },
+  "expected": {
+    "baseline": {
+      "digest64": "73f88ba9e4c8ad72fe5e6b2a789ef571267973c6c709432be5c78137a5a4dfd1",
+      "files": {
+        "root.qcow2": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    },
+    "swapRootVmlinuz": {
+      "digest64": "4d15f813cbcc326127e64a8b6801a5fc25d55a304f565329132de5de8afd8a05",
+      "files": {
+        "root.qcow2": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "vmlinuz.bin": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    },
+    "swapRootInitramfs": {
+      "digest64": "b6b7ea0db46b8de5014c5198da00b420ccead38f250a72b872e31cf856be3236",
+      "files": {
+        "root.qcow2": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a"
+      }
+    }
+  },
+  "invariants": [
+    "digest input is <dst>\\n<file sha256>\\n in fixed order root.qcow2, vmlinuz.bin, initramfs.bin",
+    "swapping bytes between dsts changes the digest even though the byte multiset is identical"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

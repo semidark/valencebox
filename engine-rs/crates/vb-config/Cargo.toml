@@ -1,0 +1,30 @@
+# vb-config — M1 config parsing/validation slice (PLAN.md M1).
+#
+# Standalone crate: engine-rs workspace membership is another work item's
+# scope, so this manifest declares its own (empty) [workspace] table and
+# does NOT inherit workspace.package/workspace.lints. The RS-07
+# `unsafe_code = "forbid"` lint is re-declared locally to match the workspace
+# convention.
+#
+# Mirror of the TS oracle `sandbox/src/config.ts` (config LOADING +
+# VALIDATION only). Runtime config RESOLUTION (`resolveHostConfig`,
+# `resolveStopGraceMs`, defaulting in `sandbox/src/core/spec.ts`) is a
+# separate layer and deliberately NOT implemented here.
+#
+# One direct dependency: vb-model (path) — its dependency-free JSON parser.
+# No third-party crates, no I/O beyond the fail-closed file-loading contract
+# (read-only; missing file = empty config).
+[package]
+name = "vb-config"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+vb-model = { path = "../vb-model" }

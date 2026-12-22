@@ -1,0 +1,36 @@
+{
+  "group": "hash",
+  "recordId": "hash-c10-array-undefined",
+  "contractIds": [],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (arrays bypass the undefined guard; JSON.stringify renders undefined elements as null)"
+    }
+  ],
+  "scenario": {
+    "title": "array member undefined serializes as null (distinct from object-undefined omission)",
+    "input": {
+      "constructed": "egress.arr = [null,1] vs [undefined,1] (construct-only)"
+    }
+  },
+  "expected": {
+    "nullMember": {
+      "digest10": "d156fe33eb44",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"arr\":[null,1],\"policy\":\"none\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "undefinedMember": {
+      "digest10": "d156fe33eb44",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"arr\":[null,1],\"policy\":\"none\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"arr\":[null,1],\"policy\":\"none\"},\"schemaVersion\":1,\"stopGraceMs\":120000}",
+    "digest10": "d156fe33eb44"
+  },
+  "invariants": [
+    "array undefined is NOT omitted (stable() arrays bypass the guard)",
+    "JSON.stringify([undefined]) => [null]"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

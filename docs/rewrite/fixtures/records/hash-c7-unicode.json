@@ -1,0 +1,62 @@
+{
+  "group": "hash",
+  "recordId": "hash-c7-unicode",
+  "contractIds": [
+    "HASH-C7"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (JSON.stringify escaping + V8 number formatting)"
+    }
+  ],
+  "scenario": {
+    "title": "V8 serialization edge bytes: raw non-ASCII vs \\uXXXX escapes, lone surrogates, numeric representation",
+    "input": {
+      "a-nonascii-key": {
+        "café": 1,
+        "𝔱": "val"
+      },
+      "b-control-escape": {
+        "s": "a\\nb"
+      },
+      "c-lone-surrogate": {
+        "s": "\\ud800"
+      },
+      "d-numeric": {
+        "n1": "1e21",
+        "n2": "3.14",
+        "n3": "-0",
+        "n4": "12345678901234567890",
+        "n5": "1e-7"
+      }
+    }
+  },
+  "expected": {
+    "nonascii-key": {
+      "digest10": "1509094b29e8",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"café\":1,\"𝔱\":\"val\"}},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "control-escape": {
+      "digest10": "41ef53b27dc0",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"s\":\"a\\nb\"}},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "lone-surrogate": {
+      "digest10": "f738863dd34a",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"s\":\"\\ud800\"}},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "numeric": {
+      "digest10": "3d65232f33f3",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"n1\":1e+21,\"n2\":3.14,\"n3\":0,\"n4\":12345678901234567000,\"n5\":1e-7}},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    }
+  },
+  "invariants": [
+    "printable non-ASCII and valid surrogate pairs stay raw UTF-8 (4 bytes for supplementary)",
+    "lone surrogates re-escape to \\uXXXX (6 ASCII bytes)",
+    "control chars <0x20 escape as \\b \\f \\n \\r \\t or \\u00XX",
+    "V8 number formatting: -0 -> 0, 1e21 -> 1e+21, 1e-7 -> 1e-7 (shortest round-trip, exponent threshold V8-specific)"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

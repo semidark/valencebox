@@ -1,0 +1,46 @@
+{
+  "group": "hash",
+  "recordId": "hash-c11-deep-egress",
+  "contractIds": [],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (stable recursion)"
+    }
+  ],
+  "scenario": {
+    "title": "stable() recurses the whole retained egress subtree; deep extension fields sort at every level",
+    "input": {
+      "egress": {
+        "policy": "allowlist",
+        "ext": {
+          "l1": {
+            "l2": {
+              "l3": [
+                1,
+                {
+                  "k": 2
+                }
+              ]
+            },
+            "x": [
+              true,
+              false
+            ]
+          }
+        }
+      }
+    }
+  },
+  "expected": {
+    "digest10": "46ea6d4b759b",
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"l1\":{\"l2\":{\"l3\":[1,{\"k\":2}]},\"x\":[true,false]}},\"policy\":\"allowlist\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+  },
+  "invariants": [
+    "nested objects are rebuilt/sorted recursively",
+    "nested arrays preserve order recursively"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

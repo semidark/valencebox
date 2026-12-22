@@ -1,0 +1,53 @@
+{
+  "group": "hash",
+  "recordId": "hash-verify-path",
+  "contractIds": [],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/registry.ts",
+      "lines": "157-172 (verifyBaseImage)"
+    }
+  ],
+  "scenario": {
+    "title": "verifyBaseImage is a cheap self-attestation (hash-shape + root exists + manifest hash equals), never a content rehash",
+    "input": {
+      "validHashDir": "73f88ba9e4c8ad72fe5e6b2a789ef571267973c6c709432be5c78137a5a4dfd1",
+      "badHashArg": "xyz",
+      "missingRootDir": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "hashMismatchDir": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "unreadableManifestDir": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  },
+  "expected": {
+    "valid": {
+      "ok": true,
+      "reason": null
+    },
+    "badHash": {
+      "ok": false,
+      "reason": "base hash 'xyz' is not sha256 hex"
+    },
+    "missingRoot": {
+      "ok": false,
+      "reason": "base image <basesDir>/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/root.qcow2 missing"
+    },
+    "manifestMismatch": {
+      "ok": false,
+      "reason": "base manifest hash mismatch in <basesDir>/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "manifestUnreadable": {
+      "ok": false,
+      "reason": "base manifest unreadable in <basesDir>/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc: Expected property name or '}' in JSON at position 2 (line 1 column 3)"
+    }
+  },
+  "invariants": [
+    "non-64-hex hash rejected with exact reason text",
+    "missing root.qcow2 rejected with '<dir>/root.qcow2 missing'",
+    "manifest.hash !== hash rejected with 'base manifest hash mismatch in <dir>'",
+    "unreadable manifest rejected with 'base manifest unreadable in <dir>: <err>'",
+    "no file content is hashed here (doctor's job)"
+  ],
+  "nondeterminism": [],
+  "assertKind": "normalized",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture. Reason strings embed the bases dir path; normalized to <basesDir>. The trailing V8 parse-error detail in manifestUnreadable is V8-version-specific; Rust must reproduce the 'base manifest unreadable in <dir>: ' prefix."
+}

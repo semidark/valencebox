@@ -1,0 +1,43 @@
+# vb-share — transport-independent WebDAV/share request policy & codec.
+#
+# Pure layer per ARCHITECTURE.md §3 ("Codec/protocol" + the policy half of
+# "Worker services → share"): parses HTTP/1.1 requests from arbitrary byte
+# streams (TCP today, mux-injected streams tomorrow — the codec never sees a
+# socket), enforces the share authentication/path/method policy derived from
+# `sandbox/src/core/http-share.ts` + the nephele stack it configures, and
+# classifies requests for the future native WebDAV service. No server, no
+# filesystem backend, no TLS: those are later milestones (M4) and are
+# deliberately absent here.
+#
+# One direct dependency: vb-model (path, for the tolerant fw_cfg share-config
+# JSON reader). No third-party crates.
+#
+# WORKSPACE INTEGRATION NOTE: this package is not yet listed in
+# engine-rs/Cargo.toml `[workspace] members` (that manifest is owned by
+# another work item). The empty [workspace] table below makes this manifest a
+# standalone workspace root so `cargo test --manifest-path
+# crates/vb-share/Cargo.toml` works today. When the integrator adds
+# "crates/vb-share" to the root members list, they must:
+#   1. delete the [workspace] and [workspace.lints.rust] tables below
+#      (a package cannot be both a member and its own workspace root),
+#   2. switch version/edition/rust-version/license to `*.workspace = true`,
+#   3. switch [lints] back to `workspace = true` (already set).
+[workspace]
+
+[package]
+name = "vb-share"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+
+# Mirrors engine-rs/Cargo.toml [workspace.lints.rust] (RS-07) until workspace
+# integration flips this to `[lints] workspace = true` inheritance.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[lints]
+workspace = true
+
+[dependencies]
+vb-model = { path = "../vb-model" }

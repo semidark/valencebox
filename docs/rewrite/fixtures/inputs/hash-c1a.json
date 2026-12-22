@@ -1,0 +1,1 @@
+{"memMb":4096,"egress":{"policy":"allowlist","allowHosts":["a.com","b.com"],"vendor":{"color":"blue","size":3}}}

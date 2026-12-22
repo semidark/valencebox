@@ -1,0 +1,27 @@
+# vb-rpc — transport-independent control-plane RPC codec + session policy.
+#
+# Mirrors `sandbox/src/core/mux-rpc.ts` and the RPC contracts in
+# `docs/rewrite/contracts.md` (RPC-01..RPC-06, CD-01). Pure layer: no
+# sockets, no process, no async runtime — the mux framing is somebody
+# else's job; this crate is the wire codec and the per-session policy
+# state machine that runs on top of one request/response line pair.
+#
+# Zero third-party dependencies by construction (ARCHITECTURE.md §8 defers
+# real dependency selection; the JSON codec here is the same deliberate
+# stopgap pattern as vb-model's).
+#
+# Standalone crate: declares its own (empty) `[workspace]` so it is not
+# pulled into the parent engine-rs workspace, which must not be edited.
+[package]
+name = "vb-rpc"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]

@@ -1,0 +1,44 @@
+{
+  "group": "hash",
+  "recordId": "hash-upgrade-shortcut",
+  "contractIds": [
+    "HASH-B4"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/registry.ts",
+      "lines": "118-145 (baseUpgradeHint: stringify-compare shortcut, computeBaseHash fallback, integrity-only)"
+    }
+  ],
+  "scenario": {
+    "title": "baseUpgradeHint manifest shortcut is an order-sensitive string compare; misses degrade to full rehash or integrity-only",
+    "input": {
+      "prevFilesOrder": [
+        "vmlinuz.bin",
+        "root.qcow2",
+        "initramfs.bin"
+      ],
+      "curFilesOrder": [
+        "initramfs.bin",
+        "vmlinuz.bin",
+        "root.qcow2"
+      ],
+      "baseHashEq": "73f88ba9e4c8ad72fe5e6b2a789ef571267973c6c709432be5c78137a5a4dfd1",
+      "baseHashDiff": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    }
+  },
+  "expected": {
+    "reorderedMapsWithEqualRealHash": "undefined",
+    "reorderedMapsWithBogusHash": "1.0.0 → 2.0.0",
+    "missingSourceFile": "undefined"
+  },
+  "invariants": [
+    "shortcut compares JSON.stringify(prev.files) === JSON.stringify(cur.files) (order-sensitive)",
+    "reordered maps MISS the shortcut and fall back to computeBaseHash — never a false 'no change'",
+    "unresolvable images degrade to undefined (integrity-only at the caller)",
+    "hint format '<prev.version> → <cur.version>', else '<hash12> → <hash12>'"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

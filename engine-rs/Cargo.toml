@@ -1,0 +1,35 @@
+# ValenceBox Rust core — M1 workspace (PLAN.md M1 row).
+#
+# This is a deliberate, minimal zero-dependency scaffold. Dependency/crate
+# selection is deferred to a separately authorized, official-doc-verified spike
+# (ARCHITECTURE.md §8); nothing here pulls a third-party crate.
+#
+# Static configuration is deliberately small per PLAN.md M1 ("actual compiler
+# and lint configuration" that can actually be run and proven):
+#   - crate-level `#![forbid(unsafe_code)]` (RS-07) is declared in every member
+#     AND re-enforced here at workspace level via [lints] (RUST-STANDARDS.rs).
+#   - `rust-version` pins the MSRV to the verified 1.93.1 toolchain.
+# No clippy::pedantic / CI / advisory / license gate is configured here because
+# none of those can be run and proven in this session; enabling unrun checks
+# would be unverifiable config (RUST-STANDARDS.md §6).
+[workspace]
+resolver = "2"
+members = [
+    "crates/vb-model",
+    "crates/vb-transform",
+    "crates/vb-hash",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+# Private rewrite worktree; the exact distribution license is a separate
+# decision, so this is an explicit placeholder, not a claimed FOSS license.
+license = "UNLICENSED"
+
+# Workspace-level static lint enforcement. Members opt in via `[lints]
+# workspace = true`. Rust error-level attribution of `unsafe_code` is the
+# canonical RS-07 host-crate gate.
+[workspace.lints.rust]
+unsafe_code = "forbid"

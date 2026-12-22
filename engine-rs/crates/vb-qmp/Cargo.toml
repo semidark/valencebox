@@ -1,0 +1,26 @@
+# vb-qmp — M2 "Mux/RPC/QMP codecs" QMP protocol/session model (PLAN.md M2 row).
+#
+# Transport-independent state machine mirroring the TS `QmpClient`
+# (`sandbox/src/core/qmp.ts`): NDJSON chunk framing, tolerant line parsing via
+# the vb-model JSON parser, QMP greeting/event precedence, one in-flight
+# command with a FIFO queue, exact-string id correlation, the
+# `QMP error: <class> — <desc>` formatting, and timeout/disconnect rejection of
+# all outstanding work. The transport (TCP/Unix socket/QMP chardev) and the
+# clock belong to the caller; nothing here performs I/O.
+#
+# Hard boundary: `#![no_std]` + alloc-only, so no sockets, filesystem, threads,
+# or async runtime are even reachable (ARCHITECTURE.md §3 style enforcement).
+# One direct dependency: vb-model (path) for the JSON value model/parser.
+# No third-party crates.
+[package]
+name = "vb-qmp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vb-model = { path = "../vb-model" }

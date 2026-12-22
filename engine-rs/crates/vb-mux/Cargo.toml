@@ -1,0 +1,21 @@
+# vb-mux — transport-independent mux protocol codec + flow/liveness state
+# machine (mirrors sandbox/src/core/mux-channel.ts and
+# sandbox/docs/mux-protocol.md).
+#
+# Standalone crate: engine-rs workspace membership is another work item's
+# scope, so this manifest declares its own (empty) [workspace] table. Zero
+# third-party dependencies; no I/O, no async runtime — time is injected via
+# explicit ticks so liveness behavior is deterministic in tests.
+[package]
+name = "vb-mux"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]

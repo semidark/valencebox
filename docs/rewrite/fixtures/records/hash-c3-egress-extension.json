@@ -1,0 +1,53 @@
+{
+  "group": "hash",
+  "recordId": "hash-c3-egress-extension",
+  "contractIds": [
+    "HASH-C3",
+    "CD-05"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "155-165 (egress: cfg.egress ?? {} retained whole)"
+    }
+  ],
+  "scenario": {
+    "title": "retained egress extension field participates in the serialization => digest changes",
+    "input": {
+      "baseline": {
+        "egress": {
+          "policy": "allowlist",
+          "allowHosts": [
+            "pypi.org"
+          ]
+        }
+      },
+      "withVendorTunable": {
+        "egress": {
+          "policy": "allowlist",
+          "allowHosts": [
+            "pypi.org"
+          ],
+          "vendorTunable": true
+        }
+      }
+    }
+  },
+  "expected": {
+    "baseline": {
+      "digest10": "668a76f6d96a",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"allowHosts\":[\"pypi.org\"],\"policy\":\"allowlist\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "withVendorTunable": {
+      "digest10": "b112d76f4a04",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"allowHosts\":[\"pypi.org\"],\"policy\":\"allowlist\",\"vendorTunable\":true},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    }
+  },
+  "invariants": [
+    "whole egress object is retained (egress: cfg.egress ?? {})",
+    "unknown fields inside egress are part of the hash input"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

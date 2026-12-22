@@ -1,0 +1,33 @@
+# vb-hash — M1 hash-compatibility library (config generation + base digest).
+#
+# Standalone package by design: the engine-rs workspace manifest is NOT
+# modified for this crate (PLAN.md M1 hash work item; docs/rewrite/hash-boundary.md).
+# `[workspace]` (empty) detaches this directory from the parent workspace so
+# building/testing here cannot touch engine-rs/Cargo.toml or its lockfile.
+#
+# Dependencies are deliberately minimal and justified (RUST-STANDARDS.md RS-11):
+#   - sha2  — the only third-party dependency; SHA-256 is the hash primitive
+#     both TS oracles use (crypto.createHash("sha256")). API verified via
+#     Context7 (docs.rs/sha2: Sha256::new / update / finalize over the Digest
+#     trait). Hex encoding, JSON parsing, key ordering, number formatting and
+#     escaping are all hand-rolled in this crate because serde_json (the
+#     obvious alternative) is *not* V8-compatible by default: Value objects are
+#     BTreeMaps (sorted keys, wrong enumeration), 1e999 errors with
+#     NumberOutOfRange instead of parsing to Infinity, and float serialization
+#     uses ryu output (no `e+21` sign convention, different thresholds). Both
+#     properties verified via Context7 (docs.rs/serde_json). Proving
+#     compatibility byte-for-byte is the point of this crate; see README.
+[package]
+name = "vb-hash"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "Hash-compatible port of ValenceBox config-generation (spec.ts configGenerationOf) and base-hash (registry.ts computeBaseHash) boundaries."
+repository = "https://github.com/semidark/valencebox-plan-rust-rewrite"
+
+[dependencies]
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"

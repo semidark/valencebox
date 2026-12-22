@@ -1,0 +1,34 @@
+# vb-egress — transport-independent egress policy/proxy codec + decision library.
+#
+# Pure policy layer (ARCHITECTURE.md §3): mirrors the decision contract of
+# `sandbox/src/core/egress-proxy.ts` and `sandbox/src/config.ts` (host policy,
+# port policy, no_proxy/upstream chaining, secret/placeholder boundaries,
+# proxy auth, fail-closed malformed inputs) WITHOUT any sockets, TLS, or I/O.
+# The production worker/Electron proxy will consume these decisions; the
+# socket/TLS/share plumbing is deliberately NOT implemented here yet.
+#
+# One direct dependency: vb-model via relative path (domain `EgressPolicy`,
+# the dependency-free JSON value model used for fail-closed config input).
+# No third-party crates.
+[package]
+name = "vb-egress"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "ValenceBox transport-independent egress policy/proxy codec and policy-decision library"
+
+[dependencies]
+vb-model = { path = "../vb-model" }
+
+# Same static lint posture as the engine-rs workspace members (RS-07),
+# declared locally because this crate is intentionally NOT a workspace member
+# yet (the engine-rs workspace manifest is owned by a different work item).
+[lints.rust]
+unsafe_code = "forbid"
+
+# Standalone package: the empty [workspace] table detaches this crate from the
+# parent engine-rs workspace so it builds and tests on its own without
+# touching the workspace manifest:
+#   cargo test --manifest-path crates/vb-egress/Cargo.toml
+[workspace]

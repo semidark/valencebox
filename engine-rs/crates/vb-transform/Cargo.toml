@@ -1,0 +1,21 @@
+# vb-transform — M1 "pure transformations" test-consumed library (PLAN.md M1).
+#
+# Depends on vb-model (the wire/domain layer) and only on it. This is the crate
+# that enforces the ARCHITECTURE.md §3 boundary in the *other* direction: state
+# derivation and policy/egress decisions operate on validated domain types, and
+# nobody here re-visits the raw wire. Pure functions only — no I/O, no async —
+# so they are trivially unit-testable and shared with the future worker/CLI.
+#
+# One direct dependency: vb-model (path). No third-party crates.
+[package]
+name = "vb-transform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vb-model = { path = "../vb-model" }

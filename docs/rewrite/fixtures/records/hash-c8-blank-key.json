@@ -1,0 +1,31 @@
+{
+  "group": "hash",
+  "recordId": "hash-c8-blank-key",
+  "contractIds": [],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (default UTF-16 sort: empty string first)"
+    }
+  ],
+  "scenario": {
+    "title": "blank-string key '' sorts before printable keys in the emitted order",
+    "input": {
+      "egress.ext": {
+        "": "blank",
+        "a": 1,
+        "b": 2
+      }
+    }
+  },
+  "expected": {
+    "digest10": "9a8f3b75d44a",
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"\":\"blank\",\"a\":1,\"b\":2}},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+  },
+  "invariants": [
+    "'' is a non-index key; sorts first in UTF-16 code-unit order"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

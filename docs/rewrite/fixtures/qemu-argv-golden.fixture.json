@@ -1,0 +1,53 @@
+{
+  "group": "qemu",
+  "recordId": "qemu-argv-golden",
+  "contractIds": ["BOOT-01", "BOOT-02", "NET-01"],
+  "oracleSource": [
+    { "path": "sandbox/src/core/qemu.ts", "lines": "340-471 (QemuProcess.buildArgs)" },
+    { "path": "sandbox/src/core/guest-profile.ts", "lines": "56-123" },
+    { "path": "sandbox/test/golden-args.unit.ts", "lines": "testCase / full x86_64 TCG, blockdev+seed, microvm, mux" }
+  ],
+  "scenario": {
+    "title": "Golden QEMU argv vector for full x86_64 TCG (pc) with kernel, cmdline, share+proxy relays",
+    "input": {
+      "profile": "x86_64",
+      "guessArch": "x86_64",
+      "memoryMB": 2048,
+      "smp": 4,
+      "kernelCmdline": "console=ttyS0 root=/dev/vda quiet",
+      "proxyPort": 3128,
+      "proxyToken": "abc123def456",
+      "sharePort": 8081,
+      "machine": "pc",
+      "resolvedAccel": "tcg,thread=multi",
+      "muxTransport": "unix"
+    }
+  },
+  "expected": {
+    "hypotheticalVector": null,
+    "keyLiterals": [
+      ["-machine", "pc"],
+      ["-m", "2048"],
+      ["-smp", "4"],
+      "-no-user-config",
+      "-nographic",
+      "-no-reboot",
+      "-nodefaults",
+      ["-cpu", "max"],
+      "-nic", "none"
+    ]
+  },
+  "invariants": [
+    "contains -nic none (strict-only)",
+    "never contains -netdev, hostfwd, or virtio-net-*",
+    "cmdline (-append) contains valencebox.proxy_port=3128, valencebox.proxy_token=abc123def456, valencebox.share_port=8081",
+    "no reboot=t under machine pc (only microvm appends reboot=t)",
+    "blocks emit by-id serials vbroot/vbws/vbseed; device order vda,vdb,vdc"
+  ],
+  "nondeterminism": [
+    { "field": "temp socket paths", "normalization": "literalized in test (e.g. /tmp/mux.sock); not a runtime value" }
+  ],
+  "unresolvedUntilCapture": null,
+  "assertKind": "order-sensitive",
+  "notes": "Source-derived from golden-args.unit.ts; full literal array is captured/asserted from that test, not restated here as an invented vector."
+}
