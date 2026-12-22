@@ -29,7 +29,7 @@ import * as path from "path";
 import { VmManager } from "../src/core/vm-manager";
 import { HttpShare } from "../src/core/http-share";
 import { EgressProxy, parseTransparentTarget } from "../src/core/egress-proxy";
-import { startForwardSockets } from "../src/core/port-forwards";
+import { startForwardSockets, forwardSocketPath } from "../src/core/port-forwards";
 import { Paths } from "../src/core/paths";
 
 // Explicit asset roots (design P1 item 9): tests construct Paths directly,
@@ -148,7 +148,7 @@ async function main() {
     // runtime dir, not host TCP ports; ssh reaches the guest through a
     // ProxyCommand bridge (mirrors bridgeSocketToStdio).
     const sshForward = { guestPort: 22, name: "ssh", label: "SSH debug (mux)" };
-    const sshSockPath = path.join(tmpDir, "ssh.sock");
+    const sshSockPath = forwardSocketPath(tmpDir, sshForward);
     const bridgeJs = path.join(tmpDir, "ssh-bridge.js");
     fs.writeFileSync(
       bridgeJs,
@@ -223,11 +223,32 @@ async function main() {
     // Best-effort state dump for sync-failure messages (sentinel split so the
     // echoed command cannot satisfy anything; we just read the raw tail).
     const guestSyncDiag = async () => {
+      // Ordered so that potentially-hanging davfs I/O comes last (a wedged
+      // FUSE read would block the serial shell and hide everything after it;
+      // `timeout` bounds it but a D-state process survives SIGTERM).
+      // ps wchan distinguishes "cycles complete but blind" (unison S, fresh
+      // log lines) from "stuck on I/O" (unison D + fuse/davfs wchan).
+      // PrivateMounts=yes on workspace-sync.service: the serial shell's
+      // /proc/mounts and ls /host-workspace show the OUTSIDE namespace, not
+      // what unison sees. Reach into unison's namespace via /proc/<pid>/mounts
+      // + nsenter, and pull dmesg for FUSE abort/unmount messages.
+      const diag =
+        "echo DIAG-START; date; " +
+        "systemctl is-active workspace-sync; " +
+        "tail -n 20 /var/log/unison.log 2>&1; " +
+        "UPID=$(pgrep -f 'unison /host-workspace' | head -1); echo UNISON_PID=$UPID; " +
+        "grep -E 'davfs|host-workspace' /proc/$UPID/mounts || echo NO-DAVFS-IN-UNISON-NS; " +
+        "nsenter -t $UPID -m -- ls -la /host-workspace 2>&1 | head -10; " +
+        "nsenter -t $UPID -m -- stat -c '%s %n' /host-workspace/host-to-guest.txt 2>&1; " +
+        "ps -eo pid,stat,wchan:24,args | grep -E 'unison|davfs' | grep -v grep; " +
+        "dmesg 2>/dev/null | grep -iE 'davfs|reachable' | tail -4; " +
+        "dmesg 2>/dev/null | tail -8; " +
+        "echo DIAG-DONE";
       try {
-        vm!.sendInput("systemctl is-active workspace-sync; tail -n 5 /var/log/unison.log 2>&1; echo DIAG-DONE\n");
+        vm!.sendInput(diag + "\n");
       } catch { /* serial may be wedged */ }
-      await sleep(3000);
-      return "[serial tail]\n" + vm!.serialLog.slice(-600);
+      await sleep(15000);
+      return "[serial tail]\n" + vm!.serialLog.slice(-6000);
     };
 
     await run("hostname", /sandbox/);
@@ -278,7 +299,23 @@ async function main() {
     // Host→guest sync direction: drop a nonce file in the host workspace, it
     // must appear in the guest /workspace over the tunnel (unison poll cycle).
     // Each direction gets its own SYNC_TIMEOUT budget.
+    console.log(`[test] T0=${new Date().toISOString()} wrote host-to-guest.txt (nonce ${SYNC_NONCE})`);
     fs.writeFileSync(path.join(workspaceDir, "host-to-guest.txt"), SYNC_NONCE + "\n");
+    // Host-side proof that the share serves the file (rules out the share
+    // when the guest-side sync fails): direct WebDAV GET, no guest involved.
+    const probeShare = async (tag: string) => {
+      try {
+        const cred = Buffer.from(`valence:${shareCfg.token}`).toString("base64");
+        const r = await fetch(`http://127.0.0.1:${shareCfg.port}/host-to-guest.txt`, {
+          headers: { Authorization: `Basic ${cred}` },
+        });
+        const body = r.ok ? (await r.text()).trim() : "";
+        console.log(`[share-probe ${tag}] GET host-to-guest.txt -> ${r.status} ${body === SYNC_NONCE ? "(nonce ok)" : `(body: ${body.slice(0, 40)})`}`);
+      } catch (e) {
+        console.log(`[share-probe ${tag}] failed: ${(e as Error).message}`);
+      }
+    };
+    await probeShare("t0");
     let sawHostFile = false;
     const h2gDeadline = Date.now() + SYNC_TIMEOUT;
     while (!sawHostFile) {
@@ -290,7 +327,10 @@ async function main() {
         await sleep(2000);
       }
     }
-    if (!sawHostFile) throw new Error(`host file never appeared in guest /workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
+    if (!sawHostFile) {
+      await probeShare("fail");
+      throw new Error(`host file never appeared in guest /workspace within ${SYNC_TIMEOUT}ms\n${await guestSyncDiag()}`);
+    }
     console.log("✓ host→guest sync (file written on host visible in guest)");
 
     // Guest→host direction (same nonce, opposite way).
@@ -385,20 +425,30 @@ async function main() {
     // channel and forward listeners must keep serving while ssh runs;
     // execFileSync would freeze the event loop and starve the tunnel.
     const keyPath = path.join(paths.imagesDir(), "vm-debug");
-    const proxyCmd =
-      `${JSON.stringify(process.execPath)} ${JSON.stringify(bridgeJs)} ${JSON.stringify(sshSockPath)}`;
+    // cmd.exe (ssh's ProxyCommand shell on win32) takes plain double quotes;
+    // JSON.stringify would double the backslashes of \\.\pipe\ paths.
+    const q = (s: string): string =>
+      process.platform === "win32" ? `"${s}"` : JSON.stringify(s);
+    const proxyCmd = `${q(process.execPath)} ${q(bridgeJs)} ${q(sshSockPath)}`;
     const sshOut = await new Promise<string>((res, rej) => {
       execFile(
         "ssh",
         [
-          "-q", "-o", "StrictHostKeyChecking=no", "-o", `UserKnownHostsFile=${DEV_NULL}`,
+          "-o", "StrictHostKeyChecking=no", "-o", `UserKnownHostsFile=${DEV_NULL}`,
           "-o", `ProxyCommand=${proxyCmd}`,
           "-o", "ConnectTimeout=10",
           "-i", keyPath, "root@127.0.0.1", "echo SSH_OVER_MUX",
         ],
         { encoding: "utf8", timeout: 45000 },
         (err, stdout, stderr) => {
-          if (err) rej(new Error(`ssh failed: ${String(stderr || err.message).slice(0, 200)}`));
+          if (err)
+            rej(
+              new Error(
+                `ssh failed (exit ${(err as { code?: number }).code}): ${
+                  String(stderr).trim().slice(0, 600) || err.message.slice(0, 200)
+                }`,
+              ),
+            );
           else res(String(stdout));
         },
       );

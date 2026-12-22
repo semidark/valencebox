@@ -16,6 +16,7 @@ import * as path from "path";
 import { spawn } from "child_process";
 import { ATTACH_TARGET, PROTOCOL_VERSION, RpcClient, RpcError, fwdTarget } from "./mux-rpc";
 import { MuxChannel, MuxStream } from "./mux-channel";
+import { controlSocket } from "./sock";
 import { VmStatus } from "./state";
 
 /** Env vars stripped from the worker environment (exact names). */
@@ -80,7 +81,11 @@ export function findNodeBinary(env: NodeJS.ProcessEnv = process.env): string {
   if (env.VALENCEBOX_NODE) return env.VALENCEBOX_NODE;
   if (!process.versions.electron) return process.execPath;
   const exe = process.platform === "win32" ? "node.exe" : "node";
-  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
+  // win32 env keys are case-insensitive at the OS level, but a spread copy of
+  // process.env keeps the stored casing (`Path`), so a strict `env.PATH`
+  // lookup would miss it and find nothing.
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  for (const dir of pathValue.split(path.delimiter)) {
     if (!dir) continue;
     const p = path.join(dir, exe);
     try {
@@ -156,6 +161,20 @@ export interface ConnectOptions {
 }
 
 /**
+ * Read the worker's auth nonce from its pidfile. Returns undefined when the
+ * pidfile is missing/unparseable — the handshake then fails with the server's
+ * clear `auth-required` error rather than a confusing local one.
+ */
+function readWorkerNonce(runtimeDir: string): string | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(runtimeDir, "worker.pid"), "utf8"));
+    return typeof raw.nonce === "string" && raw.nonce.length > 0 ? raw.nonce : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * A connected control session. A protocol-version mismatch does NOT kill the
  * connection: `stop()` stays available (the design's escape hatch — a
  * mismatched worker must always be stoppable through the client), while
@@ -175,7 +194,7 @@ export class VmClient {
 
   /** Connect + handshake. Throws if nothing answers on worker.sock. */
   static async connect(opts: ConnectOptions): Promise<VmClient> {
-    const sockPath = path.join(opts.runtimeDir, "worker.sock");
+    const sockPath = controlSocket(opts.runtimeDir, "worker");
     const client = await new Promise<VmClient>((resolve, reject) => {
       const sock = net.createConnection(sockPath);
       const timer = setTimeout(() => {
@@ -203,10 +222,16 @@ export class VmClient {
       });
     });
     try {
+      // The worker requires its pidfile nonce in vm.hello (the win32 named
+      // pipes have no per-pipe DACL hook in libuv, so the nonce — readable
+      // only by the owner through the 0600 pidfile — is the access boundary).
+      // Reading the pidfile is a local file read; it costs far less than the
+      // socket connect that already happened.
+      const nonce = readWorkerNonce(opts.runtimeDir);
       // Bound the handshake by the connect budget too: without it a hung
       // hello would burn the default 30 s call budget and overrun the
       // caller's connect deadline.
-      await client.rpc.hello(opts.buildVersion, opts.connectTimeoutMs);
+      await client.rpc.hello(opts.buildVersion, opts.connectTimeoutMs, nonce);
     } catch (err) {
       if (err instanceof RpcError && err.code === "protocol-mismatch") {
         const pid = /pid (\d+)/.exec(err.message)?.[1];
@@ -277,7 +302,7 @@ export interface StartOptions extends WorkerSpawnOptions {
  */
 export async function spawnAndConnect(opts: StartOptions): Promise<VmClient> {
   const { logFile } = spawnWorker(opts);
-  const sockPath = path.join(opts.runtimeDir, "worker.sock");
+  const sockPath = controlSocket(opts.runtimeDir, "worker");
   const deadline = Date.now() + (opts.connectTimeoutMs ?? 15_000);
   for (;;) {
     try {

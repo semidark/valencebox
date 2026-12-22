@@ -119,7 +119,7 @@ mappings are:
 
 | Guest / resolved accel | Machine | Virtio transport / details |
 |---|---|---|
-| x86-64 hardware-accel branch (KVM / WHPX when resolved available) | `microvm` | `virtio-*-device` (MMIO); adds `reboot=t`; CPU `host` on KVM/HVF, default on WHPX |
+| x86-64 hardware-accel branch (KVM / WHPX when resolved available) | `microvm` | `virtio-*-device` (MMIO); adds `reboot=t`; CPU `host` on KVM/HVF/WHPX (9.2.4 rejected host under WHPX; the pinned 11.1.4 accepts it) |
 | x86-64 `tcg,thread=multi` (including forced `accel=tcg`) | `pc` (i440fx) | `virtio-*-pci`; HPET + ACPI PM timer for TSC calibration; CPU `max` |
 | aarch64 HVF | `virt,gic-version=3` | `virtio-*-pci`, CPU `host`, console `ttyAMA0` |
 | aarch64 `tcg,thread=multi` | `virt,gic-version=3` | `virtio-*-pci`, CPU `max`, console `ttyAMA0` |
@@ -550,8 +550,13 @@ Since auth is handled via Basic + token, configure `/etc/davfs2/davfs2.conf`:
 - [x] systemd `workspace-sync.service` runs `workspace-sync.sh`:
        1. wait for `/workspace`, mount/retry WebDAV at `/host-workspace`
        2. wait for `.valence-sync-marker`, clear unison archives on each start
-       3. `unison -batch -auto -prefer /host-workspace -repeat 2` mirrors both directions by polling; host wins conflicts
-       4. ignore `node_modules`, `.git`, `.DS_Store`, `lost+found`, `.valence-sync-marker` at any depth
+       3. heartbeat: plain `ls /host-workspace` every 2 s (opendir → one PROPFIND) —
+          unison's `dirFastCheck` skips `opendir` when a dir's stat matches its
+          archive, and davfs2 only refreshes a dir's cached mtime on opendir/lookup,
+          so without this a host file created after unison's last full scan stays
+          invisible forever
+       4. `unison -batch -auto -prefer /host-workspace -repeat 2` mirrors both directions by polling; host wins conflicts
+       5. ignore `node_modules`, `.git`, `.DS_Store`, `lost+found`, `.valence-sync-marker` at any depth
 - [x] systemd serial-getty root autologin on `ttyS0` (x86) and `ttyAMA0` (ARM)
 - [x] Rewrite `scripts/build-guest.sh`: root qcow2 + kernel/initramfs + empty workspace qcow2; honor `WORKSPACE_MB`
 

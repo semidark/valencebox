@@ -1,11 +1,15 @@
 # ValenceBox
 
-An experimental multi-VM coding sandbox for AI agents. Each VM is an x86-64 or
-aarch64 Ubuntu guest under QEMU with a local ext4 workspace disk and
-bidirectional host↔guest file sync via WebDAV + unison. Several named VMs run
-side by side on one host, driven from the `vb` CLI, scripts, or the Electron
-app. See [HARDENING.md](HARDENING.md) for implementation limits; VM isolation
-and proxy configuration are not a current security audit.
+A cross-platform multi-VM coding sandbox for AI agents, packaged on Linux
+(x64), macOS (arm64) and Windows (x64). Each VM is an x86-64 or aarch64
+Ubuntu guest under QEMU with a local ext4 workspace disk and bidirectional
+host↔guest file sync via WebDAV + unison. Several named VMs run side by side
+on one host, driven from the `vb` CLI, scripts, or the Electron app. P0
+directory packaging, validators and strict-mode boot gates are verified on
+all three platforms (see [`docs/packaging.md`](docs/packaging.md) and
+[`docs/win32-results.md`](docs/win32-results.md)). See
+[HARDENING.md](HARDENING.md) for implementation limits; VM isolation and
+proxy configuration are not a current security audit.
 
 ## Architecture: engine out of Electron, one worker per VM
 
@@ -85,8 +89,10 @@ node dist/cli/vb.js stop web
 
 Full reference — verbs, exit-code contract, state layout, socket trust model,
 SSH `ProxyCommand` recipes, stop-grace semantics — in
-[docs/vb-cli.md](docs/vb-cli.md). Until packaging exists, `vb` is dev-only
-(`npm link` or `node dist/cli/vb.js`).
+[docs/vb-cli.md](docs/vb-cli.md). Development invocation is `npm link` or
+`node dist/cli/vb.js`. P0 directory packages also support direct system-Node
+invocation; see [docs/packaging.md](docs/packaging.md). P0 does not install `vb`
+on PATH or provide release-ready SSH credentials.
 
 **Node pin:** workers run under a system Node — never the Electron binary.
 The pin is **Node 24 LTS**, enforced via `engines` + `engine-strict=true`.
@@ -129,6 +135,9 @@ configurable per VM (`vb create --mem/--cpus`) or host-wide (`memMb`, `smp`).
 | `src/core/vm-manager.ts` | QEMU subprocess wrapper (serial, QMP, lifecycle) |
 | `src/core/http-share.ts` | WebDAV host share server |
 | `src/core/egress-proxy.ts` | HTTP CONNECT forward proxy with MITM TLS interception |
+| `src/core/qemu.ts` | QEMU launch + strict-network kernel cmdline (`-nic none`, mux chardev, proxy/share ports + token, secrets) |
+| `src/core/mux-channel.ts` | Framed multiplexed tunnel, host end (`docs/mux-protocol.md`) |
+| `src/core/port-forwards.ts` | Per-VM forward sockets bridged over mux streams (socket inversion) |
 | `src/core/registry.ts` | Directory-as-truth registry: create/list/destroy/reconcile/doctor |
 | `src/core/state.ts` | Derived VM state machine (`running`/`stopped(reason)`/…) |
 | `src/core/client.ts` | The one client: spawn-and-connect, RPC, attach, env sanitization |
@@ -157,6 +166,18 @@ Image builds require Docker and `qemu-img`; runtime also needs the staged QEMU
 binary and firmware. `npm run images` builds only the host architecture;
 `npm run images:all` builds both. See [docs/build-from-source.md](docs/build-from-source.md)
 for Apple Silicon build prerequisites and QEMU staging instructions.
+
+### Local directory packages (P0)
+
+`npm run package:dir` builds a native directory package from staged QEMU and
+guest assets. ASAR is disabled for detached system-Node workers; QEMU, images
+and production dependencies are included, but shared debug SSH private keys
+and developer configuration are not. `npm run test:package` builds the compiled
+tree and runs fixture-based layout, asset, signing-pattern, async smoke-gate
+and SSH-refusal regressions without staged QEMU/images; real packaged smoke
+and live OS/VM gates are separate. Signing services,
+notarization, installers and release CI are deferred. Full instructions and
+acceptance blockers: [docs/packaging.md](docs/packaging.md).
 
 ### Pointing `/workspace` at your own project
 
@@ -227,6 +248,9 @@ to a readable PEM bundle.
 | `allowPorts` | `[80, 443]` | Enforced for proxied forwarding and CONNECT, even with `policy: "none"` or `allowAll: true`; `[]` removes the port restriction |
 | `allowAll` | `false` | Bypass host filtering only; authentication and port checks remain |
 | `enableMitm` | `false` | When `true`, TLS connections to secret hosts are intercepted, placeholders replaced with real secrets, and re-encrypted upstream |
+| `upstreamProxy` | — | Optional host-side chaining: dial all upstreams (CONNECT, plain forwarding, MITM re-encryption) through this corporate proxy via HTTP CONNECT; credentials in the URL become the upstream `Proxy-Authorization`. Host/port policy still applies before chaining; only `http://` supported |
+| `upstreamNoProxy` | — | no_proxy-style exceptions honored when `upstreamProxy` is set (hostnames, `.suffix.domains`, IP literals, CIDR ranges, `*`) — matching targets are dialed directly. Loopback is always direct and cannot be removed |
+| `guestCaFile` | — | PEM bundle delivered to the guest via fw_cfg and installed with `update-ca-certificates` (corporate inspection CAs / internal roots). Independent of `enableMitm`; takes precedence for guest delivery when both are set |
 | `secrets` | `[]` | List of credential specs: `env` (guest var name), `value` / `fromFile` / `fromEnv` (source), `hosts` (which hosts trigger MITM). Priority: `value` > `fromFile` > `fromEnv` |
 | `caCertFile` | — | PEM bundle used to verify upstream TLS servers in addition to the system trust store (for internal/self-signed upstreams). Supports `~` |
 | `maxConnections` | `256` | Reject over-limit TCP connections with `503`; accounting recovery has a known gap (see HARDENING.md) |
@@ -239,6 +263,8 @@ are rejected at config load with removal messages.
 
 Runtime MITM CA and leaf generation uses pure Node (`selfsigned` →
 `@peculiar/x509`), without host `openssl`. Integration fixtures still use it.
+A configured `guestCaFile` is delivered to the guest independently of MITM and
+takes precedence for guest CA delivery when both are set.
 
 ### How MITM works
 
@@ -281,8 +307,8 @@ curl --silent --show-error --output /dev/null https://pypi.org
 
 ## Tests
 
-The umbrella `npm test` runs the fast suites (`test:unit`, `test:egress`,
-`test:share`, `test:cli`). VM-dependent suites run individually:
+The umbrella `npm test` runs the fast suites (`test:typecheck`, `test:unit`,
+`test:egress`, `test:share`, `test:cli`). VM-dependent suites run individually:
 
 ```sh
 npm run test:unit     # guest profiles, golden QEMU args, fail-closed config, state machine,

@@ -37,6 +37,10 @@ export class PtyChannel extends EventEmitter {
 
       client.on("connect", () => {
         client.removeListener("error", onError);
+        // Post-connect socket errors (peer killed → ECONNRESET on win32 TCP
+        // loopback) must surface as channel events, never as an unhandled
+        // 'error' on the raw socket (that kills the worker).
+        client.on("error", (err) => this.emit("error", err));
         this.client = client;
         this.emit("connected");
       });

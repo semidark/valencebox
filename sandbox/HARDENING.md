@@ -176,6 +176,37 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
   Unit assertions cover stripping and nonmutation. Opaque CONNECT tunnels
   cannot sanitize encrypted headers. This is not general content filtering.
 
+## Control-plane transport access control
+
+The per-VM control plane (`worker.sock`, forward sockets) is the trust
+boundary for root-equivalent operations: serial-console attach, VM start/stop,
+port-forward bridging.
+
+- **Protocol-level authentication (all platforms):** every control connection
+  must present the worker's **pidfile nonce** in `vm.hello` before ANY
+  request is served — `vm.stop` included. The nonce is 128 bits of CSPRNG,
+  written to the 0600 `worker.pid` in the owner-only runtime dir, and
+  compared with `crypto.timingSafeEqual` (`core/mux-rpc.ts`, `authNonce`).
+  A process that cannot read the owner's pidfile cannot drive the worker,
+  regardless of transport-level permissions. Cost: one ~330 ns comparison per
+  connection (measured); streams (serial console, SSH forwards) ride the
+  authenticated session with no per-byte crypto.
+- **POSIX:** additionally, AF_UNIX socket files are `chmod 0600`
+  (`worker-main.ts`) — the nonce is defense-in-depth.
+- **win32:** Node/libuv has no AF_UNIX, so the control plane uses named pipes
+  (`core/sock.ts`). libuv calls `CreateNamedPipeW` with
+  `lpSecurityAttributes = NULL`, so each pipe instance gets the process
+  token's default DACL and libuv exposes no per-pipe SDDL hook. **The nonce
+  handshake is therefore the actual access boundary on win32**: a stranger
+  who can open a pipe instance at most consumes one (and can DoS by instance
+  exhaustion on a multi-user host) but gets zero protocol responses — no
+  console, no control, not even the version string. The pipe name embeds
+  `sha256(runtimeDir)[0:16]`; that scopes the machine-global pipe namespace
+  per state root, it is not an access boundary.
+- **Residual win32 multi-user note:** instance-exhaustion (a local user
+  holding pipe instances open) remains a local-DoS surface inherent to named
+  pipes; control and observation of another user's VM traffic are not.
+
 ## Persistence and resource sizing
 
 ## QEMU process containment (deferred — maintainer decision)

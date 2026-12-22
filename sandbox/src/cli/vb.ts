@@ -17,7 +17,8 @@ import * as path from "path";
 import * as readline from "readline";
 import { spawn } from "child_process";
 import { Paths } from "../core/paths";
-import { Registry, verifyBaseImage, uncleanStartBlock } from "../core/registry";
+import { resolveRuntimeLayout, RuntimeLayout } from "../runtime-layout";
+import { Registry, verifyBaseImage, uncleanStartBlock, baseUpgradeHint } from "../core/registry";
 import { resolveHostConfig, resolveVmSpec, egressSummary, configGenerationOf, HostConfig } from "../core/spec";
 import { resolveAppConfig, SandboxAppConfig, ConfigLoadError, validateNetworkConfig } from "../config";
 import { EgressConfig } from "../config";
@@ -29,6 +30,7 @@ import {
   bridgeSocketToStdio,
 } from "../core/client";
 import { GuestArch, selectGuest } from "../core/guest-profile";
+import { controlSocket } from "../core/sock";
 import { stateLine } from "../core/state";
 import { VmCondition } from "../shared/ipc";
 
@@ -135,14 +137,44 @@ function expandHome(p: string): string {
 
 // ---- shared context ----------------------------------------------------------
 
+/**
+ * Package root for this `vb` invocation: dist/cli → package root. This stays
+ * a plain relative path in BOTH layouts — packaged, the CLI lives at
+ * `resources/app/dist/cli/vb.js` and the package root is `resources/app`.
+ */
+function cliPackageRoot(): string {
+  return path.resolve(__dirname, "..", "..");
+}
+
+/**
+ * Resolve the runtime layout from the package metadata marker (explicit,
+ * never a directory-existence heuristic). Unsupported markers fail closed as
+ * a CliError so the user sees one clean actionable line, not a stack.
+ */
+function cliLayout(): RuntimeLayout {
+  try {
+    return resolveRuntimeLayout(cliPackageRoot());
+  } catch (err) {
+    throw new CliError(err instanceof Error ? err.message : String(err));
+  }
+}
+
 function makePaths(f: Args): Paths {
-  const pkgRoot = path.resolve(__dirname, "..", ".."); // dist/cli → package root
+  // Precedence unchanged: CLI flag > env var > layout default. The layout
+  // default is dev (`<pkgRoot>/resources`, `<pkgRoot>/images`) unless the
+  // package metadata marker declares the packaged sibling layout.
+  const layout = cliLayout();
   return new Paths({
-    resourceRoot: f.str("resources-root") ?? process.env.VALENCEBOX_RESOURCES_ROOT ?? path.join(pkgRoot, "resources"),
-    imagesRoot: f.str("images-root") ?? process.env.VALENCEBOX_IMAGES_ROOT ?? path.join(pkgRoot, "images"),
+    resourceRoot: f.str("resources-root") ?? process.env.VALENCEBOX_RESOURCES_ROOT ?? layout.resourceRoot,
+    imagesRoot: f.str("images-root") ?? process.env.VALENCEBOX_IMAGES_ROOT ?? layout.imagesRoot,
     stateRoot: f.str("state-dir") ?? process.env.VALENCEBOX_STATE_DIR,
     runtimeRoot: f.str("runtime-dir") ?? process.env.VALENCEBOX_RUNTIME_DIR,
   });
+}
+
+/** Build `Paths` from raw argv (exported for the layout-precedence test). */
+export function makePathsFromArgv(argv: string[]): Paths {
+  return makePaths(new Args(argv));
 }
 
 /** Fail-closed host config (precedence: --config > VALENCEBOX_CONFIG > state dir). */
@@ -342,13 +374,21 @@ async function verbStart(f: Args): Promise<number> {
   const entry = await reg.status(id);
   if (!entry.meta) throw new CliError(`cannot start '${id}': ${entry.metaError ?? "no meta"} (create it first)`);
   const base = verifyBaseImage(paths.basesDir(), entry.meta.baseHash);
+  const upgrade = baseUpgradeHint(paths.imagesDir(), paths.basesDir(), entry.meta.guest, entry.meta.baseHash);
   const extraArgs: string[] = [];
-  if (!base.ok) {
-    if (!f.has("allow-base-mismatch")) {
-      throw new CliError(`base image check failed: ${base.reason} (override: --allow-base-mismatch)`, EXIT.BASE_MISMATCH);
-    }
-    extraArgs.push("--allow-base-mismatch");
+  if ((!base.ok || upgrade) && !f.has("allow-base-mismatch")) {
+    // Design CUJ 4: refuse rather than silently booting a stale base after a
+    // shipped image upgrade; --allow-base-mismatch keeps the old base, and
+    // `vb rebuild` now adopts the current base.
+    const reason = !base.ok
+      ? `base image check failed: ${base.reason}`
+      : `base upgrade available (${upgrade}): vm '${id}' is registered to base ${entry.meta.baseHash.slice(0, 12)}`;
+    throw new CliError(
+      `${reason} — run 'vb rebuild ${id}' to adopt the current base, or --allow-base-mismatch to keep the registered base`,
+      EXIT.BASE_MISMATCH,
+    );
   }
+  if (!base.ok || upgrade) extraArgs.push("--allow-base-mismatch");
   if (entry.status.state === "running" || entry.status.state === "starting" || entry.status.state === "stopping") {
     throw new CliError(
       `vm '${id}' is already ${entry.status.state}${entry.workerPid ? ` (worker pid ${entry.workerPid})` : ""}`,
@@ -505,6 +545,30 @@ async function verbAttach(f: Args): Promise<number> {
   return EXIT.OK;
 }
 
+/**
+ * Fail-closed credential check for `vb ssh` (exported for tests). The baked
+ * `vm-debug` private key is a dev-only asset and is NEVER packaged (P0): a
+ * packaged app can only ssh when the user points --images-root /
+ * VALENCEBOX_IMAGES_ROOT at a source images dir. Per-VM release SSH
+ * provisioning is not implemented — say so instead of letting ssh fail with
+ * an opaque publickey error after the ProxyCommand bridge starts.
+ * Returns undefined when the key is present.
+ */
+export function sshDebugKeyProblem(layout: RuntimeLayout, keyPath: string): string | undefined {
+  if (fs.existsSync(keyPath)) return undefined;
+  if (layout.packaged) {
+    return (
+      `ssh: debug key not found at ${keyPath}. Packaged releases never ship the vm-debug private key and ` +
+        `per-VM release SSH provisioning is not implemented. For SSH debug access use a source checkout ` +
+        `(key created by 'npm run images') or point --images-root/VALENCEBOX_IMAGES_ROOT at sandbox/images.`
+    );
+  }
+  return (
+    `ssh: debug key not found at ${keyPath} — build guest images first ('npm run images') ` +
+      `or point --images-root/VALENCEBOX_IMAGES_ROOT at the images dir containing vm-debug`
+  );
+}
+
 async function verbSsh(f: Args): Promise<number> {
   const id = f.needPos(0, "<id>");
   const paths = makePaths(f);
@@ -512,6 +576,12 @@ async function verbSsh(f: Args): Promise<number> {
   if (entry.status.state !== "running" && entry.status.state !== "starting") {
     throw new CliError(`vm '${id}' is ${stateLine(entry.status)} — start it first`);
   }
+  // Check the credential BEFORE spawning ssh (and its bridge subprocess):
+  // a packaged install has no vm-debug key and must fail with a clear,
+  // actionable message rather than a delayed publickey failure over the bridge.
+  const keyPath = path.join(paths.imagesDir(), "vm-debug");
+  const keyProblem = sshDebugKeyProblem(cliLayout(), keyPath);
+  if (keyProblem) throw new CliError(keyProblem);
   const sshArgs = [
     // The bridge is a separate process: it must resolve the same dirs as this
     // invocation (--state-dir/--runtime-dir overrides), not the defaults.
@@ -521,6 +591,10 @@ async function verbSsh(f: Args): Promise<number> {
     ])}`,
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", `UserKnownHostsFile=${path.join(paths.stateRoot, "known_hosts")}`,
+    // The baked debug key is the only credential the guest trusts; without
+    // -i/IdentitiesOnly ssh may exhaust the agent's offers and fail publickey.
+    "-i", keyPath,
+    "-o", "IdentitiesOnly=yes",
     `root@${id}`,
     ...f.passthrough,
   ];
@@ -541,7 +615,7 @@ async function verbSshBridge(f: Args): Promise<number> {
   const name = f.needPos(1, "<forward-name>");
   const paths = makePaths(f);
   try {
-    await bridgeSocketToStdio(path.join(paths.vmRuntimeDir(id), `${name}.sock`));
+    await bridgeSocketToStdio(controlSocket(paths.vmRuntimeDir(id), name));
   } catch (err) {
     // ProxyCommand data path: one clean line on stderr (ssh relays it to the
     // user) instead of a raw stack for a missing socket or a mid-session drop.
@@ -602,7 +676,7 @@ async function verbRebuild(f: Args): Promise<number> {
     throw new CliError(`vm '${id}' is ${entry.status.state}; refusing to rebuild a running VM (use --force to stop it first)`, EXIT.ALREADY_RUNNING);
   }
   await confirm(
-    `rebuild '${id}': discards the overlay and workspace disk and re-materializes from the base image${running ? " (the VM is running and will be stopped)" : ""}`,
+    `rebuild '${id}': discards the overlay and workspace disk and re-materializes from the current base image (adopts any base upgrade and re-runs cloud-init)${running ? " (the VM is running and will be stopped)" : ""}`,
     f.yes(),
   );
   if (running) {
@@ -610,7 +684,9 @@ async function verbRebuild(f: Args): Promise<number> {
     await gracefulStop(paths, reg, id, host);
   }
   const meta = await reg.rebuild(id, { force: true });
-  console.log(`rebuilt vm '${id}' (generation ${meta.generation})`);
+  console.log(
+    `rebuilt vm '${id}' (generation ${meta.generation}${meta.baseHash !== entry.meta.baseHash ? `, base ${entry.meta.baseHash.slice(0, 12)} → ${meta.baseHash.slice(0, 12)}` : ""})`,
+  );
   return EXIT.OK;
 }
 

@@ -22,8 +22,10 @@ def main():
 
     pid, master_fd = pty.fork()
     if pid == 0:
-        os.environ['TERM'] = 'vt100'
+        os.environ['TERM'] = 'xterm-256color'
         os.environ['HOME'] = '/root'
+        # systemd gives the daemon no locale; TUI apps need UTF-8
+        os.environ['LANG'] = 'C.UTF-8'
         try:
             os.execlp('/bin/bash', 'bash', '--login')
         except Exception as e:

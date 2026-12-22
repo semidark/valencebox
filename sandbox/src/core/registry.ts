@@ -18,6 +18,7 @@ import { GuestArch } from "./guest-profile";
 import { Paths } from "./paths";
 import { buildSeedImage, defaultSeedFiles } from "./seed";
 import { META_SCHEMA_VERSION, VmMeta, VmSpec, assertVmId } from "./spec";
+import { controlSocket } from "./sock";
 import { LastExit, StopReason, VmStatus, deriveState, isTerminalState, parseLastExit } from "./state";
 
 const execFileAsync = promisify(execFile);
@@ -89,6 +90,58 @@ export function computeBaseHash(sourceDir: string, arch: GuestArch): { hash: str
     h.update(`${f.dst}\n${fh}\n`);
   }
   return { hash: h.digest("hex"), files };
+}
+
+interface BaseManifestLite {
+  version?: string;
+  files?: Record<string, string>;
+}
+
+function readBaseManifestLite(p: string): BaseManifestLite | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8")) as BaseManifestLite;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Design CUJ 4 (base image upgrade): a VM whose registered base differs from
+ * the current images must not keep booting the old image silently. Returns a
+ * short "old → new" upgrade description when they differ, or undefined when
+ * they match or the current images can't be resolved (missing source — the
+ * caller then falls back to integrity-only checking). Cheap in the common
+ * case: when both the images manifest and the registered base manifest carry
+ * per-file digests, equality of those digests short-circuits without any
+ * re-hash of the staged files.
+ */
+export function baseUpgradeHint(
+  imagesDir: string,
+  basesDir: string,
+  arch: GuestArch,
+  baseHash: string,
+): string | undefined {
+  const prev = readBaseManifestLite(path.join(basesDir, baseHash, "base-manifest.json"));
+  const imagesManifestPath = [
+    arch === "aarch64" ? path.join(imagesDir, "base-manifest-arm64.json") : undefined,
+    path.join(imagesDir, "base-manifest.json"),
+  ].find((p) => p !== undefined && fs.existsSync(p));
+  const cur = imagesManifestPath ? readBaseManifestLite(imagesManifestPath) : undefined;
+  if (
+    prev?.files &&
+    cur?.files &&
+    JSON.stringify(prev.files) === JSON.stringify(cur.files)
+  ) {
+    return undefined; // same content per shipped digests
+  }
+  let curHash: string;
+  try {
+    curHash = computeBaseHash(imagesDir, arch).hash;
+  } catch {
+    return undefined; // images unresolvable — integrity-only at the caller
+  }
+  if (curHash === baseHash) return undefined;
+  return `${prev?.version ?? baseHash.slice(0, 12)} → ${cur?.version ?? curHash.slice(0, 12)}`;
 }
 
 export interface BaseCheck {
@@ -211,6 +264,54 @@ async function enumerateQemuPs(): Promise<QemuProcess[]> {
   return out;
 }
 
+/**
+ * Split a Windows command line into argv the way CommandLineToArgvW does:
+ * double-quoted runs may contain spaces; `\"` is a literal quote; runs of
+ * backslashes before a quote halve (odd count escapes the quote). A naive
+ * whitespace split mangles quoted paths that contain spaces, which would
+ * defeat the staged-binary guard on installs under e.g. `C:\Program Files`.
+ */
+function splitWinCmdline(cmdline: string): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  let hasArg = false;
+  let slashes = 0;
+  for (let i = 0; i < cmdline.length; i++) {
+    const c = cmdline[i];
+    if (c === "\\") {
+      slashes++;
+      continue;
+    }
+    if (c === '"') {
+      cur += "\\".repeat(Math.floor(slashes / 2));
+      if (slashes % 2 === 1) {
+        cur += '"';
+      } else {
+        inQuotes = !inQuotes;
+        hasArg = true;
+      }
+      slashes = 0;
+      continue;
+    }
+    cur += "\\".repeat(slashes);
+    slashes = 0;
+    if (!inQuotes && /\s/.test(c)) {
+      if (hasArg) {
+        args.push(cur);
+        cur = "";
+        hasArg = false;
+      }
+      continue;
+    }
+    cur += c;
+    hasArg = true;
+  }
+  cur += "\\".repeat(slashes);
+  if (hasArg) args.push(cur);
+  return args;
+}
+
 async function enumerateQemuWindows(): Promise<QemuProcess[]> {
   const script =
     "Get-CimInstance Win32_Process -Filter \"Name LIKE 'qemu-system-%'\" " +
@@ -223,7 +324,7 @@ async function enumerateQemuWindows(): Promise<QemuProcess[]> {
       .filter((r) => r.CommandLine)
       .map((r) => {
         const cmdline = String(r.CommandLine);
-        return { pid: r.ProcessId, cmdline, args: cmdline.split(/\s+/) };
+        return { pid: r.ProcessId, cmdline, args: splitWinCmdline(cmdline) };
       });
   } catch {
     return [];
@@ -520,7 +621,7 @@ export class Registry {
     } catch {
       /* no pidfile */
     }
-    const socketReachable = await probeSocket(path.join(this.paths.vmRuntimeDir(id), "worker.sock"));
+    const socketReachable = await probeSocket(controlSocket(this.paths.vmRuntimeDir(id), "worker"));
     workerAlive = workerAlive || socketReachable;
     entry.workerPid = workerPid;
 
@@ -586,7 +687,24 @@ export class Registry {
       await this.killWorker(id, entry.workerPid);
     }
     const meta = entry.meta;
-    const baseCheck = verifyBaseImage(this.paths.basesDir(), meta.baseHash);
+    // Design CUJ 4: rebuild re-materializes over the CURRENT images base for
+    // this arch (importing it when needed), so a base upgrade is adopted by
+    // rebuild — the verb matrix's "delete + recreate from current base". Fall
+    // back to the registered base only when the current images can't be
+    // resolved (source missing for this arch).
+    let targetBaseHash = meta.baseHash;
+    try {
+      const imp = await this.importBase(this.paths.imagesDir(), meta.guest);
+      if (imp.hash !== meta.baseHash) {
+        this.log(`rebuild '${id}': base upgrade ${meta.baseHash.slice(0, 12)} → ${imp.hash.slice(0, 12)}`);
+      }
+      targetBaseHash = imp.hash;
+    } catch (err) {
+      this.log(
+        `rebuild '${id}': keeping registered base ${meta.baseHash.slice(0, 12)} (could not resolve current base from ${this.paths.imagesDir()}: ${(err as Error).message})`,
+      );
+    }
+    const baseCheck = verifyBaseImage(this.paths.basesDir(), targetBaseHash);
     if (!baseCheck.ok) throw new Error(`cannot rebuild: ${baseCheck.reason}`);
     const vmDir = this.paths.vmDir(id);
     const generation = `gen-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
@@ -597,7 +715,7 @@ export class Registry {
     fs.mkdirSync(tmp, { mode: 0o700 });
     try {
       const backing = path
-        .relative(vmDir, path.join(this.paths.basesDir(), meta.baseHash, "root.qcow2"))
+        .relative(vmDir, path.join(this.paths.basesDir(), targetBaseHash, "root.qcow2"))
         .split(path.sep)
         .join("/");
       await this.qemuImg(["create", "-f", "qcow2", "-F", "qcow2", "-b", backing, path.join(tmp, "overlay.qcow2")]);
@@ -614,7 +732,7 @@ export class Registry {
       }
       fs.writeFileSync(path.join(tmp, "boot-generation"), `${BOOT_NEVER}\n`);
 
-      const next: VmMeta = { ...meta, generation };
+      const next: VmMeta = { ...meta, generation, baseHash: targetBaseHash };
       fs.writeFileSync(path.join(tmp, "meta.json"), JSON.stringify(next, null, 2) + "\n");
 
       for (const f of ["overlay.qcow2", "workspace.qcow2", "seed.img", "boot-generation", "meta.json"]) {
@@ -629,6 +747,9 @@ export class Registry {
         at: new Date().toISOString(),
       }) + "\n");
       // Cleared runtime dir (worker is dead here; remove any stale lock files).
+      // On win32 the control lock is a named pipe, not a file: unlinkSync on
+      // the literal `worker.sock` path just misses (caught below) — pipes die
+      // with the process, so there is nothing stale to clear there.
       const rt = this.paths.vmRuntimeDir(id);
       for (const f of ["worker.sock", "worker.pid"]) {
         try {
@@ -783,9 +904,10 @@ export class Registry {
       const live = e.status.state === "starting" || e.status.state === "running" || e.status.state === "stopping";
       if (live) continue;
       const rt = this.paths.vmRuntimeDir(e.id);
-      // Stale socket: only remove when nothing answers on it.
-      const sock = path.join(rt, "worker.sock");
-      if (fs.existsSync(sock) && !(await probeSocket(sock))) {
+      // Stale socket: only remove when nothing answers on it. win32 named
+      // pipes vanish with the server process — no stale-file case exists.
+      const sock = controlSocket(rt, "worker");
+      if (process.platform !== "win32" && fs.existsSync(sock) && !(await probeSocket(sock))) {
         try {
           fs.unlinkSync(sock);
           report.cleaned.push(sock);

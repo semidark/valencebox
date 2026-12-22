@@ -27,6 +27,7 @@ import { resolveHostConfig, resolveVmSpec } from "../src/core/spec";
 import { spawnAndConnect, spawnWorker, VmClient } from "../src/core/client";
 import { MuxChannel } from "../src/core/mux-channel";
 import { PROTOCOL_VERSION, RpcClient, RpcError } from "../src/core/mux-rpc";
+import { controlSocket } from "../src/core/sock";
 
 const SANDBOX = path.resolve(__dirname, "..");
 const WORKER_ENTRY = path.join(SANDBOX, "dist", "core", "worker-main.js");
@@ -41,6 +42,25 @@ async function waitFor(fn: () => boolean, timeoutMs: number, label: string): Pro
   while (!fn()) {
     if (Date.now() - t0 > timeoutMs) throw new Error(`timeout waiting for ${label}`);
     await sleep(100);
+  }
+}
+
+/** Is the control socket bound? POSIX: the file exists. win32: named pipes
+ *  are not files — probe by connecting. */
+async function sockBound(sockPath: string): Promise<boolean> {
+  if (process.platform !== "win32") return fs.existsSync(sockPath);
+  return new Promise((res) => {
+    const c = net.connect(sockPath);
+    c.once("connect", () => { c.destroy(); res(true); });
+    c.once("error", () => res(false));
+  });
+}
+
+async function waitForSock(sockPath: string, label: string): Promise<void> {
+  const t0 = Date.now();
+  while (!(await sockBound(sockPath))) {
+    if (Date.now() - t0 > 30_000) throw new Error(`timeout waiting for ${label}`);
+    await sleep(200);
   }
 }
 
@@ -139,8 +159,8 @@ async function waitRunning(client: VmClient, label: string): Promise<void> {
 
 /** Raw RPC connection (bypasses VmClient so we can send a wrong version). */
 async function rawRpc(vmId: string): Promise<{ rpc: RpcClient; close: () => void }> {
-  const sockPath = path.join(paths.vmRuntimeDir(vmId), "worker.sock");
-  await waitFor(() => fs.existsSync(sockPath), 30_000, `worker.sock for ${vmId}`);
+  const sockPath = controlSocket(paths.vmRuntimeDir(vmId), "worker");
+  await waitForSock(sockPath, `worker.sock for ${vmId}`);
   const sock = net.createConnection(sockPath);
   await new Promise<void>((res, rej) => {
     sock.once("connect", () => res());
@@ -178,6 +198,12 @@ async function main(): Promise<void> {
     fs.copyFileSync(process.execPath, path.join(QDIR, "qemu-system-x86_64.exe"));
     fs.copyFileSync(fake, path.join(QDIR, "fake-qemu.js"));
     fs.copyFileSync(realQemuImg, path.join(QDIR, "qemu-img.exe"));
+    // qemu-img.exe loads its sibling DLLs from its own directory.
+    for (const f of fs.readdirSync(path.dirname(realQemuImg))) {
+      if (f.toLowerCase().endsWith(".dll")) {
+        fs.copyFileSync(path.join(path.dirname(realQemuImg), f), path.join(QDIR, f));
+      }
+    }
   } else {
     fs.copyFileSync(fake, path.join(QDIR, "qemu-system-x86_64"));
     fs.chmodSync(path.join(QDIR, "qemu-system-x86_64"), 0o755);
@@ -200,7 +226,7 @@ async function main(): Promise<void> {
   const reg = new Registry({ paths });
   const src = path.join(SCRATCH, "base-src");
   fs.mkdirSync(src);
-  execFileSync(path.join(QDIR, "qemu-img"), ["create", "-f", "qcow2", path.join(src, "root.qcow2"), "64M"]);
+  execFileSync(path.join(QDIR, process.platform === "win32" ? "qemu-img.exe" : "qemu-img"), ["create", "-f", "qcow2", path.join(src, "root.qcow2"), "64M"]);
   fs.writeFileSync(path.join(src, "vmlinuz.bin"), "fake-kernel");
   fs.writeFileSync(path.join(src, "initramfs.bin"), "fake-initrd");
   const imp = await reg.importBase(src, "x86_64", "it");
@@ -222,8 +248,8 @@ async function main(): Promise<void> {
   };
 
   const connectWait = async (vmId: string): Promise<VmClient> => {
-    const sockPath = path.join(paths.vmRuntimeDir(vmId), "worker.sock");
-    await waitFor(() => fs.existsSync(sockPath), 30_000, `worker.sock for ${vmId}`);
+    const sockPath = controlSocket(paths.vmRuntimeDir(vmId), "worker");
+    await waitForSock(sockPath, `worker.sock for ${vmId}`);
     return VmClient.connect({ runtimeDir: paths.vmRuntimeDir(vmId) });
   };
 
@@ -300,9 +326,26 @@ async function main(): Promise<void> {
     const w2Qemu = spawnedPids()[spawnedPids().length - 1];
 
     const raw = await rawRpc("w2");
+    // Unauthenticated: even the version-mismatch probe needs the nonce, and
+    // bare stop is refused until the session authenticates (win32 named pipes
+    // have no per-pipe DACL — the nonce IS the boundary).
+    let unauth: RpcError | undefined;
+    try {
+      await raw.rpc.call("vm.hello", { protocolVersion: PROTOCOL_VERSION });
+    } catch (err) {
+      unauth = err as RpcError;
+    }
+    assert(unauth !== undefined && unauth.code === "auth-required", "hello without nonce rejected");
+    let unauthStop: RpcError | undefined;
+    try {
+      await raw.rpc.call("vm.stop");
+    } catch (err) {
+      unauthStop = err as RpcError;
+    }
+    assert(unauthStop !== undefined && unauthStop.code === "auth-required", "stop without nonce rejected");
     let mismatch: RpcError | undefined;
     try {
-      await raw.rpc.call("vm.hello", { protocolVersion: PROTOCOL_VERSION + 7 });
+      await raw.rpc.call("vm.hello", { protocolVersion: PROTOCOL_VERSION + 7, nonce: readPidFile("w2").nonce });
     } catch (err) {
       mismatch = err as RpcError;
     }
@@ -347,7 +390,7 @@ async function main(): Promise<void> {
       return le?.kind === "failed" && le?.failure === "qemu-exit";
     }, 30_000, "w3 failed(qemu-exit) recorded");
     await waitFor(() => !pidAlive(w3Pid), 30_000, "w3 worker exit after qemu death");
-    assert(!fs.existsSync(path.join(paths.vmRuntimeDir("w3"), "worker.sock")), "w3 lock files cleaned");
+    assert(!(await sockBound(controlSocket(paths.vmRuntimeDir("w3"), "worker"))), "w3 lock files cleaned");
     console.log("✓ QEMU killed mid-boot → failed(qemu-exit), worker exits clean");
 
     // ---- 5. orphan reap: kill -9 the worker → reconcile reaps the QEMU ----
@@ -369,9 +412,26 @@ async function main(): Promise<void> {
     const w4Qemu = spawnedPids()[spawnedPids().length - 1];
     process.kill(w4Pid, "SIGKILL"); // crash: no cleanup, orphan QEMU + stale lock files
     await waitFor(() => !pidAlive(w4Pid), 10_000, "w4 worker dead");
+    // win32: TerminateProcess has a brief teardown window where kill(0)
+    // answers EPERM (which the registry's pidAlive reads as ALIVE) and the
+    // control-pipe handle is still closing. A real client reconciles
+    // eventually; wait until the registry itself stops calling w4 a live
+    // worker before demanding the reap.
+    {
+      const t0 = Date.now();
+      for (;;) {
+        const e = (await reg.list()).find((x) => x.id === "w4");
+        if (!e || !["starting", "running", "stopping"].includes(e.status.state)) break;
+        if (Date.now() - t0 > 15_000) throw new Error("w4 still worker-live in registry after kill");
+        await sleep(200);
+      }
+    }
     assert(pidAlive(w4Qemu), "orphan QEMU still alive before reconcile");
     const rep = await new Registry({ paths }).reconcile();
-    assert(rep.reaped.some((r) => r.id === "w4" && r.pid === w4Qemu), `orphan reaped: ${JSON.stringify(rep.reaped)}`);
+    assert(
+      rep.reaped.some((r) => r.id === "w4" && r.pid === w4Qemu),
+      `orphan reaped: ${JSON.stringify({ reaped: rep.reaped, skipped: rep.skipped, foreign: rep.foreign })}`,
+    );
     await waitFor(() => !pidAlive(w4Qemu), 10_000, "orphan QEMU dead");
     const le4 = lastExit("w4");
     assert(le4?.kind === "stopped" && le4?.reason === "reaped", `reaped reason recorded: ${JSON.stringify(le4)}`);
@@ -390,8 +450,23 @@ async function main(): Promise<void> {
   console.log("ALL WORKER INTEGRATION TESTS PASSED");
 }
 
+async function rmScratch(): Promise<void> {
+  // win32: processes killed moments ago (workers, staged QEMU copies) may still
+  // hold file handles on logs and the staged binaries; rmSync EPERMs until the
+  // handles close. Retry briefly, then give up loudly.
+  for (let i = 0; ; i++) {
+    try {
+      fs.rmSync(SCRATCH, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (i >= 10) throw err;
+      await sleep(500);
+    }
+  }
+}
+
 main()
-  .then(() => fs.rmSync(SCRATCH, { recursive: true, force: true }))
+  .then(rmScratch)
   .catch((err) => {
     console.error("WORKER INTEGRATION TESTS FAILED:", err);
     // Leave SCRATCH for post-mortem when it is under /tmp with a recognizable name.
