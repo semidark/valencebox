@@ -45,6 +45,7 @@ members = [
     "crates/vb-qemu-img",
     "crates/vb-bin",
     "crates/vb-egress-io",
+    "crates/vb-mux-io",
 ]
 
 [workspace.package]

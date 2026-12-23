@@ -1,0 +1,51 @@
+# vb-mux-io — tokio socket transport adapter for the mux channel (host role).
+#
+# Standalone package by design (spike-dependencies.md §3.1/§8.1, RS-11): the
+# engine-rs workspace manifest is NOT modified for this crate. An empty
+# `[workspace]` table (below) detaches this directory from engine-rs so
+# building/testing here cannot touch engine-rs/Cargo.toml or its lockfile.
+# vb-mux is consumed by path; it remains a member of the engine-rs workspace
+# and builds standalone as a path dependency (verified during this task).
+#
+# Dependencies (justified per RUST-STANDARDS.md RS-11; versions and APIs
+# verified against official sources — docs.rs/tokio via Context7 and the
+# crates.io API — on 2026-12-23; see spike-dependencies.md §9 pins):
+#   - vb-mux (path) — the pure codec/state machine this adapter feeds. All
+#     framing, stream credit, liveness and protocol state live there; this
+#     crate only moves bytes between the socket and MuxChannel::feed /
+#     MuxChannel::drain_out. No framing is (re)implemented here.
+#   - tokio = "=1.55.0" (spike §3.1 pin; released 2026-12-20, MSRV 1.85 < this
+#     crate's 1.93.1; MIT; clears advisory-db RUSTSEC-2025-0023/-2026-0386/
+#     -2026-0384). Feature-minimal + `default-features = false`
+#     (`default = []` per the 1.55.0 crates.io feature record):
+#       rt        — tokio::spawn for the supervisor/session/writer/reader
+#                   tasks and #[tokio::test].
+#       net       — TcpListener/TcpStream + UnixListener/UnixStream (the QEMU
+#                   chardev SocketAddress: Unix on POSIX, loopback TCP on
+#                   win32 per mux-protocol.md). net pulls mio/socket2/libc/
+#                   windows-link (dependency-level unsafe inventory, RS-07;
+#                   this crate keeps #![forbid(unsafe_code)]).
+#       io-util   — AsyncReadExt/AsyncWriteExt and io::split, used by the
+#                   session read/write tasks.
+#       sync      — bounded mpsc channels (RS-05) and oneshot replies
+#                   (RS-04 deadline-friendly request/reply).
+#       time      — interval ticks driving MuxChannel liveness (PING/PONG),
+#                   retry sleeps, and tokio::time::timeout deadlines (RS-04).
+#       macros    — tokio::select! in the session pump and #[tokio::test].
+#     Deliberately NOT enabled: process, signal, fs, rt-multi-thread,
+#     test-util, parking_lot, and the unstable tokio_unstable cfgs
+#     (io-uring/taskdump/schedule-latency).
+[package]
+name = "vb-mux-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tokio socket transport adapter (host role) for the ValenceBox mux protocol; byte transport only - framing and state stay in vb-mux."
+
+[dependencies]
+vb-mux = { path = "../vb-mux" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[lints]
+workspace = true
