@@ -69,7 +69,7 @@ use vb_share::policy::{self, PolicyOutcome, PolicyRequest};
 use vb_share::request::{HttpVersion, ParsedRequest, RequestParser, RequestParseError};
 use vb_sharefs::model::{BodyClass, PropfindDepth};
 use vb_sharefs::service::ShareFs;
-use vb_sharefs::store::MemStore;
+use vb_sharefs::store::{MemStore, ShareStore};
 
 use crate::multistatus;
 use crate::response::{self, ConnMode, Response};
@@ -89,12 +89,12 @@ const READ_BUF_SIZE: usize = 8 * 1024;
 #[derive(Clone)]
 struct Shared {
     config: ShareConfig,
-    /// `ShareFs::handle` is `&mut self` and synchronous/fast (in-memory
-    /// store), so a plain std mutex held only for the dispatch is correct;
-    /// no await happens under the lock. A future filesystem store would want
-    /// a spawn-blocking or `tokio::sync::Mutex` strategy instead (future
-    /// milestone).
-    fs: Arc<std::sync::Mutex<ShareFs<MemStore>>>,
+    /// `ShareFs::handle` is `&mut self` and synchronous (in-memory store in
+    /// tests; the worker injects the blocking `DiskStore`), so a plain std
+    /// mutex held only for the dispatch is correct; no await happens under
+    /// the lock. The store is type-erased (`Box<dyn ShareStore + Send>`) so
+    /// the wire layer serves any backend without becoming generic.
+    fs: Arc<std::sync::Mutex<ShareFs<Box<dyn ShareStore + Send>>>>,
     idle_timeout: Duration,
 }
 
@@ -104,24 +104,31 @@ struct Shared {
 /// [`ShareHttp::bind`] (explicit address, loopback enforced) or
 /// [`ShareHttp::bind_loopback`] (the fw_cfg port on `127.0.0.1` — the exact
 /// product wiring).
-#[derive(Clone, Debug)]
 pub struct ShareHttp {
     config: ShareConfig,
-    store: MemStore,
+    store: Box<dyn ShareStore + Send>,
     idle_timeout: Duration,
     max_connections: usize,
 }
 
 impl ShareHttp {
-    /// A server for `config` over a fresh in-memory store.
+    /// A server for `config` over a fresh in-memory store (tests, fixtures).
     #[must_use]
     pub fn new(config: ShareConfig) -> Self {
         Self {
             config,
-            store: MemStore::new(),
+            store: Box::new(MemStore::new()),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
+    }
+
+    /// Production seam: serve a real store (e.g. `vb_share_fs::DiskStore` on
+    /// the host workspace dir) instead of the in-memory default.
+    #[must_use]
+    pub fn with_store(mut self, store: impl ShareStore + Send + 'static) -> Self {
+        self.store = Box::new(store);
+        self
     }
 
     /// Override the per-connection idle deadline ([`DEFAULT_IDLE_TIMEOUT`]).

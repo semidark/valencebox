@@ -75,6 +75,34 @@ pub trait ShareStore {
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError>;
 }
 
+/// Boxed stores delegate transparently, so `Box<dyn ShareStore + Send>` is
+/// itself a `ShareStore` — the type-erasure seam the HTTP server uses to hold
+/// either `MemStore` (tests) or a real filesystem store (the worker) without
+/// making the wire layer generic.
+impl<S: ShareStore + ?Sized> ShareStore for Box<S> {
+    fn stat(&self, path: &StorePath) -> Option<EntryStat> {
+        (**self).stat(path)
+    }
+    fn kind(&self, path: &StorePath) -> Option<EntryKind> {
+        (**self).kind(path)
+    }
+    fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
+        (**self).read(path)
+    }
+    fn write_file(&mut self, path: &StorePath, contents: &[u8]) -> Result<(), StoreError> {
+        (**self).write_file(path, contents)
+    }
+    fn mkcol(&mut self, path: &StorePath) -> Result<(), StoreError> {
+        (**self).mkcol(path)
+    }
+    fn delete(&mut self, path: &StorePath) -> Result<(), StoreError> {
+        (**self).delete(path)
+    }
+    fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
+        (**self).list(path)
+    }
+}
+
 /// An in-memory [`ShareStore`]: a deterministic tree of file/collection/
 /// symlink entries keyed by root-anchored segment paths.
 ///
