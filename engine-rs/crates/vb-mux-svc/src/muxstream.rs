@@ -8,6 +8,7 @@
 //! never block the tunnel or another stream (RS-05, per-stream isolation).
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -167,6 +168,14 @@ impl Drop for MuxStream {
         // Tells the pump this stream's handler is gone (FIN if shutdown was
         // called first, RESET otherwise).
         self.out.mark_closed();
+    }
+}
+
+impl fmt::Debug for MuxStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuxStream")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 

@@ -16,6 +16,17 @@ pub enum Error {
     Protocol(&'static str),
     /// `serve` was handed a `MuxChannel` that is not in the host role.
     NotHostRole,
+    /// No pump is currently serving this bridge (not connected, or the
+    /// session ended between `serve` calls), so a host-initiated open has
+    /// nowhere to go.
+    NotConnected,
+    /// The channel has not observed the guest HELLO yet: streams cannot be
+    /// opened against a not-yet-ready tunnel.
+    NotReady,
+    /// The guest refused a host-initiated OPEN (OPEN_FAIL carried `reason`).
+    Refused(String),
+    /// The channel died before a host-initiated open was confirmed.
+    Closed,
 }
 
 impl fmt::Display for Error {
@@ -25,6 +36,10 @@ impl fmt::Display for Error {
             Error::LivenessTimeout => write!(f, "mux liveness timeout (no PONG)"),
             Error::Protocol(msg) => write!(f, "mux protocol error: {msg}"),
             Error::NotHostRole => write!(f, "MuxBridge requires a host-role MuxChannel"),
+            Error::NotConnected => write!(f, "no mux pump is serving this bridge"),
+            Error::NotReady => write!(f, "mux channel not ready (no HELLO yet)"),
+            Error::Refused(reason) => write!(f, "guest refused open: {reason}"),
+            Error::Closed => write!(f, "mux channel closed before the open was confirmed"),
         }
     }
 }

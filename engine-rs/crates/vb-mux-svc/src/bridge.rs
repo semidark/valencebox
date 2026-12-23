@@ -19,20 +19,24 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, oneshot, Notify};
 use vb_egress_io::ProxyServer;
 use vb_mux::MuxChannel;
 
 use crate::error::Error;
 use crate::muxstream::MuxStream;
-use crate::pump;
+use crate::pump::{self, Cmd};
 
 /// Notification that the guest was asked to power off (the `shutdown` mux
 /// control stream; on `microvm` this is the only graceful stop path).
 pub type ShutdownNotifier = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Notification that the channel observed the guest HELLO (the tunnel is
+/// ready to open streams). Fires once per HELLO, including reconnects.
+pub type ReadyNotifier = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// A per-forward handler: owns the accepted [`MuxStream`] until it returns
 /// (returning without `shutdown()` resets the stream). Boxed future so the
@@ -45,7 +49,12 @@ pub(crate) struct Core {
     pub(crate) proxy: Option<Arc<ProxyServer>>,
     pub(crate) share_addr: Option<SocketAddr>,
     pub(crate) on_shutdown: Option<ShutdownNotifier>,
+    pub(crate) on_ready: Option<ReadyNotifier>,
     pub(crate) fwds: HashMap<u16, FwdHandler>,
+    /// Command queue of the currently serving pump (`serve` registers it on
+    /// entry and clears it on exit); host-initiated opens flow through it.
+    /// `Some` while a session is live, `None` between sessions.
+    pub(crate) pump_tx: Mutex<Option<mpsc::UnboundedSender<Cmd>>>,
 }
 
 /// Classification of one accepted target (the open handler and the pump
@@ -108,6 +117,7 @@ pub struct MuxBridgeBuilder {
     proxy: Option<Arc<ProxyServer>>,
     share_addr: Option<SocketAddr>,
     on_shutdown: Option<ShutdownNotifier>,
+    on_ready: Option<ReadyNotifier>,
     fwds: HashMap<u16, FwdHandler>,
 }
 
@@ -135,6 +145,15 @@ impl MuxBridgeBuilder {
         self
     }
 
+    /// Called when the channel observes the guest HELLO (tunnel ready).
+    /// Fires once per HELLO, including after a guest restart (repeated
+    /// HELLO), so consumers must treat it as an idempotent "ready" signal.
+    #[must_use]
+    pub fn on_ready(mut self, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_ready = Some(Arc::new(notify));
+        self
+    }
+
     /// Register the handler for `fwd:<port>` streams (vb-workerd wires
     /// vb-forwards through this seam; this crate stays independent of it).
     #[must_use]
@@ -154,7 +173,9 @@ impl MuxBridgeBuilder {
                 proxy: self.proxy,
                 share_addr: self.share_addr,
                 on_shutdown: self.on_shutdown,
+                on_ready: self.on_ready,
                 fwds: self.fwds,
+                pump_tx: Mutex::new(None),
             }),
         }
     }
@@ -181,6 +202,11 @@ impl MuxBridge {
     /// `FnMut` box), so callers `await` this directly — on a current-thread
     /// runtime or inside a `LocalSet` (vb-workerd's worker runtime).
     /// Per-stream handler tasks it spawns are `Send`.
+    ///
+    /// While this future runs, [`MuxBridge::open`] can open host→guest
+    /// streams (`shutdown`, `fwd:<port>`); between sessions it reports
+    /// [`Error::NotConnected`]. One live pump per bridge at a time: a second
+    /// concurrent `serve` replaces the first one's command registration.
     pub async fn serve(
         &self,
         mut channel: MuxChannel,
@@ -192,6 +218,41 @@ impl MuxBridge {
         let core = Arc::clone(&self.core);
         channel.set_open_handler(move |target| classify(&core, target).err());
         let wake = Arc::new(Notify::new());
-        pump::run(&mut channel, io, &self.core, &wake).await
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        *self.core.pump_tx.lock().expect("pump cmd lock") = Some(cmd_tx);
+        let result = pump::run(&mut channel, io, &self.core, &wake, &mut cmd_rx).await;
+        let mut guard = self.core.pump_tx.lock().expect("pump cmd lock");
+        if guard.is_some() {
+            *guard = None;
+        }
+        drop(guard);
+        result
+    }
+
+    /// Open a host→guest stream (the oracle's `mux.openStream`: `shutdown`
+    /// for graceful poweroff, `fwd:<port>` for port forwards). The returned
+    /// stream is confirmed (OPEN_OK seen); callers apply their own deadline
+    /// (the oracle uses 3 s for `shutdown`, 30 s for forwards).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotConnected`] with no live pump, [`Error::NotReady`] before
+    /// the guest HELLO, [`Error::Refused`] on OPEN_FAIL, [`Error::Closed`] if
+    /// the channel dies mid-confirmation.
+    pub async fn open(&self, target: &str) -> Result<MuxStream, Error> {
+        let tx = self
+            .core
+            .pump_tx
+            .lock()
+            .expect("pump cmd lock")
+            .clone()
+            .ok_or(Error::NotConnected)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(Cmd::Open {
+            target: target.to_owned(),
+            reply: reply_tx,
+        })
+        .map_err(|_| Error::NotConnected)?;
+        reply_rx.await.map_err(|_| Error::Closed)?
     }
 }

@@ -509,3 +509,136 @@ async fn concurrent_streams_interleave_safely() {
         .await
         .expect("test timeout");
 }
+
+// -- host-initiated opens (shutdown / fwd) + ready notification ------------
+
+/// Read frames until an OPEN for `target` arrives; return its stream id.
+async fn guest_await_open(g: &mut Guest, target: &str) -> u32 {
+    loop {
+        let f = g.frame().await;
+        if f.frame_type == FrameType::Open.value()
+            && f.payload == target.as_bytes()
+        {
+            return f.stream_id;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ready_fires_on_hello_and_host_open_shutdown_fins() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let bridge = MuxBridge::builder()
+        .on_ready({
+            let ready = Arc::clone(&ready);
+            move || ready.store(true, Ordering::SeqCst)
+        })
+        .on_shutdown({
+            let shutdown = Arc::clone(&shutdown);
+            move || shutdown.store(true, Ordering::SeqCst)
+        })
+        .build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        // HELLO observed → the worker's ready notification fires.
+        wait_until(|| ready.load(Ordering::SeqCst)).await;
+        // Host-initiated open: the guest sees OPEN "shutdown", confirms,
+        // and the oracle's s.end() shape (shutdown → FIN) reaches it.
+        let opened = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.open("shutdown").await }
+        });
+        let id = guest_await_open(&mut g, "shutdown").await;
+        assert!(!shutdown.load(Ordering::SeqCst), "host-open is not the guest stream");
+        g.send(Frame::new(FrameType::OpenOk.value(), id, vec![]))
+            .await;
+        let mut stream = opened.await.expect("join").expect("open");
+        tokio::io::AsyncWriteExt::shutdown(&mut stream)
+            .await
+            .expect("fin");
+        drop(stream);
+        g.expect_fin(id).await;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+}
+
+#[tokio::test]
+async fn host_open_before_hello_is_not_ready() {
+    let bridge = MuxBridge::builder().build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        // A connected transport without a HELLO: the pump is live but the
+        // channel is not ready, so opens are refused fail-closed.
+        let _raw = UnixStream::connect(&path).await.expect("connect");
+        // Wait for the pump to register its command queue (serve starts
+        // concurrently with this task).
+        let err = loop {
+            let e = tokio::time::timeout(Duration::from_secs(2), bridge.open("fwd:22"))
+                .await
+                .expect("open resolves")
+                .expect_err("must refuse before HELLO");
+            if matches!(e, vb_mux_svc::Error::NotConnected) {
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            break e;
+        };
+        assert!(matches!(err, vb_mux_svc::Error::NotReady), "got {err}");
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+}
+
+#[tokio::test]
+async fn host_open_refused_maps_guest_reason() {
+    let bridge = MuxBridge::builder().build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let opened = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.open("fwd:9999").await }
+        });
+        let id = guest_await_open(&mut g, "fwd:9999").await;
+        g.send(Frame::new(
+            FrameType::OpenFail.value(),
+            id,
+            b"no such forward".to_vec(),
+        ))
+        .await;
+        let err = opened.await.expect("join").expect_err("refused");
+        assert!(
+            matches!(&err, vb_mux_svc::Error::Refused(r) if r == "no such forward"),
+            "got {err}"
+        );
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+}
+
+#[tokio::test]
+async fn host_open_without_live_pump_is_not_connected() {
+    let bridge = MuxBridge::builder().build();
+    let err = bridge.open("shutdown").await.expect_err("no pump");
+    assert!(matches!(err, vb_mux_svc::Error::NotConnected), "got {err}");
+}

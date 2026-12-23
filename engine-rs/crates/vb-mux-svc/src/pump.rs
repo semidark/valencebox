@@ -15,13 +15,30 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use vb_egress_io::ProxyServer;
 use vb_mux::{Event, MuxChannel, PING_INTERVAL_MS};
 
 use crate::bridge::{classify, Core, Route};
 use crate::error::Error;
 use crate::muxstream::{Inbound, MuxStream, OutQueue};
+
+/// Command from [`crate::MuxBridge::open`] to the serving pump.
+pub(crate) enum Cmd {
+    /// Open a host→guest stream; the reply carries the confirmed stream.
+    Open {
+        target: String,
+        reply: oneshot::Sender<Result<MuxStream, Error>>,
+    },
+}
+
+/// A host-initiated open awaiting OPEN_OK/OPEN_FAIL from the guest. The
+/// stream plumbing is built at open time (so inbound data queues
+/// immediately); the caller receives the handle only on confirmation.
+struct PendingOpen {
+    reply: Option<oneshot::Sender<Result<MuxStream, Error>>>,
+    stream: Option<MuxStream>,
+}
 
 /// Chunk size for draining the channel receive buffer (mux DATA practice).
 const CHUNK: usize = 64 * 1024;
@@ -48,14 +65,21 @@ pub(crate) async fn run<S>(
     io: S,
     core: &Arc<Core>,
     wake: &Arc<Notify>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
 ) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut rd, mut wr) = tokio::io::split(io);
     let mut streams: HashMap<u32, StreamState> = HashMap::new();
+    let mut pending_opens: HashMap<u32, PendingOpen> = HashMap::new();
     let mut buf = vec![0u8; CHUNK];
     let started = tokio::time::Instant::now();
+    // A channel handed over already ready (HELLO observed pre-serve) still
+    // owes the worker its ready notification.
+    if channel.ready() {
+        fire_ready(core);
+    }
     // The adapter drives liveness ticks at the ping interval (vb-mux has no
     // internal clock): PINGs go out, and a dead peer trips the PONG timeout.
     let mut ticker = tokio::time::interval(Duration::from_millis(PING_INTERVAL_MS));
@@ -80,12 +104,25 @@ where
                     // The handler sees EOF (inbound dropped) / BrokenPipe
                     // (outbound closed).
                     release_stream(&mut streams, id);
+                    fail_pending(&mut pending_opens, id, Error::Closed);
                 }
+                Event::Opened { id, .. } => {
+                    if let Some(pending) = pending_opens.remove(&id) {
+                        let PendingOpen { reply, stream } = pending;
+                        if let (Some(reply), Some(stream)) = (reply, stream) {
+                            let _ = reply.send(Ok(stream));
+                        }
+                    }
+                }
+                Event::Refused { id, reason } => {
+                    fail_pending(&mut pending_opens, id, Error::Refused(reason));
+                }
+                Event::Ready => fire_ready(core),
                 Event::LivenessTimeout => quit = Some(Error::LivenessTimeout),
                 Event::ProtocolError(msg) => quit = Some(Error::Protocol(msg)),
-                // Opened/Refused (host-side opens), Ready and PeerRestarted
-                // need no action here: a restart empties the registry, and
-                // flush_streams then tears every orphaned stream down.
+                // PeerRestarted needs no action here: a restart empties the
+                // registry, and flush_streams then tears every orphaned
+                // stream down.
                 _ => {}
             }
         }
@@ -117,8 +154,17 @@ where
             _ = ticker.tick() => {
                 let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 channel.tick(now);
-            }
+            },
             _ = notified => {}
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(Cmd::Open { target, reply }) => {
+                        open_host_stream(channel, core, wake, target, reply, &mut streams, &mut pending_opens);
+                    }
+                    // The bridge handle dropped its sender: serve is gone.
+                    None => {}
+                }
+            }
         }
     }
 }
@@ -183,6 +229,66 @@ fn route_incoming(
             tokio::spawn(handler(stream));
         }
     }
+}
+
+/// Fire the HELLO-observed notification (idempotent "ready" signal for the
+/// worker's boot wait).
+fn fire_ready(core: &Arc<Core>) {
+    if let Some(notify) = &core.on_ready {
+        notify();
+    }
+}
+
+/// Fail a pending host-open (refusal, stream death, channel end). Dropping
+/// an unreplied sender also reads as `Closed` on the receiver side.
+fn fail_pending(pending: &mut HashMap<u32, PendingOpen>, id: u32, err: Error) {
+    if let Some(p) = pending.remove(&id) {
+        if let Some(reply) = p.reply {
+            let _ = reply.send(Err(err));
+        }
+    }
+}
+
+/// Handle a host-initiated OPEN: build the stream plumbing immediately (so
+/// early inbound data queues), ask the channel, and park the handle until
+/// the guest confirms.
+fn open_host_stream(
+    channel: &mut MuxChannel,
+    _core: &Arc<Core>,
+    wake: &Arc<Notify>,
+    target: String,
+    reply: oneshot::Sender<Result<MuxStream, Error>>,
+    streams: &mut HashMap<u32, StreamState>,
+    pending: &mut HashMap<u32, PendingOpen>,
+) {
+    if !channel.ready() {
+        let _ = reply.send(Err(Error::NotReady));
+        return;
+    }
+    let Some(id) = channel.open_stream(&target) else {
+        let _ = reply.send(Err(Error::Closed));
+        return;
+    };
+    let (itx, irx) = mpsc::channel(QUEUE_SLOTS);
+    let out = OutQueue::new(Arc::clone(wake));
+    streams.insert(
+        id,
+        StreamState {
+            inbound: Some(itx),
+            out: Arc::clone(&out),
+            pending: Vec::new(),
+            fin_sent: false,
+            terminal_sent: false,
+        },
+    );
+    let stream = MuxStream::new(id, irx, Arc::clone(&out), Arc::clone(wake));
+    pending.insert(
+        id,
+        PendingOpen {
+            reply: Some(reply),
+            stream: Some(stream),
+        },
+    );
 }
 
 /// Explicit-proxy / share bridge: connect the service's loopback listener
