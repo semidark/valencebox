@@ -88,18 +88,52 @@ the guest has no NIC. Host-side listeners bind 127.0.0.1 only.
   `fwd:<port>` = bridge client↔mux stream (30 s open timeout).
 - `vb-client` is the mirror client model; `vb-bin` uses it verbatim.
 
-## 5. Lifecycle + shutdown
+## 5. Lifecycle + shutdown (mapped from `vm-instance.ts`)
 
-- Boot immediately after RPC is up (oracle: `instance.start()` at the end).
-- Events: milestone/running/stopped(reason)/failed(record) → log lines;
-  stopped → exit 0, failed → exit 1, both after a 250 ms response-flush
-  grace (keep: in-flight RPC must flush before socket death).
-- SIGTERM/SIGINT → graceful stop → exit 0.
-- 30 s self-stats line (rss/fds/mux streams/proxy conns) — greppable trend.
-- Exit cleanup: unlink pidfile + worker.sock (idempotent).
-- M6-R1 note: destructive-verb data preservation lives in the CLIENT
-  (`vb rm/rebuild` consult last-exit + sync outcome before allowing);
-  the worker only records honest last-exit reasons.
+Start order (each throw before spawn = config-error failure):
+1. phase new→starting; boot deadline `bootTimeoutMs` shared by all waits.
+2. mkdir `state/`, `logs/`, runtimeDir (vmDir chmod 0700).
+3. **Share server FIRST** — port+token must exist before fw_cfg is written;
+   write `.valence-sync-marker` into the workspace dir (unison mount-loss
+   guard).
+4. Egress proxy start (loopback; per-VM `logs/proxy.log`; CA dir =
+   `hostCfg.mitmCaDir ?? stateDir/mitm-ca`).
+5. Write `proxy.token` (0600): proxyToken, shareToken, proxyPort, sharePort
+   — the multi-VM isolation assertions read this.
+6. fw_cfg payloads in runtimeDir: `share-config.json` (guest relay port
+   8081 + token, 0600); `mitm-ca.pem` (guestCaFile wins, else proxy MITM CA,
+   0600).
+7. Spawn QEMU (`vb-qemu` argv; accel = spec ?? hostCfg) → mark `spawn`,
+   QMP up → mark `qmp`.
+8. mux channel REQUIRED (strict); wire it; start forward sockets
+   (`<name>.sock` in runtimeDir).
+9. Guest-up = mux HELLO **and** serial login prompt, any arrival order,
+   raced against QEMU death (bootAbort). Then phase running.
+
+Failure classification (`fail` → last-exit.json): qemuExit →
+`failed/qemu-exit(exitCode)`; not spawned → `config-error`; message
+matching /timeout/i OR spawned-without-qemu-exit → `boot-timeout`. Failure
+teardown is fast (kill + forwards + proxy + share, no full grace).
+
+Stop (idempotent — second stop awaits the first promise):
+1. `vm stop` step (deadline grace+5 s): if QEMU running, **mux `shutdown`
+   stream first** (3 s open; runs guest systemd shutdown incl. final unison
+   flush; microvm has no ACPI so QMP powerdown is a silent no-op there).
+   QMP `system_powerdown` (2 s) ONLY as fallback when the mux delivery
+   failed — sending both races two shutdowns (documented oracle defect).
+   Await QEMU exit up to `stopGraceMs` (override ?? spec ?? hostCfg);
+   expiry → kill + 5 s final wait, reason `grace-timeout`.
+2. `port forwards` close (2 s) → `proxy stop` (2 s) → `share stop` (2 s).
+   Overall coordinator deadline grace+20 s → force-kill everything.
+3. reason = `user-stop` unless killed; write last-exit; emit stopped.
+
+Worker exit: stopped → exit 0, failed → exit 1, both after a 250 ms
+response-flush grace (in-flight RPC must flush). SIGTERM/SIGINT → graceful
+stop → exit 0. 30 s self-stats line (rss/fds/mux streams/proxy conns).
+Exit cleanup: unlink pidfile + worker.sock (idempotent).
+M6-R1 note: destructive-verb data preservation lives in the CLIENT
+(`vb rm/rebuild` consult last-exit + sync outcome before allowing);
+the worker only records honest last-exit reasons.
 
 ## 6. Test strategy (no real QEMU in unit/integration)
 
