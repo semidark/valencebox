@@ -12,6 +12,7 @@
 //!   early-socket queueing. Decisions delegate to `vb_worker::ownership`.
 
 pub mod args;
+pub mod gates;
 pub mod lock;
 pub mod nonce;
 

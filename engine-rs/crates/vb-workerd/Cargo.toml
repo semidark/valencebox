@@ -21,6 +21,7 @@ description = "ValenceBox native per-VM worker: lock, refusal gates, service ass
 [dependencies]
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 vb-model = { path = "../vb-model" }
+vb-hash = { path = "../vb-hash" }
 vb-cli = { path = "../vb-cli" }
 vb-rpc = { path = "../vb-rpc" }
 vb-worker = { path = "../vb-worker" }
