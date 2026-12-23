@@ -1,0 +1,40 @@
+# vb-bin — the real `vb` CLI executable: the I/O adapter that turns the pure
+# vb-cli decisions into actual behavior.
+#
+# This is the work item vb-cli's `dispatch::VmCommand` trait was written for:
+# a binary that parses argv through `vb-cli`, resolves host locations through
+# `vb-paths` (flag > env > platform default), enumerates the registry through
+# a real-fs adapter over `vb-registry`'s `RegistryStore` trait, talks to live
+# workers through a Unix-socket `Connector` implementing `vb-client`'s trait
+# (NDJSON RPC via the `vb-rpc` codec), and launches workers behind the
+# `vb-client` `Spawn` trait so tests inject a fake (no QEMU, no Node spawn in
+# tests).
+#
+# Standalone crate by design (same pattern as vb-qmp-io/vb-webdav): this
+# manifest declares its own (empty) [workspace] table so building/testing
+# here cannot touch engine-rs/Cargo.toml or its lockfile. RS-07 is
+# re-declared locally.
+#
+# Zero third-party dependencies: std only (Unix sockets, process spawn,
+# threads). tokio is deliberately NOT pulled in — vb-client's
+# Connector/Spawn/Clock traits are synchronous, and a blocking std adapter
+# matches them exactly.
+[package]
+name = "vb-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox `vb` CLI executable: real registry/worker-socket/worker-spawn adapter implementing the vb-cli VmCommand intent model."
+
+[dependencies]
+vb-cli = { path = "../vb-cli" }
+vb-client = { path = "../vb-client" }
+vb-registry = { path = "../vb-registry" }
+vb-paths = { path = "../vb-paths" }
+vb-config = { path = "../vb-config" }
+vb-rpc = { path = "../vb-rpc" }
+vb-model = { path = "../vb-model" }
+
+[lints]
+workspace = true

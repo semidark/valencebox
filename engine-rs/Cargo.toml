@@ -43,6 +43,7 @@ members = [
     "crates/vb-share-fs",
     "crates/vb-webdav",
     "crates/vb-qemu-img",
+    "crates/vb-bin",
 ]
 
 [workspace.package]

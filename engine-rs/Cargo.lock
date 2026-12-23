@@ -199,6 +199,19 @@ name = "vb-accept"
 version = "0.0.0"
 
 [[package]]
+name = "vb-bin"
+version = "0.0.0"
+dependencies = [
+ "vb-cli",
+ "vb-client",
+ "vb-config",
+ "vb-model",
+ "vb-paths",
+ "vb-registry",
+ "vb-rpc",
+]
+
+[[package]]
 name = "vb-cli"
 version = "0.0.0"
 dependencies = [
