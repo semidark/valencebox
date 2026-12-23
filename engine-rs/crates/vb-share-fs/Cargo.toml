@@ -1,0 +1,45 @@
+# vb-share-fs — the real-filesystem `ShareStore` adapter for the ValenceBox
+# host WebDAV share.
+#
+# `vb-sharefs` deliberately ships a deterministic in-memory store model
+# (`ShareStore` + `MemStore`) and defers "a real workspace-directory adapter"
+# as a future milestone (its store.rs module docs). This crate is that
+# milestone: `DiskStore` implements `vb_sharefs::store::ShareStore` over a
+# host workspace directory with `std::fs` — no tokio, no third-party crates
+# (the share server drives it under its own mutex, so blocking std::fs is
+# fine; ARCHITECTURE.md §5 resource contract / RUST-STANDARDS RS-05: reads are
+# bounded by file size, listings by directory size).
+#
+# Containment (oracle `sandbox/src/core/http-share.ts` + `share.test.ts`:
+# "nothing is written outside the root"):
+#   - root-anchored resolution: every `StorePath` segment becomes exactly one
+#     host path component; segments are re-validated at the adapter boundary
+#     (no `..`, no `.`, no empty, no `/`/`\`/NUL) so traversal is unrepresentable.
+#   - fail-closed symlinks: every component is checked with `symlink_metadata`
+#     (never `metadata`); a symlink anywhere in the chain refuses the operation
+#     with `StoreError::Symlink`. This is the deliberate deviation from the
+#     source adapter's `followLinks: true` default documented in vb-sharefs.
+#
+# Standalone crate by design (same pattern as vb-bin/vb-webdav/vb-mux-io):
+# the empty `[workspace]` table below detaches this directory from
+# engine-rs, so building/testing here cannot touch engine-rs/Cargo.toml or
+# its lockfile. Path deps: vb-sharefs (the trait + error taxonomy + StorePath,
+# an engine-rs member that builds standalone as a path dependency) and
+# vb-share (dev only: end-to-end status-code tests through `ShareFs`).
+
+[package]
+name = "vb-share-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox real-filesystem ShareStore adapter (DiskStore): root-anchored, fail-closed-on-symlinks host workspace store implementing vb-sharefs ShareStore"
+
+[dependencies]
+vb-sharefs = { path = "../vb-sharefs" }
+
+[dev-dependencies]
+vb-share = { path = "../vb-share" }
+
+[lints]
+workspace = true

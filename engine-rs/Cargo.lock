@@ -293,6 +293,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-share-fs"
+version = "0.0.0"
+dependencies = [
+ "vb-share",
+ "vb-sharefs",
+]
+
+[[package]]
 name = "vb-share-http"
 version = "0.0.0"
 dependencies = [
