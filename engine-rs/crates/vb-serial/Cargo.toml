@@ -1,0 +1,31 @@
+# vb-serial — transport-independent serial-console channel model: the host
+# side of the serial attach/console bridge (line discipline, bounded attach
+# admission, typed console events, console/log redaction).
+#
+# Oracles: `sandbox/src/core/transports.ts` (serial chardev shapes),
+# `sandbox/src/main/main.ts` (attach stream bridge),
+# `sandbox/src/core/worker-main.ts` ATTACH_TARGET handling (single-attach v1),
+# `sandbox/src/core/mux-rpc.ts` (attach stream semantics),
+# `docs/rewrite/ARCHITECTURE.md` §3 (codec/protocol) + §5 (bounded log/serial
+# storage: explicit size/admission limits, redaction, attribution).
+#
+# Standalone crate on purpose: the empty `[workspace]` table below keeps this
+# crate OUT of the engine-rs workspace (engine-rs/Cargo.toml is deliberately
+# not edited by this task). Run it directly:
+#   cargo test -q --manifest-path engine-rs/crates/vb-serial/Cargo.toml
+#
+# Zero third-party dependencies; no sockets, no TTY, no filesystem, no clock:
+# guest output is pushed in via `SerialChannel::feed`, host input goes out
+# through the injected `ByteSink` trait, and everything is bounded by
+# `SerialChannelConfig` (RS-05).
+[package]
+name = "vb-serial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

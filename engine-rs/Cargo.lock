@@ -178,10 +178,21 @@ name = "vb-rpc"
 version = "0.0.0"
 
 [[package]]
+name = "vb-serial"
+version = "0.0.0"
+
+[[package]]
 name = "vb-share"
 version = "0.0.0"
 dependencies = [
  "vb-model",
+]
+
+[[package]]
+name = "vb-sharefs"
+version = "0.0.0"
+dependencies = [
+ "vb-share",
 ]
 
 [[package]]

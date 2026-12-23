@@ -36,6 +36,8 @@ members = [
     "crates/vb-paths",
     "crates/vb-qmpclient",
     "crates/vb-log",
+    "crates/vb-sharefs",
+    "crates/vb-serial",
 ]
 
 [workspace.package]

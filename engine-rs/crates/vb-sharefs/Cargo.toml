@@ -1,0 +1,33 @@
+# vb-sharefs — transport-independent WebDAV share filesystem/CRUD model.
+#
+# The resource layer (ARCHITECTURE.md §3, "Worker services → share") built on
+# the pure policy decisions of vb-share: a deterministic store model
+# (`ShareStore` over injected abstract segment paths — read/write/delete/
+# list/stat/mkcol, no real filesystem) and a `ShareFs` service that maps a
+# vb-share `NormalizedPath` + method + `Depth` to store operations and produces
+# typed outcomes (exact HTTP status + body classification, incl. the PROPFIND
+# depth semantics as data). No filesystem backend, no WebDAV XML, no HTTP
+# server: those are separate milestones (M4-style).
+#
+# Oracle: `sandbox/src/core/http-share.ts` + the nephhele stack it configures
+# (`@nephele/adapter-file-system`, `nephele/dist/Methods/*`) and
+# `sandbox/test/share.test.ts` for the exact status codes.
+#
+# One self-contained empty [workspace] table: this crate builds standalone and
+# deliberately does NOT join the engine-rs workspace (PLAN M1 organization).
+#
+# One direct dependency: vb-share (path) — its NormalizedPath and
+# WebDavMethod. No third-party crates.
+[package]
+name = "vb-sharefs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox transport-independent WebDAV share filesystem/CRUD model (ShareStore + ShareFs)"
+
+[lints]
+workspace = true
+
+[dependencies]
+vb-share = { path = "../vb-share" }
