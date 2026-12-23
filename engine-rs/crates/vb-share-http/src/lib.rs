@@ -24,6 +24,7 @@
 //! | --- | --- |
 //! | Framing/policy/status mapping | `vb-share` (itself derived from `sandbox/src/core/http-share.ts` + the nephele stack) — consumed, never re-implemented here |
 //! | CRUD outcomes (201/204/207/404/…) | `vb-sharefs::ShareFs` — consumed |
+//! | 207 serialization + PROPFIND body parsing | `vb-webdav` (mirror of `nephele/dist/MultiStatus.js` + `Methods/PROPFIND.js`) — consumed, never re-implemented here |
 //! | Listener shape (`127.0.0.1`, `{port, token}` fw_cfg payload) | `sandbox/src/core/http-share.ts` `start()` (`server.listen(port, "127.0.0.1")`) + `sandbox/src/core/spec.ts` `shareConfigPayload` |
 //! | tokio API facts (TcpListener::accept, AsyncReadExt/AsyncWriteExt, spawn/JoinSet/Semaphore/Notify, task cancellation) | docs.rs/tokio 1.55 via Context7, spike `docs/rewrite/spike-dependencies.md` §3.1/§5.1/§8.1 |
 //!
@@ -33,10 +34,11 @@
 //!   [`MemStore`] (deterministic in-memory tree). The real workspace-directory
 //!   adapter (host-path mapping, symlink policy) is a future milestone; the
 //!   store is injected at construction so swapping it is a one-line change.
-//! - **No complete WebDAV XML.** `vb-webdav` (the XML codec) is mid-
-//!   construction and does not compile yet; the 207 Multi-Status body here is
-//!   a minimal, deterministic placeholder ([`multistatus`]) with a documented
-//!   seam (TODO) for the real codec.
+//! - **No complete live-property set.** The 207 body is rendered by the
+//!   oracle-exact `vb-webdav` codec ([`multistatus`]), but the live-property
+//!   set computable from a `vb-sharefs` `Entry` is exactly `resourcetype` —
+//!   `getcontentlength`/`getlastmodified` have no data on the entry model and
+//!   are answered in the 404 propstat (precise gap: `src/multistatus.rs`).
 //! - **No streaming bodies.** Request bodies are fully buffered by the codec
 //!   (davfs2 PUTs with `Content-Length`, `use_expect100 0`); response bodies
 //!   are written from memory. `Expect: 100-continue` is *not* acted on (the

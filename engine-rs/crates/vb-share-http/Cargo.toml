@@ -18,12 +18,9 @@
 # JoinSet lives in rt), rt-multi-thread (worker-service concurrency), macros
 # (#[tokio::test]), time (per-connection idle deadline, RS-04).
 #
-# vb-webdav (the XML codec) is deliberately NOT wired yet: the crate is
-# mid-construction and does not compile; the 207 body here is a minimal
-# placeholder with a documented seam (see src/multistatus.rs TODO).
-#
-# One self-contained empty [workspace] table: this crate builds standalone
-# and does NOT join the engine-rs workspace (same pattern as vb-webdav).
+# vb-webdav (the XML codec) is wired in: the 207 Multi-Status body and the
+# PROPFIND request body are rendered/parsed through its oracle-exact codec
+# (see src/multistatus.rs).
 [package]
 name = "vb-share-http"
 version.workspace = true
@@ -48,3 +45,4 @@ tokio = { version = "=1.55.0", features = [
 ] }
 vb-share = { path = "../vb-share" }
 vb-sharefs = { path = "../vb-sharefs" }
+vb-webdav = { path = "../vb-webdav" }

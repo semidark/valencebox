@@ -67,10 +67,11 @@ use vb_share::config::ShareConfig;
 use vb_share::method::WebDavMethod;
 use vb_share::policy::{self, PolicyOutcome, PolicyRequest};
 use vb_share::request::{HttpVersion, ParsedRequest, RequestParser, RequestParseError};
-use vb_sharefs::model::PropfindDepth;
+use vb_sharefs::model::{BodyClass, PropfindDepth};
 use vb_sharefs::service::ShareFs;
 use vb_sharefs::store::MemStore;
 
+use crate::multistatus;
 use crate::response::{self, ConnMode, Response};
 
 /// Default per-connection idle deadline (RS-04): a connection that exchanges
@@ -443,6 +444,18 @@ fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Respo
                 let mut fs = shared.fs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 fs.handle(&req.method, &path, depth, Some(&req.body))
             };
+            // PROPFIND 207s render through the vb-webdav codec, honoring the
+            // request body's prop/allprop/include/propname selection (the
+            // oracle parses the body only after the resource lookup, so a
+            // malformed body on a missing target stays a 404).
+            if req.method == WebDavMethod::Propfind {
+                if let BodyClass::Multistatus { entries } = &outcome.body {
+                    return match multistatus::render_propfind(entries, Some(&req.body)) {
+                        Ok(xml) => response::multistatus(xml, mode),
+                        Err(err) => response::bad_request_body(err.message(), mode),
+                    };
+                }
+            }
             response::from_outcome(&outcome, mode)
         }
         PolicyOutcome::Refused(err) => response::from_share_error(&err, mode),

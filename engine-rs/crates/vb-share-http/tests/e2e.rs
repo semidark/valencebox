@@ -238,11 +238,22 @@ async fn delete_round_trip() {
 
 // ---- PROPFIND / OPTIONS ----
 
+/// The davfs2 PROPFIND body shape (frozen guest: `D:` prefix + `ns0` alias).
+fn davfs2_propfind_body() -> Vec<u8> {
+    br#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:" xmlns:ns0="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#
+        .to_vec()
+}
+
 #[tokio::test]
 async fn propfind_is_207_multistatus() {
     let (addr, _server) = spawn_server().await;
     assert_eq!(one_shot(addr, &authed("MKCOL", "/projects", &[])).await.status, 201);
     assert_eq!(one_shot(addr, &authed("PUT", "/projects/plan.txt", b"the plan")).await.status, 201);
+    // XML-hostile name: percent-encoding (encodeURIComponent semantics)
+    // neutralizes `&`/space before the XML writer ever sees them, so hrefs
+    // never need entity escaping — the codec escapes defensively anyway.
+    assert_eq!(one_shot(addr, &authed("PUT", "/projects/a%26b%20x.txt", b"x")).await.status, 201);
 
     let propfind = format!(
         "PROPFIND /projects HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\nDepth: 1\r\nConnection: close\r\n\r\n",
@@ -250,12 +261,71 @@ async fn propfind_is_207_multistatus() {
     );
     let resp = one_shot(addr, propfind.as_bytes()).await;
     assert_eq!(resp.status, 207);
-    assert!(resp.header("Content-Type").is_some());
+    assert_eq!(resp.header("Content-Type"), Some("application/xml; charset=utf-8"));
+    // No body → allprop: the exact vb-webdav serialization — target first,
+    // children in URL order, one 200 propstat with resourcetype each.
+    assert_eq!(
+        String::from_utf8(resp.body).expect("utf8 xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:"><response><href>/projects/</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype></prop></propstat></response><response><href>/projects/a%26b%20x.txt</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat></response><response><href>/projects/plan.txt</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat></response></multistatus>"#
+    );
+}
+
+#[tokio::test]
+async fn propfind_allprop_body_matches_empty_body() {
+    let (addr, _server) = spawn_server().await;
+    assert_eq!(one_shot(addr, &authed("MKCOL", "/d", &[])).await.status, 201);
+    // Both without a Depth header (→ infinity, empty dir): identical bodies.
+    let no_body = one_shot(addr, &authed("PROPFIND", "/d", &[])).await;
+    let allprop = one_shot(
+        addr,
+        &authed("PROPFIND", "/d", b"<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>"),
+    )
+    .await;
+    assert_eq!(no_body.status, 207);
+    assert_eq!(allprop.status, 207);
+    assert_eq!(no_body.body, allprop.body);
+}
+
+#[tokio::test]
+async fn propfind_davfs2_selection_splits_200_and_404_propstats() {
+    let (addr, _server) = spawn_server().await;
+    assert_eq!(one_shot(addr, &authed("PUT", "/f.txt", b"hello")).await.status, 201);
+    let resp = one_shot(addr, &authed("PROPFIND", "/f.txt", &davfs2_propfind_body())).await;
+    assert_eq!(resp.status, 207);
     let body = String::from_utf8(resp.body).expect("utf8 xml");
-    assert!(body.contains("<multistatus"), "{body}");
-    assert!(body.contains("<href>/projects/</href>"), "{body}");
-    assert!(body.contains("<href>/projects/plan.txt</href>"), "{body}");
-    assert!(body.contains("<collection/>"), "{body}");
+    // resourcetype is computable from the entry model → 200 propstat.
+    assert!(body.contains("<propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat>"), "{body}");
+    // length/mtime have no data on vb-sharefs Entry (documented gap) → ONE
+    // grouped 404 propstat with the oracle's joined description.
+    assert!(body.contains(
+        "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getcontentlength, getlastmodified properties were not found.</responsedescription><prop><getcontentlength/><getlastmodified/></prop></propstat>"
+    ), "{body}");
+}
+
+#[tokio::test]
+async fn propfind_propname_lists_names_only() {
+    let (addr, _server) = spawn_server().await;
+    assert_eq!(one_shot(addr, &authed("MKCOL", "/d", &[])).await.status, 201);
+    let body = br#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
+    let resp = one_shot(addr, &authed("PROPFIND", "/d", body)).await;
+    assert_eq!(resp.status, 207);
+    let xml = String::from_utf8(resp.body).expect("utf8 xml");
+    // Names only: empty <resourcetype/>, never a <collection/> value.
+    assert!(xml.contains("<prop><resourcetype/></prop>"), "{xml}");
+    assert!(!xml.contains("<collection/>"), "{xml}");
+}
+
+#[tokio::test]
+async fn propfind_malformed_body_is_400() {
+    let (addr, _server) = spawn_server().await;
+    assert_eq!(one_shot(addr, &authed("MKCOL", "/d", &[])).await.status, 201);
+    // Well-formed XML, wrong root: the codec's oracle-exact refusal.
+    let resp = one_shot(addr, &authed("PROPFIND", "/d", b"<D:findprop xmlns:D=\"DAV:\"/>")).await;
+    assert_eq!(resp.status, 400);
+    // A missing target keeps its 404 even with a broken body (the oracle
+    // looks the resource up before parsing the body).
+    let resp = one_shot(addr, &authed("PROPFIND", "/gone", b"<D:findprop xmlns:D=\"DAV:\"/>")).await;
+    assert_eq!(resp.status, 404);
 }
 
 #[tokio::test]

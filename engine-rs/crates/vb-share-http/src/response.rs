@@ -139,6 +139,29 @@ pub fn from_parse_error(_err: &RequestParseError, mode: ConnMode) -> Response {
     resp
 }
 
+/// 207 with a pre-rendered Multi-Status XML body (the PROPFIND path, where
+/// the request body selected the property set — see [`crate::multistatus`]).
+/// The oracle's 207 `Content-Type` is `application/xml; charset=utf-8`.
+#[must_use]
+pub fn multistatus(xml: String, mode: ConnMode) -> Response {
+    let mut resp = base(207, mode);
+    resp.headers.push(("Content-Type", "application/xml; charset=utf-8".to_string()));
+    resp.body = xml.into_bytes();
+    set_content_length(&mut resp);
+    resp
+}
+
+/// 400 for a request body the `vb-webdav` codec refused (e.g. a PROPFIND
+/// body whose root is not `DAV:propfind` — the oracle's `BadRequestError`).
+#[must_use]
+pub fn bad_request_body(message: &str, mode: ConnMode) -> Response {
+    let mut resp = base(400, mode);
+    resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
+    resp.body = format!("{message}\n").into_bytes();
+    set_content_length(&mut resp);
+    resp
+}
+
 /// 415 for routed methods the wire layer refuses before the service (MKCOL
 /// with a body — `nephele/dist/Methods/MKCOL.js`; the service docs pin this
 /// as wire-layer behavior).
