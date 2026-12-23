@@ -306,6 +306,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-qemu-proc"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-qemu",
+]
+
+[[package]]
 name = "vb-qmp"
 version = "0.0.0"
 dependencies = [
@@ -374,6 +382,7 @@ version = "0.0.0"
 dependencies = [
  "tokio",
  "vb-share",
+ "vb-share-fs",
  "vb-sharefs",
  "vb-webdav",
 ]
@@ -420,6 +429,7 @@ dependencies = [
  "tokio",
  "vb-cli",
  "vb-config",
+ "vb-hash",
  "vb-model",
  "vb-paths",
  "vb-registry",

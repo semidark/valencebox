@@ -48,6 +48,7 @@ members = [
     "crates/vb-mux-io",
     "crates/vb-workerd",
     "crates/vb-serial-io",
+    "crates/vb-qemu-proc",
 ]
 
 [workspace.package]
