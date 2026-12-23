@@ -1,0 +1,49 @@
+# vb-egress-io — the real tokio egress proxy server: the transport adapter that
+# wires the pure `vb-egress` decision codecs and the deterministic
+# `vb-proxy` service state machine onto real loopback TCP sockets.
+#
+# This is the layer `vb-proxy/src/stream.rs` and `vb-proxy/src/dial.rs`
+# deliberately leave to their caller ("a real driver implements this for
+# TcpStream/mux streams"): `TokioDuplex` implements `DuplexStream` over a
+# tokio `TcpStream` (channel + write pump, mirroring the TS pipe semantics),
+# and `TokioConnect` implements `Connect` by spawning real async dials —
+# direct or chained through the upstream proxy via `CONNECT`
+# (`egress-proxy.ts` `connectDirect` / `connectViaUpstreamProxy`) — and
+# delivering each outcome through the machine's `dial_outcome` contract.
+#
+# The listener mirrors the TS `EgressProxy.start()` surface (bind 127.0.0.1,
+# CONNECT tunnels + absolute-form plain-HTTP forwarding, token auth, policy
+# denials) and the mux-injection surface (`injectConnection` /
+# `injectTransparentConnection` with the `tproxy:<host>:<port>` target
+# convention, `sandbox/docs/NET-CONTAINMENT.md`).
+#
+# Standalone package by design: the engine-rs workspace manifest is NOT
+# modified for this crate. `[workspace]` (empty) detaches this directory from
+# the parent workspace so building/testing here cannot touch engine-rs
+# Cargo.toml or its lockfile (same pattern as vb-qmp-io).
+#
+# Dependencies are deliberately minimal and justified (RUST-STANDARDS.md
+# RS-11); tokio pinned `=1.55.0` per the spike floor (same as vb-qmp-io):
+#   - tokio: `rt-multi-thread` (worker runtime + `tokio::spawn` from the
+#     `Connect` actor), `net` (TcpListener/TcpStream), `io-util` (read_until /
+#     copy chunking), `sync` (bounded stream/event channels), `time` (dial
+#     timeouts, peek deadline, shutdown grace), `macros` (`select!`).
+#   - vb-egress / vb-proxy / vb-model — the pure policy decisions, the
+#     session/service state machine and the domain enums this crate adapts.
+#     No other third-party crates.
+[package]
+name = "vb-egress-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Real tokio egress proxy server: DuplexStream/Connect trait impls over loopback TCP wiring the vb-egress decisions and the vb-proxy service state machine (CONNECT tunnels, plain-HTTP forwarding, tproxy injection, upstream chaining, graceful shutdown)."
+
+[dependencies]
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+vb-model = { path = "../vb-model" }
+vb-egress = { path = "../vb-egress" }
+vb-proxy = { path = "../vb-proxy" }
+
+[lints]
+workspace = true

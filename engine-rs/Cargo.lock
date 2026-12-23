@@ -241,6 +241,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-egress-io"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-egress",
+ "vb-model",
+ "vb-proxy",
+]
+
+[[package]]
 name = "vb-forwards"
 version = "0.0.0"
 
