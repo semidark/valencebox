@@ -41,6 +41,7 @@ members = [
     "crates/vb-share-http",
     "crates/vb-qmp-io",
     "crates/vb-share-fs",
+    "crates/vb-webdav",
 ]
 
 [workspace.package]

@@ -331,6 +331,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-webdav"
+version = "0.0.0"
+dependencies = [
+ "vb-sharefs",
+]
+
+[[package]]
 name = "vb-worker"
 version = "0.0.0"
 dependencies = [

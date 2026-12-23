@@ -1,0 +1,48 @@
+# vb-webdav — WebDAV XML body codec (PROPFIND / PROPPATCH / LOCK / UNLOCK /
+# 207 Multi-Status) for ValenceBox's host WebDAV share.
+#
+# The XML half that vb-share ("policy and classification only", no WebDAV XML)
+# and vb-sharefs ("207 yields entries as data; XML serialization is a separate
+# later item") deliberately defer: a self-contained, deterministic codec for
+# the minimal WebDAV XML subset the frozen guest's davfs2 and the oracle
+# (`sandbox/src/core/http-share.ts` + the `nephele`/`@nephele/adapter-file-system`
+# stack it configures) actually exchange.
+#
+# Oracles (every behaviour is derived from these, never invented):
+#   - 207 body shape, propstat ordering and `status` lines: `nephele/dist/
+#     MultiStatus.js` + `Methods/Method.js` (`renderXml`/`parseXml`) +
+#     `HTTPStatusMessages.js`
+#   - PROPFIND request parsing (prop/allprop/include/propname) and per-prop
+#     200/403/401/404/500 propstats: `nephele/dist/Methods/PROPFIND.js`
+#   - PROPPATCH set/remove order + per-prop statuses (424/protected 403):
+#     `nephele/dist/Methods/PROPPATCH.js`
+#   - LOCK lockinfo requirements + lockdiscovery/active lock serialization +
+#     Timeout header: `nephele/dist/Methods/LOCK.js` (+ `Method.formatLocks`)
+#   - UNLOCK Lock-Token header + 412 multistatus body:
+#     `nephele/dist/Methods/UNLOCK.js`
+#   - MKCOL body refusal (415): `nephele/dist/Methods/MKCOL.js`
+#   - Typed depth/entry bridges: `vb-sharefs` (`PropfindDepth`, `Entry`)
+#
+# Hand-rolled, zero-dependency XML subset (`src/xml/`): no XML crate, so the
+# oracle's non-dependency on a shared XML stack is preserved; parsing is
+# tolerant enough for real davfs2 bodies (namespace prefixes bound to `DAV:`,
+# entities, CDATA, comments/PIs, missing prologue) and fails closed on
+# malformed input (400 policy mapping lives in vb-share).
+#
+# One first-party dependency: vb-sharefs (typed depth + entry conventions).
+# No third-party crates. This crate builds standalone (own empty [workspace])
+# and deliberately does NOT join the engine-rs workspace (PLAN M1
+# organization), exactly like vb-sharefs.
+[package]
+name = "vb-webdav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox WebDAV XML body codec (multistatus/propfind/proppatch/lock/unlock)"
+
+[dependencies]
+vb-sharefs = { path = "../vb-sharefs" }
+
+[lints]
+workspace = true
