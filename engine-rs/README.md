@@ -1,91 +1,81 @@
-# engine-rs — M1 Rust model & boundaries
+# engine-rs — Rust core/CLI replacement workspace
 
-M1 slice of the direct Rust core replacement (PLAN.md §2 M1 row). This is a
-minimal, zero-dependency Cargo workspace containing only the pure model/DTO
-layer and the pure transformations it feeds. It mirrors the ARCHITECTURE.md §3
-responsibility group **"Model and wire DTOs"** plus the pure part of
-**"pure state/policy/profile/argument transformations"**.
+Direct Rust replacement of the ValenceBox host core and CLI (PLAN.md). The
+original TS code in `sandbox/` remains the behavioral oracle; these crates are
+built as small, cumulative, testable responsibilities with separate ownership.
 
-No VM starts, no guest changes, no staged-resource writes, no third-party
-dependencies, no I/O of any kind inside these crates. Foundation only.
+**Current state:** 24 crates (23 integrated + I/O adapters in flight), all
+green under `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+See the commit history on `plan/rust-rewrite` for per-crate integration.
 
-## Crate graph
+## Crate map (by milestone/ownership)
 
-```
-vb-transform  (pure state/egress/dirty-start transforms; consumes validated
-  │            domain types — never the raw wire)
-  │  [dependencies]
-  ▼
-vb-model      (wire DTOs + domain newtypes/enums + minimal JSON value model)
-               #![no_std] + alloc only, zero deps
-```
+| Crate | Layer | Responsibility | Source oracle |
+| --- | --- | --- | --- |
+| `vb-model` | M1 model | Wire DTOs, domain enums/newtypes, minimal JS-compatible JSON value model (`#![no_std]`+alloc) | `config.ts`, `state.ts`, `spec.ts` |
+| `vb-transform` | M1 pure | State/egress/start-block transformations | `core/state.ts`, `core/spec.ts` |
+| `vb-hash` | M1 hash | `configGenerationOf` stable-serialization + `computeBaseHash` digest; 19 golden M0 records byte-exact | `core/spec.ts`, `core/registry.ts` |
+| `vb-config` | M1 config | Fail-closed JSON load/validate, defaults, dropped-knob messages, upstreamProxy/no_proxy parsing | `config.ts` |
+| `vb-registry` | M1 registry | Derived-state semantics, meta/last-exit DTOs, reconcile/doctor decisions over injected store | `core/registry.ts`, `core/state.ts` |
+| `vb-cli` | M1/M5 CLI | Verb/argv parsing, exit-code contract 0–6, refusal builders, ssh ProxyCommand | `cli/vb.ts` |
+| `vb-qmp` | M2 QMP | NDJSON session/codec: greeting/event/reply precedence, single in-flight + FIFO, exact errors | `core/qmp.ts` |
+| `vb-qmpclient` | M2 QMP client | Connect retry/backoff, generation guards, greeting handshake, balloon helpers | `core/qmp.ts` |
+| `vb-mux` | M2 mux | Frame codec, credit/backpressure, id allocation, HELLO restart, PING/PONG liveness | `core/mux-channel.ts`, `docs/mux-protocol.md` |
+| `vb-rpc` | M2 RPC | NDJSON codec, 6 error codes, nonce-before-version gating, UTF-16 line cap, `fwd:` validation | `core/mux-rpc.ts` |
+| `vb-worker` | M3 worker | Bind-before-publication typestate, handshake gating, instance phases, staged shutdown, reconcile | `core/worker-main.ts`, `core/client.ts` |
+| `vb-qemu` | M2/M5 qemu | Golden-argv builder (microvm/pc/virt), accel resolution (tcg last), blockdev, fw_cfg, cmdline | `core/qemu.ts`, `core/guest-profile.ts` |
+| `vb-egress` | M4 egress | Policy decisions, host/port matching, CONNECT/tproxy, no_proxy, upstream chaining, secrets | `core/egress-proxy.ts`, `config.ts` |
+| `vb-proxy` | M4 proxy | Egress proxy service state machine: admission, ordering, teardown over injected actors | `core/egress-proxy.ts` |
+| `vb-share` | M4 share | HTTP/1.1 request policy, Basic/token auth, traversal split, method routing | `core/http-share.ts` |
+| `vb-sharefs` | M4 share | Store-trait WebDAV CRUD (status matrix, root confinement, symlink fail-closed) | `core/http-share.ts`, nephhele |
+| `vb-webdav` | M4 share | WebDAV XML codec (PROPFIND 207 / PROPPATCH / LOCK) *(in flight)* | — |
+| `vb-forwards` | M3 forwards | Socket-inversion port-forward model: validation, registry, admission, lifecycle | `core/port-forwards.ts` |
+| `vb-sync` | M4 sync | SyncPolicy exclusions, heartbeat/dirFastCheck, outcome classification, cleanup gate | `core/workspace.ts`, `guest/.../workspace-sync.sh` |
+| `vb-client` | M3 client | Client intent: handshake sequencing, env sanitization, typed vm.* results | `core/client.ts`, `core/mux-rpc.ts` |
+| `vb-paths` | M1 paths | Explicit roots, per-platform layouts, staged QEMU resolvers (fail-closed) | `core/paths.ts` |
+| `vb-serial` | M5 serial | Serial console channel: line discipline, attach admission, streaming redaction | `core/transports.ts`, `main/main.ts` |
+| `vb-log` | M5 log | Severity, nonce-hygiene redaction, ring admission/eviction, rotation rules | `core/logger.ts`, ARCHITECTURE §5 |
+| `vb-accept` | M6 gates | RunReport/disposition evidence model (PASS/FAIL/BLOCKED/N-A), skip recognition | PLAN.md §4 |
 
-### Why the boundary is real (not just a naming convention)
+## Design invariants
 
-- `vb-model` is **`#![no_std]` + alloc-only**. The filesystem, environment,
-  process spawning, GUI, threads, network, and an async runtime are simply
-  *unavailable to it*. That is a compile-time enforcement of ARCHITECTURE.md
-  §3's "must not depend on filesystem, environment, process spawning, GUI,
-  async runtime" — not a prohibition stated in prose.
-- `vb-model` has **zero dependencies** (not even a JSON crate); it contains a
-  small hand-rolled RFC 8259 parser so the wire-DTO readers can be tolerant.
-- **Both crates** are `#![forbid(unsafe_code)]`, re-enforced at workspace level
-  via `[workspace.lints.rust] unsafe_code = "forbid"` (RS-07).
-- `vb-transform` depends on `vb-model` **and only on it**, and takes only
-  already-validated domain types — it cannot accidentally re-parse or skip the
-  wire/domain boundary.
+- **Pure first, I/O later:** every responsibility started as a dependency-free
+  crate with injected traits for fs/socket/clock/spawn. Real I/O adapters
+  (tokio per `docs/rewrite/spike-dependencies.md`) come on top and are the
+  only crates with third-party deps.
+- **`unsafe_code = "forbid"`** enforced at workspace level (RS-07).
+- **Oracle-derived behavior:** TS sources in `sandbox/` and the captured
+  fixtures under `docs/rewrite/fixtures/` are the contract authority; only
+  load-bearing contracts are preserved, not accidental JS defects.
+- **Bundle, don't assume:** the host never discovers QEMU via `$PATH`;
+  `vb-paths` errors when a staged build is missing.
+- **Strict containment:** the guest has no NIC; every byte plane rides the mux
+  tunnel (`-nic none`, virtio-serial). No SLIRP fallback, UDP rejected at
+  config load.
 
-## Commands (deterministic, offline)
+## Commands
 
 ```sh
 cd engine-rs
-cargo check --workspace
-cargo test  --workspace        # 31 tests, all green
-cargo clippy --workspace --all-targets   # default clippy::all, clean (exit 0)
+cargo check   --workspace
+cargo test    --workspace
+cargo clippy  --workspace --all-targets -- -D warnings
 ```
 
-Toolchain: `rustc`/`cargo` 1.93.1 (installed stable). `rust-version` is pinned
-to 1.93.1 in the workspace manifest. No `rust-toolchain.toml` with an exact
-channel was added because the only installed toolchain is `stable`
-(== 1.93.1); pinning a separate numeric channel would trigger an unwanted
-rustup download.
+Toolchain: `rustc`/`cargo` 1.93.1 stable; `rust-version` pinned in the
+workspace manifest.
 
-## DTO → domain mapping (RS-01)
+## Milestone status (M0–M6)
 
-| Contract | Wire / tolerant | Domain | Notes |
-| --- | --- | --- | --- |
-| `last-exit` (CD-06 / STATE-04) | `parse_last_exit(&str) -> Option<LastExit>`, tolerant: extra fields dropped, `at` is any string, `exitCode` may be fractional or absent | `dto::last_exit::LastExit` (`Stopped{reason,at}` / `Failed{failure,exit_code,at}`) | Unknown `kind`/`reason`/`failure`, malformed JSON, non-object top-level ⇒ `None` (fail-closed, mirrors `JSON.parse` try/catch) |
-| VM id (VM_ID_RE) | raw `&str` | `domain::vm_id::VmId` newtype | `^[a-z0-9._-]{1,32}$` plus explicit reject of `.`/`..`; recoverable typed error (RS-06) instead of TS panic |
-| State kinds | wire spellings | `domain::enums::{VmState, StopReason, FailureKind}` | `parse` only accepts the exact 6/3/6 spellings from `state.ts` |
-| Egress policy | — | `domain::enums::EgressPolicy` | `allowlist`/`denylist`/`none` |
-
-## Malformed-input cases tested
-
-- JSON: unclosed braces/brackets/strings, truncated literals, missing `:`,
-  trailing/missing values/commas, leading zeros, leading/trailing dots, bare
-  `-`, missing exponent digits, invalid/raw-control escapes, lone/mismatched
-  surrogates, trailing garbage, `{} extra`.
-- last-exit: non-object top-level (`[]`, `null`, `42`, `"str"`, `{} extra`),
-  unknown `kind`/`reason`/`failure`, missing/non-string `at`, extra fields,
-  non-date `at`, fractional + non-number `exitCode`.
-
-## Dependency TODOs (deferred by design)
-
-- **JSON parsing/serialization** — the natural candidates are `serde` +
-  `serde_json` (or `serde_derive`). Deliberately **not** added: dependency
-  selection is deferred to a verified official-doc spike (ARCHITECTURE.md §8,
-  PLAN.md §8 "Toolchain/dependencies"). The hand-rolled parser in
-  `vb-model/src/json.rs` is a tested stopgap marked `TODO(deps)` and should be
-  replaced when the spike selects a crate — it exists only to keep M1
-  zero-dependency so the boundary is tight.
-- **Hashing** (`configGenerationOf`, `computeBaseHash`, upstream-proxy/no-proxy
-  parsing beyond what M1 needs) is a separate child's ownership and is
-  intentionally absent — a `sha2`/`hex` dependency and exact-digest fixtures
-  belong to that work item, not here.
-
-## Audit/limits
-
-- This is foundation/validation code, not a security audit and not runtime
-  acceptance (RUST-STANDARDS.md §6). No async, no I/O, no unsafe anywhere.
-- `json_number` handles the finite/int/fractional cases this crate serializes;
-  exotic float formatting is not a load-bearing contract.
+- **M0:** hash corpus captured (19 records) on Node v24.13.1 at baseline
+  `b069f1f3aa42b3179278b1134f46866e27181486` (`docs/rewrite/fixtures/records/`).
+- **M1 (pure core):** model, transform, hash, config, registry, cli, paths — done.
+- **M2 (protocols):** qmp, qmpclient, mux, rpc, qemu-args — done.
+- **M3 (worker/lifecycle):** worker model, forwards, client — done.
+- **M4 (services):** egress policy + proxy service, share policy + sharefs,
+  webdav-xml (in flight), sync — done except the network/XML I/O adapters.
+- **M5 (host/platform):** serial, log, paths I/O adapters, tokio transports
+  (vb-mux-io / vb-qmp-io / vb-share-http in flight) — in progress.
+- **M6 (acceptance):** evidence model (`vb-accept`) exists; live gates
+  (worker-main entry, CLI executable, staged-QEMU strict boot, guest interop)
+  remain — must be run with disposable scratch state only.
