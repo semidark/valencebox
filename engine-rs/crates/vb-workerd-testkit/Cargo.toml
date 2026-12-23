@@ -1,0 +1,45 @@
+# vb-workerd-testkit — fake QEMU + fake guest boot surface for the upcoming
+# vb-workerd integration tests. Rust mirror of `sandbox/test/fake-qemu.js`
+# (the fixture driven by `sandbox/test/worker.integration.ts`), extended with
+# the boot surface `sandbox/test/boot-strict.test.ts` asserts from the real
+# guest: QMP greeting/commands, the guest-role mux channel (HELLO, PING→PONG,
+# OPEN handling with echo services and the `shutdown` target), and a serial
+# trail ending in the login prompt the `LOGIN_DETECTOR` oracle matches
+# (`/login:/`, sandbox/src/core/vm-instance.ts).
+#
+# Standalone package by design: the engine-rs workspace manifest is NOT
+# modified for this crate. The empty `[workspace]` table (below) detaches this
+# directory from engine-rs so building/testing here cannot touch
+# engine-rs/Cargo.toml or its lockfile (same pattern as vb-mux-svc/vb-hash).
+#
+# Dependencies (justified per RUST-STANDARDS.md RS-11):
+#   - tokio = "=1.55.0" (the workspace spike pin, same as vb-mux-io):
+#       rt / rt-multi-thread — the fake's internal current-thread runtime and
+#         `#[tokio::test]` for the self-tests;
+#       net — UnixListener/UnixStream (the chardev shapes vb-qemu emits with
+#         `server=on`: QEMU binds, the host connects — see
+#         engine-rs/crates/vb-qemu/src/transport.rs);
+#       io-util — AsyncRead/AsyncWrite pumps and NDJSON line framing;
+#       sync — watch channels for exit/shutdown signalling;
+#       time — boot delays, die_after timer, test timeouts;
+#       macros — select! in the accept/session pumps.
+#   - vb-mux (path) — the fake mux side runs the REAL guest-role MuxChannel
+#     (HELLO, PONG, OPEN_OK, credit); no framing is re-implemented here.
+#   - vb-qmp (path) — the QMP session state machine the self-tests drive
+#     against the fake's QMP surface (and which the vb-workerd integration
+#     tests will reuse the same way).
+[package]
+name = "vb-workerd-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fake QEMU + fake guest (QMP server, guest-role mux channel, serial login trail) with lifecycle knobs and recorded events, for vb-workerd integration tests."
+
+[dependencies]
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+vb-mux = { path = "../vb-mux" }
+vb-qmp = { path = "../vb-qmp" }
+
+[lints]
+workspace = true

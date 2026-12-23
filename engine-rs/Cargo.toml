@@ -50,6 +50,7 @@ members = [
     "crates/vb-serial-io",
     "crates/vb-qemu-proc",
     "crates/vb-mux-svc",
+    "crates/vb-workerd-testkit",
 ]
 
 [workspace.package]
