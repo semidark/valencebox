@@ -7,13 +7,13 @@
 //!    `net.isIPv6` — the gate `parseUpstreamNoProxy` applies to decide
 //!    whether a no_proxy entry is an IP literal.
 //!
-//! 2. [`whatwg_ipv4_host`] / [`whatwg_ipv6_host`] mirror the WHATWG URL
-//!    Standard's IPv4/IPv6 host parsers (Node 24's `URL`) — the authority
-//!    `parseUpstreamProxy` uses for a URL host. Node 24 punycodes
-//!    non-ASCII hosts; this crate rejects them as invalid (documented
-//!    divergence, zero deps). Embedded IPv4 inside a bracketed IPv6 host
-//!    is validated with [`node_is_ipv4`] (probe: `[::ffff:127.300]` is
-//!    INVALID, which the WHATWG IPv4 parser would accept).
+//! 2. [`whatwg_ipv4_host`] / [`whatwg_ipv6_host`] mirror Node 24's `URL`
+//!    host parsing (the authority `parseUpstreamProxy` uses). Node 24
+//!    punycodes non-ASCII hosts; this crate rejects them as invalid
+//!    (documented divergence, zero deps). Embedded IPv4 inside a
+//!    bracketed IPv6 host is validated with [`node_is_ipv4`] (probe:
+//!    `[::ffff:127.300]` is INVALID, which the WHATWG IPv4 parser would
+//!    accept).
 //!
 //! 3. [`ipv4_to_bigint`] / [`ipv6_to_bigint`] / [`ip_to_bigint`] mirror the
 //!    oracle's own converters (used by CIDR matching). `ipv6ToBigInt`
@@ -163,12 +163,7 @@ fn find_double_colon(s: &str) -> Option<usize> {
     if b.len() < 2 {
         return None;
     }
-    for i in 0..b.len() - 1 {
-        if b[i] == b':' && b[i + 1] == b':' {
-            return Some(i);
-        }
-    }
-    None
+    (0..b.len() - 1).find(|&i| b[i] == b':' && b[i + 1] == b':')
 }
 
 // ---- Oracle converters (ipv4ToBigInt / ipv6ToBigInt / ipToBigInt) ----
@@ -316,59 +311,88 @@ pub enum WhatWgIpv4 {
 
 /// WHATWG IPv4 parser (probed against Node 24).
 ///
-/// Split on `.`; more than 4 parts or any empty part → HardFail. Each
-/// part: `0x`/`0X` prefix (len ≥ 2) → hex; leading `0` (len ≥ 2) →
-/// octal; else decimal. Invalid characters in an octal part are ALWAYS
-/// HardFail; in hex/decimal parts they fall back to DomainFallback iff
-/// the part is the LAST one (otherwise HardFail). Overflow: non-last
-/// parts ≤ 255, last part ≤ 2^(8*(5-n))-1; overflow is ALWAYS HardFail.
+/// Split on `.`; ONE trailing empty part is removed (`1.2.3.` →
+/// `1.2.0.3`). With 1..=4 parts, try the numeric parse: each part is
+/// `0x`/`0X` + hex digits, or leading `0` + octal digits, or decimal
+/// digits (`0x` alone is 0; empty parts fail); non-last parts must be
+/// ≤ 255, the last part fills the remaining `8*(5-n)` bits. On success
+/// → [`WhatWgIpv4::Success`].
+///
+/// When the parse fails (or is impossible, > 4 parts), Node 24 hard-fails
+/// iff the LAST part is number-like (pure ASCII digits — including
+/// invalid-octal forms like `08` — or `0x`/`0X` + hex digits); otherwise
+/// the host falls back to a domain ([`WhatWgIpv4::DomainFallback`]).
+/// Probes: `1.2.3.4.5z`/`999.foo`/`08.foo` → domain, but `1.2.3.4.5`,
+/// `1.2.3.4.05`, `1.2.3.4.0x1`, `08` → invalid URL.
 pub fn whatwg_ipv4_host(input: &str) -> WhatWgIpv4 {
-    let parts: Vec<&str> = input.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
-        return WhatWgIpv4::HardFail;
+    let mut parts: Vec<&str> = input.split('.').collect();
+    if parts.last() == Some(&"") {
+        parts.pop();
     }
-    let n = parts.len();
-    let mut ipv4: u64 = 0;
-    for (i, part) in parts.iter().enumerate() {
-        let (radix, digit_str) = if part.len() >= 2 && (part.starts_with("0x") || part.starts_with("0X")) {
-            (16u32, &part[2..])
-        } else if part.len() >= 2 && part.starts_with('0') {
-            (8, &part[1..])
-        } else {
-            (10, *part)
-        };
-        match parse_radix(digit_str, radix) {
-            Ok(val) => {
-                let val = val.unwrap_or(0); // "0x" alone → 0
-                let bits = if i < n - 1 { 8 } else { 8 * (5 - n) };
-                let max = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                if val > max {
-                    return WhatWgIpv4::HardFail;
-                }
-                ipv4 += val << (8 * (3 - i));
-            }
-            Err(()) => {
-                if radix == 8 {
-                    return WhatWgIpv4::HardFail;
-                }
-                if i == n - 1 {
-                    return WhatWgIpv4::DomainFallback;
-                }
-                return WhatWgIpv4::HardFail;
-            }
+    if !parts.is_empty() && parts.len() <= 4 {
+        if let Some(v) = whatwg_ipv4_parse(&parts) {
+            return WhatWgIpv4::Success(v);
         }
     }
-    WhatWgIpv4::Success(ipv4 as u32)
+    let last = parts.last().copied().unwrap_or("");
+    if number_like(last) {
+        WhatWgIpv4::HardFail
+    } else {
+        WhatWgIpv4::DomainFallback
+    }
 }
 
-/// Parse a digit string in the given radix. `Ok(None)` for the empty
-/// string (treated as 0), `Ok(Some(v))` on success, `Err(())` on an
-/// invalid character.
-fn parse_radix(s: &str, radix: u32) -> Result<Option<u64>, ()> {
-    if s.is_empty() {
-        return Ok(None);
+/// Numeric IPv4 parse: `Some(u32)` on success, `None` on any invalid or
+/// overflowing part. Non-last parts occupy octet `3-i` from the top
+/// (probe: `127.300` → `127.0.1.44`, `1.2.3` → `1.2.0.3`); the last part
+/// fills the remaining low bits.
+fn whatwg_ipv4_parse(parts: &[&str]) -> Option<u32> {
+    let n = parts.len();
+    let mut ipv4: u32 = 0;
+    for (i, part) in parts.iter().enumerate() {
+        let val = parse_whatwg_number(part)?;
+        let bits = if i < n - 1 { 8 } else { 8 * (5 - n) };
+        let max = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
+        if val > u64::from(max) {
+            return None;
+        }
+        let shift = if i < n - 1 { 8 * (3 - i) } else { 0 };
+        ipv4 += (val as u32) << shift;
     }
-    u64::from_str_radix(s, radix).map(Some).map_err(|_| ())
+    Some(ipv4)
+}
+
+/// Parse one WHATWG IPv4 number part. `0x`/`0X` prefix (len ≥ 2) → hex;
+/// leading `0` (len ≥ 2) → octal; else decimal. `0x`/`0X` alone is 0;
+/// an empty part is invalid.
+fn parse_whatwg_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (radix, digits) = if part.len() >= 2 && (part.starts_with("0x") || part.starts_with("0X")) {
+        (16u32, &part[2..])
+    } else if part.len() >= 2 && part.starts_with('0') {
+        (8, &part[1..])
+    } else {
+        (10, part)
+    };
+    if digits.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// True when a host part is "number-like" for Node 24's hard-fail gate:
+/// pure ASCII digits (covers invalid-octal forms like `08`), or `0x`/`0X`
+/// followed by valid hex digits.
+fn number_like(part: &str) -> bool {
+    if !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if part.len() >= 2 && (part.starts_with("0x") || part.starts_with("0X")) {
+        return part[2..].chars().all(|c| c.is_ascii_hexdigit());
+    }
+    false
 }
 
 /// WHATWG IPv6 host parser for the content INSIDE brackets (no brackets
@@ -602,7 +626,7 @@ mod tests {
         assert_eq!(ipv6_to_bigint("::1"), Some(1));
         assert_eq!(ipv6_to_bigint("::"), Some(0));
         assert_eq!(ipv6_to_bigint("fe80::1"), Some(0xfe80_0000_0000_0000_0000_0000_0000_0001u128));
-        assert_eq!(ipv6_to_bigint("1:2:3:4:5:6:7:8"), Some(0x0102_0304_0506_0708u128));
+        assert_eq!(ipv6_to_bigint("1:2:3:4:5:6:7:8"), Some(0x0001_0002_0003_0004_0005_0006_0007_0008u128));
         // Embedded IPv4 passes the gate but converts to None (oracle quirk).
         assert!(node_is_ipv6("::ffff:1.2.3.4"));
         assert_eq!(ipv6_to_bigint("::ffff:1.2.3.4"), None);

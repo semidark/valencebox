@@ -26,6 +26,9 @@ members = [
     "crates/vb-worker",
     "crates/vb-qemu",
     "crates/vb-cli",
+    "crates/vb-forwards",
+    "crates/vb-registry",
+    "crates/vb-config",
 ]
 
 [workspace.package]

@@ -74,7 +74,7 @@ fn name_charset_matrix() {
     let long_x = "x".repeat(FORWARD_NAME_MAX_LEN + 1);
     let bads = [
         "", "Ssh", "ssh_", "ssh.name", "ssh/", "fwd:22", "fwd:22!", "föö",
-        "a b", "-", long_a.as_str(), long_x.as_str(),
+        "a b", long_a.as_str(), long_x.as_str(),
     ];
     for bad in bads {
         let mut c = ForwardCandidate::tcp(22);

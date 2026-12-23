@@ -8,17 +8,17 @@
 //! (slashes/backslash skipping, `?`/`#` termination), last-`@` userinfo
 //! split, first-`:` user/password split, bracketed IPv6 (validated/serialized
 //! with [`crate::ip::whatwg_ipv6_host`]), WHATWG IPv4-or-domain hosts (with
-//! [`crate::ip::whatwg_ipv4_host`]), and the digit-only port rule with the
-//! >65535 failure. Credentials are decoded with
+//! [`crate::ip::whatwg_ipv4_host`]), and the digit-only port rule (ports
+//! above 65535 fail the URL). Credentials are decoded with
 //! [`crate::js::decode_uri_component`] (the oracle's uncaught `URIError` is
 //! modeled as [`ConfigError`] `"URI malformed"`).
 //!
 //! Documented divergences (zero-deps, realistic-input scope):
 //!   - Non-ASCII (IDNA/punycode) hosts are rejected as invalid URLs instead
 //!     of being punycoded (Node would accept e.g. `bücher.example`).
-//!   - Percent-escapes inside a domain host are not IDNA-decoded; the host
-//!     is accepted verbatim when its characters are not WHATWG "forbidden
-//!     host code points".
+//!   - Percent-escapes inside a domain host are neither IDNA-decoded nor
+//!     percent-decoded; `%` is a forbidden host char (probe:
+//!     `foo%bar.com` is an invalid URL), so such hosts are rejected.
 //!   - Non-http schemes are reported as a protocol error without fully
 //!     parsing their authority (the oracle would `new URL(...)` them first;
 //!     a malformed non-http URL could surface as "invalid URL" there).
@@ -75,14 +75,19 @@ pub struct UpstreamNoProxySet {
 /// Loopback entries that are always direct (cannot be overridden).
 pub const UPSTREAM_NO_PROXY_LOOPBACK: &str = "localhost,127.0.0.0/8,::1";
 
-/// WHATWG "forbidden host code points" (subset relevant to ASCII input):
-/// these make a URL host invalid; everything else printable-ASCII is kept
-/// verbatim as a domain (non-ASCII is rejected — see module docs).
+/// WHATWG "forbidden host code points" (subset relevant to ASCII input),
+/// plus Node 24 probe findings: `%`, DEL and non-ASCII make the host
+/// invalid; everything else printable-ASCII is kept verbatim as a domain
+/// (non-ASCII is rejected — see module docs). `#`, `/`, `:`, `?`, `@`,
+/// `\` terminate the authority before host parsing, so they cannot
+/// actually reach here.
 fn forbidden_host_char(c: char) -> bool {
     (c as u32) <= 0x20
+        || c == '\u{7f}'
+        || !c.is_ascii()
         || matches!(
             c,
-            '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+            '%' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
         )
 }
 
@@ -115,9 +120,9 @@ pub fn parse_upstream_proxy(url: &str) -> Result<UpstreamProxy, ConfigError> {
 
     // Special scheme: skip any run of '/'/'\' after the colon, then the
     // authority ends at the first '/', '\' , '?' or '#'.
-    let after_slashes = cleaned[colon + 1..].trim_start_matches(|c| c == '/' || c == '\\');
+    let after_slashes = cleaned[colon + 1..].trim_start_matches(['/', '\\']);
     let authority = after_slashes
-        .split(|c| matches!(c, '/' | '\\' | '?' | '#'))
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or("");
     if authority.is_empty() {
@@ -173,16 +178,20 @@ pub fn parse_upstream_proxy(url: &str) -> Result<UpstreamProxy, ConfigError> {
     }
 
     // Port: digits only (empty allowed); > 65535 fails the URL. The oracle
-    // then applies `parseInt(port) || 80` (so "0"/"000"/"" → 80).
+    // then applies `parseInt(port) || 80` (so "0"/"000000"/"" → 80; probes:
+    // "000000" parses to 0, "65536"/"123456"/"8x"/" 80" fail the URL).
     let port: u16 = match port_str {
         None => 80,
         Some(p) => {
             if !p.chars().all(|c| c.is_ascii_digit()) {
                 return Err(invalid());
             }
-            let v: u64 = p.parse().unwrap_or(u64::MAX);
-            if v > 65535 {
-                return Err(invalid());
+            let mut v: u64 = 0;
+            for c in p.bytes() {
+                v = v * 10 + u64::from(c - b'0');
+                if v > 65535 {
+                    return Err(invalid());
+                }
             }
             if v == 0 {
                 80
@@ -209,8 +218,8 @@ pub fn parse_upstream_proxy(url: &str) -> Result<UpstreamProxy, ConfigError> {
             Some(i) => (&ui[..i], &ui[i + 1..]),
             None => (ui, ""),
         };
-        let u = decode_uri_component(username).map_err(|_| ConfigError::new("URI malformed"))?;
-        let p = decode_uri_component(password).map_err(|_| ConfigError::new("URI malformed"))?;
+        let u = decode_uri_component(username).ok_or_else(|| ConfigError::new("URI malformed"))?;
+        let p = decode_uri_component(password).ok_or_else(|| ConfigError::new("URI malformed"))?;
         auth_header = Some(format!("Basic {}", base64_encode(&format!("{u}:{p}"))));
     }
 
@@ -531,7 +540,9 @@ mod tests {
         };
         assert!(err("10.0.0.0/64").contains("exceeds /32 for IPv4"));
         assert!(err("fe80::/129").contains("exceeds /128 for IPv6"));
-        assert!(err("not a host!").contains("invalid host entry 'not a host!'"));
+        // The oracle splits string specs on /[,\s]+/: "not a host!" becomes
+        // entries "not", "a", "host!"; the first bad entry is quoted.
+        assert!(err("not a host!").contains("invalid host entry 'host!'"));
         assert!(err("1.2.3.4/-1").contains("invalid CIDR '1.2.3.4/-1'"));
         assert!(err("1.2.3.4/xx").contains("invalid CIDR"));
         // Error text quotes the ORIGINAL trimmed entry (not lowercased).

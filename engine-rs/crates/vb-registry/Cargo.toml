@@ -20,17 +20,14 @@
 # JSON value model). Zero third-party crates.
 [package]
 name = "vb-registry"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Filesystem-independent ValenceBox VM registry: derived-state semantics, meta/last-exit DTOs, and reconcile/doctor decision layer over an injected store trait."
-repository = "https://github.com/semidark/valencebox-plan-rust-rewrite"
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]
 vb-model = { path = "../vb-model" }

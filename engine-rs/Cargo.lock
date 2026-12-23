@@ -87,11 +87,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-config"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+]
+
+[[package]]
 name = "vb-egress"
 version = "0.0.0"
 dependencies = [
  "vb-model",
 ]
+
+[[package]]
+name = "vb-forwards"
+version = "0.0.0"
 
 [[package]]
 name = "vb-hash"
@@ -114,6 +125,13 @@ version = "0.0.0"
 
 [[package]]
 name = "vb-qmp"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+]
+
+[[package]]
+name = "vb-registry"
 version = "0.0.0"
 dependencies = [
  "vb-model",

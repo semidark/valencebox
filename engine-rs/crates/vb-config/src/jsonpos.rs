@@ -287,11 +287,16 @@ mod tests {
         assert_eq!(json_error_offset("{"), Some(1));
         assert_eq!(json_error_offset("[1,]"), Some(3));
         assert_eq!(json_error_offset("{\"a\" 1}"), Some(5));
-        assert_eq!(json_error_offset("{\"a\": tru}"), Some(7));
+        // V8 reports "Unexpected token '}'" with NO position for this class;
+        // the scanner reports the malformed literal's start offset (documented
+        // superset — see module docs).
+        assert_eq!(json_error_offset("{\"a\": tru}"), Some(6));
         assert_eq!(json_error_offset("{} x"), Some(3));
-        assert_eq!(json_error_offset("{\"a\": 1,}"), Some(9));
+        // V8: "Expected double-quoted property name in JSON at position 8".
+        assert_eq!(json_error_offset("{\"a\": 1,}"), Some(8));
         assert_eq!(json_error_offset("\"unterminated"), Some(13));
-        assert_eq!(json_error_offset("\"bad\\escape\""), Some(6));
+        // V8: "Bad escaped character in JSON at position 5".
+        assert_eq!(json_error_offset("\"bad\\escape\""), Some(5));
         assert_eq!(json_error_offset("01"), Some(1));
         assert_eq!(json_error_offset("-"), Some(1));
         assert_eq!(json_error_offset("1."), Some(2));
@@ -306,9 +311,11 @@ mod tests {
 
     #[test]
     fn unpaired_surrogate_is_an_error() {
-        // vb-model rejects lone surrogates; the scanner must agree.
+        // vb-model rejects lone surrogates (V8 accepts them — documented
+        // divergence); the scanner must agree. Position 7 is where the
+        // required low-surrogate escape is missing (right after \uD83D).
         assert!(json_error_offset("\"\\uD83D\"").is_some());
-        assert_eq!(json_error_offset("\"\\uD83D\""), Some(8));
+        assert_eq!(json_error_offset("\"\\uD83D\""), Some(7));
         assert!(json_error_offset("\"\\uDE00\"").is_some());
     }
 }

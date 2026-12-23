@@ -75,7 +75,7 @@ pub trait RegistryStore {
     fn vm_dir_prefix(&self, id: &str) -> String {
         let dir = self.vm_dir(id);
         if dir.ends_with('/') || dir.ends_with('\\') {
-            alloc::format!("{dir}")
+            dir
         } else {
             alloc::format!("{dir}/")
         }

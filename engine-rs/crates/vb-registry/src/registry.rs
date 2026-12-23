@@ -889,7 +889,10 @@ mod tests {
             .insert("v2".to_string(), MemVm { meta: Some(text), ..MemVm::default() });
         let reg = Registry::new(store);
         let entry = reg.status("v2").unwrap();
-        assert!(entry.meta.is_some());
+        // Deliberate divergence from the TS oracle: TS keeps the unchecked
+        // `as VmMeta` cast and only sets metaError; this strict port rejects
+        // the corrupt DTO (meta stays None) but preserves the error contract.
+        assert!(entry.meta.is_none());
         assert_eq!(
             entry.meta_error.unwrap(),
             "meta.json schemaVersion 2 unsupported"

@@ -114,7 +114,7 @@ pub fn to_display_string(v: &Value) -> String {
 pub fn base64_encode(s: &str) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -138,21 +138,21 @@ pub fn base64_encode(s: &str) -> String {
 
 /// `decodeURIComponent(s)`.
 ///
-/// Decodes `%XX` byte escapes and reassembles UTF-8; returns `Err(())` where
+/// Decodes `%XX` byte escapes and reassembles UTF-8; returns `None` where
 /// JS throws `URIError: URI malformed` (invalid escape, truncated/invalid
 /// UTF-8, or an encoded lone surrogate — all of which Rust's UTF-8 validation
 /// rejects, matching JS).
-pub fn decode_uri_component(s: &str) -> Result<String, ()> {
+pub fn decode_uri_component(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
-                return Err(());
+                return None;
             }
-            let hi = hex_val(bytes[i + 1]).ok_or(())?;
-            let lo = hex_val(bytes[i + 2]).ok_or(())?;
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
             out.push((hi << 4) | lo);
             i += 3;
         } else {
@@ -160,7 +160,7 @@ pub fn decode_uri_component(s: &str) -> Result<String, ()> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| ())
+    String::from_utf8(out).ok()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -398,11 +398,11 @@ mod tests {
         assert_eq!(decode_uri_component("p%40ss").unwrap(), "p@ss");
         assert_eq!(decode_uri_component("t%65st").unwrap(), "test");
         assert_eq!(decode_uri_component("plain").unwrap(), "plain");
-        assert!(decode_uri_component("%zz").is_err());
-        assert!(decode_uri_component("%").is_err());
-        assert!(decode_uri_component("%2").is_err());
+        assert!(decode_uri_component("%zz").is_none());
+        assert!(decode_uri_component("%").is_none());
+        assert!(decode_uri_component("%2").is_none());
         // Encoded lone surrogate -> URI malformed in JS; invalid UTF-8 here.
-        assert!(decode_uri_component("%ED%A0%80").is_err());
+        assert!(decode_uri_component("%ED%A0%80").is_none());
         // Valid multi-byte UTF-8 via escapes.
         assert_eq!(decode_uri_component("%C3%A9").unwrap(), "\u{e9}");
     }
