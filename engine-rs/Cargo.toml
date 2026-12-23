@@ -47,6 +47,7 @@ members = [
     "crates/vb-egress-io",
     "crates/vb-mux-io",
     "crates/vb-workerd",
+    "crates/vb-serial-io",
 ]
 
 [workspace.package]

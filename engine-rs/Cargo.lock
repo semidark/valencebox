@@ -346,6 +346,14 @@ name = "vb-serial"
 version = "0.0.0"
 
 [[package]]
+name = "vb-serial-io"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-serial",
+]
+
+[[package]]
 name = "vb-share"
 version = "0.0.0"
 dependencies = [

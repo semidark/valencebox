@@ -1,0 +1,50 @@
+# vb-serial-io — tokio transport adapter for the QEMU serial chardev (host
+# side of the serial console: guest output bytes in, host input bytes out).
+#
+# Standalone package by design (same pattern as vb-mux-io): the engine-rs
+# workspace manifest is NOT modified for this crate. An empty `[workspace]`
+# table (below) detaches this directory from engine-rs so building/testing
+# here cannot touch engine-rs/Cargo.toml or its lockfile. vb-serial is
+# consumed by path; it remains a member of the engine-rs workspace and builds
+# standalone as a path dependency.
+#
+# Listen-vs-dial decision (evidence, not convention): `vb-qemu/src/args.rs`
+# emits the serial chardev as `-serial unix:<path>,server,nowait` /
+# `tcp:127.0.0.1:<port>,server,nowait` (and the logfile variant
+# `-chardev socket,id=serial0,path=<path>,server,nowait,logfile=<log>`),
+# mirroring `sandbox/src/core/qemu.ts:306-315`. `server=on` means QEMU owns
+# the listening end, so this adapter is the *client*: it dials the allocated
+# transport (`sandbox/src/core/transports.ts` `allocSerialTransport`: Unix
+# socket under tmpDir on POSIX, loopback TCP on win32) and never binds.
+# Reconnect tolerance covers the chardev dropping on VM stop: QEMU's server
+# chardev accepts a new connection once the old one is gone, so the
+# supervisor re-dials within the [`Retry`](src/transport.rs) budget.
+#
+# Dependencies (justified per RUST-STANDARDS.md RS-11; same pins/features as
+# vb-mux-io, spike-dependencies.md §3.1/§9):
+#   - vb-serial (path) — the pure channel model this adapter feeds: line
+#     discipline, redaction, typed events, ByteSink input seam. All decisions
+#     live there; this crate only moves bytes.
+#   - tokio = "=1.55.0" (spike pin), `default-features = false`:
+#       rt        — tokio::spawn for the supervisor/session + #[tokio::test].
+#       net       — UnixStream/TcpStream client dials (chardev shapes).
+#       io-util   — AsyncReadExt/AsyncWriteExt + io::split for the session.
+#       sync      — bounded mpsc queues (RS-05) and oneshot-free control.
+#       time      — reconnect delay sleeps and test timeouts.
+#       macros    — tokio::select! in the session pump, #[tokio::test].
+#     Deliberately NOT enabled: process, signal, fs, rt-multi-thread,
+#     test-util (nothing here uses them).
+[package]
+name = "vb-serial-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tokio transport adapter for the QEMU serial chardev: dials the server chardev socket, pumps guest bytes into the vb-serial SerialChannel, exposes host input via its ByteSink path, and surfaces typed console events over a bounded mpsc."
+
+[dependencies]
+vb-serial = { path = "../vb-serial" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[lints]
+workspace = true
