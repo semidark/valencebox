@@ -12,17 +12,23 @@ pub fn usage_line() -> String {
 }
 
 /// The exit-code legend ("0 ok/no-op · 1 error · …"), assembled from
-/// [`crate::exit::ExitCode`] so it cannot drift from the contract.
+/// [`crate::exit::ExitCode`] so it cannot drift from the contract. Two lines
+/// matching the `vb.ts` `help()` layout exactly.
 pub fn exit_codes_legend() -> String {
     let entries = crate::exit::ExitCode::ALL
         .iter()
         .map(|c| format!("{} {}", c.as_u8(), c.legend()))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    format!("exit codes\n  {entries}")
+        .collect::<Vec<_>>();
+    format!(
+        "exit codes\n  {} · {} · {} · {}\n  {} · {} · {}",
+        entries[0], entries[1], entries[2], entries[3], entries[4], entries[5], entries[6]
+    )
 }
 
-/// The full help text — byte-for-byte compatible with `vb.ts` `help()`.
+/// The full help text — byte-for-byte compatible with `vb.ts` `help()`
+/// (verified against the oracle template line-by-line). Ends with a single
+/// trailing newline: print it without adding another (the TS `console.log`
+/// appends exactly one).
 pub fn help_text() -> String {
     format!(
         "vb — ValenceBox CLI\n\

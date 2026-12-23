@@ -108,6 +108,6 @@ mod tests {
 
     #[test]
     fn all_verbs_listed() {
-        assert_eq!(super::Verb::parse("").is_none(), true);
+        assert!(super::Verb::parse("").is_none());
     }
 }

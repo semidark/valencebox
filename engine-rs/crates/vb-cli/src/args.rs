@@ -212,7 +212,7 @@ mod tests {
     fn first_positional_is_the_verb() {
         let a = s(&["ls"]);
         assert_eq!(a.verb, "ls");
-        assert_eq!(a.positional, vec![]);
+        assert!(a.positional.is_empty());
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
     fn equals_form_and_space_form() {
         let a = s(&["--resources-root=/a", "ls"]);
         assert_eq!(a.str("resources-root"), Some("/a"));
-        assert_eq!(a.has("resources-root"), true);
+        assert!(a.has("resources-root"));
     }
 
     #[test]
@@ -252,16 +252,16 @@ mod tests {
     fn bool_flag_never_eats_the_next_token() {
         // Regression from vb.ts: `vb start --flag id` must not eat the id.
         let a = s(&["start", "--yes", "t1"]);
-        assert_eq!(a.yes(), true);
+        assert!(a.yes());
         assert_eq!(a.positional, vec!["t1".to_string()]);
     }
 
     #[test]
     fn short_flags_f_and_y() {
         let a = s(&["logs", "t1", "-f"]);
-        assert_eq!(a.has("follow"), true);
+        assert!(a.has("follow"));
         let b = s(&["rm", "t1", "-y"]);
-        assert_eq!(b.yes(), true);
+        assert!(b.yes());
     }
 
     #[test]
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(a.passthrough, vec!["-p".to_string(), "2222".to_string(), "--host".to_string()]);
         // Flags before `--` still parse; everything after is raw.
         let b = s(&["ssh", "web", "--yes", "--", "-p", "2222"]);
-        assert_eq!(b.yes(), true);
+        assert!(b.yes());
         assert_eq!(b.passthrough, vec!["-p".to_string(), "2222".to_string()]);
     }
 

@@ -179,7 +179,7 @@ mod tests {
     fn invalid_json_variants() {
         for (raw, pos) in [
             ("{", 1usize),
-            ("{\"a\": 1,}", 9),
+            ("{\"a\": 1,}", 8),
             ("[1,] x", 3),
             ("\"unterminated", 13),
         ] {

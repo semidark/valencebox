@@ -318,31 +318,25 @@ pub fn hostname_re(s: &str) -> bool {
         let Some(first) = chars.next() else {
             return false; // empty label
         };
-        if !first.is_ascii_lowercase_or_digit() {
+        if !is_label_char(first) {
             return false;
         }
         let mut last = first;
         for c in chars {
-            if !(c.is_ascii_lowercase_or_digit() || c == '-') {
+            if !(is_label_char(c) || c == '-') {
                 return false;
             }
             last = c;
         }
-        if !last.is_ascii_lowercase_or_digit() {
+        if !is_label_char(last) {
             return false; // label may not end with '-'
         }
     }
     !s.is_empty()
 }
 
-trait AsciiLowercaseOrDigit {
-    fn is_ascii_lowercase_or_digit(self) -> bool;
-}
-
-impl AsciiLowercaseOrDigit for char {
-    fn is_ascii_lowercase_or_digit(self) -> bool {
-        self.is_ascii_lowercase() || self.is_ascii_digit()
-    }
+fn is_label_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit()
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@
 //! reads the environment.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 
 /// Shell quoting dialect (the `process.platform === "win32"` branch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

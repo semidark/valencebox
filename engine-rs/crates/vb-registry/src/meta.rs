@@ -123,6 +123,10 @@ pub fn parse_meta(text: &str) -> Result<VmMeta, MetaError> {
     }
 
     let schema_version = number_field(&value, "schemaVersion", "schemaVersion")?;
+    // Version gate first: a future schema's fields are not even tried.
+    if schema_version != META_SCHEMA_VERSION as f64 {
+        return Err(MetaError::UnsupportedSchemaVersion { got: schema_version });
+    }
     let id = string_field(&value, "id", "id")?;
     // The id doubles as a path component/socket name: enforce the VM_ID_RE
     // charset here too (TS enforces it at every entry point via assertVmId).

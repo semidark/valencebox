@@ -1271,7 +1271,10 @@ mod tests {
             .get_mut("fresh1")
             .unwrap()
             .boot_generation = Some("never\n".to_string());
-        let reg = Registry::new(store);
+        // The registry owns a clone; the original keeps the simulated hints
+        // below (MemoryStore's write_last_exit only records, it does not
+        // mutate the fixture map).
+        let reg = Registry::new(store.clone());
         let report = reg.reconcile(true, "2026-12-16T00:00:00Z").unwrap();
         let mut recorded = report.recorded.clone();
         recorded.sort_by(|a, b| a.id.cmp(&b.id));

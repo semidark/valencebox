@@ -6,7 +6,7 @@
 //! registry I/O, child spawns, TTY gates and output streams all belong to
 //! the implementing client (a later work item).
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use vb_model::domain::VmId;
@@ -124,6 +124,7 @@ pub fn dispatch(client: &mut dyn VmCommand, cmd: &ParsedCommand) -> Result<Comma
 mod tests {
     extern crate std;
     use super::*;
+    use alloc::string::ToString;
 
     /// A recording stub client proving dispatch wiring: every verb lands on
     /// its own trait method.
@@ -133,9 +134,9 @@ mod tests {
     }
 
     impl VmCommand for Stub {
-        fn probe_status(&mut self, _: &VmId) -> Result<VmStatusProbe, CliError> {
+        fn probe_status(&mut self, id: &VmId) -> Result<VmStatusProbe, CliError> {
             Ok(VmStatusProbe {
-                id: VmId::new("t").expect("valid"),
+                id: id.clone(),
                 state: "stopped".into(),
                 detail: Vec::new(),
             })

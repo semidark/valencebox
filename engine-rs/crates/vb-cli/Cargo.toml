@@ -23,16 +23,14 @@
 # Zero third-party crates.
 [package]
 name = "vb-cli"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Pure ValenceBox `vb` CLI layer: hand-rolled argv parser, verb dispatch contract, typed command intents, and the exit-code/refusal contract from vb.ts."
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]
 vb-model = { path = "../vb-model" }

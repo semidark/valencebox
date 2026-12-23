@@ -1,0 +1,36 @@
+# vb-proxy — transport-independent egress proxy SERVICE state machine.
+#
+# The service layer (ARCHITECTURE.md §3, worker services → egress) built on the
+# pure decisions of vb-egress: session lifecycle (new/authenticating/authorized/
+# denied/closed), bounded connection admission, per-request checks in the TS
+# decide order (auth → rate → host → port), upstream chaining order with no_proxy
+# bypass, and teardown/join semantics — all over injected trait-based actors
+# (Connect, DuplexStream, MitmLeafProvider, RateLimiter). No sockets, no TLS, no
+# async runtime, no timers: deadlines are injected via `tick`.
+#
+# Oracle: `sandbox/src/core/egress-proxy.ts` (EgressProxy service lifecycle,
+# trackConnection/checkRateLimit, handleRequest/handleConnect/
+# injectTransparentConnection, connectUpstream/isDirectUpstream, MITM
+# architecture — not the TLS implementation).
+#
+# One self-contained empty [workspace] table: this crate builds standalone and
+# deliberately does NOT join the engine-rs workspace (PLAN M1 organization).
+#
+# Dependencies: vb-model + vb-egress via relative path. No third-party crates.
+[package]
+name = "vb-proxy"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "ValenceBox transport-independent egress proxy service state machine (sessions, admission, ordering, teardown)"
+
+[workspace]
+
+[dependencies]
+vb-egress = { path = "../vb-egress" }
+vb-model = { path = "../vb-model" }
+
+# Same static lint posture as the rest of the workspace (RS-07): no unsafe.
+[lints.rust]
+unsafe_code = "forbid"

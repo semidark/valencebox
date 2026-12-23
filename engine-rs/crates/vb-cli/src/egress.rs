@@ -86,6 +86,7 @@ pub fn parse_egress_flag(v: &str) -> Result<EgressConfig, CliError> {
 mod tests {
     extern crate std;
     use super::*;
+    use alloc::vec;
     use crate::exit::ExitCode;
 
     #[test]
