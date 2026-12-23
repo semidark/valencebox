@@ -48,6 +48,13 @@ impl Value {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     /// `String(x)` for the shapes this crate round-trips; used to render the
     /// client-supplied protocol version inside mismatch messages.
     pub fn js_string(&self) -> String {
@@ -369,7 +376,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                     0xDC00..=0xDFFF => Err(ParseError::InvalidUnicode),
-                    _ => out.push(char::from_u32(cp).ok_or(ParseError::InvalidUnicode)?),
+                    _ => {
+                        out.push(char::from_u32(cp.into()).ok_or(ParseError::InvalidUnicode)?);
+                        Ok(())
+                    }
                 }
             }
             Some(_) => Err(ParseError::InvalidEscape),
@@ -401,7 +411,7 @@ impl<'a> Parser<'a> {
         }
         self.i += 2;
         let code = self.hex4().ok()?;
-        (0xDC00..=0xDFFF).then_some(code)
+        if (0xDC00..=0xDFFF).contains(&code) { Some(code) } else { None }
     }
 
     fn number(&mut self) -> Result<Value, ParseError> {

@@ -9,19 +9,14 @@
 # Zero third-party dependencies by construction (ARCHITECTURE.md §8 defers
 # real dependency selection; the JSON codec here is the same deliberate
 # stopgap pattern as vb-model's).
-#
-# Standalone crate: declares its own (empty) `[workspace]` so it is not
-# pulled into the parent engine-rs workspace, which must not be edited.
 [package]
 name = "vb-rpc"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]

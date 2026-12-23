@@ -22,8 +22,10 @@ pub fn fwd_target(guest_port: u16) -> String {
     format!("fwd:{guest_port}")
 }
 
-/// True for `fwd:<1..65535>` (TS `isFwdTarget`: `^fwd:(\d{1,5})$`, 1..=65535;
-/// leading zeros are accepted, six digits are not).
+/// True for `fwd:<1..65535>` (TS `isFwdTarget`: `^fwd:(\d{1,5})$`, then
+/// `Number(digits)` in 1..=65535). Six or more digits are rejected; leading
+/// zeros are accepted only while the numeric value stays in range —
+/// `fwd:00007` is valid, `fwd:00000` is not (`Number("00000")` is 0).
 pub fn is_fwd_target(target: &str) -> bool {
     let Some(digits) = target.strip_prefix("fwd:") else {
         return false;

@@ -19,8 +19,9 @@
 //   - all stages succeeding → finish(0).
 
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
-use alloc::format;
+
 
 use vb_model::domain::StopReason;
 

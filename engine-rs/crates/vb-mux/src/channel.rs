@@ -12,7 +12,7 @@
 //! are destroyed (quietly — no RESET frames) and the channel is fresh.
 //! Before the first HELLO the host must not send OPEN frames.
 
-use crate::frame::{Frame, FrameDecoder, FrameError, FrameType, MAX_FRAME_PAYLOAD};
+use crate::frame::{Frame, FrameDecoder, FrameError, FrameType};
 use crate::stream::{Stream, StreamRegistry};
 
 /// Host ping interval (oracle: PING_INTERVAL_MS).
@@ -93,8 +93,11 @@ pub struct MuxChannel {
     last_pong_ms: u64,
     last_ping_ms: u64,
     pending_opens: Vec<(u32, PendingOpen)>,
-    open_handler: Option<Box<dyn FnMut(&str) -> Option<String>>>,
+    open_handler: Option<Box<OpenHandler>>,
 }
+
+/// Incoming-stream decision: return `Some(reason)` to refuse the target.
+type OpenHandler = dyn FnMut(&str) -> Option<String>;
 
 impl std::fmt::Debug for MuxChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -566,6 +569,7 @@ impl MuxChannel {
 mod tests {
     use super::*;
     use crate::stream::MUX_CREDIT_BATCH;
+    use crate::MAX_FRAME_PAYLOAD;
 
     fn host() -> MuxChannel {
         MuxChannel::new(Role::Host)
@@ -876,11 +880,28 @@ mod tests {
         let mut h = host();
         h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
         h.drain_out();
+        // Baseline: advance to 10 s and keep the channel alive with a PONG.
+        h.tick(10_000);
+        h.feed(&Frame::control(FrameType::Pong.value(), 0).to_bytes());
+        h.drain_out();
         let id = h.open_stream("proxy").unwrap();
-        h.tick(OPEN_TIMEOUT_MS + 1);
+        h.drain_out();
+        // Without PONGs the channel would drop at 30 s (liveness) before any
+        // open timeout could fire, so the peer keeps answering PONGs every
+        // 30 s. The open (created at t=10 s) must expire at t=190001 ms
+        // while the channel stays alive — mirroring the oracle's independent
+        // 180 s pending-open timer.
+        for t in (40_000..=190_000).step_by(30_000) {
+            h.tick(t);
+            h.feed(&Frame::control(FrameType::Pong.value(), 0).to_bytes());
+            h.drain_out();
+        }
+        assert_eq!(h.stream_count(), 1);
+        h.tick(190_001);
         let events = h.drain_out();
         assert!(events.iter().any(|e| matches!(e, Event::Refused { id: i, .. } if *i == id)));
         assert_eq!(h.stream_count(), 0);
+        assert!(!h.closed());
     }
 
     #[test]
@@ -903,9 +924,13 @@ mod tests {
         h.feed(&Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
         h.drain_out();
         // 300 KiB of DATA on stream 2: all accepted into the receive buffer.
-        let chunk = vec![0xAB; 300 * 1024];
+        // The 256 KiB cap applies per frame, so the sender splits into two
+        // sub-window frames (the oracle sends DATA <= 64 KiB in practice).
         h.feed(
-            &Frame::new(FrameType::Data.value(), 2, chunk.clone()).to_bytes(),
+            &Frame::new(FrameType::Data.value(), 2, vec![0xAB; 256 * 1024]).to_bytes(),
+        );
+        h.feed(
+            &Frame::new(FrameType::Data.value(), 2, vec![0xAB; 44 * 1024]).to_bytes(),
         );
         assert_eq!(h.registry().get(2).unwrap().buffered(), 300 * 1024);
         // Consumer drains everything -> one 64 KiB-granted CREDIT frame.

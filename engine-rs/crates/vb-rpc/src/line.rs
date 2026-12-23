@@ -20,7 +20,7 @@ pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
 
 /// Length of `s` in UTF-16 code units (JS `String.prototype.length`).
 pub fn utf16_len(s: &str) -> usize {
-    s.chars().map(|c| u32::from(c) > 0xFFFF) .sum::<usize>() + s.chars().count()
+    s.chars().map(|c| if u32::from(c) > 0xFFFF { 2 } else { 1 }).sum()
 }
 
 /// What [`LineDecoder::feed`] produced for the fed bytes.

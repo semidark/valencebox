@@ -176,6 +176,103 @@ pub fn js_lowercase(s: &str) -> String {
     s.to_lowercase()
 }
 
+/// JS `Number(s)` coercion of a string (the oracle's `Number(bitsRaw)` in
+/// the CIDR parser). Returns `f64::NAN` where JS returns `NaN`.
+///
+/// Semantics mirrored: surrounding whitespace stripped; `""` → `0`;
+/// `Infinity`/`-Infinity` (case-insensitive after sign) → the float
+/// infinities; `0x`/`0X` hex integers; otherwise the decimal/exponent
+/// grammar `[0-9]*(\.[0-9]*)?([eE][+-]?[0-9]+)?` (at least one digit
+/// overall and after `e`), with overflow yielding ±Infinity like JS.
+pub fn js_number(s: &str) -> f64 {
+    let t = js_trim(s);
+    if t.is_empty() {
+        return 0.0;
+    }
+    let (neg, rest) = match t.as_bytes()[0] {
+        b'+' => (false, &t[1..]),
+        b'-' => (true, &t[1..]),
+        _ => (false, t),
+    };
+    if rest.is_empty() {
+        // Number("+") / Number("-") === NaN
+        return f64::NAN;
+    }
+    if rest.eq_ignore_ascii_case("infinity") {
+        return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return f64::NAN;
+        }
+        let mut v = 0.0f64;
+        for c in hex.chars() {
+            let d = if c.is_ascii_digit() {
+                c as u32 - u32::from(b'0')
+            } else {
+                c.to_ascii_lowercase() as u32 - u32::from(b'a') + 10
+            };
+            v = v * 16.0 + f64::from(d);
+        }
+        return if neg { -v } else { v };
+    }
+    if !js_decimal_grammar(rest) {
+        return f64::NAN;
+    }
+    match t.parse::<f64>() {
+        Ok(v) => v,
+        // Grammar-valid inputs that Rust rejects are overflow cases; JS
+        // yields ±Infinity there (underflow parses as 0, never Err).
+        Err(_) => if neg { f64::NEG_INFINITY } else { f64::INFINITY },
+    }
+}
+
+/// `true` when `s` matches the JS `Number()` decimal/exponent grammar
+/// (without sign, which [`js_number`] strips first).
+fn js_decimal_grammar(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut saw_int = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        saw_int = true;
+    }
+    let mut saw_frac = false;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            saw_frac = true;
+        }
+    }
+    if !saw_int && !saw_frac {
+        return false; // "." alone is NaN in JS
+    }
+    if i < b.len() {
+        if !matches!(b[i], b'e' | b'E') {
+            return false;
+        }
+        i += 1;
+        if matches!(b.get(i), Some(b'+') | Some(b'-')) {
+            i += 1;
+        }
+        let mut saw_exp = false;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            saw_exp = true;
+        }
+        if !saw_exp {
+            return false; // "1e" / "1e+" is NaN in JS
+        }
+    }
+    i == b.len()
+}
+
+/// `Number.isInteger(v)`: finite with a zero fractional part.
+pub fn js_is_integer(v: f64) -> bool {
+    v.is_finite() && v.fract() == 0.0
+}
+
 /// Split on `/[,\s]+/` — the oracle's `spec.split(/[,\s]+/)` for the
 /// no_proxy string form. `\s` is the Unicode whitespace class plus `,`.
 pub fn split_comma_ws(s: &str) -> Vec<String> {
@@ -326,5 +423,31 @@ mod tests {
         // The oracle routes "1.2.3" here (not an IP literal) and it PASSES the
         // regex — all-numeric dot-separated labels are valid hostnames.
         assert!(hostname_re("1.2.3"));
+    }
+
+    #[test]
+    fn js_number_matches_number_coercion() {
+        // Values captured from Node's Number(...).
+        assert_eq!(js_number(""), 0.0); // Number("") === 0
+        assert_eq!(js_number(" 8 "), 8.0);
+        assert_eq!(js_number("+8"), 8.0);
+        assert_eq!(js_number("-8"), -8.0);
+        assert_eq!(js_number("0x10"), 16.0);
+        assert_eq!(js_number("0X1f"), 31.0);
+        assert_eq!(js_number("1e2"), 100.0);
+        assert_eq!(js_number("5."), 5.0);
+        assert_eq!(js_number(".5"), 0.5);
+        assert_eq!(js_number("08"), 8.0);
+        assert!(js_number("Infinity").is_infinite());
+        assert!(js_number("-Infinity").is_neg_infinite());
+        assert!(js_number("1e400").is_infinite()); // overflow → ±Infinity
+        for bad in ["-", "+", ".", "1e", "1e+", "e5", "1.2.3", "abc", "0x", "0xzz", "1 2"] {
+            assert!(js_number(bad).is_nan(), "expected NaN for {bad:?}");
+        }
+        assert!(js_is_integer(8.0));
+        assert!(!js_is_integer(8.5));
+        assert!(!js_is_integer(f64::NAN));
+        assert!(!js_is_integer(f64::INFINITY));
+        assert!(js_is_integer(-0.0)); // Number.isInteger(-0) === true
     }
 }

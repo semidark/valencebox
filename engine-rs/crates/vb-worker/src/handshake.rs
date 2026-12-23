@@ -105,8 +105,8 @@ pub fn parse_request(line: &str) -> Result<RpcRequest, ()> {
     if !matches!(value, Value::Obj(_)) {
         return Err(());
     }
-    let method = value.get("method").and_then(Value::as_str)?.to_string();
-    let id = value.get("id").and_then(Value::as_f64)?;
+    let method = value.get("method").and_then(Value::as_str).ok_or(())?.to_string();
+    let id = value.get("id").and_then(Value::as_f64).ok_or(())?;
     let op = value
         .get("op")
         .and_then(Value::as_str)
@@ -153,7 +153,10 @@ pub struct RpcErrorBody {
 }
 
 /// One RPC reply line's payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `id` is a JS-number echo (`f64`), so the struct is only `PartialEq`, never
+/// `Eq`/`Hash` — IEEE-754 NaN is not reflexive.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RpcReply {
     pub id: f64,
     pub result: Option<ReplyResult>,
@@ -383,7 +386,11 @@ pub enum MismatchClientVersion {
 
 /// The outcome of applying one request (mux-rpc.ts splits gate answers from
 /// method dispatch).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Carries an `f64` request id (`Invoke.id`, and the id echoed inside
+/// `Replied(RpcReply)`), so equality is only `PartialEq` — JS numbers do not
+/// give `Eq` (NaN is not reflexive).
+#[derive(Clone, Debug, PartialEq)]
 pub enum HandleOutcome {
     /// A gate-level answer; reply to the client now.
     Replied(RpcReply),

@@ -21,6 +21,8 @@ members = [
     "crates/vb-qmp",
     "crates/vb-egress",
     "crates/vb-share",
+    "crates/vb-mux",
+    "crates/vb-rpc",
 ]
 
 [workspace.package]

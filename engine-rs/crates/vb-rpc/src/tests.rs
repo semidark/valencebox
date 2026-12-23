@@ -49,15 +49,16 @@ fn authed_server() -> RpcServer {
 }
 
 fn hello_line(id: f64, version: Value, nonce: Option<&str>) -> String {
-    let mut fields = vec![
+    let mut params = vec![("protocolVersion".to_string(), version)];
+    if let Some(n) = nonce {
+        params.push(("nonce".to_string(), Value::Str(n.into())));
+    }
+    Value::Obj(vec![
         ("id".to_string(), Value::Number(id)),
         ("method".to_string(), Value::Str("vm.hello".into())),
-        ("params".to_string(), Value::Obj(vec![("protocolVersion".to_string(), version)])),
-    ];
-    if let Some(n) = nonce {
-        fields.push(("nonce".to_string(), Value::Str(n.into())));
-    }
-    Value::Obj(fields).to_json()
+        ("params".to_string(), Value::Obj(params)),
+    ])
+    .to_json()
 }
 
 fn call_line(id: f64, method: &str) -> String {
@@ -145,14 +146,15 @@ fn auth_is_checked_before_version_disclosure() {
 fn missing_or_empty_nonce_is_auth_required() {
     for nonce in [None, Some(""), Some("short")] {
         let mut s = authed_server();
-        let mut fields = vec![
+        let mut params = vec![("protocolVersion".to_string(), Value::Number(1.0))];
+        if let Some(n) = nonce {
+            params.push(("nonce".to_string(), Value::Str(n.into())));
+        }
+        let fields = vec![
             ("id".to_string(), Value::Number(1.0)),
             ("method".to_string(), Value::Str("vm.hello".into())),
-            ("params".to_string(), Value::Obj(vec![("protocolVersion".to_string(), Value::Number(1.0))])),
+            ("params".to_string(), Value::Obj(params)),
         ];
-        if let Some(n) = nonce {
-            fields.push(("nonce".to_string(), Value::Str(n.into())));
-        }
         let res = s.handle_request(&Value::Obj(fields).to_json());
         assert_eq!(res.code, Some(RpcErrorCode::AuthRequired), "nonce {nonce:?}");
     }
@@ -336,7 +338,8 @@ fn non_rpc_target_gating() {
 
 #[test]
 fn on_request_hook_sees_method_and_op() {
-    let seen: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+    type Seen = (String, Option<String>);
+    let seen: Arc<std::sync::Mutex<Vec<Seen>>> = Arc::default();
     let sink = Arc::clone(&seen);
     let mut s = unauthed_server().with_on_request(move |method, op| {
         sink.lock().unwrap().push((method.to_string(), op.map(str::to_string)));
@@ -433,22 +436,39 @@ fn line_decoder_split_and_partial() {
 
 #[test]
 fn line_decoder_cap_is_utf16_units_not_bytes() {
-    // One astral char (U+1D11E) is 4 UTF-8 bytes but 2 UTF-16 code units.
-    // 700_000 of them = 1_400_000 units > 1 MiB cap while only 2.8 MB of
-    // bytes — the byte-count view would wrongly pass this.
+    // The oracle counts UTF-16 code units, not bytes (CD-03), and per-char
+    // UTF-8 bytes are always >= units: every character is >= 1 byte and
+    // <= 2 units, so a byte cap of the same magnitude is always at least
+    // as strict as the unit cap. The discriminating direction is ACCEPT:
+    // a line of 600_000 'é' (2 UTF-8 bytes, 1 unit each) is 600_000 units
+    // (under the 1 MiB cap) but 1_200_000 bytes — a naive byte cap of the
+    // same magnitude would wrongly reject it. The decoder must accept it.
+    let mut payload = String::new();
+    for _ in 0..600_000 {
+        payload.push('é');
+    }
+    let mut stream = payload.clone();
+    stream.push('\n');
+    let mut d = LineDecoder::new();
+    assert_eq!(d.feed(stream.as_bytes()), Feed::Line(payload));
+}
+
+#[test]
+fn line_decoder_trips_when_utf16_units_exceed_cap() {
+    // A U+1D11E is 2 UTF-16 units / 4 UTF-8 bytes. 6 fed chunks of
+    // 100_000 of them = 600_000 chars = 1_200_000 units > 1 MiB cap, so
+    // the sixth feed trips TooLarge (5 chunks = 1_000_000 units still
+    // Partial). The trip is unit-driven, not byte-driven.
     let mut d = LineDecoder::new();
     let chunk = "𝄞".repeat(100_000);
-    let mut fed = 0;
     let mut outcome = Feed::Partial;
-    for _ in 0..7 {
+    let mut feeds = 0;
+    while outcome == Feed::Partial && feeds < 10 {
         outcome = d.feed(chunk.as_bytes());
-        fed += chunk.len();
-        if outcome == Feed::TooLarge {
-            break;
-        }
+        feeds += 1;
     }
-    assert_eq!(outcome, Feed::TooLarge, "must trip on UTF-16 units, not bytes");
-    assert!(fed < 1_500_000);
+    assert_eq!(outcome, Feed::TooLarge, "must trip on UTF-16 units");
+    assert_eq!(feeds, 6, "trip exactly when utf16 units pass 1 MiB");
 }
 
 #[test]
@@ -483,11 +503,13 @@ fn utf16_len_counts_surrogate_pairs() {
 #[test]
 fn fwd_targets() {
     assert_eq!(fwd_target(2222), "fwd:2222");
-    for ok in ["fwd:1", "fwd:65535", "fwd:0007", "fwd:00000"] {
+    for ok in ["fwd:1", "fwd:65535", "fwd:0007"] {
         assert!(is_fwd_target(ok), "{ok}");
     }
+    // `fwd:00000` is rejected by the oracle: Number("00000") is 0, outside 1..=65535.
     for bad in [
         "fwd:0", "fwd:65536", "fwd:123456", "fwd:", "fwd:1x", "FWD:80", "rpc", "attach", "fwd:80:1",
+        "fwd:00000",
     ] {
         assert!(!is_fwd_target(bad), "{bad}");
     }

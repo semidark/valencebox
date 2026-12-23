@@ -42,7 +42,7 @@ pub struct StateInputs {
 
 /// Derived status: the state enum plus the reason/failure detail
 /// (mirror of `state.ts` `VmStatus`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VmStatus {
     pub state: VmState,
     /// Present for `stopped`.

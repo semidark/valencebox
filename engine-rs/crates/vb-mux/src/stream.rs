@@ -38,8 +38,6 @@ pub struct Stream {
     granted: u64,
     /// Buffered receive bytes not yet drained by the consumer.
     recv_buffer: Vec<u8>,
-    /// Consumer has drained everything currently buffered.
-    drained_clean: bool,
     /// Our write side sent FIN.
     fin_sent: bool,
     /// Peer's write side sent FIN.
@@ -64,7 +62,6 @@ impl Stream {
             received: 0,
             granted: 0,
             recv_buffer: Vec::new(),
-            drained_clean: true,
             fin_sent: false,
             fin_received: false,
             reset_sent: false,
@@ -118,10 +115,10 @@ impl Stream {
     /// abort is quiet, or both FINs were exchanged (exchange complete).
     #[must_use]
     pub const fn should_send_reset(&self) -> bool {
-        !self.reset_sent
-            && !self.reset_received
-            && !self.quiet_abort
-            && !(self.fin_sent && self.fin_received)
+        !(self.reset_sent
+            || self.reset_received
+            || self.quiet_abort
+            || (self.fin_sent && self.fin_received))
     }
 
     /// Mark that we sent RESET.
@@ -407,7 +404,7 @@ mod tests {
         r.get_mut(id).unwrap().push_received(&vec![0u8; 64 * 1024]);
         assert!(r.get(id).unwrap().credit_frame().is_none());
         // Consumer drains everything: grant fires at batch size.
-        r.get_mut(id).unwrap().drain(64 * 1024);
+        let _ = r.get_mut(id).unwrap().drain(64 * 1024);
         let frame = r.get(id).unwrap().credit_frame().unwrap();
         assert_eq!(frame.frame_type, FrameType::Credit.value());
         assert_eq!(frame.payload, MUX_CREDIT_BATCH.to_be_bytes());
@@ -418,7 +415,7 @@ mod tests {
         let mut r = StreamRegistry::new(true);
         let id = r.allocate();
         r.get_mut(id).unwrap().push_received(&vec![0u8; 1024]);
-        r.get_mut(id).unwrap().drain(1024);
+        let _ = r.get_mut(id).unwrap().drain(1024);
         assert!(r.get(id).unwrap().credit_frame().is_none());
     }
 
@@ -428,14 +425,14 @@ mod tests {
         let id = r.allocate();
         let s = r.get_mut(id).unwrap();
         s.push_received(&vec![0u8; MUX_CREDIT_BATCH as usize]);
-        s.drain(MUX_CREDIT_BATCH as usize);
+        let _ = s.drain(MUX_CREDIT_BATCH as usize);
         assert!(s.credit_frame().is_some());
         // Peer FIN: data direction over, never grant again.
         let mut r2 = StreamRegistry::new(true);
         let id2 = r2.allocate();
         r2.get_mut(id2).unwrap().set_fin_received();
-        r2.get_mut(id2).unwrap().push_received(&vec![0u8; 1]);
-        r2.get_mut(id2).unwrap().drain(1);
+        r2.get_mut(id2).unwrap().push_received(&[0u8; 1]);
+        let _ = r2.get_mut(id2).unwrap().drain(1);
         assert!(r2.get(id2).unwrap().credit_frame().is_none());
     }
 

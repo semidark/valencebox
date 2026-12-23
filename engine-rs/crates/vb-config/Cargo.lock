@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
-name = "vb-mux"
+name = "vb-config"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+]
+
+[[package]]
+name = "vb-model"
 version = "0.0.0"

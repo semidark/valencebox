@@ -19,7 +19,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use alloc::format;
+
 
 /// Platform axis of the spawn shape (`qemu.ts` `process.platform`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

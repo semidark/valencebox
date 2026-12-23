@@ -1,0 +1,36 @@
+# vb-registry — M1 registry/state responsibility group (PLAN.md M1, design
+# items 22/23 "directory-as-truth").
+#
+# Standalone crate by design (same pattern as vb-config/vb-mux/vb-rpc):
+# this manifest declares its own (empty) [workspace] table so building/testing
+# here cannot touch engine-rs/Cargo.toml or its lockfile, and it does NOT
+# inherit workspace.package/workspace.lints. The RS-07 `unsafe_code = "forbid"`
+# lint is re-declared locally to match the workspace convention.
+#
+# Mirror of the TS oracles `sandbox/src/core/registry.ts` (registry
+# operations) and `sandbox/src/core/state.ts` (derived state machine). This
+# crate is the PURE DECISION LAYER: state derivation, meta/last-exit DTO
+# validation, and the list/create/destroy/reconcile/doctor decision functions
+# over an injected abstract store trait. It owns no filesystem, environment,
+# process-spawning, or socket code — those live behind `RegistryStore` and
+# their production adapters are a deliberate gap (see crate docs).
+#
+# Dependencies: only vb-model (domain enums VmState/StopReason/FailureKind,
+# the VM-id newtype, the tolerant last-exit DTO reader, and the dependency-free
+# JSON value model). Zero third-party crates.
+[package]
+name = "vb-registry"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "Filesystem-independent ValenceBox VM registry: derived-state semantics, meta/last-exit DTOs, and reconcile/doctor decision layer over an injected store trait."
+repository = "https://github.com/semidark/valencebox-plan-rust-rewrite"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+vb-model = { path = "../vb-model" }

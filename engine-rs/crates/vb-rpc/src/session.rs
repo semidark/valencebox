@@ -71,6 +71,9 @@ impl ServerConfig {
 /// `method-error` response with that message.
 pub type MethodHandler = Arc<dyn Fn(Option<&Value>, &RpcSession) -> Result<Value, String> + Send + Sync>;
 
+/// Observability hook signature (TS `onRequest`): method + client `op`.
+type OnRequestHook = dyn FnMut(&str, Option<&str>);
+
 /// Server-side RPC dispatcher bound to one session's policy state.
 ///
 /// Transport-free: callers feed request lines (from their [`LineDecoder`],
@@ -82,7 +85,7 @@ pub struct RpcServer {
     /// Observability hook (TS `onRequest`): method + client `op` for every
     /// parsed request. Must not influence policy; a panicking hook is not
     /// tolerated by design, so call sites must keep it side-effect-safe.
-    on_request: Option<Box<dyn FnMut(&str, Option<&str>)>>,
+    on_request: Option<Box<OnRequestHook>>,
 }
 
 impl RpcServer {
