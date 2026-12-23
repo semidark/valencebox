@@ -282,6 +282,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-mux-svc"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-egress-io",
+ "vb-mux",
+ "vb-share-http",
+]
+
+[[package]]
 name = "vb-paths"
 version = "0.0.0"
 

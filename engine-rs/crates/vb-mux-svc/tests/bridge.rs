@@ -1,0 +1,511 @@
+//! Integration tests: an in-process fake guest peer speaking real mux
+//! frames over a Unix socket (pattern from vb-mux-io's tests), driving the
+//! bridge end-to-end into real vb-egress-io / vb-share-http servers and
+//! fake upstreams.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use vb_egress_io::{EgressPolicy, EgressPolicyConfig, ProxyConfig, ProxyServer};
+use vb_mux::{Frame, FrameDecoder, FrameType, MuxChannel, Role};
+use vb_mux_svc::{MuxBridge, MuxStream};
+use vb_share_http::fwcfg::load_share_config;
+use vb_share_http::ShareHttp;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(10);
+const SHARE_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+static SOCK_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn temp_sock_path() -> PathBuf {
+    let n = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("vbmxsvc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(format!("s{n}.sock"));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+// -- fake guest peer -------------------------------------------------------
+
+/// Speaks the real mux wire protocol (vb-mux frames) as the guest role:
+/// HELLO on start, even stream ids, raw frame I/O.
+struct Guest {
+    io: UnixStream,
+    decoder: FrameDecoder,
+    queue: VecDeque<Frame>,
+    next_id: u32,
+    /// Cross-stream tolerance: wire order across streams is arbitrary, so
+    /// helpers park data/FINs that belong to other streams here.
+    side: std::collections::HashMap<u32, Vec<u8>>,
+    fins: std::collections::HashSet<u32>,
+}
+
+impl Guest {
+    async fn connect(path: &Path) -> Guest {
+        let io = UnixStream::connect(path).await.expect("guest connect");
+        let mut g = Guest {
+            io,
+            decoder: FrameDecoder::new(),
+            queue: VecDeque::new(),
+            next_id: 2,
+            side: std::collections::HashMap::new(),
+            fins: std::collections::HashSet::new(),
+        };
+        g.send(Frame::new(FrameType::Hello.value(), 0, b"1".to_vec()))
+            .await;
+        g
+    }
+
+    async fn send(&mut self, frame: Frame) {
+        self.io.write_all(&frame.to_bytes()).await.expect("guest write");
+    }
+
+    /// Next meaningful frame (CREDIT/PONG are consumed silently).
+    async fn frame(&mut self) -> Frame {
+        let mut tmp = [0u8; 65536];
+        loop {
+            if let Some(frame) = self.queue.pop_front() {
+                return frame;
+            }
+            let n = self.io.read(&mut tmp).await.expect("guest read");
+            assert!(n > 0, "host closed the tunnel");
+            let frames = self.decoder.push(&tmp[..n]).expect("guest decode");
+            self.queue.extend(frames.into_iter().filter(|f| {
+                f.frame_type != FrameType::Credit.value() && f.frame_type != FrameType::Pong.value()
+            }));
+        }
+    }
+
+    async fn open(&mut self, target: &str) -> u32 {
+        let id = self.next_id;
+        self.next_id += 2;
+        self.send(Frame::new(
+            FrameType::Open.value(),
+            id,
+            target.as_bytes().to_vec(),
+        ))
+        .await;
+        id
+    }
+
+    async fn expect_open_ok(&mut self, id: u32) {
+        loop {
+            let f = self.frame().await;
+            if f.frame_type == FrameType::OpenFail.value() && f.stream_id == id {
+                panic!(
+                    "open refused: {}",
+                    String::from_utf8_lossy(&f.payload)
+                );
+            }
+            if f.frame_type == FrameType::OpenOk.value() && f.stream_id == id {
+                return;
+            }
+        }
+    }
+
+    async fn expect_open_fail(&mut self, id: u32) -> String {
+        loop {
+            let f = self.frame().await;
+            if f.frame_type == FrameType::OpenOk.value() && f.stream_id == id {
+                panic!("open unexpectedly accepted");
+            }
+            if f.frame_type == FrameType::OpenFail.value() && f.stream_id == id {
+                return String::from_utf8_lossy(&f.payload).into_owned();
+            }
+        }
+    }
+
+    /// Park a frame that belongs to another stream (wire order across
+    /// streams is arbitrary).
+    fn park(&mut self, f: &Frame) {
+        match f.frame_type {
+            t if t == FrameType::Data.value() => {
+                self.side.entry(f.stream_id).or_default().extend_from_slice(&f.payload);
+            }
+            t if t == FrameType::Fin.value() => {
+                self.fins.insert(f.stream_id);
+            }
+            _ => {}
+        }
+    }
+
+    async fn expect_fin(&mut self, id: u32) {
+        if self.fins.remove(&id) {
+            return;
+        }
+        loop {
+            let f = self.frame().await;
+            assert_ne!(
+                (f.frame_type, f.stream_id),
+                (FrameType::Reset.value(), id),
+                "stream {id} was reset"
+            );
+            if f.frame_type == FrameType::Fin.value() && f.stream_id == id {
+                return;
+            }
+            self.park(&f);
+        }
+    }
+
+    async fn data(&mut self, id: u32, bytes: &[u8]) {
+        self.send(Frame::new(
+            FrameType::Data.value(),
+            id,
+            bytes.to_vec(),
+        ))
+        .await;
+    }
+
+    async fn read_data(&mut self, id: u32, want: usize) -> Vec<u8> {
+        let mut out = self.side.remove(&id).unwrap_or_default();
+        while out.len() < want {
+            let f = self.frame().await;
+            assert_ne!(
+                (f.frame_type, f.stream_id),
+                (FrameType::Reset.value(), id),
+                "stream {id} was reset"
+            );
+            if f.frame_type == FrameType::Data.value() && f.stream_id == id {
+                out.extend_from_slice(&f.payload);
+            } else {
+                self.park(&f);
+            }
+        }
+        out.truncate(want);
+        out
+    }
+
+    /// Accumulate DATA on `id` until the HTTP head terminator.
+    async fn read_head(&mut self, id: u32) -> String {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                return String::from_utf8_lossy(&out[..pos + 4]).into_owned();
+            }
+            let f = self.frame().await;
+            assert_eq!(
+                (f.frame_type, f.stream_id),
+                (FrameType::Data.value(), id),
+                "expected DATA on stream {id}"
+            );
+            out.extend_from_slice(&f.payload);
+            assert!(out.len() < 65536, "head too large");
+        }
+    }
+}
+
+// -- harness ----------------------------------------------------------------
+
+fn proxy_cfg() -> ProxyConfig {
+    ProxyConfig {
+        listen_port: 0,
+        policy: EgressPolicyConfig {
+            policy: EgressPolicy::Allowlist,
+            allow_hosts: vec!["127.0.0.1".to_string()],
+            deny_hosts: vec![],
+            allow_ports: vec![],
+            allow_all: false,
+            auth_token: String::new(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Loopback echo upstream (fake origin).
+async fn spawn_echo() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn wait_until(pred: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    panic!("condition never became true");
+}
+
+fn b64(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(T[usize::try_from(n >> 18 & 63).unwrap()] as char);
+        out.push(T[usize::try_from(n >> 12 & 63).unwrap()] as char);
+        out.push(if chunk.len() > 1 { T[usize::try_from(n >> 6 & 63).unwrap()] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[usize::try_from(n & 63).unwrap()] as char } else { '=' });
+    }
+    out
+}
+
+/// Echo exactly `n` bytes then half-close (a minimal fwd service).
+fn echo_handler(n: usize) -> impl Fn(MuxStream) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    move |mut stream: MuxStream| {
+        Box::pin(async move {
+            let mut buf = vec![0u8; n];
+            if stream.read_exact(&mut buf).await.is_ok()
+                && stream.write_all(&buf).await.is_ok()
+            {
+                let _ = stream.shutdown().await;
+            }
+        })
+    }
+}
+
+// -- tests ------------------------------------------------------------------
+
+#[tokio::test]
+async fn proxy_connect_end_to_end_through_injection() {
+    let echo = spawn_echo().await;
+    let proxy = Arc::new(ProxyServer::start(proxy_cfg()).unwrap());
+    let bridge = MuxBridge::builder().proxy(Arc::clone(&proxy)).build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open("proxy").await;
+        g.expect_open_ok(id).await;
+        let connect = format!(
+            "CONNECT 127.0.0.1:{echo} HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\n\r\n"
+        );
+        g.data(id, connect.as_bytes()).await;
+        let head = g.read_head(id).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "got: {head}");
+        g.data(id, b"ping").await;
+        assert_eq!(g.read_data(id, 4).await, b"ping");
+        g.data(id, b"pong-again").await;
+        assert_eq!(g.read_data(id, 10).await, b"pong-again");
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn tproxy_stream_end_to_end_and_malformed_refused() {
+    let echo = spawn_echo().await;
+    let proxy = Arc::new(ProxyServer::start(proxy_cfg()).unwrap());
+    let bridge = MuxBridge::builder().proxy(Arc::clone(&proxy)).build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open(&format!("tproxy:127.0.0.1:{echo}")).await;
+        g.expect_open_ok(id).await;
+        g.data(id, b"hello").await;
+        assert_eq!(g.read_data(id, 5).await, b"hello");
+        // Fail-closed target parsing (guest format is tproxy:<host>:<port>).
+        let bad = g.open("tproxy:127.0.0.1:notaport").await;
+        let reason = g.expect_open_fail(bad).await;
+        assert!(reason.contains("malformed"), "got: {reason}");
+        let bad2 = g.open("tproxy::80").await;
+        g.expect_open_fail(bad2).await;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn share_get_round_trip() {
+    let config = load_share_config(&format!(
+        r#"{{"port":0,"token":"{SHARE_TOKEN}"}}"#
+    ))
+    .expect("share config");
+    let share = ShareHttp::new(config).bind("127.0.0.1:0").await.unwrap();
+    let bridge = MuxBridge::builder().share_addr(share.local_addr()).build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open("share").await;
+        g.expect_open_ok(id).await;
+        let auth = b64(format!("valence:{SHARE_TOKEN}").as_bytes());
+        let req = format!(
+            "GET /missing.txt HTTP/1.1\r\nHost: share\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+        );
+        g.data(id, req.as_bytes()).await;
+        let head = g.read_head(id).await;
+        // Auth passed and the share fs answered (no seeded files -> 404).
+        assert!(head.starts_with("HTTP/1.1 404"), "got: {head}");
+        // Without credentials the policy refuses with 401 on a second stream.
+        let id2 = g.open("share").await;
+        g.expect_open_ok(id2).await;
+        g.data(id2, b"GET / HTTP/1.1\r\nHost: share\r\nConnection: close\r\n\r\n")
+            .await;
+        let head2 = g.read_head(id2).await;
+        assert!(head2.starts_with("HTTP/1.1 401"), "got: {head2}");
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+    share.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_stream_fires_notification_and_fins() {
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&fired);
+    let bridge = MuxBridge::builder()
+        .on_shutdown(move || flag.store(true, Ordering::SeqCst))
+        .build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open("shutdown").await;
+        g.expect_open_ok(id).await;
+        // Oracle: accept + graceful drop (FIN back), no data flows.
+        g.expect_fin(id).await;
+        wait_until(|| fired.load(Ordering::SeqCst)).await;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+    assert!(fired.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn fwd_handler_receives_bytes() {
+    let bridge = MuxBridge::builder().fwd(22, echo_handler(4)).build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open("fwd:22").await;
+        g.expect_open_ok(id).await;
+        g.data(id, b"abcd").await;
+        assert_eq!(g.read_data(id, 4).await, b"abcd");
+        g.expect_fin(id).await;
+        // Unregistered port and bad port are refused cleanly.
+        let other = g.open("fwd:9999").await;
+        let reason = g.expect_open_fail(other).await;
+        assert!(reason.contains("unknown target"), "got: {reason}");
+        let bad = g.open("fwd:ssh").await;
+        let reason = g.expect_open_fail(bad).await;
+        assert!(reason.contains("bad port"), "got: {reason}");
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+}
+
+#[tokio::test]
+async fn unknown_targets_refused() {
+    let bridge = MuxBridge::builder().build(); // no services wired
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open("bogus").await;
+        let reason = g.expect_open_fail(id).await;
+        assert_eq!(reason, "unknown target 'bogus'");
+        // Targets whose service is not wired are refused too (fail-closed).
+        let id = g.open("proxy").await;
+        let reason = g.expect_open_fail(id).await;
+        assert!(reason.contains("no egress proxy"), "got: {reason}");
+        let id = g.open("share").await;
+        let reason = g.expect_open_fail(id).await;
+        assert!(reason.contains("no share"), "got: {reason}");
+        let id = g.open("tproxy:example.com:443").await;
+        let reason = g.expect_open_fail(id).await;
+        assert!(reason.contains("no egress proxy"), "got: {reason}");
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+}
+
+#[tokio::test]
+async fn concurrent_streams_interleave_safely() {
+    let big: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+    let bridge = MuxBridge::builder()
+        .fwd(80, echo_handler(big.len()))
+        .fwd(81, echo_handler(4))
+        .build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let bulk = g.open("fwd:80").await;
+        let small = g.open("fwd:81").await;
+        g.expect_open_ok(bulk).await;
+        g.expect_open_ok(small).await;
+        // Interleave writes across the two streams before reading back.
+        g.data(bulk, &big[..60 * 1024]).await;
+        g.data(small, b"ping").await;
+        g.data(bulk, &big[60 * 1024..]).await;
+        assert_eq!(g.read_data(small, 4).await, b"ping");
+        assert_eq!(g.read_data(bulk, big.len()).await, big);
+        g.expect_fin(small).await;
+        g.expect_fin(bulk).await;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+}
