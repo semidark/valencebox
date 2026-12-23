@@ -20,23 +20,19 @@
 # progression, socket state and process discovery are INJECTED observations;
 # this crate is a deterministic state model, not native lifecycle interop.
 #
-# Standalone crate: declares its own (empty) `[workspace]` so the engine-rs
-# workspace manifest and its lockfile are never touched (same pattern as
-# vb-rpc/vb-hash). One direct dependency: vb-model (path) for the domain
+# One direct dependency: vb-model (path) for the domain
 # enums, VmId, the last-exit DTO and the JSON value model. No third-party
 # crates.
 [package]
 name = "vb-worker"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Deterministic worker ownership/lifecycle state model: bind-before-publication lock, handshake gating, instance phases, staged shutdown, QEMU survival and reconcile decisions."
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]
 vb-model = { path = "../vb-model" }

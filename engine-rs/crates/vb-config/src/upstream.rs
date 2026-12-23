@@ -134,10 +134,13 @@ pub fn parse_upstream_proxy(url: &str) -> Result<UpstreamProxy, ConfigError> {
 
     // Host (and optional port).
     let hostname: String;
-    let mut port_str: Option<&str> = None;
+    let port_str: Option<&str>;
     if let Some(rest) = hostport.strip_prefix('[') {
         let bracket_end = rest.find(']').ok_or_else(invalid)?;
         let serialized = whatwg_ipv6_host(&rest[..bracket_end]).ok_or_else(invalid)?;
+        // WHATWG `hostname` keeps the brackets for IPv6 (probed: Node 24
+        // returns "[::1]"), and the oracle copies `parsed.hostname` verbatim.
+        let serialized = format!("[{serialized}]");
         let tail = &rest[bracket_end + 1..];
         port_str = match tail.strip_prefix(':') {
             Some(p) => Some(p),
@@ -435,9 +438,10 @@ mod tests {
         // WHATWG IPv4-number hosts.
         assert_eq!(proxy("http://127.300:80").host, "127.0.1.44");
         assert_eq!(proxy("http://0x7f.1").host, "127.0.0.1");
-        // Bracketed IPv6, serialized compressed.
-        assert_eq!(proxy("http://[::1]:8080").host, "::1");
-        assert_eq!(proxy("http://[fe80::1]:80").host, "fe80::1");
+        // Bracketed IPv6, serialized compressed — WHATWG `hostname` KEEPS
+        // the brackets (probed: Node 24 returns "[::1]").
+        assert_eq!(proxy("http://[::1]:8080").host, "[::1]");
+        assert_eq!(proxy("http://[fe80::1]:80").host, "[fe80::1]");
         assert!(parse_upstream_proxy("http://[::ffff:127.300]").is_err());
         // Empty userinfo → no auth header; password-only creds.
         assert_eq!(proxy("http://@example.com").auth_header, None);
@@ -445,7 +449,11 @@ mod tests {
         assert_eq!(up.auth_header.as_deref(), Some("Basic OnB3"));
         // Password may contain colons (split at FIRST colon).
         let up = proxy("http://user:pa:ss@example.com");
-        assert_eq!(up.auth_header.as_deref(), Some("Basic dXNlcjpwYTpzc3M="));
+        assert_eq!(up.auth_header.as_deref(), Some("Basic dXNlcjpwYTpzcw=="));
+        // The URL password getter stays percent-encoded (probed); the
+        // oracle's decodeURIComponent decodes exactly once.
+        let up = proxy("http://user:p%2540ss@example.com");
+        assert_eq!(up.auth_header.as_deref(), Some("Basic dXNlcjpwJTQwc3M="));
         // Tab/newline stripping (WHATWG removes them everywhere).
         assert_eq!(proxy("http://pro\nxy\t.corp.example").host, "proxy.corp.example");
         // Leading/trailing C0/space trimming.

@@ -483,12 +483,28 @@ mod tests {
 
     #[test]
     fn zero_remaining_deadline_hits_immediately() {
+        // A stage that cannot settle at t=0: the deadline expires first and
+        // forceStop + finish(1) run (the hang has no microtask that could
+        // win the race — the model's tie rule favors stages that genuinely
+        // settle at the deadline).
         let plan = ShutdownPlan {
-            stages: vec![StageScript::immediate("a", 10, true)],
+            stages: vec![StageScript::hanging("unsettled", 10)],
             deadline_ms: 0,
         };
         let run = Coordinator::new(plan).request();
         assert_eq!(run.events[0].outcome, StageOutcome::DeadlineHit { at_ms: 0 });
         assert!(run.force_stopped);
+        assert_eq!(run.exit_code, 1);
+
+        // A stage already settled at t=0 completes first instead: the model's
+        // microtask-before-timer ordering (TS `Promise.race` with an already
+        // resolved `stop` beats the 0 ms watchdog timer).
+        let plan = ShutdownPlan {
+            stages: vec![StageScript::immediate("settled", 10, true)],
+            deadline_ms: 0,
+        };
+        let run = Coordinator::new(plan).request();
+        assert_eq!(run.events[0].outcome, StageOutcome::Completed);
+        assert_eq!(run.exit_code, 0);
     }
 }

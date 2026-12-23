@@ -7,9 +7,10 @@
 # convention.
 #
 # Mirror of the TS oracle `sandbox/src/config.ts` (config LOADING +
-# VALIDATION only). Runtime config RESOLUTION (`resolveHostConfig`,
-# `resolveStopGraceMs`, defaulting in `sandbox/src/core/spec.ts`) is a
-# separate layer and deliberately NOT implemented here.
+# VALIDATION) plus the host-config default RESOLUTION from
+# `sandbox/src/core/spec.ts` (`resolveHostConfig`, `resolveStopGraceMs`).
+# Pure string→value mapping only: no fs/env access — loading is expressed
+# through injected-contents seams for a later adapter.
 #
 # One direct dependency: vb-model (path) — its dependency-free JSON parser.
 # No third-party crates, no I/O beyond the fail-closed file-loading contract

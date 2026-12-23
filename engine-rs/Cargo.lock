@@ -127,6 +127,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-worker"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

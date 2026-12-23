@@ -80,12 +80,13 @@ pub fn node_is_ipv6(s: &str) -> bool {
             }
             // Head: embedded IPv4 never valid here (the "::" after it
             // means its group is not the last group of the address).
-            let head = parse_ipv6_side(&addr[..idx], false)?;
             // Tail: last group may be embedded IPv4.
-            let tail = parse_ipv6_side(rest, true)?;
-            head + tail <= 7 // "::" represents at least one group
+            match (parse_ipv6_side(&addr[..idx], false), parse_ipv6_side(rest, true)) {
+                (Some(head), Some(tail)) => head + tail <= 7, // "::" represents at least one group
+                _ => false,
+            }
         }
-        None => count_ipv6_side(addr, true) == 8,
+        None => count_ipv6_side(addr, true) == Some(8),
     }
 }
 

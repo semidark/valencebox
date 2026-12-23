@@ -23,6 +23,7 @@ members = [
     "crates/vb-share",
     "crates/vb-mux",
     "crates/vb-rpc",
+    "crates/vb-worker",
 ]
 
 [workspace.package]

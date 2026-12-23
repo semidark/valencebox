@@ -1,0 +1,38 @@
+# vb-cli — M1 CLI argument-parsing / verb-dispatch / exit-code contract crate
+# (design item 35/37, PLAN.md M1).
+#
+# Pure layer: the `vb` CLI's argument parsing, verb mapping, validation rules
+# and exit-code contract as a deterministic decision layer. Mirrors the TS
+# oracle `sandbox/src/cli/vb.ts` (hand-rolled Args parser, EXIT contract,
+# run() dispatch, help text, ssh ProxyCommand builder) and the refusal
+# contract asserted by `sandbox/test/cli.test.ts`.
+#
+# Hard boundary: `#![no_std]` + alloc-only with the forbidden modules never
+# reachable — no std::fs, std::env, std::process, std::net, std::thread,
+# std::time or std::os (ARCHITECTURE.md §3 compile-enforced layering). The
+# CLI's effectful work (registry I/O, worker sockets, child ssh/qemu, stdin
+# TTY gates) lives behind the `VmCommand` trait, implemented by a real client
+# in a later work item; this crate only DECIDES parse/dispatch/refusal.
+#
+# Standalone crate by design (same pattern as vb-registry/vb-worker): this
+# manifest declares its own (empty) [workspace] table so building/testing
+# here cannot touch engine-rs/Cargo.toml or its lockfile. The RS-07
+# `unsafe_code = "forbid"` lint is re-declared locally.
+#
+# One direct dependency: vb-model (path) for the VM id newtype / domain enums.
+# Zero third-party crates.
+[package]
+name = "vb-cli"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "Pure ValenceBox `vb` CLI layer: hand-rolled argv parser, verb dispatch contract, typed command intents, and the exit-code/refusal contract from vb.ts."
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+vb-model = { path = "../vb-model" }

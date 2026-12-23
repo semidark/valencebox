@@ -95,18 +95,24 @@ pub struct RpcRequest {
     pub protocol_version: Option<f64>,
 }
 
+/// A parse failure of one RPC request line: the caller answers with
+/// `bad-request`/id -1 (`mux-rpc.ts:237-252`). The kind is deliberately
+/// unit-like — the TS never distinguishes malformed JSON from a wrong shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcParseError;
+
 /// Parse one RPC request line. Mirrors the `JSON.parse` + shape gate of
 /// `mux-rpc.ts:237-252`: the top level must be a JSON object with a string
 /// `method` and a number `id`. Anything else (including malformed JSON,
 /// arrays, scalars) is an error the caller answers with
 /// `bad-request`/id -1.
-pub fn parse_request(line: &str) -> Result<RpcRequest, ()> {
-    let value = parse(line).map_err(|_| ())?;
+pub fn parse_request(line: &str) -> Result<RpcRequest, RpcParseError> {
+    let value = parse(line).map_err(|_| RpcParseError)?;
     if !matches!(value, Value::Obj(_)) {
-        return Err(());
+        return Err(RpcParseError);
     }
-    let method = value.get("method").and_then(Value::as_str).ok_or(())?.to_string();
-    let id = value.get("id").and_then(Value::as_f64).ok_or(())?;
+    let method = value.get("method").and_then(Value::as_str).ok_or(RpcParseError)?.to_string();
+    let id = value.get("id").and_then(Value::as_f64).ok_or(RpcParseError)?;
     let op = value
         .get("op")
         .and_then(Value::as_str)
@@ -684,8 +690,9 @@ mod tests {
             5.0,
             Err("already running".to_string()),
         );
-        assert_eq!(reply.error.unwrap().code, RpcErrorCode::MethodError);
-        assert_eq!(reply.error.unwrap().message, "already running");
+        let err = reply.error.unwrap();
+        assert_eq!(err.code, RpcErrorCode::MethodError);
+        assert_eq!(err.message, "already running");
     }
 
     #[test]

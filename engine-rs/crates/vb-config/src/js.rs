@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(js_number(".5"), 0.5);
         assert_eq!(js_number("08"), 8.0);
         assert!(js_number("Infinity").is_infinite());
-        assert!(js_number("-Infinity").is_neg_infinite());
+        assert_eq!(js_number("-Infinity"), f64::NEG_INFINITY);
         assert!(js_number("1e400").is_infinite()); // overflow → ±Infinity
         for bad in ["-", "+", ".", "1e", "1e+", "e5", "1.2.3", "abc", "0x", "0xzz", "1 2"] {
             assert!(js_number(bad).is_nan(), "expected NaN for {bad:?}");

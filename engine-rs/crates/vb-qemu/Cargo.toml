@@ -1,0 +1,31 @@
+# vb-qemu — transport-independent QEMU argument/command-line builder +
+# guest-profile machine selection (mirror of sandbox/src/core/qemu.ts
+# buildArgs / guest-profile.ts / transports.ts allocation shapes).
+#
+# Pure layer: builds the deterministic argv vector — machine selection,
+# accelerator fallback list (`tcg,thread=multi` appended last), virtio-blk
+# blockdev graph with by-id serials, the `-nic none` containment shape, the
+# mux virtserialport tunnel, fw_cfg entries and the kernel cmdline — with NO
+# process spawning, NO filesystem, NO environment access. Python-free, fs-free:
+# only `#![no_std]` + alloc, which makes std::fs/std::process unreachable at
+# compile time (same hard boundary as vb-model/vb-worker).
+#
+# Standalone crate: declares its own (empty) `[workspace]` so engine-rs
+# Cargo.toml and its lockfile are never touched (same pattern as vb-worker/
+# vb-registry/vb-rpc). No third-party crates; vb-model is deliberately not
+# pulled in — the argument builder only needs its own Arch/Accel enums and
+# basic value types.
+[package]
+name = "vb-qemu"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "Deterministic QEMU argv builder and guest-profile machine selection: accel resolution with tcg fallback last, microvm/pc/virt machine mapping, blockdev graph, mux tunnel and fw_cfg emission."
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]

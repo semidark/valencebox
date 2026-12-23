@@ -31,7 +31,7 @@ pub use vb_model::dto::last_exit::{format_last_exit, parse_last_exit, LastExit};
 /// (`helloObserved`/`stopInProgress`/`neverStarted`) collapse to plain `bool`
 /// here: every use site in `deriveState` is a truthiness check, so `false`
 /// and "unknown" behave identically (TS: `undefined` is falsy).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StateInputs {
     /// Worker pidfile pid is alive (or `worker.sock` connect proved a live worker).
     pub worker_alive: bool,
@@ -52,7 +52,7 @@ pub struct StateInputs {
 /// Derived status: the state enum plus the reason/failure detail.
 ///
 /// Mirrors the TS `VmStatus` interface (`state.ts:79-87`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VmStatus {
     pub state: VmState,
     /// Present for `stopped`.
@@ -61,6 +61,19 @@ pub struct VmStatus {
     pub failure: Option<FailureKind>,
     /// QEMU exit code for `failed` with `qemu-exit`.
     pub exit_code: Option<f64>,
+}
+
+// `VmState` has no `Default` in vb-model (the enum's natural unit is
+// `Stopped`), so the struct default is hand-rolled instead of derived.
+impl Default for VmStatus {
+    fn default() -> Self {
+        Self {
+            state: VmState::Stopped,
+            reason: None,
+            failure: None,
+            exit_code: None,
+        }
+    }
 }
 
 impl VmStatus {

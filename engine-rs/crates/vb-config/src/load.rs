@@ -280,7 +280,10 @@ mod tests {
         assert_eq!(res.source, "/flag/cfg.json");
         assert_eq!(res.cfg.get("memMb").and_then(|v| v.as_f64()), Some(1024.0));
         // Read errors are wrapped with the path + OS message.
-        let err = resolve_app_config(None, None, "/state", &|_| Err("EACCES: permission denied")).unwrap_err();
+        let err = resolve_app_config(None, None, "/state", &|_| {
+            Err("EACCES: permission denied".to_string())
+        })
+        .unwrap_err();
         assert_eq!(
             err.message(),
             "/state/sandbox.config.json: cannot read config file: EACCES: permission denied"

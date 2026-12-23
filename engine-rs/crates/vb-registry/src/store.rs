@@ -28,18 +28,9 @@ pub struct QemuProcess {
     pub args: Vec<String>,
 }
 
-/// `qemu-img check` result raw text (TS `OverlayCheck` after formatting).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OverlayCheck {
-    /// `clean` from the check; `output` is the raw stdout (success) or error
-    /// text (failure) — the pure layer applies the TS 3-line-tail rendering.
-    pub clean: bool,
-    pub output: String,
-}
-
 /// Which directory root a tmp sweep scans (TS doctor sweeps `vms/` and
 /// `bases/` for crashed-create leftovers).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TmpRoot {
     Vms,
     Bases,
@@ -178,7 +169,7 @@ pub trait RegistryStore {
 
 // ---- deterministic in-memory test store -------------------------------------
 
-use alloc::cell::RefCell;
+use core::cell::RefCell;
 use alloc::collections::{BTreeMap, BTreeSet};
 
 /// One VM's raw fixture contents in the [`MemoryStore`].

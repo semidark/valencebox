@@ -18,17 +18,33 @@ use crate::upstream::{parse_upstream_no_proxy, parse_upstream_proxy};
 use vb_model::json::Value;
 
 /// Oracle `validateNetworkConfig(cfg)`: throws when the configuration cannot
-/// be honored — the VM refuses to start.
+/// be honored — the VM refuses to start. Check order matches the oracle:
+/// dropped knobs → balloonMinMb → portForwards → upstreamProxy →
+/// upstreamNoProxy (an earlier failure masks later ones).
 pub fn validate_network_config(cfg: &Value) -> Result<(), ConfigError> {
     // `cfg.egress ?? {}` — absent/null egress is the empty object. A
     // non-object egress has no readable properties in JS (and the loader
     // rejects it before validation anyway), so only real objects are
     // inspected.
-    if let Some(Value::Obj(_)) = cfg.get("egress") {
-        let egress = cfg.get("egress").expect("matched above");
-        validate_egress(egress)?;
+    let egress = match cfg.get("egress") {
+        Some(v @ Value::Obj(_)) => Some(v),
+        _ => None,
+    };
+
+    // 1. Dropped knobs (strict containment is the only mode).
+    if let Some(egress) = egress {
+        for dropped in ["listenPort", "listenHost", "enforce"] {
+            if egress.get(dropped).is_some() {
+                return Err(ConfigError::new(format!(
+                    "egress.{dropped} is no longer supported: strict network containment is the only mode \
+                     (the proxy binds 127.0.0.1 and all guest egress rides the mux tunnel). \
+                     Remove \"egress.{dropped}\" from sandbox.config.json."
+                )));
+            }
+        }
     }
 
+    // 2. balloonMinMb rename.
     if cfg.get("balloonMinMb").is_some() {
         return Err(ConfigError::new(format!(
             "balloonMinMb was renamed to balloonFloorMb (default 512). \
@@ -37,41 +53,28 @@ pub fn validate_network_config(cfg: &Value) -> Result<(), ConfigError> {
         )));
     }
 
+    // 3. Port forwards. (`cfg.portForwards ?? []`; the loader already
+    // rejects a non-array, so only a real array is iterated here.)
     if let Some(Value::Arr(fwds)) = cfg.get("portForwards") {
         for fwd in fwds {
             validate_forward(fwd)?;
         }
     }
 
-    Ok(())
-}
-
-/// Dropped-knob + upstream-chaining checks on the egress object.
-fn validate_egress(egress: &Value) -> Result<(), ConfigError> {
-    for dropped in ["listenPort", "listenHost", "enforce"] {
-        if egress.get(dropped).is_some() {
-            return Err(ConfigError::new(format!(
-                "egress.{dropped} is no longer supported: strict network containment is the only mode \
-                 (the proxy binds 127.0.0.1 and all guest egress rides the mux tunnel). \
-                 Remove \"egress.{dropped}\" from sandbox.config.json."
-            )));
+    // 4./5. Upstream chaining, parsed eagerly so a bad URL/entry fails at
+    // config load, not on first request.
+    if let Some(egress) = egress {
+        if let Some(v) = egress.get("upstreamProxy") {
+            // The oracle's `new URL(x)` coerces non-strings via ToString.
+            let s = match v {
+                Value::Str(s) => s.clone(),
+                other => to_display_string(other),
+            };
+            parse_upstream_proxy(&s)?;
         }
-    }
-
-    if let Some(v) = egress.get("upstreamProxy") {
-        // The oracle's `new URL(x)` coerces non-strings via ToString.
-        let s = match v {
-            Value::Str(s) => s.clone(),
-            other => to_display_string(other),
-        };
-        // Parse eagerly so a bad URL fails at config load, not on first
-        // request.
-        parse_upstream_proxy(&s)?;
-    }
-
-    if let Some(v) = egress.get("upstreamNoProxy") {
-        // Parse eagerly so malformed entries fail at config load.
-        parse_upstream_no_proxy(v)?;
+        if let Some(v) = egress.get("upstreamNoProxy") {
+            parse_upstream_no_proxy(v)?;
+        }
     }
 
     Ok(())

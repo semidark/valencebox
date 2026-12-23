@@ -7,7 +7,7 @@ name = "vb-model"
 version = "0.0.0"
 
 [[package]]
-name = "vb-worker"
+name = "vb-registry"
 version = "0.0.0"
 dependencies = [
  "vb-model",
