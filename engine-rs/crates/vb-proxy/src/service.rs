@@ -143,7 +143,7 @@ pub struct EgressProxyService {
 
 impl EgressProxyService {
     /// Build the machine. Fails closed on malformed no_proxy entries
-    /// (the orbiter constructor throws the same way).
+    /// (the oracle's constructor throws the same way).
     pub fn new(cfg: ServiceConfig) -> Result<Self, NoProxyError> {
         let no_proxy = parse_upstream_no_proxy_with_loopback(&cfg.no_proxy_entries)?;
         Ok(EgressProxyService {
@@ -170,7 +170,7 @@ impl EgressProxyService {
     /// Count and admit a connection (`trackConnection`). Over-limit explicit
     /// clients get the 503 + destroy; over-limit transparent clients are
     /// destroyed silently (`writeHttp503 = false`).
-    pub fn accept(&mut self, transport: Transport, peer: String, client: Box<dyn DuplexStream>) -> Acceptance {
+    pub fn accept(&mut self, transport: Transport, peer: String, mut client: Box<dyn DuplexStream>) -> Acceptance {
         if self.stopping {
             client.destroy();
             return Acceptance::RejectedStopping;
@@ -223,16 +223,18 @@ impl EgressProxyService {
             decision::Decision::Allow => match req {
                 ProxyRequest::Connect { host, port } => {
                     if self.enable_mitm && self.is_secret_host(host) {
-                        self.start_mitm(id, host, port)
+                        self.start_mitm(id, host, *port)
                     } else {
-                        self.connect_tunnel(id, host, *port, &[])
+                        SubmitOutcome::Allowed { action: self.connect_tunnel(id, host, *port, &[]) }
                     }
                 }
-                ProxyRequest::ForwardHttp { host, port } => self.allow_forward(id, host, *port, "explicit-http"),
+                ProxyRequest::ForwardHttp { host, port } => {
+                    SubmitOutcome::Allowed { action: self.allow_forward(id, host, *port, "explicit-http") }
+                }
                 ProxyRequest::Transparent { host, port } => {
                     // Not reachable via submit_request by contract; treat as
                     // a tunnel anyway for robustness.
-                    self.connect_tunnel(id, host, *port, &[])
+                    SubmitOutcome::Allowed { action: self.connect_tunnel(id, host, *port, &[]) }
                 }
             },
         }
@@ -281,16 +283,20 @@ impl EgressProxyService {
     /// while a dial is pending, relay while tunneling, accounting otherwise.
     /// Returns the HTTP-forward / MITM-handoff the driver must perform (if any).
     pub fn push_client_bytes(&mut self, id: SessionId, bytes: &[u8]) -> Action {
-        let Some(sess) = self.sessions.get_mut(&id) else {
-            return Action::None;
+        let phase = match self.sessions.get(&id) {
+            Some(s) => s.phase,
+            None => return Action::None,
         };
-        match sess.phase {
+        match phase {
             SessionPhase::Peeking => {
-                sess.peek_deadline = None;
-                let (host, port) = match &sess.target {
-                    Some((h, p)) => (h.clone(), *p),
-                    None => (String::new(), 0),
-                };
+                if let Some(sess) = self.sessions.get_mut(&id) {
+                    sess.peek_deadline = None;
+                }
+                let (host, port) = self
+                    .sessions
+                    .get(&id)
+                    .and_then(|s| s.target.clone())
+                    .unwrap_or((String::new(), 0));
                 match classify_first_bytes(bytes) {
                     PeekClass::PlainHttp => self.allow_forward(id, &host, port, "tproxy-http"),
                     PeekClass::PossiblyTls if self.enable_mitm && self.is_secret_host(&host) => {
@@ -300,17 +306,22 @@ impl EgressProxyService {
                 }
             }
             SessionPhase::Authorized | SessionPhase::MitmPreparing => {
-                if sess.pending_head.len().saturating_add(bytes.len()) > HEAD_BUFFER_LIMIT {
+                let overflow = matches!(
+                    self.sessions.get(&id),
+                    Some(s) if s.pending_head.len().saturating_add(bytes.len()) > HEAD_BUFFER_LIMIT
+                );
+                if overflow {
                     self.transient_fail_destroy(id);
-                    Action::None
-                } else {
+                } else if let Some(sess) = self.sessions.get_mut(&id) {
                     sess.pending_head.extend_from_slice(bytes);
-                    Action::None
                 }
+                Action::None
             }
             SessionPhase::Tunneling => {
-                if let Some(up) = &mut sess.upstream {
-                    up.write(bytes);
+                if let Some(sess) = self.sessions.get_mut(&id) {
+                    if let Some(up) = &mut sess.upstream {
+                        up.write(bytes);
+                    }
                 }
                 self.account(id, bytes.len() as u64, 0);
                 Action::None
@@ -326,10 +337,15 @@ impl EgressProxyService {
     /// Bytes from the upstream stream: relay to the client while tunneling,
     /// account otherwise.
     pub fn push_upstream_bytes(&mut self, id: SessionId, bytes: &[u8]) {
-        let Some(sess) = self.sessions.get_mut(&id) else { return };
-        match sess.phase {
+        let phase = match self.sessions.get(&id) {
+            Some(s) => s.phase,
+            None => return,
+        };
+        match phase {
             SessionPhase::Tunneling => {
-                sess.client.write(bytes);
+                if let Some(sess) = self.sessions.get_mut(&id) {
+                    sess.client.write(bytes);
+                }
                 self.account(id, 0, bytes.len() as u64);
             }
             SessionPhase::Forwarding | SessionPhase::TlsEstablished => {
@@ -347,7 +363,7 @@ impl EgressProxyService {
     pub fn dial_outcome(&mut self, id: SessionId, result: Result<Box<dyn DuplexStream>, String>) -> Action {
         let expecting = matches!(self.sessions.get(&id).map(|s| s.phase), Some(SessionPhase::Authorized));
         if !expecting {
-            if let Ok(stream) = result {
+            if let Ok(mut stream) = result {
                 stream.destroy();
             }
             return Action::None;
@@ -429,7 +445,7 @@ impl EgressProxyService {
             return;
         }
         sess.client_gone = true;
-        if let Some(up) = sess.upstream.take() {
+        if let Some(mut up) = sess.upstream.take() {
             up.destroy();
         }
         if sess.phase != SessionPhase::Closed {
@@ -471,7 +487,9 @@ impl EgressProxyService {
                 None => continue,
             };
             let action = self.connect_tunnel(id, &host, port, &[]);
-            actions.push(action);
+            if !matches!(action, Action::None) {
+                actions.push(action);
+            }
         }
         actions
     }
@@ -491,7 +509,7 @@ impl EgressProxyService {
         for id in ids {
             self.destroy_client(id);
             if let Some(sess) = self.sessions.get_mut(&id) {
-                if let Some(up) = sess.upstream.take() {
+                if let Some(mut up) = sess.upstream.take() {
                     up.destroy();
                 }
             }
@@ -574,17 +592,10 @@ impl EgressProxyService {
     /// transparent peeked TLS). `head` carries the already-read bytes to
     /// unshift onto the TLS socket after the driver wraps it.
     fn start_mitm(&mut self, id: SessionId, host: &str, port: u16) -> SubmitOutcome {
-        let peer;
-        {
-            let sess = match self.sessions.get_mut(&id) {
-                Some(s) => s,
-                None => return SubmitOutcome::Ignored,
-            };
+        if let Some(sess) = self.sessions.get_mut(&id) {
             sess.kind = Some(SessionKind::Mitm { host: host.to_string(), port });
             sess.phase = SessionPhase::MitmPreparing;
-            peer = sess.peer.clone();
         }
-        let _ = peer;
         match self.leaf.leaf(host, port) {
             LeafStatus::Ready(leaf) => {
                 let action = self.mitm_ready(id, host, port, leaf);
@@ -630,18 +641,30 @@ impl EgressProxyService {
     /// writes it before the 200), then write 200 (explicit CONNECT), then
     /// relay.
     fn attach_upstream(&mut self, id: SessionId, mut stream: Box<dyn DuplexStream>) -> Action {
+        let (head, explicit, host) = {
+            let Some(sess) = self.sessions.get_mut(&id) else {
+                stream.destroy();
+                return Action::None;
+            };
+            (
+                std::mem::take(&mut sess.pending_head),
+                sess.transport == Transport::Explicit,
+                host_of(sess),
+            )
+        };
+        if !head.is_empty() {
+            stream.write(&head);
+            self.account_host(host, head.len() as u64, 0);
+        }
         let Some(sess) = self.sessions.get_mut(&id) else {
             stream.destroy();
             return Action::None;
         };
-        let head = std::mem::take(&mut sess.pending_head);
-        if !head.is_empty() {
-            stream.write(&head);
-            self.account_host(host_of(sess), head.len() as u64, 0);
+        if explicit {
+            sess.client.write(b"HTTP/1.1 200 Connection Established\r\n\r\n");
         }
         sess.upstream = Some(stream);
         sess.upstream_gone = false;
-        self.write_connect_response(id);
         sess.phase = SessionPhase::Tunneling;
         Action::None
     }
@@ -663,17 +686,17 @@ impl EgressProxyService {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
         sess.deny_reason = Some(reason.clone());
         match &reason {
-            DenyReason::AuthRequired => write_response(&mut *sess.client, b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nProxy-Authenticate: Basic realm=\"valencebox\"\r\n\r\n"),
-            DenyReason::HostBlocked(h) => write_response(&mut *sess.client, &http_403_host(h)),
-            DenyReason::PortBlocked(p) => write_response(&mut *sess.client, &http_403_port(*p)),
+            DenyReason::AuthRequired => sess.client.write(b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nProxy-Authenticate: Basic realm=\"valencebox\"\r\n\r\n"),
+            DenyReason::HostBlocked(h) => sess.client.write(http_403_host(h).as_bytes()),
+            DenyReason::PortBlocked(p) => sess.client.write(http_403_port(*p).as_bytes()),
         }
-        self.finish_deny(sess);
+        finish_deny(sess);
     }
 
     fn deny_rate_limited(&mut self, id: SessionId) {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
-        write_response(&mut *sess.client, b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-        self.finish_deny(sess);
+        sess.client.write(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+        finish_deny(sess);
     }
 
     fn reject_connection_limit(&mut self, transport: Transport, mut client: Box<dyn DuplexStream>) {
@@ -683,16 +706,6 @@ impl EgressProxyService {
         } else {
             client.destroy();
         }
-    }
-
-    /// Explicit denials end the client (readable body); transparent denials
-    /// destroy it.
-    fn finish_deny(&mut self, sess: &mut Session) {
-        match sess.transport {
-            Transport::Explicit => sess.client.end(),
-            Transport::Transparent => sess.client.destroy(),
-        }
-        sess.phase = SessionPhase::Denied;
     }
 
     fn fail_dial(&mut self, id: SessionId, msg: String, transport: Transport) {
@@ -708,7 +721,7 @@ impl EgressProxyService {
     fn fail_500(&mut self, id: SessionId, msg: String, transport: Transport) {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
         if transport == Transport::Explicit {
-            sess.client.write(&http_502(&msg));
+            sess.client.write(http_502(&msg).as_bytes());
             sess.client.end();
         } else {
             sess.client.destroy();
@@ -779,8 +792,14 @@ fn host_of(sess: &Session) -> Option<String> {
     None
 }
 
-fn write_response(stream: &mut dyn DuplexStream, bytes: &[u8]) {
-    stream.write(bytes);
+/// Explicit denials end the client (readable body); transparent denials
+/// destroy it (`egress-proxy.ts`: `socket.end()` vs. `denyTransparentStream`).
+fn finish_deny(sess: &mut Session) {
+    match sess.transport {
+        Transport::Explicit => sess.client.end(),
+        Transport::Transparent => sess.client.destroy(),
+    }
+    sess.phase = SessionPhase::Denied;
 }
 
 fn http_403_host(host: &str) -> String {

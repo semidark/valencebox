@@ -87,6 +87,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-client"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+ "vb-rpc",
+]
+
+[[package]]
 name = "vb-config"
 version = "0.0.0"
 dependencies = [
@@ -120,6 +128,14 @@ name = "vb-mux"
 version = "0.0.0"
 
 [[package]]
+name = "vb-proxy"
+version = "0.0.0"
+dependencies = [
+ "vb-egress",
+ "vb-model",
+]
+
+[[package]]
 name = "vb-qemu"
 version = "0.0.0"
 
@@ -143,6 +159,13 @@ version = "0.0.0"
 
 [[package]]
 name = "vb-share"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+]
+
+[[package]]
+name = "vb-sync"
 version = "0.0.0"
 dependencies = [
  "vb-model",

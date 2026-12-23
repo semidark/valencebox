@@ -32,7 +32,7 @@ fn looks_like_plain_http(buf: &[u8]) -> bool {
     while i < head.len() && head[i].is_ascii_uppercase() && i < 16 {
         i += 1;
     }
-    if i > 16 || i < 3 {
+    if !(3..=16).contains(&i) {
         return false;
     }
     if i >= head.len() || head[i] != b' ' {
@@ -70,8 +70,9 @@ mod tests {
     fn too_short_or_bad_method() {
         assert_eq!(classify_first_bytes(b"GE"), PeekClass::Raw);
         assert_eq!(classify_first_bytes(b"geT / HTTP/1.1"), PeekClass::Raw);
-        assert_eq!(classify_first_bytes(b"VERYLONGMETHODNAME /x"), PeekClass::Raw);
-        assert_eq!(classify_first_bytes(b"GETX / HTTP/1.1"), PeekClass::Raw); // no space after 3..16
+        assert_eq!(classify_first_bytes(b"VERYLONGMETHODNAME /x"), PeekClass::Raw); // > 16 letters
+        assert_eq!(classify_first_bytes(b"G1T /x"), PeekClass::Raw); // digits break the method token
+        assert_eq!(classify_first_bytes(b"GETX/ HTTP/1.1"), PeekClass::Raw); // no space after token
     }
 
     #[test]

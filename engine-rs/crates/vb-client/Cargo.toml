@@ -1,0 +1,37 @@
+# vb-client — transport-independent VM client intent model (consumer side of
+# the worker-owned RPC control plane).
+#
+# Mirrors the CLIENT side of `sandbox/src/core/client.ts` (VmClient: probe,
+# pidfile-nonce auth, vm.hello handshake, typed vm.get/vm.start/vm.stop, the
+# protocol-mismatch escape hatch, attach/forward; spawnWorker/spawnAndConnect:
+# worker argv + env sanitization + startup retry) and the client role of
+# `sandbox/src/core/mux-rpc.ts` (request serialization, response validation,
+# frozen error codes — wire codec and session policy themselves live in
+# vb-rpc, which this crate builds on).
+#
+# Pure decision layer: no sockets, no processes, no async runtime. Connect
+# and spawn are injected traits (`Connector`, `Spawn`); the handshake state
+# machine runs over injected byte streams and is exercised in-process in
+# tests. Contracts RPC-01..RPC-06 and CD-01 apply (docs/rewrite/contracts.md).
+#
+# Standalone crate by design: this manifest declares its own (empty)
+# [workspace] table so building/testing here cannot touch engine-rs/Cargo.toml
+# or its lockfile. The RS-07 `unsafe_code = "forbid"` lint is re-declared
+# locally (a standalone workspace cannot inherit the engine-rs lint table).
+#
+# Zero third-party dependencies; path deps on vb-model (VmState) and vb-rpc
+# (RPC codec/line/session types) only.
+[package]
+name = "vb-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure ValenceBox VM client intent model: handshake sequencing, refusal paths, spawn env sanitization, typed method results and reconnect/attach behavior over injected connector/spawn traits."
+
+[lints]
+workspace = true
+
+[dependencies]
+vb-model = { path = "../vb-model" }
+vb-rpc = { path = "../vb-rpc" }

@@ -106,12 +106,17 @@ pub enum Action {
         spec: ForwardSpec,
         target: DialTarget,
     },
-    /// The machine already wrote `200 Connection Established`: wrap the
-    /// session's client in TLS with this leaf (`handleMitmConnect` handoff).
+    /// The machine already wrote `200 Connection Established` (explicit): wrap
+    /// the session's client in TLS with this leaf and replay `head`
+    /// (`handleMitmConnect` handoff — the TLS driver unshifts the already-read
+    /// bytes onto the wrapped socket).
     MitmConnect {
         host: String,
         port: u16,
         leaf: LeafHandle,
+        /// Client bytes already consumed by the machine (CONNECT head or
+        /// peeked TLS ClientHello) that the TLS driver must replay.
+        head: Vec<u8>,
     },
     /// Nothing further for the driver right now.
     None,

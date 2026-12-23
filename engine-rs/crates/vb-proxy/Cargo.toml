@@ -19,18 +19,15 @@
 # Dependencies: vb-model + vb-egress via relative path. No third-party crates.
 [package]
 name = "vb-proxy"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "ValenceBox transport-independent egress proxy service state machine (sessions, admission, ordering, teardown)"
 
-[workspace]
+[lints]
+workspace = true
 
 [dependencies]
 vb-egress = { path = "../vb-egress" }
 vb-model = { path = "../vb-model" }
-
-# Same static lint posture as the rest of the workspace (RS-07): no unsafe.
-[lints.rust]
-unsafe_code = "forbid"

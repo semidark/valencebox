@@ -29,6 +29,9 @@ members = [
     "crates/vb-forwards",
     "crates/vb-registry",
     "crates/vb-config",
+    "crates/vb-client",
+    "crates/vb-sync",
+    "crates/vb-proxy",
 ]
 
 [workspace.package]

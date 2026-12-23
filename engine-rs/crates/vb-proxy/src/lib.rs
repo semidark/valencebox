@@ -42,10 +42,10 @@ pub mod session;
 pub mod stream;
 
 pub use dial::{Connect, DialStatus, DialTarget};
-pub use mitm::{LeafStatus, MitmLeafProvider};
+pub use mitm::{LeafHandle, LeafStatus, MitmLeafProvider};
 pub use ratelimit::{FixedWindowRateLimiter, RateLimiter};
-pub use service::{Acceptance, EgressProxyService, ServiceConfig, SubmitOutcome, ServiceStats};
-pub use session::{Action, CloseCause, ForwardSpec, SessionId, SessionPhase, SessionView, Transport};
+pub use service::{Acceptance, EgressProxyService, MitmRoute, ServiceConfig, ServiceStats, SubmitOutcome};
+pub use session::{Action, CloseCause, ForwardSpec, SessionId, SessionKind, SessionPhase, SessionView, Transport};
 pub use stream::DuplexStream;
 
 /// Re-export of the pure response-header sanitizer (HSTS/HPKP/Expect-CT
