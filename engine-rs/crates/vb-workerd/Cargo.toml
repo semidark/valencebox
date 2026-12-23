@@ -1,0 +1,32 @@
+# vb-workerd — the native per-VM detached worker (worker-main.ts equivalent).
+#
+# Assembly crate: it owns no policy of its own. Every decision comes from the
+# pure crates (vb-worker typestates, vb-registry, vb-config, vb-qemu,
+# vb-egress, vb-share*, vb-forwards, vb-serial, vb-log); every byte plane
+# rides the integrated I/O adapters (vb-mux-io, vb-qmp-io, vb-egress-io,
+# vb-share-http, vb-qemu-proc, vb-mux-svc). The blueprint is
+# docs/rewrite/worker-entry-design.md; section numbers in module docs refer
+# to that document.
+#
+# This crate is a workspace member from day one (coordinator-owned assembly).
+
+[package]
+name = "vb-workerd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox native per-VM worker: lock, refusal gates, service assembly and RPC surface (worker-main.ts replacement)"
+
+[dependencies]
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+vb-model = { path = "../vb-model" }
+vb-cli = { path = "../vb-cli" }
+vb-rpc = { path = "../vb-rpc" }
+vb-worker = { path = "../vb-worker" }
+vb-registry = { path = "../vb-registry" }
+vb-config = { path = "../vb-config" }
+vb-paths = { path = "../vb-paths" }
+
+[lints]
+workspace = true

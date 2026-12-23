@@ -406,6 +406,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-workerd"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-cli",
+ "vb-config",
+ "vb-model",
+ "vb-paths",
+ "vb-registry",
+ "vb-rpc",
+ "vb-worker",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
