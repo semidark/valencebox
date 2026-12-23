@@ -5,7 +5,8 @@
 //! only renders its chardev/socket argument strings with the exact shapes the
 //! TS oracle emits.
 
-use crate::alloc::string::{String, ToString};
+use crate::alloc::format;
+use crate::alloc::string::String;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {

@@ -21,6 +21,7 @@
 //! the [`crate::command`] layer's job.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -167,7 +168,7 @@ impl Args {
         match self.num(name)? {
             None => Ok(None),
             Some(n) => {
-                if n.fract() != 0.0 || n < 0.0 {
+                if n % 1.0 != 0.0 || n < 0.0 {
                     return Err(CliError::generic(format!(
                         "--{name} must be a number, got '{v}'",
                         v = self.str(name).unwrap_or("")

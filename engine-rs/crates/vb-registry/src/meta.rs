@@ -77,7 +77,7 @@ pub struct VmMeta {
 
 /// Failure modes of [`parse_meta`]. The `detail` strings are shaped for the
 /// TS `Registry.status` `metaError` rendering (`registry.ts:605-611`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MetaError {
     /// File content is not valid JSON / not a JSON object.
     Unreadable { detail: String },

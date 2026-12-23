@@ -93,7 +93,16 @@ pub fn to_display_string(v: &Value) -> String {
         }
         Value::Str(s) => s.clone(),
         Value::Arr(items) => {
-            let parts: Vec<String> = items.iter().map(to_display_string).collect();
+            // Array.prototype.toString delegates to join(","), which maps
+            // null/undefined elements to "" (String([null]) === "", whereas
+            // the direct coercion String(null) === "null").
+            let parts: Vec<String> = items
+                .iter()
+                .map(|item| match item {
+                    Value::Null => String::new(),
+                    other => to_display_string(other),
+                })
+                .collect();
             parts.join(",")
         }
         Value::Obj(_) => "[object Object]".to_string(),
@@ -301,30 +310,39 @@ pub fn split_comma_ws(s: &str) -> Vec<String> {
 /// Input is assumed already lowercased (the oracle tests against the
 /// lowercased entry after stripping a leading dot).
 pub fn hostname_re(s: &str) -> bool {
-    let mut label_start = true; // expecting a label at position 0 or after '.'
-    for c in s.chars() {
-        match c {
-            '.' => {
-                if label_start {
-                    // Empty label (leading dot, "..", or trailing dot).
-                    return false;
-                }
-                label_start = true;
+    // Each dot-separated label must start AND end with [a-z0-9]; '-' is only
+    // allowed in between. Empty labels (leading/trailing/consecutive dots, or
+    // the empty string itself) fail.
+    for label in s.split('.') {
+        let mut chars = label.chars();
+        let Some(first) = chars.next() else {
+            return false; // empty label
+        };
+        if !first.is_ascii_lowercase_or_digit() {
+            return false;
+        }
+        let mut last = first;
+        for c in chars {
+            if !(c.is_ascii_lowercase_or_digit() || c == '-') {
+                return false;
             }
-            'a'..='z' | '0'..='9' => {
-                label_start = false;
-            }
-            '-' => {
-                if label_start {
-                    // Label may not start with '-'.
-                    return false;
-                }
-            }
-            _ => return false,
+            last = c;
+        }
+        if !last.is_ascii_lowercase_or_digit() {
+            return false; // label may not end with '-'
         }
     }
-    // Must have consumed at least one label and not end right after a '.'.
-    !s.is_empty() && !label_start
+    !s.is_empty()
+}
+
+trait AsciiLowercaseOrDigit {
+    fn is_ascii_lowercase_or_digit(self) -> bool;
+}
+
+impl AsciiLowercaseOrDigit for char {
+    fn is_ascii_lowercase_or_digit(self) -> bool {
+        self.is_ascii_lowercase() || self.is_ascii_digit()
+    }
 }
 
 #[cfg(test)]

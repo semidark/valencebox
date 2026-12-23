@@ -7,7 +7,7 @@
 //! verb — ssh's ProxyCommand data path — and is part of the stable surface
 //! (`docs/vb-cli.md` ♯SSH access, asserted by `cli.test.ts`).
 
-use alloc::string::{String, ToString};
+use alloc::format;
 
 /// Every verb the CLI dispatches on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

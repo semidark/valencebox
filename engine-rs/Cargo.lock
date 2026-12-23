@@ -102,6 +102,10 @@ name = "vb-mux"
 version = "0.0.0"
 
 [[package]]
+name = "vb-qemu"
+version = "0.0.0"
+
+[[package]]
 name = "vb-qmp"
 version = "0.0.0"
 dependencies = [

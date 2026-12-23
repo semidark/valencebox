@@ -24,6 +24,7 @@ members = [
     "crates/vb-mux",
     "crates/vb-rpc",
     "crates/vb-worker",
+    "crates/vb-qemu",
 ]
 
 [workspace.package]

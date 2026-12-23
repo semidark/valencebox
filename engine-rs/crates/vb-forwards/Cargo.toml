@@ -1,0 +1,30 @@
+# vb-forwards — transport-independent TCP port-forward (socket inversion) model.
+#
+# Standalone crate: engine-rs workspace membership is another work item's
+# scope, so this manifest declares its own (empty) [workspace] table and
+# does NOT inherit workspace.package/workspace.lints. The RS-07
+# `unsafe_code = "forbid"` lint is re-declared locally to match the workspace
+# convention.
+#
+# Pure layer per ARCHITECTURE.md §3: no sockets, no process spawning, no async
+# runtime. Network I/O is expressed through the injected-`DuplexStream` trait
+# (trait only); real AF_UNIX sockets / mux streams are an adapter's job (gap
+# noted in the crate documentation). Standard library only — no third-party
+# crates. `vb-model = { path = "../vb-model" }` is permitted but unused here,
+# so it is omitted: nothing in this slice needs vb-model's types.
+#
+# TS oracle: `sandbox/src/core/port-forwards.ts` (per-VM UDP-free forward
+# sockets bridged over mux streams, socket inversion) and the portForwards
+# validation in `sandbox/src/config.ts` (validateNetworkConfig) plus the
+# `fwdTarget`/`isFwdTarget` helpers in `sandbox/src/core/mux-rpc.ts`.
+[package]
+name = "vb-forwards"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"

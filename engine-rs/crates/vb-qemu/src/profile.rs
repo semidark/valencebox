@@ -8,7 +8,7 @@
 //! process). The single invariant of the TS oracle is preserved verbatim:
 //! `tcg,thread=multi` is always appended **last** in the candidate list.
 
-use crate::alloc::string::{String, ToString};
+use crate::alloc::vec;
 use crate::alloc::vec::Vec;
 
 /// Guest architecture (the TS `GuestArch` from `sandbox/src/config.ts`).
@@ -127,15 +127,8 @@ pub fn resolve_accels(
     available_hw: Option<Accel>,
 ) -> Vec<Accel> {
     match override_accel {
-        Some("tcg") => vec![Accel::TcgThreaded],
-        Some(forced) => {
-            if let Some(hw) = available_hw {
-                if hw.as_str() == forced {
-                    return vec![hw, Accel::TcgThreaded];
-                }
-            }
-            vec![Accel::TcgThreaded]
-        }
+        // "auto" (and unset) mean detection: available hardware first, TCG
+        // fallback appended last.
         None | Some("auto") => {
             let mut accels: Vec<Accel> = Vec::new();
             if let Some(hw) = available_hw {
@@ -144,16 +137,25 @@ pub fn resolve_accels(
             accels.push(Accel::TcgThreaded);
             accels
         }
+        Some("tcg") => vec![Accel::TcgThreaded],
+        // A forced name (e.g. "kvm"/"hvf"/"whpx") commits only when it is the
+        // *detected* available accelerator; otherwise it degrades to the TCG
+        // fallback.
+        Some(forced) => {
+            if let Some(hw) = available_hw {
+                if hw.as_str() == forced {
+                    return vec![hw, Accel::TcgThreaded];
+                }
+            }
+            vec![Accel::TcgThreaded]
+        }
     }
 }
 
 /// Effective accelerator for `cpu_for`/machine selection: the first concrete
 /// candidate, defaulting to the forced TCG fallback.
 pub fn active_accel(accels: &[Accel]) -> &str {
-    accels
-        .first()
-        .map(Accel::as_str)
-        .unwrap_or("tcg,thread=multi")
+    accels.first().map(|a| a.as_str()).unwrap_or("tcg,thread=multi")
 }
 
 /// Mirror of `selectGuest` (`sandbox/src/core/guest-profile.ts`): an explicit

@@ -17,15 +17,13 @@
 # basic value types.
 [package]
 name = "vb-qemu"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Deterministic QEMU argv builder and guest-profile machine selection: accel resolution with tcg fallback last, microvm/pc/virt machine mapping, blockdev graph, mux tunnel and fw_cfg emission."
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]

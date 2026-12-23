@@ -1,0 +1,520 @@
+// Golden + property tests for the vb-qemu argv builder.
+//
+// The three golden vectors reproduce `sandbox/test/golden-args.unit.ts`
+// scenarios byte-for-byte in argv form (same argument ORDER as the TS oracle,
+// which is significant for QEMU): x86_64 pc/TCG full, x86_64 microvm/KVM,
+// aarch64 virt/HVF. The rest are property tests mirroring the remaining TS
+// golden cases and profile/accel/transport invariants.
+
+use vb_qemu::{
+    active_accel, build_kernel_cmdline, build_qemu_args, cpu_for, extra_cmdline, fw_cfg_entry,
+    machine_arg, machine_for, machine_for_resolved, resolve_accels, select_guest, virtio_suffix,
+    Accel, Arch, GuestProfile, Machine, ProcessEnv, QemuOptions, Transport,
+};
+
+fn mux_unix() -> Transport {
+    Transport::Unix { path: "/tmp/mux.sock".to_string() }
+}
+
+fn p_full() -> GuestProfile {
+    GuestProfile::x86_64(
+        "/images/root.qcow2",
+        "/images/ws.qcow2",
+        Some("/images/vmlinuz-virt".to_string()),
+        Some("/images/initramfs-virt".to_string()),
+    )
+}
+
+fn assert_vec(expected: &[&str], actual: &[String]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "arg count: expected {:#?}, got {:#?}",
+        expected,
+        actual
+    );
+    for (i, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+        assert_eq!(e, a, "argv index {i}");
+    }
+}
+
+fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| &w[1])
+}
+
+fn assert_strict_invariants(args: &[String]) {
+    let nic = arg_after(args, "-nic");
+    assert_eq!(nic.map(String::as_str), Some("none"), "-nic none required");
+    assert!(!args.iter().any(|a| a == "-netdev"), "no -netdev (SLIRP deleted): {args:#?}");
+    assert!(!args.iter().any(|a| a.contains("hostfwd")), "no hostfwd: {args:#?}");
+    assert!(!args.iter().any(|a| a.starts_with("virtio-net")), "no virtio-net device: {args:#?}");
+}
+
+// ---- Golden vector 1: x86_64 pc/TCG, full invocation (TS "full x86_64 TCG")
+
+#[test]
+fn golden_x86_64_pc_tcg_full() {
+    let opts = QemuOptions {
+        memory_mb: 2048,
+        smp: 4,
+        root_image: Some("/images/root.qcow2".to_string()),
+        workspace_image: Some("/images/ws.qcow2".to_string()),
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        share_port: Some(8081),
+        proxy_port: Some(3128),
+        proxy_token: Some("abc123def456".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(
+        &p_full(),
+        &opts,
+        Machine::Pc,
+        Some("tcg,thread=multi"),
+        None,
+        Some(&mux_unix()),
+    );
+    assert_vec(
+        &[
+            "-machine", "pc",
+            "-m", "2048",
+            "-smp", "4",
+            "-no-user-config",
+            "-nographic",
+            "-no-reboot",
+            "-nodefaults",
+            "-cpu", "max",
+            "-kernel", "/images/vmlinuz-virt",
+            "-initrd", "/images/initramfs-virt",
+            "-append",
+            "console=ttyS0 root=/dev/vda quiet valencebox.proxy_port=3128 valencebox.proxy_token=abc123def456 valencebox.share_port=8081 valencebox.tunnel_loss=poweroff",
+            "-blockdev", "driver=file,node-name=vb-root-ovl,filename=/images/root.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-root,file=vb-root-ovl",
+            "-device", "virtio-blk-pci,drive=vb-root,serial=vbroot",
+            "-blockdev", "driver=file,node-name=vb-ws-file,filename=/images/ws.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-ws,file=vb-ws-file",
+            "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
+            "-nic", "none",
+            "-device", "virtio-rng-pci",
+            "-device", "virtio-balloon-pci",
+            "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
+            "-device", "virtio-serial-pci",
+            "-device", "virtserialport,chardev=mux,name=mux",
+        ],
+        &args,
+    );
+    assert_strict_invariants(&args);
+}
+
+// ---- Golden vector 2: x86_64 microvm/KVM (TS "microvm x86_64 KVM")
+
+#[test]
+fn golden_x86_64_microvm_kvm() {
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(
+        &p_full(),
+        &opts,
+        Machine::Microvm,
+        Some("kvm"),
+        None,
+        Some(&mux_unix()),
+    );
+    assert_vec(
+        &[
+            "-machine", "microvm",
+            "-m", "512",
+            "-smp", "2",
+            "-no-user-config",
+            "-nographic",
+            "-no-reboot",
+            "-nodefaults",
+            "-cpu", "host",
+            "-kernel", "/images/vmlinuz-virt",
+            "-initrd", "/images/initramfs-virt",
+            "-append", "reboot=t console=ttyS0 root=/dev/vda quiet valencebox.tunnel_loss=poweroff",
+            "-blockdev", "driver=file,node-name=vb-root-ovl,filename=/images/root.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-root,file=vb-root-ovl",
+            "-device", "virtio-blk-device,drive=vb-root,serial=vbroot",
+            "-blockdev", "driver=file,node-name=vb-ws-file,filename=/images/ws.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-ws,file=vb-ws-file",
+            "-device", "virtio-blk-device,drive=vb-ws,serial=vbws",
+            "-nic", "none",
+            "-device", "virtio-rng-device",
+            "-device", "virtio-balloon-device",
+            "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
+            "-device", "virtio-serial-device",
+            "-device", "virtserialport,chardev=mux,name=mux",
+        ],
+        &args,
+    );
+    assert_strict_invariants(&args);
+}
+
+// ---- Golden vector 3: aarch64 virt/HVF (TS "aarch64 virt HVF")
+
+#[test]
+fn golden_aarch64_virt_hvf() {
+    let profile = GuestProfile::aarch64(
+        "/images/root-arm64.qcow2",
+        "/images/ws-arm64.qcow2",
+        None,
+        None,
+    );
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyAMA0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(
+        &profile,
+        &opts,
+        Machine::Virt,
+        Some("hvf"),
+        None,
+        Some(&mux_unix()),
+    );
+    assert_vec(
+        &[
+            "-machine", "virt,gic-version=3",
+            "-m", "512",
+            "-smp", "2",
+            "-no-user-config",
+            "-nographic",
+            "-no-reboot",
+            "-cpu", "host",
+            "-append", "console=ttyAMA0 root=/dev/vda quiet valencebox.tunnel_loss=poweroff",
+            "-blockdev", "driver=file,node-name=vb-root-ovl,filename=/images/root-arm64.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-root,file=vb-root-ovl",
+            "-device", "virtio-blk-pci,drive=vb-root,serial=vbroot",
+            "-blockdev", "driver=file,node-name=vb-ws-file,filename=/images/ws-arm64.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-ws,file=vb-ws-file",
+            "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
+            "-nic", "none",
+            "-device", "virtio-rng-pci",
+            "-device", "virtio-balloon-pci",
+            "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
+            "-device", "virtio-serial-pci",
+            "-device", "virtserialport,chardev=mux,name=mux",
+        ],
+        &args,
+    );
+    // virt skips -nodefaults (the PL011 UART must survive).
+    assert!(!args.iter().any(|a| a == "-nodefaults"), "no -nodefaults for virt");
+    assert_strict_invariants(&args);
+}
+
+// ---- Accel resolution: tcg fallback always last
+
+#[test]
+fn resolve_accels_fallback_ordering() {
+    // detected kvm + no override -> [kvm, tcg]
+    let v = resolve_accels(None, Some(Accel::Kvm));
+    assert_eq!(v.len(), 2);
+    assert_eq!(v[0], Accel::Kvm);
+    assert_eq!(v[1], Accel::TcgThreaded);
+    // no hw available -> [tcg]
+    assert_eq!(resolve_accels(None, None), vec![Accel::TcgThreaded]);
+    // forced tcg -> [tcg] even when hw is available
+    assert_eq!(resolve_accels(Some("tcg"), Some(Accel::Kvm)), vec![Accel::TcgThreaded]);
+    // forced kvm, available kvm -> [kvm, tcg]
+    assert_eq!(resolve_accels(Some("kvm"), Some(Accel::Kvm)), vec![Accel::Kvm, Accel::TcgThreaded]);
+    // forced kvm, unavailable -> [tcg]
+    assert_eq!(resolve_accels(Some("kvm"), None), vec![Accel::TcgThreaded]);
+    // forced name != available hw -> treated unavailable -> [tcg]
+    assert_eq!(resolve_accels(Some("hvf"), Some(Accel::Kvm)), vec![Accel::TcgThreaded]);
+    // "auto" behaves like unset: detection path
+    assert_eq!(resolve_accels(Some("auto"), Some(Accel::Hvf)), vec![Accel::Hvf, Accel::TcgThreaded]);
+    // invariant: every returned list ends with the TCG fallback
+    for forced in [None, Some("auto"), Some("kvm"), Some("hvf"), Some("whpx"), Some("tcg")] {
+        for hw in [None, Some(Accel::Kvm), Some(Accel::Hvf), Some(Accel::Whpx)] {
+            let v = resolve_accels(forced, hw);
+            assert_eq!(
+                v.last(),
+                Some(&Accel::TcgThreaded),
+                "tcg must be last: (forced={forced:?}, hw={hw:?})"
+            );
+        }
+    }
+    // active_accel picks the first concrete candidate
+    let v = resolve_accels(None, Some(Accel::Whpx));
+    assert_eq!(active_accel(&v), "whpx");
+    assert_eq!(active_accel(&[]), "tcg,thread=multi");
+}
+
+// ---- Machine / cpu / suffix selection (guest-profile.ts mapping)
+
+#[test]
+fn machine_and_cpu_selection() {
+    // machineFor: hw accel -> microvm, tcg -> pc (x86_64); virt always (aarch64)
+    assert_eq!(machine_for(Arch::X86_64, "kvm"), Machine::Microvm);
+    assert_eq!(machine_for(Arch::X86_64, "whpx"), Machine::Microvm);
+    assert_eq!(machine_for(Arch::X86_64, "tcg,thread=multi"), Machine::Pc);
+    assert_eq!(machine_for(Arch::Aarch64, "hvf"), Machine::Virt);
+    assert_eq!(machine_for(Arch::Aarch64, "tcg,thread=multi"), Machine::Virt);
+
+    // cpuFor: host for hw (incl. WHPX on the pinned QEMU), max for TCG
+    assert_eq!(cpu_for(Arch::X86_64, "kvm"), "host");
+    assert_eq!(cpu_for(Arch::X86_64, "hvf"), "host");
+    assert_eq!(cpu_for(Arch::X86_64, "whpx"), "host");
+    assert_eq!(cpu_for(Arch::X86_64, "tcg,thread=multi"), "max");
+    assert_eq!(cpu_for(Arch::Aarch64, "hvf"), "host");
+    assert_eq!(cpu_for(Arch::Aarch64, "tcg,thread=multi"), "max");
+
+    // machine_arg strings
+    assert_eq!(machine_arg(Machine::Microvm, Arch::X86_64), "microvm");
+    assert_eq!(machine_arg(Machine::Pc, Arch::X86_64), "pc");
+    assert_eq!(machine_arg(Machine::Virt, Arch::Aarch64), "virt,gic-version=3");
+    assert_eq!(machine_arg(Machine::Virt, Arch::X86_64), "virt");
+
+    // virtio suffix: MMIO on microvm, PCI elsewhere
+    assert_eq!(virtio_suffix(Machine::Microvm), "-device");
+    assert_eq!(virtio_suffix(Machine::Pc), "-pci");
+    assert_eq!(virtio_suffix(Machine::Virt), "-pci");
+
+    // extra cmdline
+    assert_eq!(extra_cmdline(Machine::Microvm), Some("reboot=t"));
+    assert_eq!(extra_cmdline(Machine::Pc), None);
+    assert_eq!(extra_cmdline(Machine::Virt), None);
+}
+
+// ---- select_guest (Apple Silicon auto-arch)
+
+#[test]
+fn select_guest_arch_resolution() {
+    assert_eq!(select_guest(None, false), Arch::X86_64);
+    // Apple Silicon with aarch64 binary + images staged
+    assert_eq!(select_guest(None, true), Arch::Aarch64);
+    // explicit config always wins
+    assert_eq!(select_guest(Some(Arch::Aarch64), false), Arch::Aarch64);
+    assert_eq!(select_guest(Some(Arch::X86_64), true), Arch::X86_64);
+}
+
+// ---- blockdev + seed graph, by-id serial order (TS case 2b)
+
+#[test]
+fn blockdev_base_and_seed_order() {
+    let opts = QemuOptions {
+        root_image: Some("/vms/dev1/overlay.qcow2".to_string()),
+        base_image: Some(
+            "/state/bases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/root.qcow2"
+                .to_string(),
+        ),
+        seed_image: Some("/vms/dev1/seed.img".to_string()),
+        workspace_image: Some("/vms/dev1/workspace.qcow2".to_string()),
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(&p_full(), &opts, Machine::Pc, None, None, Some(&mux_unix()));
+    assert!(!args.iter().any(|a| a == "-drive"), "no legacy -drive");
+    assert!(args.iter().any(|a| {
+        a == "driver=file,node-name=vb-root-base,filename=/state/bases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/root.qcow2,read-only=on"
+    }));
+    assert!(args
+        .iter()
+        .any(|a| a == "driver=qcow2,node-name=vb-root-backing,file=vb-root-base,read-only=on"));
+    assert!(args
+        .iter()
+        .any(|a| a == "driver=qcow2,node-name=vb-root,file=vb-root-ovl,backing=vb-root-backing"));
+    assert!(args
+        .iter()
+        .any(|a| a == "driver=raw,node-name=vb-seed,file=vb-seed-file,read-only=on"));
+    // three virtio-blk devices, guest device order root < workspace < seed
+    let devs: Vec<&String> = args.iter().filter(|a| a.starts_with("virtio-blk")).collect();
+    assert_eq!(devs.len(), 3);
+    assert!(devs[0].contains("drive=vb-root,serial=vbroot"));
+    assert!(devs[1].contains("drive=vb-ws,serial=vbws"));
+    assert!(devs[2].contains("drive=vb-seed,serial=vbseed"));
+    let append = arg_after(&args, "-append").expect("cmdline present");
+    assert!(append.contains("valencebox.tunnel_loss=poweroff"));
+    assert_strict_invariants(&args);
+}
+
+#[test]
+fn blockdev_no_base_no_seed() {
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(&p_full(), &opts, Machine::Pc, None, None, Some(&mux_unix()));
+    assert!(!args.iter().any(|a| a.contains("vb-root-backing")));
+    assert!(args.iter().any(|a| a == "driver=qcow2,node-name=vb-root,file=vb-root-ovl"));
+    assert!(!args.iter().any(|a| a.contains("vb-seed")));
+}
+
+// ---- mux transport wiring (TS cases 7-11)
+
+#[test]
+fn mux_tcp_and_pty_transport_shapes() {
+    let opts = QemuOptions::default();
+    let mux_tcp = Transport::Tcp { port: "47000".to_string() };
+    let args = build_qemu_args(&p_full(), &opts, Machine::Pc, None, Some(&mux_tcp), Some(&mux_tcp));
+    assert!(args.iter().any(|a| {
+        a == "socket,id=pty,host=127.0.0.1,port=47000,server=on,wait=off"
+    }));
+    assert!(args
+        .iter()
+        .any(|a| a == "socket,id=mux,host=127.0.0.1,port=47000,server=on,wait=off"));
+    assert!(args.iter().any(|a| a == "virtserialport,chardev=pty,name=pty"));
+    assert!(args.iter().any(|a| a == "virtserialport,chardev=mux,name=mux"));
+
+    // unix pty chardev shape
+    let pty = Transport::Unix { path: "/tmp/pty.sock".to_string() };
+    let args2 = build_qemu_args(&p_full(), &opts, Machine::Pc, None, Some(&pty), Some(&mux_unix()));
+    assert!(args2
+        .iter()
+        .any(|a| a == "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off"));
+
+    // no mux transport -> no mux virtio-serial args
+    let args3 = build_qemu_args(&p_full(), &opts, Machine::Pc, None, None, None);
+    assert!(!args3.iter().any(|a| a.contains("chardev=mux")));
+    assert!(!args3.iter().any(|a| a.contains("virtio-serial")));
+    assert_strict_invariants(&args3);
+}
+
+#[test]
+fn microvm_virtio_serial_device_suffix() {
+    let opts = QemuOptions::default();
+    let args = build_qemu_args(&p_full(), &opts, Machine::Microvm, None, None, Some(&mux_unix()));
+    assert!(args.iter().any(|a| a == "virtio-serial-device"));
+    assert!(args.iter().any(|a| a == "virtio-rng-device"));
+    assert!(args.iter().any(|a| a == "virtio-balloon-device"));
+    assert!(args.iter().any(|a| a == "virtio-blk-device,drive=vb-root,serial=vbroot"));
+    assert!(args.iter().any(|a| a == "virtio-blk-device,drive=vb-ws,serial=vbws"));
+}
+
+// ---- WHPX golden parity (TS case 4c: -cpu host under WHPX)
+
+#[test]
+fn pc_whpx_cpu_host() {
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(&p_full(), &opts, Machine::Pc, Some("whpx"), None, Some(&mux_unix()));
+    assert_eq!(arg_after(&args, "-cpu").map(String::as_str), Some("host"));
+    assert_eq!(arg_after(&args, "-machine").map(String::as_str), Some("pc"));
+    assert_strict_invariants(&args);
+}
+
+// ---- fw_cfg emission (share config + MITM CA) and cmdline builder
+
+#[test]
+fn fw_cfg_and_cmdline_builders() {
+    assert_eq!(
+        fw_cfg_entry("opt/org.valencebox.config", "/srv/share.json"),
+        "name=opt/org.valencebox.config,file=/srv/share.json"
+    );
+    assert_eq!(
+        fw_cfg_entry("opt/org.valencebox.mitm-ca", "/srv/ca.pem"),
+        "name=opt/org.valencebox.mitm-ca,file=/srv/ca.pem"
+    );
+
+    let opts = QemuOptions {
+        kernel_cmdline: Some("root=/dev/vda".to_string()),
+        share_config_file: Some("/srv/share.json".to_string()),
+        mitm_ca_file: Some("/srv/ca.pem".to_string()),
+        share_port: Some(8081),
+        proxy_port: Some(3128),
+        proxy_token: Some("tok".to_string()),
+        proxy_secrets: Some("s1".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(&p_full(), &opts, Machine::Pc, None, None, Some(&mux_unix()));
+    let fw: Vec<&String> = args
+        .windows(2)
+        .filter(|w| w[0] == "-fw_cfg")
+        .map(|w| &w[1])
+        .collect();
+    assert_eq!(fw.len(), 2);
+    assert_eq!(fw[0], "name=opt/org.valencebox.config,file=/srv/share.json");
+    assert_eq!(fw[1], "name=opt/org.valencebox.mitm-ca,file=/srv/ca.pem");
+    let append = arg_after(&args, "-append").expect("cmdline present");
+    assert!(append.contains("valencebox.proxy_port=3128"));
+    assert!(append.contains("valencebox.secrets=s1"));
+
+    // isolated builder: extra cmdline, proxy pair, share port, default loss
+    let cmd = build_kernel_cmdline(
+        "console=ttyS0 quiet",
+        Some("reboot=t"),
+        Some(3128),
+        Some("tok"),
+        None,
+        Some(8081),
+        "poweroff",
+    );
+    assert_eq!(
+        cmd,
+        "reboot=t console=ttyS0 quiet valencebox.proxy_port=3128 valencebox.proxy_token=tok valencebox.share_port=8081 valencebox.tunnel_loss=poweroff"
+    );
+    // no proxy pair -> no proxy bits; custom tunnel-loss
+    let cmd = build_kernel_cmdline("base", None, None, None, None, None, "halt");
+    assert_eq!(cmd, "base valencebox.tunnel_loss=halt");
+    let cmd = build_kernel_cmdline("base", None, Some(1), Some("t"), Some("s"), None, "p");
+    assert_eq!(
+        cmd,
+        "base valencebox.proxy_port=1 valencebox.proxy_token=t valencebox.secrets=s valencebox.tunnel_loss=p"
+    );
+}
+
+// ---- ProcessEnv instance preamble (freeze, -accel list, -qmp, -serial, -L)
+
+#[test]
+fn process_env_preamble_and_serial_logfile() {
+    let profile = GuestProfile::x86_64("/images/root.qcow2", "/images/ws.qcow2", None, None);
+    let opts = QemuOptions {
+        memory_mb: 1024,
+        smp: 2,
+        ..QemuOptions::default()
+    };
+    let env = ProcessEnv {
+        freeze: true,
+        accels: vec![Accel::Kvm, Accel::TcgThreaded],
+        qmp: Transport::Unix { path: "/tmp/qmp.sock".to_string() },
+        serial: Transport::Tcp { port: "47001".to_string() },
+        serial_logfile: None,
+        firmware_dir: "/opt/val/fw".to_string(),
+    };
+    // resolved accel "kvm" -> profile.machineFor -> microvm
+    let machine = Machine::Microvm;
+    let args = env.build(&profile, &opts, machine, None, Some(&mux_unix()));
+    assert_eq!(args[0], "-S");
+    assert_eq!("-accel", &args[1]);
+    assert_eq!("kvm", &args[2]);
+    assert_eq!("-accel", &args[3]);
+    assert_eq!("tcg,thread=multi", &args[4]);
+    assert_eq!("-qmp", &args[5]);
+    assert_eq!("unix:/tmp/qmp.sock,server,nowait", &args[6]);
+    assert_eq!("-serial", &args[7]);
+    assert_eq!("tcp:127.0.0.1:47001,server,nowait", &args[8]);
+    assert_eq!("-L", &args[9]);
+    assert_eq!("/opt/val/fw", &args[10]);
+    assert!(args.iter().any(|a| a == "microvm"));
+    assert_strict_invariants(&args);
+
+    // serial logfile chardev variant (VALENCEBOX_SERIAL_LOGFILE)
+    let env_log = ProcessEnv {
+        serial_logfile: Some("/tmp/serial.log".to_string()),
+        serial: Transport::Unix { path: "/tmp/serial.sock".to_string() },
+        ..env.clone()
+    };
+    let args = env_log.build(&profile, &opts, Machine::Pc, None, None);
+    assert!(args.iter().any(|a| {
+        a == "socket,id=serial0,path=/tmp/serial.sock,server,nowait,logfile=/tmp/serial.log"
+    }));
+    let s = arg_after(&args, "-serial").expect("serial flag present");
+    assert_eq!(s, "chardev:serial0");
+    assert_strict_invariants(&args);
+}
+
+// ---- resolved_accels helper on ProcessEnv + machine_for_resolved
+
+#[test]
+fn process_env_resolved_accels_and_machine() {
+    let accels = ProcessEnv::resolved_accels(None, Some(Accel::Kvm));
+    assert_eq!(accels, vec![Accel::Kvm, Accel::TcgThreaded], "hw first, tcg last");
+    assert_eq!(machine_for_resolved(Arch::X86_64, &accels), Machine::Microvm);
+    let accels = ProcessEnv::resolved_accels(Some("tcg"), Some(Accel::Kvm));
+    assert_eq!(accels, vec![Accel::TcgThreaded]);
+    assert_eq!(machine_for_resolved(Arch::X86_64, &accels), Machine::Pc);
+}

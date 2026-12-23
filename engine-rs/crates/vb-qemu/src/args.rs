@@ -11,6 +11,7 @@
 
 use crate::alloc::format;
 use crate::alloc::string::{String, ToString};
+use crate::alloc::vec;
 use crate::alloc::vec::Vec;
 use crate::profile::{
     active_accel, cpu_for, extra_cmdline, machine_arg, virtio_suffix, Accel, Arch, Machine,
@@ -97,7 +98,7 @@ impl GuestProfile {
 /// Everything the arg builder needs that the *caller* resolved beforehand
 /// (paths, kernel command line, relay ports, transports). Field names follow
 /// the TS `QemuOptions`; paths are injected, never discovered.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct QemuOptions {
     pub memory_mb: u32,
     pub smp: u32,
@@ -115,6 +116,31 @@ pub struct QemuOptions {
     pub share_config_file: Option<String>,
     pub mitm_ca_file: Option<String>,
     pub tunnel_loss: Option<String>,
+}
+
+impl Default for QemuOptions {
+    /// Matches the TS golden-test `buildOpts` defaults (memoryMB: 512,
+    /// smp: 2) so empty invocation passes behave like the oracle.
+    fn default() -> Self {
+        QemuOptions {
+            memory_mb: 512,
+            smp: 2,
+            kernel: None,
+            initrd: None,
+            kernel_cmdline: None,
+            root_image: None,
+            workspace_image: None,
+            base_image: None,
+            seed_image: None,
+            share_port: None,
+            proxy_port: None,
+            proxy_token: None,
+            proxy_secrets: None,
+            share_config_file: None,
+            mitm_ca_file: None,
+            tunnel_loss: None,
+        }
+    }
 }
 
 /// fw_cfg entry value: `name=<opt/org.valencebox.*>,file=<path>` (TS pushes
@@ -175,17 +201,17 @@ pub fn build_qemu_args(
 ) -> Vec<String> {
     let arch = profile.arch;
     let accel = resolved.unwrap_or("tcg,thread=multi");
-    let mut args: Vec<String> = Vec::new();
-
-    args.push("-machine".into());
-    args.push(machine_arg(machine, arch).to_string());
-    args.push("-m".into());
-    args.push(opts.memory_mb.to_string());
-    args.push("-smp".into());
-    args.push(opts.smp.to_string());
-    args.push("-no-user-config".into());
-    args.push("-nographic".into());
-    args.push("-no-reboot".into());
+    let mut args: Vec<String> = vec![
+        "-machine".into(),
+        machine_arg(machine, arch).to_string(),
+        "-m".into(),
+        opts.memory_mb.to_string(),
+        "-smp".into(),
+        opts.smp.to_string(),
+        "-no-user-config".into(),
+        "-nographic".into(),
+        "-no-reboot".into(),
+    ];
     // -nodefaults is safe for pc and microvm (built-in serial devices survive)
     // but strips the PL011 UART from -machine virt (aarch64). Skip it for virt.
     if machine != Machine::Virt {
@@ -341,8 +367,9 @@ pub struct ProcessEnv {
 }
 
 impl ProcessEnv {
-    /// Fallback-macros-free composition: resolve the accel list (TS
-    /// `resolveAccels`), returning the deterministic candidates.
+    /// Resolve the deterministic accelerator candidate list from config +
+    /// detected availability (TS `resolveAccels`). This is the vector that
+    /// feeds `accels`; `tcg,thread=multi` is always last.
     pub fn resolved_accels(
         config_accel: Option<&str>,
         available_hw: Option<Accel>,
@@ -401,7 +428,3 @@ impl ProcessEnv {
         args
     }
 }
-
-// Re-export select_guest so the arch-resolution story is reachable from the
-// crate root even though it needs injected platform facts.
-pub use crate::profile::select_guest;

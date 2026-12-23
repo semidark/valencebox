@@ -807,6 +807,7 @@ fn truncate_chars(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use crate::store::{MemVm, MemoryStore};
     use vb_model::domain::FailureKind;
     use vb_model::json::Value;
@@ -994,11 +995,12 @@ mod tests {
     #[test]
     fn create_refusals_match_oracle_messages() {
         let reg = Registry::new(base_store());
+        let hash_a = "a".repeat(64);
         let input = || CreateInput {
             id: "new1",
             name: None,
             guest: GuestArch::X86_64,
-            base_hash: &"a".repeat(64),
+            base_hash: &hash_a,
             workspace_dir: "/ws",
             spec: Value::Null,
             workspace_mb: None,
@@ -1018,7 +1020,8 @@ mod tests {
         assert!(reg.create(bad).unwrap_err().to_string().contains("is not sha256 hex"));
         // unknown base
         let mut bad = input();
-        bad.base_hash = &"b".repeat(64);
+        let hash_b = "b".repeat(64);
+        bad.base_hash = &hash_b;
         assert!(reg
             .create(bad)
             .unwrap_err()
@@ -1302,7 +1305,7 @@ mod tests {
         store.socket_files.insert("doc1".to_string());
         let reg = Registry::new(store);
         let report = reg.doctor(false, "t").unwrap();
-        let cleaned = &report.clean;
+        let cleaned = &report.cleaned;
         assert!(cleaned.contains(&Cleaned::Socket { id: "doc1".into() }));
         assert!(cleaned.contains(&Cleaned::PidFile { id: "doc1".into() }));
         // Live worker's socket is NOT cleaned.
