@@ -1,0 +1,28 @@
+# vb-accept — M6 acceptance-evidence and RUN-REPORT model (PLAN.md §4).
+#
+# Standalone crate by design (same pattern as vb-hash/vb-paths): this
+# manifest declares its own (empty) [workspace] table so building/testing
+# here cannot touch engine-rs/Cargo.toml or its lockfile. engine-rs/Cargo.toml
+# is NOT modified for this crate.
+#
+# Zero third-party dependencies — std only. This is a deterministic evidence
+# MODEL, not a live gate runner: it defines the report shape, the
+# PASS/FAIL/BLOCKED/N-A disposition rules with applicability constraints,
+# skip-phrase recognition, and decide() with provenance. Feeding real suite
+# output into it (the runner integration) is a separate future work item.
+#
+# Oracle: docs/rewrite/PLAN.md §4 "Skip-aware required-gate specification"
+# (report fields, disposition definitions, skip phrases, fixture list) and
+# docs/rewrite/contracts.md §7 ("A skipped prerequisite is not a passing
+# required gate"). RS-07: unsafe forbidden (local lint mirrors the workspace
+# posture since this crate is detached).
+[package]
+name = "vb-accept"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic acceptance-evidence model: RunReport fields, PASS/FAIL/BLOCKED/N-A dispositions, skip recognition, provenance-carrying decide()."
+
+[lints]
+workspace = true

@@ -32,6 +32,9 @@ members = [
     "crates/vb-client",
     "crates/vb-sync",
     "crates/vb-proxy",
+    "crates/vb-accept",
+    "crates/vb-paths",
+    "crates/vb-qmpclient",
 ]
 
 [workspace.package]

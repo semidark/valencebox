@@ -1,0 +1,45 @@
+# vb-paths — ValenceBox host-location decision layer (port of
+# sandbox/src/core/paths.ts: Paths, PathsOptions, defaultStateRoot,
+# defaultRuntimeRoot, qemuBinaryPath/qemuImgPath/firmwareDir + the "Host
+# Layout" design table).
+#
+# Pure decision layer, two hard boundaries:
+#   - resourceRoot/imagesRoot are EXPLICIT constructor args (the `vb` CLI
+#     passes --resources-root/--images-root, the Electron shell passes
+#     app.getAppPath()/process.resourcesPath). They are never inferred from
+#     $PATH, __dirname, or process.resourcesPath at resolution time, and a
+#     missing staged build is a typed FAIL-CLOSED error, never a system-QEMU
+#     fallback (ARCHITECTURE.md §7 "bundle, don't assume").
+#   - No fs/env access: platform defaults are derived from an injected
+#     EnvContext (homedir/tmpdir/uid/XDG/LOCALAPPDATA facts) and "does this
+#     file exist" is an injected `Exists` trait. The real fs adapter and the
+#     process.resourcesPath/layout-marker question belong to the CLI/worker
+#     I/O layer (see README "Residual gaps").
+#
+# Layout derivation mirrors TS exactly:
+#   state   Linux  $XDG_DATA_HOME|~/.local/share + /valencebox
+#           macOS  ~/.local/share/valencebox
+#           win    %LOCALAPPDATA%\valencebox
+#   runtime Linux  $XDG_RUNTIME_DIR, else /run/user/<uid> (if it exists),
+#                  else tmp; "-<uid>"
+#           macOS  /tmp/valencebox-<uid> (sun_path budget, spike F-M1);
+#                  else $TMPDIR/valencebox
+#           win    %LOCALAPPDATA%\valencebox\run
+#
+# Standalone crate by design (same pattern as vb-hash/vb-cli): this manifest
+# declares its own (empty) [workspace] table so building/testing here cannot
+# touch engine-rs/Cargo.toml or its lockfile.
+#
+# Zero third-party dependencies. std only (OS-native path types,
+# ARCHITECTURE.md §7). RS-07: unsafe forbidden (local lint mirrors the
+# workspace posture since this crate is detached).
+[package]
+name = "vb-paths"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure ValenceBox host-location layer: explicit resource/images/state/runtime roots, platform default layouts, staged QEMU binary/firmware resolvers."
+
+[lints]
+workspace = true

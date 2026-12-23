@@ -80,6 +80,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "vb-accept"
+version = "0.0.0"
+
+[[package]]
 name = "vb-cli"
 version = "0.0.0"
 dependencies = [
@@ -128,6 +132,10 @@ name = "vb-mux"
 version = "0.0.0"
 
 [[package]]
+name = "vb-paths"
+version = "0.0.0"
+
+[[package]]
 name = "vb-proxy"
 version = "0.0.0"
 dependencies = [
@@ -144,6 +152,14 @@ name = "vb-qmp"
 version = "0.0.0"
 dependencies = [
  "vb-model",
+]
+
+[[package]]
+name = "vb-qmpclient"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+ "vb-qmp",
 ]
 
 [[package]]
