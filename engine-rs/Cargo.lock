@@ -199,6 +199,15 @@ name = "vb-accept"
 version = "0.0.0"
 
 [[package]]
+name = "vb-accept-run"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-accept",
+ "vb-model",
+]
+
+[[package]]
 name = "vb-bin"
 version = "0.0.0"
 dependencies = [
@@ -360,6 +369,16 @@ name = "vb-rpc"
 version = "0.0.0"
 
 [[package]]
+name = "vb-rpc-io"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-mux",
+ "vb-mux-io",
+ "vb-rpc",
+]
+
+[[package]]
 name = "vb-serial"
 version = "0.0.0"
 
@@ -439,12 +458,25 @@ dependencies = [
  "tokio",
  "vb-cli",
  "vb-config",
+ "vb-egress",
+ "vb-egress-io",
+ "vb-forwards",
  "vb-hash",
  "vb-model",
+ "vb-mux",
+ "vb-mux-svc",
  "vb-paths",
+ "vb-qemu-proc",
+ "vb-qmp-io",
  "vb-registry",
  "vb-rpc",
+ "vb-serial",
+ "vb-serial-io",
+ "vb-share",
+ "vb-share-fs",
+ "vb-share-http",
  "vb-worker",
+ "vb-workerd-testkit",
 ]
 
 [[package]]

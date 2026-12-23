@@ -1,0 +1,42 @@
+# vb-rpc-io — the real control-plane RPC server over `worker.sock` (host side).
+#
+# Wires vb-rpc's transport-free `RpcServer` policy state machine to live
+# connections: owns a bound `tokio::net::UnixListener`, accepts clients and
+# gives each connection its own `vb-mux::MuxChannel` (host role, per
+# `worker-main.ts` `serveConnection`) plus one `RpcServer` session. Mirrors
+# `sandbox/src/core/mux-rpc.ts` stream semantics: `rpc` streams carry one
+# NDJSON request line in / one response line out, `attach` and `fwd:<port>`
+# targets are gated on the session state and delegated to the caller's
+# stream handler as a duplex bridge handle.
+#
+# Dependencies (versions per the spike pins, spike-dependencies.md §9):
+#   - vb-rpc (path) — the RPC codec, line decoder and per-connection policy
+#     state machine (`RpcServer`); this crate only supplies the transport and
+#     the process model around it.
+#   - vb-mux (path) — the mux framing + channel state machine each accepted
+#     connection runs in the host role (PING/PONG liveness, stream credit).
+#   - vb-mux-io (path) — the composition partner on the other side of the
+#     `attach`/`fwd:<port>` bridge: callers wire a guest-tunnel
+#     `vb_mux_io::Transport` into the stream handler (see the lib docs
+#     bridge recipe); this crate's accept path does not dial it itself.
+#   - tokio = "=1.55.0" (spike §3.1 pin), feature-minimal, default-features
+#     off: rt, net, io-util, sync, time, macros — the same set vb-mux-io
+#     exercises. `MuxChannel` is `!Send`, so (like vb-mux-io) every
+#     connection pump runs on a dedicated OS thread with a current-thread
+#     runtime; no rt-multi-thread is needed or enabled.
+[package]
+name = "vb-rpc-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Control-plane RPC server over worker.sock: accepts connections, runs one host-role mux channel + vb-rpc RpcSession per client, with nonce auth, method dispatch and stream bridging."
+
+[dependencies]
+vb-rpc = { path = "../vb-rpc" }
+vb-mux = { path = "../vb-mux" }
+vb-mux-io = { path = "../vb-mux-io" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,270 @@
+//! The control server: owns the bound `UnixListener`, accepts clients and
+//! gives each connection its own thread + runtime + mux channel + session.
+//!
+//! The caller (vb-workerd) binds `worker.sock` as part of its worker lock
+//! and hands the live [`UnixListener`] here — the lock and the listener
+//! lifetime stay with the caller's startup code, this crate only serves it.
+//!
+//! Threading model (forced by `vb_mux::MuxChannel: !Send`, same pattern as
+//! `vb-mux-io`): one dedicated OS thread with a current-thread tokio
+//! runtime for the accept loop, and one more per accepted connection. All
+//! cross-thread signalling uses runtime-agnostic primitives (`tokio::sync`
+//! watch/oneshot sends, `std::sync::mpsc` completion channels) so no thread
+//! ever blocks on another runtime's context.
+//!
+//! win32 gap: the TS oracle serves the identical protocol over named pipes
+//! on Windows (`worker.sock` maps to `\\.\pipe\...`); named-pipe support is
+//! not implemented here — this crate is Unix-socket only.
+
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::net::UnixListener;
+use tokio::sync::watch;
+
+use vb_mux::PING_INTERVAL_MS;
+use vb_rpc::ServerConfig;
+
+use crate::connection::{self, ConnSettings, OnRequestFn, StreamHandlerFn};
+use crate::error::Error;
+use crate::methods::MethodRegistry;
+
+/// Tunables for [`ControlServer::spawn`].
+pub struct ControlServerOptions {
+    /// Protocol/build/pid/nonce identity reported by `vm.hello` (RPC-02:
+    /// when `auth_nonce` is set it gates every request, `stop` included).
+    pub config: ServerConfig,
+    /// The method table (`vm.get` / `vm.start` / `vm.stop` provided by the
+    /// caller; `vm.hello` is built into `vb-rpc`).
+    pub methods: Arc<dyn MethodRegistry>,
+    /// Delegation for `attach` / `fwd:<port>` streams. Without it those
+    /// targets are refused (OPEN_FAIL) like the oracle's missing handler.
+    pub on_stream: Option<StreamHandlerFn>,
+    /// Observability trail (TS `onRequest`): method + `op` per request.
+    pub on_request: Option<OnRequestFn>,
+    /// Real-time cadence driving mux liveness ticks (default: half the
+    /// 10 s PING interval).
+    pub tick_interval: Duration,
+    /// Deadline for every bridge command reply (RS-04, default: 30 s).
+    pub cmd_timeout: Duration,
+}
+
+impl ControlServerOptions {
+    /// Options with the design defaults (nonce-less config as given, 5 s
+    /// tick, 30 s command deadline).
+    #[must_use]
+    pub fn new(config: ServerConfig, methods: Arc<dyn MethodRegistry>) -> Self {
+        Self {
+            config,
+            methods,
+            on_stream: None,
+            on_request: None,
+            tick_interval: Duration::from_millis(PING_INTERVAL_MS / 2),
+            cmd_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The control-plane RPC server over `worker.sock`.
+pub struct ControlServer;
+
+impl ControlServer {
+    /// Start serving `listener`. Returns immediately; the accept loop runs
+    /// on its own thread. Dropping the returned handle (or
+    /// [`ControlServerHandle::shutdown`]) stops the server.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the accept thread cannot be spawned.
+    pub fn spawn(listener: UnixListener, opts: ControlServerOptions) -> Result<ControlServerHandle, Error> {
+        let settings = Arc::new(ConnSettings {
+            config: opts.config,
+            methods: opts.methods,
+            on_stream: opts.on_stream,
+            on_request: opts.on_request,
+            tick_interval: opts.tick_interval,
+            cmd_timeout: opts.cmd_timeout,
+        });
+        // tokio IO objects are bound to the runtime that created them;
+        // hand the bound listener over as std and re-register it on the
+        // accept thread's own runtime.
+        let std_listener = listener
+            .into_std()
+            .map_err(|err| Error::Io(format!("worker.sock into_std: {err}")))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|err| Error::Io(format!("worker.sock nonblocking: {err}")))?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (accept_done_tx, accept_done_rx) = std::sync::mpsc::channel();
+        let connections: Arc<Mutex<Vec<Receiver<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let accept_connections = Arc::clone(&connections);
+        let describe = "worker.sock accept loop".to_owned();
+        std::thread::Builder::new()
+            .name("vb-rpc-io-accept".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                match runtime {
+                    Ok(runtime) => {
+                        // from_std registers with the *current* runtime, so
+                        // the conversion happens inside block_on.
+                        runtime.block_on(accept_loop(
+                            std_listener,
+                            settings,
+                            shutdown_rx,
+                            accept_connections,
+                            accept_done_tx,
+                        ));
+                    }
+                    Err(_) => {
+                        let _ = accept_done_tx.send(());
+                    }
+                }
+            })
+            .map_err(|err| Error::Io(format!("{describe}: {err}")))?;
+        Ok(ControlServerHandle {
+            shutdown_tx,
+            accept_done_rx,
+            connections,
+        })
+    }
+}
+
+/// Running-server handle. Shutdown is graceful: the listener is dropped
+/// (no new connections), every live connection is asked to flush and close,
+/// and the drain waits up to the caller's deadline.
+pub struct ControlServerHandle {
+    shutdown_tx: watch::Sender<bool>,
+    accept_done_rx: Receiver<()>,
+    connections: Arc<Mutex<Vec<Receiver<()>>>>,
+}
+
+impl std::fmt::Debug for ControlServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlServerHandle").finish_non_exhaustive()
+    }
+}
+
+impl ControlServerHandle {
+    /// Stop accepting, drain live connections within `drain`, and finish.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] if the accept loop does not stop within `drain`;
+    /// [`Error::DrainTimeout`] if some connections outlive the deadline
+    /// (they are abandoned, not killed — safe Rust cannot stop a thread).
+    pub fn shutdown(self, drain: Duration) -> Result<(), Error> {
+        let _ = self.shutdown_tx.send(true);
+        let deadline = std::time::Instant::now() + drain;
+        // The accept loop must stop first: it registers a completion
+        // channel per connection at spawn time, so the set is final only
+        // after it exits.
+        self.accept_done_rx
+            .recv_timeout(drain)
+            .map_err(|_| Error::Timeout)?;
+        let pending: Vec<Receiver<()>> = {
+            let mut guard = self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        let mut abandoned = 0usize;
+        for done in pending {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match done.recv_timeout(remaining) {
+                // Disconnected means the connection thread never ran (or
+                // died without a completion); nothing is left to drain.
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => abandoned += 1,
+            }
+        }
+        if abandoned == 0 {
+            Ok(())
+        } else {
+            Err(Error::DrainTimeout { abandoned })
+        }
+    }
+}
+
+impl Drop for ControlServerHandle {
+    fn drop(&mut self) {
+        // Best effort: a dropped handle stops the server (the watch
+        // disconnect alone also wakes the accept loop and every pump).
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// The accept loop: one connection thread per accepted socket, until
+/// shutdown or a listener error (the oracle logs and stops too — a broken
+/// listener cannot be retried without rebinding).
+async fn accept_loop(
+    std_listener: std::os::unix::net::UnixListener,
+    settings: Arc<ConnSettings>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    connections: Arc<Mutex<Vec<Receiver<()>>>>,
+    accept_done: std::sync::mpsc::Sender<()>,
+) {
+    let listener = match UnixListener::from_std(std_listener) {
+        Ok(listener) => listener,
+        Err(_) => {
+            let _ = accept_done.send(());
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((socket, _addr)) => {
+                    // Hand the socket to the connection thread via std:
+                    // tokio IO objects must be (re)registered on the
+                    // runtime that polls them, and each connection owns
+                    // its own current-thread runtime.
+                    let std_socket = match socket.into_std() {
+                        Ok(std_socket) => std_socket,
+                        Err(_) => continue,
+                    };
+                    if std_socket.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    connections
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(done_rx);
+                    let conn_shutdown = shutdown_rx.clone();
+                    let settings = Arc::clone(&settings);
+                    // On spawn failure the closure (and `done_tx`) is
+                    // dropped: the completion channel disconnects, which
+                    // shutdown counts as finished — nothing is left to drain.
+                    let _spawned = std::thread::Builder::new()
+                        .name("vb-rpc-io-conn".to_owned())
+                        .spawn(move || {
+                            // Per-connection error isolation: a panic in
+                            // this thread (pump or spawned bridge task)
+                            // kills only this connection.
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                {
+                                    // from_std binds to the current
+                                    // runtime: convert inside block_on.
+                                    runtime.block_on(connection::run(
+                                        std_socket,
+                                        settings,
+                                        conn_shutdown,
+                                    ));
+                                }
+                            }));
+                            let _ = done_tx.send(());
+                        });
+                }
+                Err(_) => break,
+            },
+        }
+    }
+    // Stop accepting: dropping the listener closes the bound socket; a
+    // fresh connect then refuses (POSIX) instead of queueing forever.
+    drop(listener);
+    let _ = accept_done.send(());
+}

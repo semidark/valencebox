@@ -1,0 +1,42 @@
+# vb-accept-run — the M6 acceptance-gate RUNNER (PLAN.md §4).
+#
+# PLAN.md §4 says "The runner is not implemented": this crate implements it.
+# It executes gate commands declared in a JSON gate manifest, captures the
+# combined output into an evidence dir BEFORE any cleanup (PLAN: "Preserve
+# logs deliberately before disposable scratch cleanup"), builds one
+# vb_accept::RunReport per gate (prerequisites, named scenario markers,
+# skip-phrase recognition, effective settings, engine identity) and
+# delegates the final PASS/FAIL/BLOCKED/N-A disposition to
+# vb_accept::decide() — the runner never re-invents disposition rules.
+#
+# Dependencies (RUST-STANDARDS.md RS-11; tokio pinned =1.55.0 per the spike
+# floor, feature-minimal with default-features = false — the same feature
+# set vb-qemu-img uses for timeout+kill_on_drop child capture):
+#   - vb-accept (path) — the RunReport/disposition model this runner
+#     PRODUCES; decide() owns the disposition semantics.
+#   - vb-model (path) — the dependency-free JSON parser (manifest input) and
+#     the json_escape/json_number writers (report output); keeps the crate
+#     serde-free like the rest of the model layer.
+#   - tokio: rt (async + spawn_blocking for prereq checks + #[tokio::test]),
+#     process (gate spawn + kill_on_drop timeout kill), io-util (pipe
+#     capture), time (gate timeout), macros (#[tokio::test]).
+#
+# Oracle: docs/rewrite/PLAN.md §4 "Skip-aware required-gate specification"
+# (skip wording, zero-marker rejection, pre-cleanup log preservation,
+# disposition definitions) and docs/rewrite/worker-entry-design.md §6 (the
+# native gates these reports will carry). RS-07: unsafe forbidden.
+[package]
+name = "vb-accept-run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "M6 acceptance-gate runner: executes JSON-manifest gates, preserves output artifacts before cleanup, and emits vb-accept RunReports with PASS/FAIL/BLOCKED/N-A dispositions."
+
+[dependencies]
+vb-accept = { path = "../vb-accept" }
+vb-model = { path = "../vb-model" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "process", "io-util", "time", "macros"] }
+
+[lints]
+workspace = true
