@@ -35,6 +35,7 @@ members = [
     "crates/vb-accept",
     "crates/vb-paths",
     "crates/vb-qmpclient",
+    "crates/vb-log",
 ]
 
 [workspace.package]

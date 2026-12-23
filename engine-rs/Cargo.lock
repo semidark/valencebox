@@ -124,6 +124,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-log"
+version = "0.0.0"
+
+[[package]]
 name = "vb-model"
 version = "0.0.0"
 
