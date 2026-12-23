@@ -1,0 +1,52 @@
+# vb-qemu-img — adapter for the staged `qemu-img` binary (M1 engine port).
+#
+# Port of the TS oracle's `Registry.qemuImg` subprocess surface
+# (sandbox/src/core/registry.ts):
+#   - `imageInfo`      -> `qemu-img info --output=json --force-share <file>`
+#   - overlay create   -> `qemu-img create -f qcow2 -F qcow2 -b <base> <overlay>`
+#   - dirty-overlay gate -> `qemu-img check <overlay>` exit codes
+#     (0 clean / 1 errors — the NET-R1 "unclean overlay" signal / 2 unfixable),
+#     consumed by the arbitration + `vb start` refusal gates
+#     (docs/rewrite/worker-entry-design.md §2 items 6 and the `uncleanStartBlock`
+#     contract; arbitration reads `actual-size` and treats failure as 0).
+#
+# Hard boundaries:
+#   - The binary path is INJECTED. This crate never resolves `qemu-img` via
+#     `$PATH` and never calls the vb-paths resolver itself — callers pass the
+#     staged binary resolved by `vb_paths::Paths::qemuImgPath` (staged-only,
+#     typed throw when missing; ARCHITECTURE.md §7 "bundle, don't assume").
+#   - Every spawn clears the inherited environment (`.env_clear()`) so no
+#     proxy variables (HTTP_PROXY/…) can leak into the child.
+#   - Every call is deadline-bounded (per-call timeout, child killed on
+#     expiry; RS-04 explicit deadlines).
+#
+# Standalone crate by design (same pattern as vb-hash): this manifest declares
+# its own (empty) `[workspace]` table so building/testing here cannot touch
+# engine-rs/Cargo.toml or its lockfile. The RS-07 `unsafe_code = "forbid"`
+# lint is re-declared locally.
+#
+# Dependencies (RS-11 justification; docs/rewrite/spike-dependencies.md):
+#   - tokio `=1.55.0` — pinned exactly (spike §3.1 ADOPT; advisory pins §9).
+#     Feature-minimal: `process` (§8.1 ADOPT — tokio::process is the approved
+#     child-process layer; QEMU-child lifetime/reaping on win32 is a required
+#     runtime spike, §10), `rt`/`time` (the per-call timeout driver),
+#     `io-util` (pipe reads inside `wait_with_output`), `macros` (`#[tokio::test]`,
+#     `join!`). No `net`, no `rt-multi-thread`: one short-lived call at a time.
+#   - vb-model (path) — the workspace's hand-rolled JSON value parser
+#     (`vb_model::json`, spike §4 "keep as-is"): the `info` stdout is a flat
+#     JSON document and the tolerant parser mirrors the TS `JSON.parse`
+#     surface. No serde_json anywhere (V8-compatibility contract).
+[package]
+name = "vb-qemu-img"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox adapter for the staged qemu-img binary: image info JSON, overlay create with backing file, and check for dirty-overlay gating."
+
+[dependencies]
+tokio = { version = "=1.55.0", features = ["rt", "process", "io-util", "time", "macros"] }
+vb-model = { path = "../vb-model" }
+
+[lints]
+workspace = true

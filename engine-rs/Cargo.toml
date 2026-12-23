@@ -42,6 +42,7 @@ members = [
     "crates/vb-qmp-io",
     "crates/vb-share-fs",
     "crates/vb-webdav",
+    "crates/vb-qemu-img",
 ]
 
 [workspace.package]
