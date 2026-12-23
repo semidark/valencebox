@@ -253,6 +253,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-qmp-io"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "vb-model",
+ "vb-qmp",
+ "vb-qmpclient",
+]
+
+[[package]]
 name = "vb-qmpclient"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,49 @@
+# vb-qmp-io — tokio transport adapter for the vb-qmpclient `Transport` trait,
+# plus the async run loop that drives the QMP session machine.
+#
+# This is the layer `vb-qmpclient/src/lib.rs` deliberately leaves to its
+# caller: "The real chardev/QMP-socket adapter implements `Transport` and
+# supplies the clock; it is deliberately not part of this crate." It owns the
+# real socket (Unix domain socket or loopback TCP — the two control-socket
+# shapes the TS oracle implements via `net.createConnection`,
+# `sandbox/src/core/qmp.ts:28/:32`), the UTF-8 chunking the TS client gets
+# from `sock.setEncoding("utf8")` (`qmp.ts:65`), and an async run loop that
+# mirrors `connectRetry` (`qmp.ts:35-53`) end to end. Framing, id correlation
+# and command lifecycle stay in `vb-qmp`/`vb-qmpclient` (design A: this crate
+# reuses the tested `QmpClient` machine rather than re-implementing it).
+#
+# Standalone package by design: the engine-rs workspace manifest is NOT
+# modified for this crate. `[workspace]` (empty) detaches this directory from
+# the parent workspace so building/testing here cannot touch engine-rs
+# Cargo.toml or its lockfile (same pattern as vb-hash/vb-qmpclient).
+#
+# Dependencies are deliberately minimal and justified (RUST-STANDARDS.md
+# RS-11); full adoption evidence in docs/rewrite/spike-dependencies.md §3.1:
+#   - tokio =1.55.0 (pinned per the spike: floor ≥1.55.0 clears RUSTSEC-
+#     2026-0384 (1.54.0-only Interval UAF), -0386, 2025-0023; MIT; MSRV 1.85
+#     ≤ 1.93.1). Feature-minimal for THIS crate: `rt` (current-thread runtime
+#     for the spawned run loop + `Handle::try_current`), `net`
+#     (UnixStream/TcpStream), `time` (connect/attempt deadlines, backoff
+#     sleeps, pump tick), `sync` (bounded command/event channels, oneshot
+#     submit replies), `macros` (`select!`). The worker layer's broader
+#     feature set (`rt-multi-thread`, `process`, `io-util`, `signal`) is NOT
+#     enabled here — nothing in this crate uses it.
+#   - vb-model / vb-qmp / vb-qmpclient — path deps on the pure state machines
+#     this crate adapts (JSON values, session, client machine + Transport
+#     trait). No other third-party crates.
+[package]
+name = "vb-qmp-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "tokio transport adapter for the vb-qmpclient Transport trait (Unix/TCP QMP sockets) plus the async run loop: connect-retry mirroring qmp.ts connectRetry, typed IoEvents, bounded command/event queues."
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { version = "=1.55.0", features = ["rt", "net", "time", "sync", "macros"] }
+vb-model = { path = "../vb-model" }
+vb-qmp = { path = "../vb-qmp" }
+vb-qmpclient = { path = "../vb-qmpclient" }

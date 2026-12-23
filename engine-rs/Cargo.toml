@@ -39,6 +39,7 @@ members = [
     "crates/vb-sharefs",
     "crates/vb-serial",
     "crates/vb-share-http",
+    "crates/vb-qmp-io",
 ]
 
 [workspace.package]

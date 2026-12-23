@@ -1,0 +1,232 @@
+//! `QmpTransport` direct coverage: the sync `Transport` facade, the
+//! in-runtime connect guard, UTF-8 chunking across split reads, EOF and
+//! invalid-UTF-8 fail-closed behaviour, the RS-05 write-buffer bound and
+//! `connect_async` idempotence.
+//!
+//! Fake peers are loopback std threads only — no QEMU, no guest, no VM
+//! (this crate never spawns processes; RS-07).
+
+#![cfg(unix)]
+
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use vb_qmp_io::{QmpEndpoint, QmpTransport, WRITE_BUFFER_CAP};
+// The `Transport` trait is deliberately NOT re-exported by vb-qmp-io; the
+// integration tests import it from vb-qmpclient (a regular dependency).
+use vb_qmpclient::transport::{Transport, TransportError};
+
+static SOCKET_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A unique temp-socket path for this test run (pid + counter keeps
+/// parallel test binaries from colliding).
+fn temp_socket_path(tag: &str) -> PathBuf {
+    let n = SOCKET_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("vb-qmp-io-{tag}-{pid}-{n}.sock"))
+}
+
+/// Removes the socket file when the test ends.
+struct SocketCleanup(PathBuf);
+
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Poll `read` until it yields data or fails (`Ok(None)` = "nothing yet";
+/// non-blocking streams return that between arrivals).
+fn poll_read(tr: &mut QmpTransport) -> Result<Option<String>, TransportError> {
+    const MAX_POLLS: u32 = 200;
+    for _ in 0..MAX_POLLS {
+        match tr.read() {
+            Ok(Some(chunk)) => return Ok(Some(chunk)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(err) => return Err(err),
+        }
+    }
+    panic!("read never settled after {MAX_POLLS} polls");
+}
+
+/// The sync facade outside any runtime: connect (temp-runtime bounded),
+/// write/read an echo, close twice (idempotent, TS `sock?.destroy()`),
+/// read-after-close fails.
+#[test]
+fn sync_facade_connect_echo_and_close() {
+    let path = temp_socket_path("sync-facade");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).expect("read request");
+        stream.write_all(&buf[..n]).expect("echo");
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect outside a runtime");
+    assert!(tr.is_connected());
+    tr.write("ping\n").expect("write");
+    assert_eq!(
+        poll_read(&mut tr).expect("read echo").as_deref(),
+        Some("ping\n")
+    );
+    tr.close();
+    tr.close(); // idempotent
+    assert!(!tr.is_connected());
+    assert_eq!(tr.read().unwrap_err().message(), "QMP transport closed");
+    peer.join().expect("peer thread");
+}
+
+/// Inside a tokio runtime, the sync `connect` facade fails closed and
+/// points at `connect_async` (a blocking connect would stall the reactor).
+#[test]
+fn connect_inside_runtime_points_at_connect_async() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async {
+        let mut tr = QmpTransport::new(QmpEndpoint::Unix(PathBuf::from(
+            "/nonexistent/vb-qmp-io-runtime-guard.sock",
+        )));
+        let err = tr.connect().unwrap_err();
+        assert!(
+            err.message().contains("connect_async"),
+            "guard should direct callers to connect_async, got: {}",
+            err.message()
+        );
+    });
+}
+
+/// A multi-byte code point split across two socket reads: the 0xC3 lead
+/// byte is held until 0xA9 arrives, then decoded as one "é" (TS
+/// `sock.setEncoding("utf8")` buffering, `qmp.ts:65`).
+#[test]
+fn utf8_tail_split_across_reads_is_held_until_complete() {
+    let path = temp_socket_path("utf8-tail");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.write_all(&[0xC3]).expect("lead byte");
+        std::thread::sleep(Duration::from_millis(50));
+        stream.write_all(&[0xA9]).expect("trail byte");
+        let mut buf = [0u8; 16];
+        while stream.read(&mut buf).unwrap_or(0) > 0 {}
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect");
+    let chunk = poll_read(&mut tr).expect("read after tail completes");
+    assert_eq!(chunk.as_deref(), Some("é"));
+    tr.close();
+    peer.join().expect("peer thread");
+}
+
+/// A byte that can never be valid UTF-8 fails closed (no silent
+/// replacement characters on the control path).
+#[test]
+fn invalid_utf8_fails_closed() {
+    let path = temp_socket_path("invalid-utf8");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.write_all(&[0xFF]).expect("invalid byte");
+        let mut buf = [0u8; 16];
+        while stream.read(&mut buf).unwrap_or(0) > 0 {}
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect");
+    let err = poll_read(&mut tr).unwrap_err();
+    assert_eq!(err.message(), "QMP stream contained invalid UTF-8");
+    tr.close();
+    peer.join().expect("peer thread");
+}
+
+/// A peer that accepts and immediately drops: the next read sees EOF and
+/// fails with the connection-closed error (TS socket `close`, `qmp.ts:68`).
+#[test]
+fn peer_close_surfaces_as_connection_closed() {
+    let path = temp_socket_path("peer-close");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        drop(stream); // accept and drop: EOF on the next read
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect");
+    let err = poll_read(&mut tr).unwrap_err();
+    assert_eq!(err.message(), "QMP connection closed");
+    tr.close();
+    peer.join().expect("peer thread");
+}
+
+/// A single request line larger than the RS-05 write bound fails before
+/// touching the socket (a peer that stops reading cannot grow the buffer).
+#[test]
+fn write_buffer_cap_rejects_oversized_lines() {
+    let path = temp_socket_path("write-cap");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        // Hold the connection open but never read.
+        let mut buf = [0u8; 16];
+        while stream.read(&mut buf).unwrap_or(0) > 0 {}
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect");
+    let oversized = "x".repeat(WRITE_BUFFER_CAP + 1024);
+    let err = tr.write(&oversized).unwrap_err();
+    assert_eq!(err.message(), "QMP write buffer exceeded 65536 bytes");
+    tr.close();
+    peer.join().expect("peer thread");
+}
+
+/// `connect_async` on an already-connected transport is `Ok(())` — the run
+/// loop's phase 2 hands an already-up transport to the client machine,
+/// whose first pump must not open a second socket.
+#[test]
+fn connect_async_is_idempotent() {
+    let path = temp_socket_path("idempotent");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 16];
+        while stream.read(&mut buf).unwrap_or(0) > 0 {}
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async {
+        let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+        tr.connect_async(Duration::from_secs(2))
+            .await
+            .expect("first connect_async");
+        tr.connect_async(Duration::from_secs(2))
+            .await
+            .expect("second connect_async (idempotent)");
+        assert!(tr.is_connected());
+        tr.close();
+    });
+    peer.join().expect("peer thread");
+}
