@@ -1,0 +1,450 @@
+//! The tokio server: loopback listener, bounded accept loop, and the
+//! per-connection driver that stitches the pure crates together.
+//!
+//! # Per-connection pipeline
+//!
+//! ```text
+//! TcpStream ─read chunks─▶ vb_share::request::RequestParser (framing)
+//!                              │ ParsedRequest
+//!                              ▼
+//!            vb_share::policy::evaluate (auth → raw path → method → Depth →
+//!                              │          normalize; the http-share.ts order)
+//!                              ▼ Allowed{path}          ▼ Refused(err)
+//!            vb_sharefs::ShareFs::handle        response::from_share_error
+//!                              │ Outcome
+//!                              ▼
+//!            response::from_outcome ─serialize─▶ write_all ─▶ keep-alive loop
+//! ```
+//!
+//! # tokio API facts (verified via Context7, docs.rs/tokio 1.55)
+//!
+//! - `TcpListener::bind`/`accept` (`tokio::net`), accept is cancel-safe in
+//!   `select!`;
+//! - `AsyncReadExt::read` / `AsyncWriteExt::write_all` (`tokio::io::io-util`);
+//! - `tokio::spawn` + `JoinSet` for the bounded task pool, `Semaphore`
+//!   (`acquire_owned`) for the connection bound, `Notify` + `AtomicBool` for
+//!   the shutdown broadcast (task cancellation drops losing `select!`
+//!   branches, which is what makes the drain prompt).
+//!
+//! # Bounds and shutdown (RS-04/RS-05)
+//!
+//! - At most [`DEFAULT_MAX_CONNECTIONS`] connections are served at once
+//!   (configurable); excess clients wait in the kernel accept queue.
+//! - A connection idle for [`DEFAULT_IDLE_TIMEOUT`] is closed (configurable).
+//!   The TS oracle sets no timeout; this is bounded-resource hardening for
+//!   the worker context.
+//! - `ShareHttpServer::shutdown` triggers the broadcast, stops accepting,
+//!   and drains in-flight connection tasks; every task re-checks the flag at
+//!   its next checkpoint (between reads, inside reads via `select!`, and
+//!   before each response), so the drain is prompt — it does not wait out
+//!   idle deadlines.
+//!
+//! # Fail-closed choices (documented deviations)
+//!
+//! - **Parse errors answer 400 and close** the connection: the codec
+//!   contract is that a broken head is never re-parsed (source stack
+//!   behaviour).
+//! - **Accept errors stop the listener** (except `Interrupted`): there is no
+//!   logger here to retry against; the worker layer observes a dead share
+//!   and owns the restart decision.
+//! - **MKCOL with a body is 415** before the service (`nephele/dist/Methods/
+//!   MKCOL.js`; `ShareFs::handle` docs pin it as wire-layer behavior).
+//! - **The share fs lock recovers from poisoning** (`into_inner`): the
+//!   service is total, pure logic; a poisoned lock would otherwise take the
+//!   whole share down over one connection's panic.
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
+
+use vb_share::config::ShareConfig;
+use vb_share::method::WebDavMethod;
+use vb_share::policy::{self, PolicyOutcome, PolicyRequest};
+use vb_share::request::{HttpVersion, ParsedRequest, RequestParser, RequestParseError};
+use vb_sharefs::model::PropfindDepth;
+use vb_sharefs::service::ShareFs;
+use vb_sharefs::store::MemStore;
+
+use crate::response::{self, ConnMode, Response};
+
+/// Default per-connection idle deadline (RS-04): a connection that exchanges
+/// no bytes for this long is closed.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default maximum number of simultaneously served connections (RS-05).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+
+/// Per-connection read buffer (8 KiB; request bodies are fully buffered by
+/// the codec — see the crate docs on streaming).
+const READ_BUF_SIZE: usize = 8 * 1024;
+
+/// State shared by every connection task.
+#[derive(Clone)]
+struct Shared {
+    config: ShareConfig,
+    /// `ShareFs::handle` is `&mut self` and synchronous/fast (in-memory
+    /// store), so a plain std mutex held only for the dispatch is correct;
+    /// no await happens under the lock. A future filesystem store would want
+    /// a spawn-blocking or `tokio::sync::Mutex` strategy instead (future
+    /// milestone).
+    fs: Arc<std::sync::Mutex<ShareFs<MemStore>>>,
+    idle_timeout: Duration,
+}
+
+/// The share HTTP server configuration + builder.
+///
+/// Construct with [`ShareHttp::new`] (fw_cfg [`ShareConfig`]) and bind with
+/// [`ShareHttp::bind`] (explicit address, loopback enforced) or
+/// [`ShareHttp::bind_loopback`] (the fw_cfg port on `127.0.0.1` — the exact
+/// product wiring).
+#[derive(Clone, Debug)]
+pub struct ShareHttp {
+    config: ShareConfig,
+    store: MemStore,
+    idle_timeout: Duration,
+    max_connections: usize,
+}
+
+impl ShareHttp {
+    /// A server for `config` over a fresh in-memory store.
+    #[must_use]
+    pub fn new(config: ShareConfig) -> Self {
+        Self {
+            config,
+            store: MemStore::new(),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+        }
+    }
+
+    /// Override the per-connection idle deadline ([`DEFAULT_IDLE_TIMEOUT`]).
+    #[must_use]
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Override the simultaneous-connection bound ([`DEFAULT_MAX_CONNECTIONS`]).
+    #[must_use]
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections;
+        self
+    }
+
+    /// Bind `addr` (an explicit `IP:PORT`) and start serving.
+    ///
+    /// **Loopback is enforced**: the share is a host-internal service reached
+    /// by the guest through the mux tunnel, never a network-facing listener
+    /// (strict containment; `http-share.ts` hard-codes `127.0.0.1`). A port
+    /// of `0` lets the OS assign one (read it back via
+    /// [`ShareHttpServer::local_addr`]).
+    pub async fn bind(self, addr: &str) -> io::Result<ShareHttpServer> {
+        let addr: SocketAddr = addr.parse().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bind address must be an explicit IP:PORT (e.g. 127.0.0.1:0)",
+            )
+        })?;
+        if !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the share binds loopback addresses only (strict containment)",
+            ));
+        }
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+
+        let shutdown = ShutdownHandle::new();
+        let shared = Arc::new(Shared {
+            config: self.config,
+            fs: Arc::new(std::sync::Mutex::new(ShareFs::new(self.store))),
+            idle_timeout: self.idle_timeout,
+        });
+        let join = tokio::spawn(run_listener(
+            shared,
+            listener,
+            shutdown.clone(),
+            self.max_connections.max(1),
+        ));
+        Ok(ShareHttpServer { local_addr, shutdown, join: Some(join) })
+    }
+
+    /// Bind the fw_cfg port on `127.0.0.1` — the product's wiring
+    /// (`http-share.ts`: `server.listen(port, "127.0.0.1")`).
+    pub async fn bind_loopback(self) -> io::Result<ShareHttpServer> {
+        let addr = crate::fwcfg::loopback_bind_address(self.config.port);
+        self.bind(&addr).await
+    }
+}
+
+/// A bound, running share server.
+///
+/// Dropping it triggers shutdown and aborts the accept loop (best effort);
+/// call [`ShareHttpServer::shutdown`] for the graceful path.
+pub struct ShareHttpServer {
+    local_addr: SocketAddr,
+    shutdown: ShutdownHandle,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ShareHttpServer {
+    /// The address the listener is actually bound to (useful with port `0`).
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// A cheap handle that triggers shutdown (hand it to a supervisor/IPC
+    /// layer without owning the server).
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// Graceful shutdown: stop accepting, let in-flight connection tasks
+    /// finish (they honor the shutdown flag at their next checkpoint), and
+    /// wait for the accept loop to drain.
+    pub async fn shutdown(mut self) {
+        self.shutdown.trigger();
+        if let Some(handle) = self.join.take() {
+            // A panicked accept loop surfaces as a JoinError; there is no
+            // logger in this crate, and the worker layer owns restart
+            // decisions, so the failure is intentionally not propagated.
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for ShareHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.trigger();
+        if let Some(handle) = self.join.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// A cloneable shutdown signal: `trigger` wakes every `wait` (the flag makes
+/// the broadcast race-free even for waiters that register mid-trigger).
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl ShutdownHandle {
+    fn new() -> Self {
+        Self { flag: Arc::new(AtomicBool::new(false)), notify: Arc::new(Notify::new()) }
+    }
+
+    /// Signal every connection and the accept loop to stop. Idempotent.
+    pub fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether [`ShutdownHandle::trigger`] has been called.
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Wait until shutdown is triggered (for `select!` branches).
+    pub async fn wait(&self) {
+        loop {
+            if self.is_triggered() {
+                return;
+            }
+            // Register the waiter *before* re-checking the flag: a trigger
+            // landing between the two steps must not be missed (a bare
+            // `notified().await` can, because `notify_waiters` stores no
+            // permit for future waiters).
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_triggered() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The accept loop: bounded spawns, shutdown-aware, drains on exit.
+async fn run_listener(
+    shared: Arc<Shared>,
+    listener: TcpListener,
+    shutdown: ShutdownHandle,
+    max_connections: usize,
+) {
+    let semaphore = Arc::new(Semaphore::new(max_connections));
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    loop {
+        if shutdown.is_triggered() {
+            break;
+        }
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    // No logger here to retry against: an accept failure
+                    // stops the listener (fail-closed; the worker layer
+                    // owns restart decisions).
+                    Err(_) => break,
+                };
+                // Bounded concurrency (RS-05): hold a permit for the
+                // connection's lifetime — but never let the permit wait
+                // swallow the shutdown signal.
+                let permit = tokio::select! {
+                    acquired = Arc::clone(&semaphore).acquire_owned() => match acquired {
+                        Ok(permit) => permit,
+                        Err(_) => break, // semaphore dropped; nothing to spawn
+                    },
+                    _ = shutdown.wait() => break,
+                };
+                let conn = Arc::clone(&shared);
+                let handle = shutdown.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    serve_connection(conn, stream, handle).await;
+                });
+            }
+            _ = shutdown.wait() => break,
+        }
+    }
+    // Graceful drain: connection tasks honor the shutdown flag at every
+    // checkpoint (between reads, inside reads, before responses), so this
+    // completes promptly instead of waiting out idle deadlines.
+    while tasks.join_next().await.is_some() {}
+}
+
+/// One connection: framed requests in, policy-checked responses out, until
+/// the client closes, the deadline hits, or shutdown is triggered.
+async fn serve_connection(shared: Arc<Shared>, mut stream: TcpStream, shutdown: ShutdownHandle) {
+    let mut parser = RequestParser::new();
+    let mut buf = [0u8; READ_BUF_SIZE];
+    loop {
+        if shutdown.is_triggered() {
+            return;
+        }
+        // The shutdown branch cancels a blocked read (select! drops the
+        // loser), which is what keeps the drain prompt.
+        let outcome = tokio::select! {
+            outcome = read_request(&mut stream, &mut parser, &mut buf, shared.idle_timeout) => outcome,
+            _ = shutdown.wait() => return,
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            // The peer died mid-read; nothing left to serve.
+            Err(_) => return,
+        };
+        match outcome {
+            ReadOutcome::Request(req) => {
+                let mode = if request_wants_close(&req) { ConnMode::Close } else { ConnMode::KeepAlive };
+                let response = handle_request(&shared, &req, mode);
+                if stream.write_all(&response.serialize()).await.is_err() {
+                    return;
+                }
+                if mode == ConnMode::Close {
+                    return;
+                }
+            }
+            ReadOutcome::ParseError(err) => {
+                // 400 + close: the codec contract — a broken head is never
+                // re-parsed on this connection.
+                let response = response::from_parse_error(&err, ConnMode::Close);
+                let _ = stream.write_all(&response.serialize()).await;
+                return;
+            }
+            ReadOutcome::Eof | ReadOutcome::Idle => return,
+        }
+    }
+}
+
+/// What one `read_request` call yielded.
+enum ReadOutcome {
+    /// A complete request (head + `Content-Length` body) was framed.
+    Request(ParsedRequest),
+    /// The buffered head is malformed; the connection must die (400 + close).
+    ParseError(RequestParseError),
+    /// The peer closed (EOF).
+    Eof,
+    /// The idle deadline elapsed before a complete request arrived.
+    Idle,
+}
+
+/// Read + frame requests until one is complete, the peer closes, the idle
+/// deadline hits, or a read fails.
+async fn read_request(
+    stream: &mut TcpStream,
+    parser: &mut RequestParser,
+    buf: &mut [u8],
+    idle_timeout: Duration,
+) -> io::Result<ReadOutcome> {
+    loop {
+        // Yield an already-buffered (pipelined) request first; a broken
+        // buffered head is reported immediately.
+        match parser.try_parse() {
+            Ok(Some(request)) => return Ok(ReadOutcome::Request(request)),
+            Ok(None) => {}
+            Err(err) => return Ok(ReadOutcome::ParseError(err)),
+        }
+        let n = tokio::select! {
+            read = stream.read(buf) => read?,
+            // The deadline restarts per received chunk: activity (even
+            // partial) keeps the connection alive; silence kills it.
+            _ = tokio::time::sleep(idle_timeout) => return Ok(ReadOutcome::Idle),
+        };
+        if n == 0 {
+            return Ok(ReadOutcome::Eof);
+        }
+        parser.feed(&buf[..n]);
+    }
+}
+
+/// Keep-alive decision, per HTTP version semantics: HTTP/1.0 connections
+/// close unless `Connection: keep-alive` is present; HTTP/1.1 connections
+/// keep alive unless `Connection: close` is.
+fn request_wants_close(req: &ParsedRequest) -> bool {
+    let connection = req.headers.get("Connection").map(str::to_ascii_lowercase);
+    match (req.http_version, connection) {
+        (HttpVersion::V1_0, Some(connection)) => !connection.contains("keep-alive"),
+        (HttpVersion::V1_0, None) => true,
+        (HttpVersion::V1_1, Some(connection)) => connection.contains("close"),
+        (HttpVersion::V1_1, None) => false,
+    }
+}
+
+/// Policy + service dispatch for one request → wire response.
+fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Response {
+    // MKCOL with a body is refused by the wire layer before the service
+    // (`nephele/dist/Methods/MKCOL.js`; `ShareFs::handle` docs pin it).
+    if req.method == WebDavMethod::Mkcol && !req.body.is_empty() {
+        return response::unsupported_media_type(mode);
+    }
+
+    let policy_request = PolicyRequest::from_parsed(req);
+    match policy::evaluate(&shared.config, &policy_request) {
+        PolicyOutcome::Allowed { path, .. } => {
+            // The policy layer has already validated Depth for the methods
+            // that carry semantics; `from_header` defaults a missing header
+            // to infinity (source behaviour), and any unparseable value
+            // (ignored by the policy for other methods) falls back to it.
+            let depth =
+                PropfindDepth::from_header(req.headers.get("Depth")).unwrap_or(PropfindDepth::Infinity);
+            let outcome = {
+                let mut fs = shared.fs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                fs.handle(&req.method, &path, depth, Some(&req.body))
+            };
+            response::from_outcome(&outcome, mode)
+        }
+        PolicyOutcome::Refused(err) => response::from_share_error(&err, mode),
+    }
+}

@@ -1,0 +1,50 @@
+# vb-share-http — REAL tokio HTTP/1.1 server for the ValenceBox WebDAV share.
+#
+# The transport half of the share (ARCHITECTURE.md §3 "Worker services →
+# share", transport half): a tokio TcpListener bound to 127.0.0.1 that feeds
+# every accepted connection through the pure, already-verified crates:
+#
+#   vb-share    RequestParser (framing) + policy::evaluate (auth → raw path →
+#               method → Depth → normalize, the http-share.ts oracle order)
+#   vb-sharefs  ShareFs CRUD outcomes (exact oracle status codes + BodyClass)
+#   this crate  connection IO, response construction, bounded concurrency,
+#               graceful shutdown, fw_cfg config loading
+#
+# Dependency choice follows docs/rewrite/spike-dependencies.md §3.1/§5.1:
+# hand-rolled HTTP/1.1 on tokio (hyper is HOLD). tokio is pinned at the
+# spike's advisory floor `=1.55.0` (RS-11; §9 table). Features are the
+# minimal set this server needs: net (TcpListener), io-util
+# (AsyncReadExt/AsyncWriteExt), sync (Semaphore, Mutex-adjacent Notify,
+# JoinSet lives in rt), rt-multi-thread (worker-service concurrency), macros
+# (#[tokio::test]), time (per-connection idle deadline, RS-04).
+#
+# vb-webdav (the XML codec) is deliberately NOT wired yet: the crate is
+# mid-construction and does not compile; the 207 body here is a minimal
+# placeholder with a documented seam (see src/multistatus.rs TODO).
+#
+# One self-contained empty [workspace] table: this crate builds standalone
+# and does NOT join the engine-rs workspace (same pattern as vb-webdav).
+[package]
+name = "vb-share-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox WebDAV share HTTP/1.1 server (tokio transport over vb-share/vb-sharefs)"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Spike pin floor: tokio =1.55.0 clears every advisory-db entry for the
+# package (docs/rewrite/spike-dependencies.md §3.1/§9).
+tokio = { version = "=1.55.0", features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "macros",
+] }
+vb-share = { path = "../vb-share" }
+vb-sharefs = { path = "../vb-sharefs" }

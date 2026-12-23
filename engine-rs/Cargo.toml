@@ -38,6 +38,7 @@ members = [
     "crates/vb-log",
     "crates/vb-sharefs",
     "crates/vb-serial",
+    "crates/vb-share-http",
 ]
 
 [workspace.package]

@@ -1,0 +1,270 @@
+//! HTTP/1.1 response construction: status line + headers + body bytes, and
+//! the mapping from pure-crate outcomes (`vb_sharefs::Outcome`,
+//! `vb_share::error::ShareError`) to wire responses.
+//!
+//! Framing is strict HTTP/1.1 (CRLF, `Content-Length` on every response that
+//! may have a body, no chunked — the codec rejects `Transfer-Encoding`
+//! inbound, so nothing chunked goes out either). Keep-alive decisions belong
+//! to the connection driver ([`crate::server`]), which passes them in as a
+//! [`ConnMode`].
+//!
+//! # Placeholder deviations (documented; parity is a follow-up)
+//!
+//! - **Reason phrases / bodies**: the oracle (express + nephele) answers
+//!   errors with HTML bodies and derives `Content-Type` from file extensions;
+//!   this server sends short `text/plain` bodies and no `Content-Type` for
+//!   file GETs (davfs2 consumes status codes; it re-derives types locally).
+//!   TODO(oracle parity): HTML error bodies + extension-derived MIME.
+//! - **HEAD `Content-Length`**: node answers HEAD with the file's real
+//!   `Content-Length`; this server sends `Content-Length: 0` (valid HTTP/1.1;
+//!   davfs2 does not rely on it). TODO(oracle parity).
+//! - **OPTIONS `Allow`**: the oracle's 200 carries an `Allow` list; the pure
+//!   crates leave `Allow` construction to the wire layer but pin no list.
+//!   Minimal response omits it (davfs2 probes capabilities via the status
+//!   line). TODO(oracle parity) once the routed-method set is frozen.
+use vb_share::error::ShareError;
+use vb_share::request::RequestParseError;
+use vb_sharefs::model::{BodyClass, Outcome};
+
+use crate::multistatus::render_multistatus;
+
+/// Keep-alive decision for one response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnMode {
+    /// Send `Connection: keep-alive` (HTTP/1.1 default; the driver only
+    /// chooses this when the request allows a follow-up on the same socket).
+    KeepAlive,
+    /// Send `Connection: close` and shut the socket down after flushing.
+    Close,
+}
+
+/// A fully constructed HTTP/1.1 response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+    pub mode: ConnMode,
+}
+
+impl Response {
+    /// Serialize to wire bytes (status line + `Connection` + headers +
+    /// blank line + body).
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128 + self.body.len());
+        out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", self.status, reason_phrase(self.status)).as_bytes());
+        // The connection decision travels on the wire (HTTP/1.1: `close`
+        // must be explicit; `keep-alive` is the default but sent for
+        // clarity).
+        let connection = match self.mode {
+            ConnMode::KeepAlive => "keep-alive",
+            ConnMode::Close => "close",
+        };
+        out.extend_from_slice(format!("Connection: {connection}\r\n").as_bytes());
+        for (name, value) in &self.headers {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// The status-line reason phrase. Subset of `nephele/dist/HTTPStatusMessages.js`
+/// covering every status this server can produce (plus the RFC 7231 ones the
+/// pure crates map). Unknown codes fall back to an empty phrase — the status
+/// line stays valid (`HTTP/1.1 <code> ` would be malformed, so unknown codes
+/// get "Unknown" instead).
+#[must_use]
+pub fn reason_phrase(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        207 => "Multi-Status",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        415 => "Unsupported Media Type",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        507 => "Insufficient Storage",
+        _ => "Unknown",
+    }
+}
+
+/// Minimal `text/plain` error body (placeholder; see module docs).
+fn text_body(status: u16) -> Vec<u8> {
+    format!("{}\n", reason_phrase(status)).into_bytes()
+}
+
+fn base(status: u16, mode: ConnMode) -> Response {
+    Response { status, headers: vec![], body: vec![], mode }
+}
+
+/// Map a [`ShareError`] (policy refusal) to its wire response. 401s carry
+/// the authenticator's `WWW-Authenticate` challenge; every other status
+/// gets a minimal body.
+#[must_use]
+pub fn from_share_error(err: &ShareError, mode: ConnMode) -> Response {
+    let mut resp = base(err.status(), mode);
+    resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
+    if let Some(challenge) = err.www_authenticate() {
+        resp.headers.push(("WWW-Authenticate", challenge.to_string()));
+    }
+    resp.body = text_body(err.status());
+    set_content_length(&mut resp);
+    resp
+}
+
+/// Map a codec failure to its wire response: 400, minimal body. The
+/// connection driver closes the socket after this (the codec contract: a
+/// broken head is never re-parsed).
+#[must_use]
+pub fn from_parse_error(_err: &RequestParseError, mode: ConnMode) -> Response {
+    let mut resp = base(400, mode);
+    resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
+    resp.body = text_body(400);
+    set_content_length(&mut resp);
+    resp
+}
+
+/// 415 for routed methods the wire layer refuses before the service (MKCOL
+/// with a body — `nephele/dist/Methods/MKCOL.js`; the service docs pin this
+/// as wire-layer behavior).
+#[must_use]
+pub fn unsupported_media_type(mode: ConnMode) -> Response {
+    let mut resp = base(415, mode);
+    resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
+    resp.body = text_body(415);
+    set_content_length(&mut resp);
+    resp
+}
+
+/// Map a [`vb_sharefs`] outcome to its wire response (status + body class →
+/// status line, headers, bytes).
+#[must_use]
+pub fn from_outcome(outcome: &Outcome, mode: ConnMode) -> Response {
+    let mut resp = base(outcome.status, mode);
+    match &outcome.body {
+        BodyClass::GetFile { contents } => match contents {
+            // GET of a file: 200 + bytes. (A 200 with `None` is HEAD — the
+            // service strips contents for HEAD; see BodyClass docs.)
+            Some(bytes) => {
+                resp.body = bytes.clone();
+                set_content_length(&mut resp);
+            }
+            // 204 (collection GET/HEAD) must not carry a body or
+            // Content-Length (RFC 9110 §6.4); 200-with-no-body is HEAD →
+            // Content-Length: 0 (TODO(oracle parity): real length).
+            None if resp.status == 204 => {}
+            None => {
+                set_content_length(&mut resp);
+            }
+        },
+        BodyClass::Created => set_content_length(&mut resp),
+        // 204: no body, no Content-Length.
+        BodyClass::PutOk => {}
+        BodyClass::Multistatus { entries } => {
+            let xml = render_multistatus(entries);
+            resp.headers.push(("Content-Type", "application/xml; charset=utf-8".to_string()));
+            resp.body = xml.into_bytes();
+            set_content_length(&mut resp);
+        }
+        BodyClass::Options => set_content_length(&mut resp),
+        BodyClass::BadRequest
+        | BodyClass::Forbidden
+        | BodyClass::NotFound
+        | BodyClass::MethodNotAllowed
+        | BodyClass::Conflict
+        | BodyClass::NotImplemented
+        | BodyClass::Internal => {
+            resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
+            resp.body = text_body(resp.status);
+            set_content_length(&mut resp);
+        }
+    }
+    resp
+}
+
+/// `Content-Length` for every response that may carry a body — except 204,
+/// which must never include it (RFC 9110).
+fn set_content_length(resp: &mut Response) {
+    if resp.status == 204 {
+        return;
+    }
+    let len = resp.body.len();
+    resp.headers.push(("Content-Length", len.to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vb_sharefs::model::{Entry, EntryKind};
+
+    #[test]
+    fn status_line_shape() {
+        let resp = from_outcome(&Outcome::created(), ConnMode::KeepAlive);
+        let bytes = resp.serialize();
+        let text = String::from_utf8(bytes).expect("ascii");
+        assert!(text.starts_with("HTTP/1.1 201 Created\r\n"));
+        assert!(text.contains("Content-Length: 0\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn outcome_204_omits_content_length() {
+        let resp = from_outcome(&Outcome::put_ok(), ConnMode::Close);
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(!text.contains("Content-Length"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn multistatus_body_is_xml_with_length() {
+        let entries = vec![Entry { url: "/".to_string(), kind: EntryKind::Collection }];
+        let resp = from_outcome(&Outcome::multistatus(entries), ConnMode::KeepAlive);
+        assert_eq!(resp.status, 207);
+        let text = String::from_utf8(resp.serialize()).expect("utf8");
+        assert!(text.contains("Content-Type: application/xml; charset=utf-8\r\n"));
+        assert!(text.contains("<multistatus xmlns=\"DAV:\">"));
+    }
+
+    #[test]
+    fn unauthorized_carries_www_authenticate() {
+        let err = ShareError::Unauthorized("You must authenticate to access this server.".to_string());
+        let resp = from_share_error(&err, ConnMode::Close);
+        assert_eq!(resp.status, 401);
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.contains("WWW-Authenticate: Basic realm=\"ValenceBox Workspace\", charset=\"UTF-8\"\r\n"));
+    }
+
+    #[test]
+    fn parse_error_is_400() {
+        let resp = from_parse_error(&RequestParseError::RequestLineMalformed, ConnMode::Close);
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8(resp.serialize()).expect("ascii").starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    #[test]
+    fn get_file_200_carries_bytes() {
+        let outcome = Outcome::get_file(200, Some(b"hello".to_vec()));
+        let resp = from_outcome(&outcome, ConnMode::KeepAlive);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.contains("Content-Length: 5\r\n"));
+    }
+}
