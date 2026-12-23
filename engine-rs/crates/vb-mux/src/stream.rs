@@ -260,7 +260,7 @@ impl StreamRegistry {
     /// New registry for the given role. Host allocates odd ids from 1,
     /// guest even ids from 2.
     #[must_use]
-    pub const fn new(host: bool) -> StreamRegistry {
+    pub fn new(host: bool) -> StreamRegistry {
         StreamRegistry {
             streams: HashMap::new(),
             next_id: if host { 1 } else { 2 },
@@ -302,12 +302,12 @@ impl StreamRegistry {
 
     /// Look up a stream.
     #[must_use]
-    pub const fn get(&self, id: u32) -> Option<&Stream> {
+    pub fn get(&self, id: u32) -> Option<&Stream> {
         self.streams.get(&id)
     }
 
     /// Mutable stream lookup.
-    pub const fn get_mut(&mut self, id: u32) -> Option<&mut Stream> {
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut Stream> {
         self.streams.get_mut(&id)
     }
 

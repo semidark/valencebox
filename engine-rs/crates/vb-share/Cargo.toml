@@ -11,30 +11,12 @@
 #
 # One direct dependency: vb-model (path, for the tolerant fw_cfg share-config
 # JSON reader). No third-party crates.
-#
-# WORKSPACE INTEGRATION NOTE: this package is not yet listed in
-# engine-rs/Cargo.toml `[workspace] members` (that manifest is owned by
-# another work item). The empty [workspace] table below makes this manifest a
-# standalone workspace root so `cargo test --manifest-path
-# crates/vb-share/Cargo.toml` works today. When the integrator adds
-# "crates/vb-share" to the root members list, they must:
-#   1. delete the [workspace] and [workspace.lints.rust] tables below
-#      (a package cannot be both a member and its own workspace root),
-#   2. switch version/edition/rust-version/license to `*.workspace = true`,
-#   3. switch [lints] back to `workspace = true` (already set).
-[workspace]
-
 [package]
 name = "vb-share"
-version = "0.0.0"
-edition = "2021"
-rust-version = "1.93.1"
-license = "UNLICENSED"
-
-# Mirrors engine-rs/Cargo.toml [workspace.lints.rust] (RS-07) until workspace
-# integration flips this to `[lints] workspace = true` inheritance.
-[workspace.lints.rust]
-unsafe_code = "forbid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

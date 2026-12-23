@@ -82,7 +82,6 @@ struct PendingOpen {
 }
 
 /// The mux channel state machine.
-#[derive(Debug)]
 pub struct MuxChannel {
     role: Role,
     registry: StreamRegistry,
@@ -95,6 +94,22 @@ pub struct MuxChannel {
     last_ping_ms: u64,
     pending_opens: Vec<(u32, PendingOpen)>,
     open_handler: Option<Box<dyn FnMut(&str) -> Option<String>>>,
+}
+
+impl std::fmt::Debug for MuxChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The open handler is a closure and cannot be inspected.
+        f.debug_struct("MuxChannel")
+            .field("role", &self.role)
+            .field("registry", &self.registry)
+            .field("hello_seen", &self.hello_seen)
+            .field("closed", &self.closed)
+            .field("now_ms", &self.now_ms)
+            .field("last_pong_ms", &self.last_pong_ms)
+            .field("last_ping_ms", &self.last_ping_ms)
+            .field("pending_opens", &self.pending_opens)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MuxChannel {
@@ -137,7 +152,7 @@ impl MuxChannel {
     /// by QEMU while the guest port is closed). Guest role: ready by
     /// construction.
     #[must_use]
-    pub const fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.hello_seen || self.role == Role::Guest
     }
 
@@ -256,15 +271,16 @@ impl MuxChannel {
     /// stays with the caller — the send side blocks when credit is
     /// exhausted). Emits FIN-ready state via [`MuxChannel::stream_end`].
     pub fn stream_write(&mut self, id: u32, data: &[u8]) -> usize {
-        let Some(s) = self.registry.get_mut(id) else {
-            return 0;
+        let can_write = match self.registry.get(id) {
+            Some(s) => !s.fin_sent() && !s.is_reset(),
+            None => false,
         };
-        if s.fin_sent || s.is_reset() {
+        if !can_write {
             return 0;
         }
         let mut written = 0;
         while written < data.len() {
-            let n = s.take_credit(data.len() - written);
+            let n = self.registry.get_mut(id).map_or(0, |s| s.take_credit(data.len() - written));
             if n == 0 {
                 break;
             }
@@ -284,7 +300,7 @@ impl MuxChannel {
     /// the oracle's write-queue-then-FIN ordering).
     pub fn stream_fin(&mut self, id: u32) {
         if let Some(s) = self.registry.get_mut(id) {
-            if !s.fin_sent && !s.is_reset() {
+            if !s.fin_sent() && !s.is_reset() {
                 s.set_fin_sent();
                 self.emit(Frame::control(FrameType::Fin.value(), id));
                 self.maybe_release(id);
@@ -294,14 +310,16 @@ impl MuxChannel {
 
     /// Abort a stream locally: send RESET unless no-echo rules forbid it.
     pub fn stream_reset(&mut self, id: u32) {
-        let Some(s) = self.registry.get_mut(id) else {
-            return;
+        let send_reset = match self.registry.get(id) {
+            Some(s) => s.should_send_reset(),
+            None => return,
         };
-        if s.should_send_reset() {
-            s.set_reset_sent();
+        if send_reset {
+            if let Some(s) = self.registry.get_mut(id) {
+                s.set_reset_sent();
+            }
             self.emit(Frame::control(FrameType::Reset.value(), id));
         }
-        s.release();
         self.registry.remove(id);
         self.out.push(Event::StreamDone { id });
     }
@@ -547,6 +565,7 @@ impl MuxChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::MUX_CREDIT_BATCH;
 
     fn host() -> MuxChannel {
         MuxChannel::new(Role::Host)
@@ -881,7 +900,7 @@ mod tests {
         let mut h = host();
         h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
         h.set_open_handler(|_| None);
-        h.feed(&Frame::control(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
+        h.feed(&Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
         h.drain_out();
         // 300 KiB of DATA on stream 2: all accepted into the receive buffer.
         let chunk = vec![0xAB; 300 * 1024];
@@ -954,7 +973,7 @@ mod tests {
             &Frame::new(
                 FrameType::Credit.value(),
                 id,
-                (64 * 1024).to_be_bytes().to_vec(),
+                MUX_CREDIT_BATCH.to_be_bytes().to_vec(),
             )
             .to_bytes(),
         );
