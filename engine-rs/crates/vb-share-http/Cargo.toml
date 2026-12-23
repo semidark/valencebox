@@ -46,3 +46,8 @@ tokio = { version = "=1.55.0", features = [
 vb-share = { path = "../vb-share" }
 vb-sharefs = { path = "../vb-sharefs" }
 vb-webdav = { path = "../vb-webdav" }
+
+[dev-dependencies]
+# Store-parity tests (tests/store_parity.rs): the same tree through MemStore
+# and the real-filesystem DiskStore must render byte-identical 207 bodies.
+vb-share-fs = { path = "../vb-share-fs" }

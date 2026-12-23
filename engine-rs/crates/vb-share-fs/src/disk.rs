@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use vb_sharefs::{EntryKind, ShareStore, StoreError, StorePath};
+use vb_sharefs::{EntryKind, EntryStat, ShareStore, StoreError, StorePath};
 
 /// Prefix of the temporary files [`DiskStore::atomic_write`] creates for
 /// same-directory temp-file + rename publishes. Listings filter entries with
@@ -109,10 +109,11 @@ impl DiskStore {
     /// resource: only a real directory counts as a collection; a symlinked
     /// root is reported as a symlink (so the service refuses everything);
     /// anything else (missing, regular file, special) is reported absent.
-    fn root_kind(&self) -> Option<EntryKind> {
+    /// The root is a collection, so it carries no live-property data.
+    fn root_kind(&self) -> Option<EntryStat> {
         match std::fs::symlink_metadata(&self.root) {
-            Ok(meta) if meta.is_symlink() => Some(EntryKind::Symlink),
-            Ok(meta) if meta.is_dir() => Some(EntryKind::Collection),
+            Ok(meta) if meta.is_symlink() => Some(EntryStat::kind_only(EntryKind::Symlink)),
+            Ok(meta) if meta.is_dir() => Some(EntryStat::kind_only(EntryKind::Collection)),
             _ => None,
         }
     }
@@ -124,12 +125,19 @@ impl DiskStore {
     ///   so anything *under* a link is unreachable);
     /// - missing component, or a non-collection ancestor → `None` (exactly
     ///   the source's `stat` ENOTDIR → non-existent);
-    /// - final component: directory → `Collection`, regular file → `File`,
-    ///   special file → `None` (no `EntryKind` representation — fail-closed).
+    /// - final component: directory → `Collection`, regular file → `File`
+    ///   (with `size`/`mtime` from the metadata just read), special file →
+    ///   `None` (no `EntryKind` representation — fail-closed).
+    ///
+    /// Live-property data is reported only for files: a directory's `len` is
+    /// meaningless and collections never expose these properties (render-side
+    /// rule, mirrored here for MemStore parity). A file mtime before the Unix
+    /// epoch (or unavailable) reports `None` — the wire layer then answers
+    /// `getlastmodified` as a 404 propstat.
     ///
     /// Segment validation errors surface as `Err(Forbidden)`; `stat` maps
     /// them to `None`.
-    fn stat_walk(&self, path: &StorePath) -> Result<Option<EntryKind>, StoreError> {
+    fn stat_walk(&self, path: &StorePath) -> Result<Option<EntryStat>, StoreError> {
         if path.is_root() {
             return Ok(self.root_kind());
         }
@@ -153,13 +161,17 @@ impl DiskStore {
                 Err(_) => return Err(StoreError::Forbidden),
             };
             if meta.is_symlink() {
-                return Ok(Some(EntryKind::Symlink));
+                return Ok(Some(EntryStat::kind_only(EntryKind::Symlink)));
             }
             if index + 1 == segments.len() {
                 return Ok(if meta.is_dir() {
-                    Some(EntryKind::Collection)
+                    Some(EntryStat::kind_only(EntryKind::Collection))
                 } else if meta.is_file() {
-                    Some(EntryKind::File)
+                    Some(EntryStat {
+                        kind: EntryKind::File,
+                        size: Some(meta.len()),
+                        mtime: mtime_secs(&meta),
+                    })
                 } else {
                     None
                 });
@@ -226,6 +238,16 @@ impl DiskStore {
     }
 }
 
+/// The entry's modification time as whole seconds since the Unix epoch;
+/// `None` when the platform does not expose it or the time predates the epoch
+/// (the wire layer then answers `getlastmodified` as a 404 propstat).
+fn mtime_secs(meta: &Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs())
+}
+
 /// `remove_file` tolerating an already-gone target (races during recursion).
 fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(host) {
@@ -236,13 +258,13 @@ fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
 }
 
 impl ShareStore for DiskStore {
-    fn stat(&self, path: &StorePath) -> Option<EntryKind> {
+    fn stat(&self, path: &StorePath) -> Option<EntryStat> {
         // Total: validation failures (Err) surface as "absent" (None).
         self.stat_walk(path).ok().flatten()
     }
 
     fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
-        match self.stat_walk(path)? {
+        match self.stat_walk(path)?.map(|stat| stat.kind) {
             None => Err(StoreError::NotFound),
             Some(EntryKind::Collection) => Err(StoreError::WrongKind),
             Some(EntryKind::Symlink) => Err(StoreError::Symlink),
@@ -260,13 +282,13 @@ impl ShareStore for DiskStore {
             return Err(StoreError::Forbidden);
         }
         let host = self.host_path(path)?;
-        match self.stat_walk(&path.parent().expect("non-root has a parent"))? {
+        match self.stat_walk(&path.parent().expect("non-root has a parent"))?.map(|stat| stat.kind) {
             None => return Err(StoreError::ParentMissing),
             Some(EntryKind::Collection) => {}
             // File or Symlink parent is never a collection (MemStore parity).
             Some(_) => return Err(StoreError::ParentNotCollection),
         }
-        match self.stat_walk(path)? {
+        match self.stat_walk(path)?.map(|stat| stat.kind) {
             Some(EntryKind::Collection) => return Err(StoreError::WrongKind),
             Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
             Some(EntryKind::File) | None => {}
@@ -281,7 +303,7 @@ impl ShareStore for DiskStore {
             return Err(StoreError::Exists);
         }
         let host = self.host_path(path)?;
-        match self.stat_walk(&path.parent().expect("non-root has a parent"))? {
+        match self.stat_walk(&path.parent().expect("non-root has a parent"))?.map(|stat| stat.kind) {
             None => return Err(StoreError::ParentMissing),
             Some(EntryKind::Collection) => {}
             Some(_) => return Err(StoreError::ParentNotCollection),
@@ -305,7 +327,7 @@ impl ShareStore for DiskStore {
             return Err(StoreError::Forbidden);
         }
         let host = self.host_path(path)?;
-        match self.stat_walk(path)? {
+        match self.stat_walk(path)?.map(|stat| stat.kind) {
             None => Err(StoreError::NotFound),
             // The link itself is refused (the service 403s earlier — belt and
             // braces); ancestor symlinks already stopped the walk at the link.
@@ -320,7 +342,7 @@ impl ShareStore for DiskStore {
     }
 
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
-        match self.stat_walk(path)? {
+        match self.stat_walk(path)?.map(|stat| stat.kind) {
             None => return Err(StoreError::NotFound),
             Some(EntryKind::File | EntryKind::Symlink) => return Err(StoreError::WrongKind),
             Some(EntryKind::Collection) => {}
@@ -392,12 +414,12 @@ mod tests {
         let tmp = TempDir::new("crud");
         let mut store = DiskStore::new(tmp.path().to_path_buf());
         let root = StorePath::root();
-        assert_eq!(store.stat(&root), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&root), Some(EntryKind::Collection));
 
         assert!(store.mkcol(&sp(&["docs"])).is_ok());
-        assert_eq!(store.stat(&sp(&["docs"])), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&sp(&["docs"])), Some(EntryKind::Collection));
         assert!(store.write_file(&sp(&["docs", "a.txt"]), b"hello").is_ok());
-        assert_eq!(store.stat(&sp(&["docs", "a.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["docs", "a.txt"])), Some(EntryKind::File));
         assert_eq!(store.read(&sp(&["docs", "a.txt"])).unwrap(), b"hello");
         assert_eq!(store.list(&root), Ok(vec![sp(&["docs"])]));
         assert_eq!(
@@ -418,14 +440,58 @@ mod tests {
         assert_eq!(dir_entries, vec!["a.txt".to_string()]);
 
         assert!(store.delete(&sp(&["docs", "a.txt"])).is_ok());
-        assert_eq!(store.stat(&sp(&["docs", "a.txt"])), None);
+        assert_eq!(store.kind(&sp(&["docs", "a.txt"])), None);
         assert!(store.delete(&sp(&["docs"])).is_ok());
-        assert_eq!(store.stat(&sp(&["docs"])), None);
+        assert_eq!(store.kind(&sp(&["docs"])), None);
         assert_eq!(store.delete(&sp(&["docs"])), Err(StoreError::NotFound));
 
         // The root persists untouched.
-        assert_eq!(store.stat(&root), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&root), Some(EntryKind::Collection));
         assert_eq!(store.list(&root), Ok(vec![]));
+    }
+
+    #[test]
+    fn stat_reports_size_and_mtime_for_files() {
+        use std::fs::File;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let tmp = TempDir::new("stat");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let path = sp(&["timed.txt"]);
+        store.write_file(&path, b"hello world").expect("write");
+
+        // Pin the mtime to a known value (std's FileTimes, no external crate).
+        let known_mtime: u64 = 1_769_430_000;
+        let file = File::options()
+            .write(true)
+            .open(tmp.path().join("timed.txt"))
+            .expect("open");
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(known_mtime)),
+        )
+        .expect("set_times");
+        drop(file);
+
+        assert_eq!(
+            store.stat(&path),
+            Some(EntryStat {
+                kind: EntryKind::File,
+                size: Some(11),
+                mtime: Some(known_mtime),
+            })
+        );
+
+        // Collections (and the root) carry neither size nor mtime.
+        store.mkcol(&sp(&["dir"])).expect("mkcol");
+        assert_eq!(
+            store.stat(&sp(&["dir"])),
+            Some(EntryStat::kind_only(EntryKind::Collection))
+        );
+        assert_eq!(
+            store.stat(&StorePath::root()),
+            Some(EntryStat::kind_only(EntryKind::Collection))
+        );
     }
 
     #[test]
@@ -433,7 +499,7 @@ mod tests {
         let tmp = TempDir::new("root");
         let mut store = DiskStore::new(tmp.path().to_path_buf());
         let root = StorePath::root();
-        assert_eq!(store.stat(&root), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&root), Some(EntryKind::Collection));
         assert_eq!(store.list(&root), Ok(vec![]));
         assert_eq!(store.write_file(&root, b"x"), Err(StoreError::Forbidden));
         assert_eq!(store.mkcol(&root), Err(StoreError::Exists));
@@ -462,7 +528,7 @@ mod tests {
             Err(StoreError::ParentNotCollection)
         );
         // Non-collection ancestors make descendants non-existent (ENOTDIR parity).
-        assert_eq!(store.stat(&sp(&["f", "x"])), None);
+        assert_eq!(store.kind(&sp(&["f", "x"])), None);
         assert_eq!(store.read(&sp(&["f", "x"])), Err(StoreError::NotFound));
     }
 
@@ -476,7 +542,7 @@ mod tests {
         assert_eq!(store.write_file(&sp(&["dir"]), b"x"), Err(StoreError::WrongKind));
         assert_eq!(store.list(&sp(&["file.txt"])), Err(StoreError::WrongKind));
         assert_eq!(store.read(&sp(&["missing.txt"])), Err(StoreError::NotFound));
-        assert_eq!(store.stat(&sp(&["missing.txt"])), None);
+        assert_eq!(store.kind(&sp(&["missing.txt"])), None);
         assert_eq!(store.list(&sp(&["missing"])), Err(StoreError::NotFound));
     }
 
@@ -496,12 +562,12 @@ mod tests {
         let mut store = DiskStore::new(tmp.path().to_path_buf());
         // The link (and anything under it) reports as a symlink; the walk
         // stops at the link, so it is never followed.
-        assert_eq!(store.stat(&sp(&["link"])), Some(EntryKind::Symlink));
+        assert_eq!(store.kind(&sp(&["link"])), Some(EntryKind::Symlink));
         assert_eq!(
-            store.stat(&sp(&["link", "secret.txt"])),
+            store.kind(&sp(&["link", "secret.txt"])),
             Some(EntryKind::Symlink)
         );
-        assert_eq!(store.stat(&sp(&["dangling"])), Some(EntryKind::Symlink));
+        assert_eq!(store.kind(&sp(&["dangling"])), Some(EntryKind::Symlink));
 
         // Every operation on or through the link is refused.
         assert_eq!(
@@ -546,11 +612,11 @@ mod tests {
         store.write_file(&sp(&["top.txt"]), b"t").expect("top");
 
         assert!(store.delete(&sp(&["a"])).is_ok());
-        assert_eq!(store.stat(&sp(&["a"])), None);
-        assert_eq!(store.stat(&sp(&["a", "b", "c.txt"])), None);
-        assert_eq!(store.stat(&sp(&["a", "b", "d.txt"])), None);
-        assert_eq!(store.stat(&sp(&["a", "e.txt"])), None);
-        assert_eq!(store.stat(&sp(&["top.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["a"])), None);
+        assert_eq!(store.kind(&sp(&["a", "b", "c.txt"])), None);
+        assert_eq!(store.kind(&sp(&["a", "b", "d.txt"])), None);
+        assert_eq!(store.kind(&sp(&["a", "e.txt"])), None);
+        assert_eq!(store.kind(&sp(&["top.txt"])), Some(EntryKind::File));
         assert_eq!(store.read(&sp(&["top.txt"])).unwrap(), b"t");
         assert_eq!(store.delete(&sp(&["a"])), Err(StoreError::NotFound));
     }
@@ -615,7 +681,7 @@ mod tests {
         ];
         for bad in bad_paths {
             let path = StorePath::from_segments(bad.clone());
-            assert_eq!(store.stat(&path), None, "stat: {bad:?}");
+            assert_eq!(store.kind(&path), None, "stat: {bad:?}");
             assert_eq!(store.write_file(&path, b"x"), Err(StoreError::Forbidden), "write: {bad:?}");
             assert_eq!(store.mkcol(&path), Err(StoreError::Forbidden), "mkcol: {bad:?}");
             assert_eq!(store.delete(&path), Err(StoreError::Forbidden), "delete: {bad:?}");
@@ -639,7 +705,7 @@ mod tests {
         ));
         assert!(!ghost.exists());
         let mut store = DiskStore::new(ghost);
-        assert_eq!(store.stat(&StorePath::root()), None);
+        assert_eq!(store.kind(&StorePath::root()), None);
         assert_eq!(store.list(&StorePath::root()), Err(StoreError::NotFound));
         assert_eq!(
             store.write_file(&sp(&["x.txt"]), b"x"),

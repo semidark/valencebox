@@ -35,10 +35,12 @@
 //!   adapter (host-path mapping, symlink policy) is a future milestone; the
 //!   store is injected at construction so swapping it is a one-line change.
 //! - **No complete live-property set.** The 207 body is rendered by the
-//!   oracle-exact `vb-webdav` codec ([`multistatus`]), but the live-property
-//!   set computable from a `vb-sharefs` `Entry` is exactly `resourcetype` —
-//!   `getcontentlength`/`getlastmodified` have no data on the entry model and
-//!   are answered in the 404 propstat (precise gap: `src/multistatus.rs`).
+//!   oracle-exact `vb-webdav` codec ([`multistatus`]). The live set is
+//!   `resourcetype` plus `getcontentlength`/`getlastmodified` for
+//!   non-collections whose store reported size/mtime; every other DAV live
+//!   property the oracle answers (`getetag`, `creationdate`, `getcontenttype`,
+//!   `supportedlock`, quotas) stays in the 404 propstat (precise gap:
+//!   `src/multistatus.rs`).
 //! - **No streaming bodies.** Request bodies are fully buffered by the codec
 //!   (davfs2 PUTs with `Content-Length`, `use_expect100 0`); response bodies
 //!   are written from memory. `Expect: 100-continue` is *not* acted on (the

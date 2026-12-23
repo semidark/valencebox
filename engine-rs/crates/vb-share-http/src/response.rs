@@ -233,7 +233,7 @@ fn set_content_length(resp: &mut Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vb_sharefs::model::{Entry, EntryKind};
+    use vb_sharefs::model::{EntryKind, PropfindEntry};
 
     #[test]
     fn status_line_shape() {
@@ -257,7 +257,12 @@ mod tests {
 
     #[test]
     fn multistatus_body_is_xml_with_length() {
-        let entries = vec![Entry { url: "/".to_string(), kind: EntryKind::Collection }];
+        let entries = vec![PropfindEntry {
+            url: "/".to_string(),
+            kind: EntryKind::Collection,
+            size: None,
+            mtime: None,
+        }];
         let resp = from_outcome(&Outcome::multistatus(entries), ConnMode::KeepAlive);
         assert_eq!(resp.status, 207);
         let text = String::from_utf8(resp.serialize()).expect("utf8");

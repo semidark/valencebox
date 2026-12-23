@@ -42,13 +42,14 @@
 //! is total. Routed-but-unmodeled methods (COPY/MOVE/PROPPATCH/LOCK/UNLOCK —
 //! all of which need headers/XML beyond the fs model) → 501.
 //!
-//! PROPFIND returns 207 with the depth-selected [`Entry`] set as data
-//! (sorted deterministically by URL); XML serialization is a separate item.
+//! PROPFIND returns 207 with the depth-selected [`PropfindEntry`] set as data
+//! (sorted deterministically by URL; each entry carries the store's size/mtime
+//! data when available); XML serialization is a separate item.
 //! Missing target → 404.
 use vb_share::method::WebDavMethod;
 use vb_share::path::NormalizedPath;
 
-use crate::model::{Entry, EntryKind, Outcome, PropfindDepth};
+use crate::model::{EntryKind, Outcome, PropfindDepth, PropfindEntry};
 use crate::path::StorePath;
 use crate::store::{ShareStore, StoreError};
 
@@ -110,7 +111,7 @@ impl<S: ShareStore> ShareFs<S> {
     fn symlink_blocked(&self, path: &StorePath) -> bool {
         path.ancestors_including_self()
             .iter()
-            .any(|ancestor| self.store.stat(ancestor) == Some(EntryKind::Symlink))
+            .any(|ancestor| self.store.kind(ancestor) == Some(EntryKind::Symlink))
     }
 
     fn get(&self, target: &NormalizedPath, is_head: bool) -> Outcome {
@@ -118,7 +119,7 @@ impl<S: ShareStore> ShareFs<S> {
         if self.symlink_blocked(&path) {
             return Outcome::forbidden();
         }
-        match self.store.stat(&path) {
+        match self.store.kind(&path) {
             None => Outcome::not_found(),
             Some(EntryKind::Collection) => Outcome::get_file(204, None),
             Some(EntryKind::File) => match self.store.read(&path) {
@@ -142,12 +143,12 @@ impl<S: ShareStore> ShareFs<S> {
             return Outcome::forbidden();
         }
         let parent = path.parent().expect("non-root has a parent");
-        match self.store.stat(&parent) {
+        match self.store.kind(&parent) {
             None => return Outcome::conflict(),
             Some(EntryKind::Collection) => {}
             Some(EntryKind::File | EntryKind::Symlink) => return Outcome::forbidden(),
         }
-        match self.store.stat(&path) {
+        match self.store.kind(&path) {
             None => match self.store.write_file(&path, body) {
                 Ok(()) => Outcome::created(),
                 Err(err) => self.store_error(err),
@@ -171,12 +172,12 @@ impl<S: ShareStore> ShareFs<S> {
             return Outcome::forbidden();
         }
         let parent = path.parent().expect("non-root has a parent");
-        match self.store.stat(&parent) {
+        match self.store.kind(&parent) {
             None => return Outcome::conflict(),
             Some(EntryKind::Collection) => {}
             Some(EntryKind::File | EntryKind::Symlink) => return Outcome::forbidden(),
         }
-        match self.store.stat(&path) {
+        match self.store.kind(&path) {
             // resource.create → ResourceExistsError → 405 for any collision.
             Some(EntryKind::File | EntryKind::Collection) => Outcome::method_not_allowed(),
             Some(EntryKind::Symlink) => Outcome::forbidden(),
@@ -196,7 +197,7 @@ impl<S: ShareStore> ShareFs<S> {
         if self.symlink_blocked(&path) {
             return Outcome::forbidden();
         }
-        match self.store.stat(&path) {
+        match self.store.kind(&path) {
             None => Outcome::not_found(),
             Some(EntryKind::File | EntryKind::Collection) => match self.store.delete(&path) {
                 Ok(()) => Outcome::put_ok(),
@@ -211,12 +212,12 @@ impl<S: ShareStore> ShareFs<S> {
         if self.symlink_blocked(&path) {
             return Outcome::forbidden();
         }
-        let kind = match self.store.stat(&path) {
+        let stat = match self.store.stat(&path) {
             None => return Outcome::not_found(),
-            Some(kind) => kind,
+            Some(stat) => stat,
         };
-        let mut entries = vec![Entry::for_path(&path, kind)];
-        if kind == EntryKind::Collection {
+        let mut entries = vec![PropfindEntry::for_path(&path, &stat)];
+        if stat.kind == EntryKind::Collection {
             if let Ok(children) = self.store.list(&path) {
                 match depth {
                     PropfindDepth::Zero => {}
@@ -236,10 +237,10 @@ impl<S: ShareStore> ShareFs<S> {
     }
 
     /// Direct children as entries (depth 1).
-    fn append_children(&self, children: &[StorePath], out: &mut Vec<Entry>) {
+    fn append_children(&self, children: &[StorePath], out: &mut Vec<PropfindEntry>) {
         for child in children {
-            if let Some(kind) = self.store.stat(child) {
-                out.push(Entry::for_path(child, kind));
+            if let Some(stat) = self.store.stat(child) {
+                out.push(PropfindEntry::for_path(child, &stat));
             }
         }
     }
@@ -247,11 +248,11 @@ impl<S: ShareStore> ShareFs<S> {
     /// Full recursive subtree as entries (depth infinity). Symlink members
     /// are listed but never followed, so the walk is cycle-free by
     /// construction (root-anchored tree + no link traversal).
-    fn append_subtree(&self, children: &[StorePath], out: &mut Vec<Entry>) {
+    fn append_subtree(&self, children: &[StorePath], out: &mut Vec<PropfindEntry>) {
         for child in children {
-            if let Some(kind) = self.store.stat(child) {
-                out.push(Entry::for_path(child, kind));
-                if kind == EntryKind::Collection {
+            if let Some(stat) = self.store.stat(child) {
+                out.push(PropfindEntry::for_path(child, &stat));
+                if stat.kind == EntryKind::Collection {
                     if let Ok(grandchildren) = self.store.list(child) {
                         self.append_subtree(&grandchildren, out);
                     }
@@ -387,7 +388,7 @@ mod tests {
         let outcome = fs.handle(&WebDavMethod::Put, &np("/newfile.txt"), PropfindDepth::Zero, Some(b"synced content"));
         assert_eq!(outcome, out(201, BodyClass::Created));
         let store = fs.store();
-        assert_eq!(store.stat(&sp(&["newfile.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["newfile.txt"])), Some(EntryKind::File));
         assert_eq!(store.contents(&sp(&["newfile.txt"])), Some(&b"synced content"[..]));
     }
 
@@ -451,8 +452,8 @@ mod tests {
         // Nothing was created anywhere (confinement: only 201-able path is
         // still absent, and the symlink entry itself is untouched).
         let store = fs.store();
-        assert_eq!(store.stat(&sp(&["link"])), Some(EntryKind::Symlink));
-        assert_eq!(store.stat(&sp(&["link", "secret.txt"])), None);
+        assert_eq!(store.kind(&sp(&["link"])), Some(EntryKind::Symlink));
+        assert_eq!(store.kind(&sp(&["link", "secret.txt"])), None);
     }
 
     // ---- MKCOL ----
@@ -462,7 +463,7 @@ mod tests {
         let mut fs = seeded();
         let outcome = fs.handle(&WebDavMethod::Mkcol, &np("/subdir"), PropfindDepth::Zero, None);
         assert_eq!(outcome, out(201, BodyClass::Created));
-        assert_eq!(fs.store().stat(&sp(&["subdir"])), Some(EntryKind::Collection));
+        assert_eq!(fs.store().kind(&sp(&["subdir"])), Some(EntryKind::Collection));
     }
 
     #[test]
@@ -517,7 +518,7 @@ mod tests {
         let mut fs = seeded();
         let outcome = fs.handle(&WebDavMethod::Delete, &np("/seeded.txt"), PropfindDepth::Zero, None);
         assert_eq!(outcome, out(204, BodyClass::PutOk));
-        assert_eq!(fs.store().stat(&sp(&["seeded.txt"])), None);
+        assert_eq!(fs.store().kind(&sp(&["seeded.txt"])), None);
     }
 
     #[test]
@@ -533,8 +534,8 @@ mod tests {
         );
         let outcome = fs.handle(&WebDavMethod::Delete, &np("/subdir"), PropfindDepth::Zero, None);
         assert_eq!(outcome, out(204, BodyClass::PutOk));
-        assert_eq!(fs.store().stat(&sp(&["subdir"])), None);
-        assert_eq!(fs.store().stat(&sp(&["subdir", "inner.txt"])), None);
+        assert_eq!(fs.store().kind(&sp(&["subdir"])), None);
+        assert_eq!(fs.store().kind(&sp(&["subdir", "inner.txt"])), None);
     }
 
     #[test]
@@ -577,6 +578,49 @@ mod tests {
         for depth in [PropfindDepth::Zero, PropfindDepth::One, PropfindDepth::Infinity] {
             let outcome = fs.handle(&WebDavMethod::Propfind, &np("/nope"), depth, None);
             assert_eq!(outcome, out(404, BodyClass::NotFound), "{depth:?}");
+        }
+    }
+
+    #[test]
+    fn propfind_entries_carry_store_live_prop_data() {
+        let mut fs = ShareFs::new(MemStore::new());
+        fs.store_mut()
+            .seed_file_with_mtime(sp(&["timed.txt"]), b"hello", 1_769_430_000);
+        fs.store_mut().seed_file(sp(&["plain.txt"]), b"hi");
+        fs.store_mut().seed_collection(sp(&["dir"]));
+        let outcome = fs.handle(&WebDavMethod::Propfind, &np("/"), PropfindDepth::One, None);
+        assert_eq!(outcome.status, 207);
+        match &outcome.body {
+            BodyClass::Multistatus { entries } => {
+                let by_url: std::collections::BTreeMap<&str, _> =
+                    entries.iter().map(|e| (e.url.as_str(), e)).collect();
+                let timed = by_url["/timed.txt"];
+                assert_eq!(timed.size, Some(5));
+                assert_eq!(timed.mtime, Some(1_769_430_000));
+                let plain = by_url["/plain.txt"];
+                assert_eq!(plain.size, Some(2));
+                assert_eq!(plain.mtime, None, "no clock value is invented");
+                assert_eq!(by_url["/dir/"].size, None, "collections carry neither");
+                assert_eq!(by_url["/dir/"].mtime, None);
+                assert_eq!(by_url["/"].size, None);
+                assert_eq!(by_url["/"].mtime, None);
+            }
+            other => panic!("expected multistatus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn propfind_after_put_reports_written_size() {
+        let mut fs = seeded();
+        let outcome = fs.handle(&WebDavMethod::Propfind, &np("/seeded.txt"), PropfindDepth::Zero, None);
+        match &outcome.body {
+            BodyClass::Multistatus { entries } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].url, "/seeded.txt");
+                assert_eq!(entries[0].size, Some(5), "size follows the PUT body");
+                assert_eq!(entries[0].mtime, None);
+            }
+            other => panic!("expected multistatus, got {other:?}"),
         }
     }
 
@@ -734,10 +778,10 @@ mod tests {
         // All writes landed inside the root — the oracle's security property
         // ("nothing is written outside the root"), stated structurally.
         let store = fs.store();
-        assert_eq!(store.stat(&sp(&["vb-escape-target.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["vb-escape-target.txt"])), Some(EntryKind::File));
         assert_eq!(store.contents(&sp(&["vb-escape-target.txt"])), Some(&b"e2"[..]));
-        assert_eq!(store.stat(&sp(&["etc", "passwd"])), Some(EntryKind::File));
-        assert_eq!(store.stat(&sp(&["escape.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["etc", "passwd"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["escape.txt"])), Some(EntryKind::File));
         for (path, _) in store.entries() {
             assert!(!path.is_root());
             let url = path.to_url();
@@ -768,7 +812,7 @@ mod tests {
         let mut fs = seeded();
         fs.store_mut().seed_symlink(sp(&["link"]));
         let store = fs.store();
-        assert_eq!(store.stat(&sp(&["link"])), Some(EntryKind::Symlink));
+        assert_eq!(store.kind(&sp(&["link"])), Some(EntryKind::Symlink));
         for method in [
             WebDavMethod::Get,
             WebDavMethod::Head,

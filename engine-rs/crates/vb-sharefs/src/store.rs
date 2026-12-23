@@ -15,7 +15,7 @@
 //! a store can never escape it. See [`crate::path`] for why.
 use std::collections::BTreeMap;
 
-use crate::model::EntryKind;
+use crate::model::{EntryKind, EntryStat};
 use crate::path::StorePath;
 
 /// Why a store operation was refused (structural integrity, not HTTP policy —
@@ -45,10 +45,18 @@ pub enum StoreError {
 /// is a future milestone (it maps each segment to one host path component and
 /// fails closed on symlinks instead of following them).
 pub trait ShareStore {
-    /// The kind of the entry at `path`, or `None` if it does not exist.
-    /// A non-collection ancestor makes the path non-existent (`None`), exactly
-    /// like the source's `stat` raising `ENOTDIR` → `getResource` 404.
-    fn stat(&self, path: &StorePath) -> Option<EntryKind>;
+    /// What the entry at `path` is: its kind plus the live-property data
+    /// (`size`/`mtime`) when the store can compute them, or `None` if the path
+    /// does not exist. A non-collection ancestor makes the path non-existent
+    /// (`None`), exactly like the source's `stat` raising `ENOTDIR` →
+    /// `getResource` 404.
+    fn stat(&self, path: &StorePath) -> Option<EntryStat>;
+
+    /// The kind of the entry at `path` (convenience over [`Self::stat`] for
+    /// callers that do not need the live-property data).
+    fn kind(&self, path: &StorePath) -> Option<EntryKind> {
+        self.stat(path).map(|stat| stat.kind)
+    }
 
     /// Read a file's bytes. `WrongKind` if the entry is not a file.
     fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError>;
@@ -77,6 +85,10 @@ pub trait ShareStore {
 pub struct MemStore {
     kinds: BTreeMap<StorePath, EntryKind>,
     files: BTreeMap<StorePath, Vec<u8>>,
+    /// Seeded modification times (epoch seconds) for file entries. `write_file`
+    /// never invents a clock value: an entry's mtime is whatever was seeded,
+    /// or `None` — keeping the model deterministic.
+    mtimes: BTreeMap<StorePath, u64>,
 }
 
 impl MemStore {
@@ -86,11 +98,33 @@ impl MemStore {
         Self::default()
     }
 
-    /// Seed a file (test/init helper; bypasses structural checks).
+    /// Seed a file (test/init helper; bypasses structural checks). The entry's
+    /// size is the contents' length; its mtime stays unavailable unless seeded
+    /// via [`Self::seed_file_with_mtime`] / [`Self::set_mtime`].
     pub fn seed_file(&mut self, path: StorePath, contents: impl Into<Vec<u8>>) -> &mut Self {
         debug_assert!(!path.is_root(), "the root cannot be a file");
         self.kinds.insert(path.clone(), EntryKind::File);
         self.files.insert(path, contents.into());
+        self
+    }
+
+    /// Seed a file with a known modification time (epoch seconds) — the
+    /// deterministic stand-in for a filesystem's mtime (test/init helper).
+    pub fn seed_file_with_mtime(
+        &mut self,
+        path: StorePath,
+        contents: impl Into<Vec<u8>>,
+        mtime: u64,
+    ) -> &mut Self {
+        self.seed_file(path.clone(), contents);
+        self.mtimes.insert(path, mtime);
+        self
+    }
+
+    /// Record a modification time (epoch seconds) for an existing entry
+    /// (test/init helper).
+    pub fn set_mtime(&mut self, path: StorePath, mtime: u64) -> &mut Self {
+        self.mtimes.insert(path, mtime);
         self
     }
 
@@ -109,16 +143,16 @@ impl MemStore {
         self
     }
 
-    /// The kind recorded for a path (same as [`ShareStore::stat`]).
-    #[must_use]
-    pub fn kind(&self, path: &StorePath) -> Option<EntryKind> {
-        self.stat(path)
-    }
-
     /// The bytes recorded for a file path, if any.
     #[must_use]
     pub fn contents(&self, path: &StorePath) -> Option<&[u8]> {
         self.files.get(path).map(Vec::as_slice)
+    }
+
+    /// The seeded modification time (epoch seconds) for a path, if any.
+    #[must_use]
+    pub fn mtime(&self, path: &StorePath) -> Option<u64> {
+        self.mtimes.get(path).copied()
     }
 
     /// All stored non-root entries, in deterministic (segment) order.
@@ -137,20 +171,32 @@ impl MemStore {
         for key in doomed {
             self.kinds.remove(&key);
             self.files.remove(&key);
+            self.mtimes.remove(&key);
         }
     }
 }
 
 impl ShareStore for MemStore {
-    fn stat(&self, path: &StorePath) -> Option<EntryKind> {
+    fn stat(&self, path: &StorePath) -> Option<EntryStat> {
         if path.is_root() {
-            return Some(EntryKind::Collection);
+            return Some(EntryStat::kind_only(EntryKind::Collection));
         }
-        self.kinds.get(path).copied()
+        let kind = self.kinds.get(path).copied()?;
+        // Live-property data exists only for files: size is the recorded
+        // contents' length, mtime whatever was seeded (None = unavailable).
+        let (size, mtime) = if kind == EntryKind::File {
+            (
+                self.files.get(path).map(|bytes| bytes.len() as u64),
+                self.mtimes.get(path).copied(),
+            )
+        } else {
+            (None, None)
+        };
+        Some(EntryStat { kind, size, mtime })
     }
 
     fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
-        match self.stat(path) {
+        match self.kind(path) {
             None => Err(StoreError::NotFound),
             Some(EntryKind::File) => Ok(self.files.get(path).cloned().unwrap_or_default()),
             Some(EntryKind::Collection | EntryKind::Symlink) => Err(StoreError::WrongKind),
@@ -163,14 +209,14 @@ impl ShareStore for MemStore {
             // file (the service answers 403 for PUT `/` before this).
             return Err(StoreError::Forbidden);
         }
-        match self.stat(&path.parent().expect("non-root has parent")) {
+        match self.kind(&path.parent().expect("non-root has parent")) {
             None => return Err(StoreError::ParentMissing),
             Some(EntryKind::Collection) => {}
             Some(EntryKind::File | EntryKind::Symlink) => {
                 return Err(StoreError::ParentNotCollection);
             }
         }
-        match self.stat(path) {
+        match self.kind(path) {
             Some(EntryKind::Collection) => return Err(StoreError::WrongKind),
             Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
             Some(EntryKind::File) | None => {}
@@ -186,14 +232,14 @@ impl ShareStore for MemStore {
             // 403 at the service layer; here defensively "occupied").
             return Err(StoreError::Exists);
         }
-        match self.stat(&path.parent().expect("non-root has parent")) {
+        match self.kind(&path.parent().expect("non-root has parent")) {
             None => return Err(StoreError::ParentMissing),
             Some(EntryKind::Collection) => {}
             Some(EntryKind::File | EntryKind::Symlink) => {
                 return Err(StoreError::ParentNotCollection);
             }
         }
-        if self.stat(path).is_some() {
+        if self.kind(path).is_some() {
             return Err(StoreError::Exists);
         }
         self.kinds.insert(path.clone(), EntryKind::Collection);
@@ -204,7 +250,7 @@ impl ShareStore for MemStore {
         if path.is_root() {
             return Err(StoreError::Forbidden);
         }
-        if self.stat(path).is_none() {
+        if self.kind(path).is_none() {
             return Err(StoreError::NotFound);
         }
         self.remove_tree(path);
@@ -212,7 +258,7 @@ impl ShareStore for MemStore {
     }
 
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
-        match self.stat(path) {
+        match self.kind(path) {
             None => return Err(StoreError::NotFound),
             Some(EntryKind::File | EntryKind::Symlink) => return Err(StoreError::WrongKind),
             Some(EntryKind::Collection) => {}
@@ -242,7 +288,7 @@ mod tests {
     #[test]
     fn root_is_always_an_existing_collection() {
         let store = MemStore::new();
-        assert_eq!(store.stat(&StorePath::root()), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&StorePath::root()), Some(EntryKind::Collection));
         assert_eq!(store.list(&StorePath::root()), Ok(vec![]));
     }
 
@@ -318,9 +364,9 @@ mod tests {
         assert_eq!(store.delete(&StorePath::root()), Err(StoreError::Forbidden));
         assert_eq!(store.delete(&sp(&["missing"])), Err(StoreError::NotFound));
         assert!(store.delete(&sp(&["a"])).is_ok());
-        assert_eq!(store.stat(&sp(&["a"])), None);
-        assert_eq!(store.stat(&sp(&["a", "b.txt"])), None);
-        assert_eq!(store.stat(&sp(&["top.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["a"])), None);
+        assert_eq!(store.kind(&sp(&["a", "b.txt"])), None);
+        assert_eq!(store.kind(&sp(&["top.txt"])), Some(EntryKind::File));
         assert_eq!(store.contents(&sp(&["top.txt"])), Some(&b"t"[..]));
     }
 
@@ -371,5 +417,78 @@ mod tests {
             let url = path.to_url();
             assert!(url.starts_with('/') && !url.starts_with("//"), "{url}");
         }
+    }
+
+    #[test]
+    fn stat_reports_size_and_seeded_mtime_for_files() {
+        let mut store = MemStore::new();
+        store.seed_file(sp(&["plain.txt"]), b"hello");
+        store.seed_file_with_mtime(sp(&["timed.txt"]), b"hello world", 1_769_430_000);
+        store.seed_collection(sp(&["dir"]));
+
+        // A seeded file without an explicit mtime: size known, mtime absent.
+        assert_eq!(
+            store.stat(&sp(&["plain.txt"])),
+            Some(EntryStat {
+                kind: EntryKind::File,
+                size: Some(5),
+                mtime: None,
+            })
+        );
+        assert_eq!(
+            store.stat(&sp(&["timed.txt"])),
+            Some(EntryStat {
+                kind: EntryKind::File,
+                size: Some(11),
+                mtime: Some(1_769_430_000),
+            })
+        );
+        // Collections and the root carry no live-property data.
+        assert_eq!(
+            store.stat(&sp(&["dir"])),
+            Some(EntryStat::kind_only(EntryKind::Collection))
+        );
+        assert_eq!(
+            store.stat(&StorePath::root()),
+            Some(EntryStat::kind_only(EntryKind::Collection))
+        );
+        assert_eq!(store.stat(&sp(&["missing"])), None);
+    }
+
+    #[test]
+    fn write_file_tracks_size_and_preserves_seeded_mtime() {
+        let mut store = MemStore::new();
+        store.write_file(&sp(&["f.txt"]), b"abc").expect("write");
+        assert_eq!(
+            store.stat(&sp(&["f.txt"])),
+            Some(EntryStat {
+                kind: EntryKind::File,
+                size: Some(3),
+                mtime: None,
+            }),
+            "size follows the written bytes; no clock value is invented"
+        );
+        store.set_mtime(sp(&["f.txt"]), 42);
+        store.write_file(&sp(&["f.txt"]), b"abcdefgh").expect("overwrite");
+        assert_eq!(
+            store.stat(&sp(&["f.txt"])),
+            Some(EntryStat {
+                kind: EntryKind::File,
+                size: Some(8),
+                mtime: Some(42),
+            })
+        );
+        assert_eq!(store.mtime(&sp(&["f.txt"])), Some(42));
+    }
+
+    #[test]
+    fn delete_removes_live_prop_data() {
+        let mut store = MemStore::new();
+        store.seed_file_with_mtime(sp(&["gone.txt"]), b"x", 7);
+        store.delete(&sp(&["gone.txt"])).expect("delete");
+        store.seed_file_with_mtime(sp(&["back.txt"]), b"x", 7);
+        store.delete(&sp(&["back.txt"])).expect("delete again");
+        assert_eq!(store.mtime(&sp(&["gone.txt"])), None);
+        assert_eq!(store.mtime(&sp(&["back.txt"])), None);
     }
 }

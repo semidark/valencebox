@@ -25,8 +25,9 @@
 //!   segment paths ([`path::StorePath`]); a real workspace-directory adapter
 //!   is a future milestone (it maps segments to host path components and
 //!   fails closed on symlinks — see below).
-//! - **No WebDAV XML.** PROPFIND yields the depth-selected [`model::Entry`]
-//!   list *as data*; 207 XML serialization (and PROPPATCH/COPY/MOVE/LOCK
+//! - **No WebDAV XML.** PROPFIND yields the depth-selected [`model::PropfindEntry`]
+//!   list *as data* (canonical URL, kind, and the store's size/mtime when
+//!   available); 207 XML serialization (and PROPPATCH/COPY/MOVE/LOCK
 //!   bodies) are separate later items. Routed-but-unmodeled methods return
 //!   501 here.
 //! - **No HTTP server / no auth / no codec.** Byte transport, Basic auth,
@@ -66,7 +67,7 @@ pub mod path;
 pub mod service;
 pub mod store;
 
-pub use model::{BodyClass, Entry, EntryKind, Outcome, PropfindDepth};
+pub use model::{BodyClass, Entry, EntryKind, EntryStat, Outcome, PropfindDepth, PropfindEntry};
 pub use path::StorePath;
 pub use service::ShareFs;
 pub use store::{MemStore, ShareStore, StoreError};

@@ -44,6 +44,65 @@ impl Entry {
     }
 }
 
+/// What a store reports about an existing entry: its kind plus the live-property
+/// data the PROPFIND renderer needs — `size` in bytes (`getcontentlength`) and
+/// `mtime` as whole seconds since the Unix epoch (`getlastmodified`).
+///
+/// Both are `Option`: a store that cannot compute one (an in-memory model
+/// without a clock, a filesystem whose mtime is unavailable) reports `None`,
+/// and the wire layer renders that live property as a 404 propstat — the
+/// oracle's own shape for a property a resource does not expose. Collections
+/// carry neither (the oracle's `getLength`/`getStats` data is only rendered
+/// for non-collections here; see `vb-share-http`'s multistatus adapter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryStat {
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub mtime: Option<u64>,
+}
+
+impl EntryStat {
+    /// A stat carrying only the kind (no live-property data).
+    #[must_use]
+    pub fn kind_only(kind: EntryKind) -> Self {
+        Self {
+            kind,
+            size: None,
+            mtime: None,
+        }
+    }
+}
+
+/// One PROPFIND response target: the canonical [`Entry`] URL/kind plus the
+/// store's live-property data (`size`/`mtime`, `None` when unavailable).
+/// This is what [`BodyClass::Multistatus`] carries as data; the wire layer
+/// (`vb-share-http`) renders `getcontentlength`/`getlastmodified` from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropfindEntry {
+    /// Canonical, percent-encoded share-relative URL (same contract as
+    /// [`Entry::url`]).
+    pub url: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub mtime: Option<u64>,
+}
+
+impl PropfindEntry {
+    /// Build the canonical entry for a store path and its [`EntryStat`]
+    /// (URL rules identical to [`Entry::for_path`]; the stat's live-property
+    /// data rides along unchanged).
+    #[must_use]
+    pub fn for_path(path: &StorePath, stat: &EntryStat) -> Self {
+        let entry = Entry::for_path(path, stat.kind);
+        Self {
+            url: entry.url,
+            kind: entry.kind,
+            size: stat.size,
+            mtime: stat.mtime,
+        }
+    }
+}
+
 /// PROPFIND `Depth` semantics modeled as data (RFC 4918 §9.1):
 /// the set of entries a 207 response must cover. The raw header string is
 /// parsed here exactly as the source's PROPFIND method does
@@ -83,8 +142,9 @@ pub enum BodyClass {
     /// `put-ok` — 204 with an empty body (PUT overwrite, DELETE success).
     PutOk,
     /// PROPFIND — 207 with the selected resources as data (no XML body;
-    /// serialization is a separate milestone).
-    Multistatus { entries: Vec<Entry> },
+    /// serialization is a separate milestone). Each entry carries the store's
+    /// live-property data (`size`/`mtime`) when the store can compute it.
+    Multistatus { entries: Vec<PropfindEntry> },
     /// OPTIONS — 200 with an empty body (`Allow` header construction is a
     /// wire-layer concern).
     Options,
@@ -141,7 +201,7 @@ impl Outcome {
     }
 
     #[must_use]
-    pub fn multistatus(entries: Vec<Entry>) -> Self {
+    pub fn multistatus(entries: Vec<PropfindEntry>) -> Self {
         Self {
             status: 207,
             body: BodyClass::Multistatus { entries },
@@ -242,5 +302,50 @@ mod tests {
 
         let link = Entry::for_path(&StorePath::from_segments(vec!["mylink".into()]), EntryKind::Symlink);
         assert_eq!(link.url, "/mylink");
+    }
+
+    #[test]
+    fn entry_stat_kind_only_carries_no_live_props() {
+        let stat = EntryStat::kind_only(EntryKind::File);
+        assert_eq!(stat.kind, EntryKind::File);
+        assert_eq!(stat.size, None);
+        assert_eq!(stat.mtime, None);
+    }
+
+    #[test]
+    fn propfind_entry_for_path_keeps_url_rules_and_live_prop_data() {
+        let dir = StorePath::from_segments(vec!["subdir".into()]);
+        let collection = PropfindEntry::for_path(
+            &dir,
+            &EntryStat {
+                kind: EntryKind::Collection,
+                size: Some(4096),
+                mtime: Some(100),
+            },
+        );
+        assert_eq!(collection.url, "/subdir/");
+        assert_eq!(collection.kind, EntryKind::Collection);
+        // The stat data rides through unchanged — the render layer decides
+        // liveness (collections never expose size/mtime).
+        assert_eq!(collection.size, Some(4096));
+        assert_eq!(collection.mtime, Some(100));
+
+        let file = StorePath::from_segments(vec!["a b.txt".into()]);
+        let entry = PropfindEntry::for_path(
+            &file,
+            &EntryStat {
+                kind: EntryKind::File,
+                size: Some(5),
+                mtime: Some(1_769_430_000),
+            },
+        );
+        assert_eq!(entry.url, "/a%20b.txt");
+        assert_eq!(entry.size, Some(5));
+        assert_eq!(entry.mtime, Some(1_769_430_000));
+
+        let root = PropfindEntry::for_path(&StorePath::root(), &EntryStat::kind_only(EntryKind::Collection));
+        assert_eq!(root.url, "/");
+        assert_eq!(root.size, None);
+        assert_eq!(root.mtime, None);
     }
 }

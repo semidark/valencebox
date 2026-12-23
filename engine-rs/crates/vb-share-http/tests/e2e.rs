@@ -263,10 +263,12 @@ async fn propfind_is_207_multistatus() {
     assert_eq!(resp.status, 207);
     assert_eq!(resp.header("Content-Type"), Some("application/xml; charset=utf-8"));
     // No body → allprop: the exact vb-webdav serialization — target first,
-    // children in URL order, one 200 propstat with resourcetype each.
+    // children in URL order. Files carry getcontentlength (the store knows
+    // the size); MemStore PUTs have no clock, so getlastmodified stays
+    // unavailable and allprop omits it (the oracle's getAll shape).
     assert_eq!(
         String::from_utf8(resp.body).expect("utf8 xml"),
-        r#"<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:"><response><href>/projects/</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype></prop></propstat></response><response><href>/projects/a%26b%20x.txt</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat></response><response><href>/projects/plan.txt</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat></response></multistatus>"#
+        r#"<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:"><response><href>/projects/</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype></prop></propstat></response><response><href>/projects/a%26b%20x.txt</href><propstat><status>HTTP/1.1 200 OK</status><prop><getcontentlength>1</getcontentlength><resourcetype/></prop></propstat></response><response><href>/projects/plan.txt</href><propstat><status>HTTP/1.1 200 OK</status><prop><getcontentlength>8</getcontentlength><resourcetype/></prop></propstat></response></multistatus>"#
     );
 }
 
@@ -293,12 +295,15 @@ async fn propfind_davfs2_selection_splits_200_and_404_propstats() {
     let resp = one_shot(addr, &authed("PROPFIND", "/f.txt", &davfs2_propfind_body())).await;
     assert_eq!(resp.status, 207);
     let body = String::from_utf8(resp.body).expect("utf8 xml");
-    // resourcetype is computable from the entry model → 200 propstat.
-    assert!(body.contains("<propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat>"), "{body}");
-    // length/mtime have no data on vb-sharefs Entry (documented gap) → ONE
+    // resourcetype and getcontentlength are computable from the entry (the
+    // PUT body's size) → one 200 propstat, request order.
+    assert!(body.contains(
+        "<propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/><getcontentlength>5</getcontentlength></prop></propstat>"
+    ), "{body}");
+    // MemStore PUTs carry no clock, so mtime has no data (documented gap) →
     // grouped 404 propstat with the oracle's joined description.
     assert!(body.contains(
-        "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getcontentlength, getlastmodified properties were not found.</responsedescription><prop><getcontentlength/><getlastmodified/></prop></propstat>"
+        "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getlastmodified property was not found.</responsedescription><prop><getlastmodified/></prop></propstat>"
     ), "{body}");
 }
 
