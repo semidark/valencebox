@@ -6,7 +6,7 @@
 
 use vb_model::json::{parse, Value};
 use vb_qmp::session::{
-    FeedOutcome, PendingCommand, QmpSession, SessionError, Settled, SubmitResult,
+    PendingCommand, QmpSession, SessionError, Settled, SubmitResult,
 };
 
 const GREETING: &str = "{\"QMP\":{\"version\":{\"qmp\":{\"minor\":11}}}}\n";

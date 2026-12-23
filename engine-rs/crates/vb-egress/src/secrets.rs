@@ -11,7 +11,7 @@
 //!     the exact `psbx-sec-<24 hex>` format from caller-supplied entropy.
 
 use alloc::collections::BTreeSet;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use core::fmt;

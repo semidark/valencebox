@@ -405,10 +405,7 @@ impl QmpSession {
                 }
             }
         }
-        match earliest {
-            Some((_, err)) => Some(self.cleanup(err)),
-            None => None,
-        }
+        earliest.map(|(_, err)| self.cleanup(err))
     }
 
     /// One parsed message line (TS `processMessage`, `qmp.ts:153-192`).

@@ -91,6 +91,13 @@ name = "vb-model"
 version = "0.0.0"
 
 [[package]]
+name = "vb-qmp"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+]
+
+[[package]]
 name = "vb-transform"
 version = "0.0.0"
 dependencies = [

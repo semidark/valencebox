@@ -24,11 +24,9 @@ use alloc::vec::Vec;
 
 use core::fmt;
 
-use crate::host::normalize_host;
 use crate::no_proxy::{parse_upstream_no_proxy_entries, parse_upstream_no_proxy, UpstreamNoProxySet};
 use crate::policy::EgressPolicyConfig;
-use crate::secrets::{is_valid_env_name, SecretSpecShape};
-use crate::upstream::{parse_upstream_proxy, UpstreamProxy, UpstreamProxyError};
+use crate::secrets::{validate_secret_spec_shape, SecretSpecShape};use crate::upstream::{parse_upstream_proxy, UpstreamProxy, UpstreamProxyError};
 use vb_model::domain::EgressPolicy;
 use vb_model::json::Value;
 
@@ -100,7 +98,7 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
     };
 
     // Dropped knobs + unknown keys (fail-closed on both).
-    for (key, val) in fields {
+    for (key, _) in fields {
         match key.as_str() {
             "listenPort" | "listenHost" | "enforce" => {
                 return Err(ConfigError::new(format!(
@@ -142,12 +140,14 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
                 let n = item
                     .as_f64()
                     .ok_or_else(|| ConfigError::new(format!("egress.allowPorts[{i}] must be a number")))?;
-                if n.fract() != 0.0 || !(1.0..=65535.0).contains(&n) {
+                let port = as_integer(n)
+                    .ok_or_else(|| ConfigError::new(format!("egress.allowPorts[{i}] must be an integer 1-65535")))?;
+                if !(1..=65535).contains(&port) {
                     return Err(ConfigError::new(format!(
                         "egress.allowPorts[{i}] must be an integer 1-65535"
                     )));
                 }
-                out.push(n as u16);
+                out.push(port as u16);
             }
             out
         }
@@ -277,10 +277,18 @@ fn int_field(v: &Value, key: &str) -> Result<i64, ConfigError> {
     let n = v
         .as_f64()
         .ok_or_else(|| ConfigError::new(format!("egress.{key} must be a number")))?;
-    if n.fract() != 0.0 || !(f64::from(i64::MIN)..=f64::from(i64::MAX)).contains(&n) {
-        return Err(ConfigError::new(format!("egress.{key} must be an integer")));
+    as_integer(n).ok_or_else(|| ConfigError::new(format!("egress.{key} must be an integer")))
+}
+
+/// True when an f64 is an exactly representable integer (saturating-cast
+/// round-trip; `fract()` is std-only, this crate is no_std). NaN/inf fail.
+fn as_integer(n: f64) -> Option<i64> {
+    let i = n as i64; // saturating cast (core)
+    if (i as f64) == n {
+        Some(i)
+    } else {
+        None
     }
-    Ok(n as i64)
 }
 
 fn secret_spec(v: &Value, i: usize) -> Result<SecretSpec, ConfigError> {
@@ -351,8 +359,7 @@ fn secret_spec(v: &Value, i: usize) -> Result<SecretSpec, ConfigError> {
         has_from_env: from_env.is_some(),
         hosts: hosts.len(),
     };
-    crate::secrets::validate_secret_spec_shape(&shape).map_err(ConfigError::new)?;
-    Ok(SecretSpec {
+    validate_secret_spec_shape(&shape).map_err(ConfigError::new)?;    Ok(SecretSpec {
         env,
         value,
         from_file,

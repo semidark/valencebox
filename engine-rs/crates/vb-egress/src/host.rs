@@ -1,6 +1,9 @@
 //! Host normalization and pattern matching, mirroring
 //! `egress-proxy.ts` `normalizeHost` and `hostMatchesPattern` exactly.
 
+use alloc::format;
+use alloc::string::String;
+
 /// Normalize a host string: lowercase, strip one trailing dot, strip a
 /// `:port` suffix. Port stripping reproduces the TS branching:
 ///   - `[::1]:443` → `[::1]` (bracketed IPv6 with port);
@@ -39,7 +42,7 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
     if let Some(rest) = pattern.strip_prefix("*.") {
         // TS: host.endsWith(".example.com") || host === "example.com"
-        return host.ends_with(&alloc::format!(".{rest}")) || host == rest;
+        return host.ends_with(&format!(".{rest}")) || host == rest;
     }
     host == pattern
 }

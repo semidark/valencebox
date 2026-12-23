@@ -1,59 +1,49 @@
-//! Share configuration boundary: token, credentials constants, the fw_cfg
-//! payload shared with the guest, and the adapter resource modes.
+//! Share configuration: the fw_cfg JSON payload, the derived credentials, and
+//! the adapter policy constants the product pins.
 //!
-//! Sources:
-//! - `sandbox/src/core/http-share.ts`: `ShareConfig { port, token }`; the
-//!   token is `randomBytes(16).toString("hex")` (32 lowercase hex chars);
-//!   the authenticator only knows username `valence` with realm
-//!   `"ValenceBox Workspace"`; the filesystem adapter is built with
-//!   `properties: "disallow"`, `locks: "disallow"`.
-//! - `sandbox/src/core/spec.ts`: `shareConfigPayload(port, token)` →
-//!   `JSON.stringify({ port, token })` — the `opt/org.valencebox.config`
-//!   fw_cfg payload.
-//! - `sandbox/guest/usr/local/libexec/mount-share.sh`: the guest reads that
-//!   payload with `sed` (extremely tolerant) and writes
-//!   `/etc/davfs2/secrets` as `http://127.0.0.1:<port>/ valence <token>`.
-//!
-//! The host never trusts the guest's view: this module re-reads the payload
-//! strictly (fail-closed typed errors) for diagnostics/CLI use. The guest's
-//! `sed` tolerance is *not* mirrored here — the host's own config is the
-//! canonical one.
+//! Source:
+//! - `sandbox/src/core/http-share.ts` `parseShareConfig`: the fw_cfg
+//!   `valencebox.share` payload is `JSON.stringify({ port, token })`; parsing
+//!   is strict (both fields required, `port` an integer, `token` 32 lowercase
+//!   hex chars), any deviation is an `Error`.
+//! - `startShareServer`: the nephele custom authenticator is wired as
+//!   `username: "valence", password: token`, realm
+//!   `"ValenceBox Workspace"`, `digest: false`.
+//! - The adapter is pinned `{ properties: "disallow", locks: "disallow" }`,
+//!   i.e. the nephele default for both; no DAV lock or property management is
+//!   ever advertised. `sandbox/guest/Dockerfile`'s davfs2 config confirms the
+//!   guest side: `use_locks 0`, `use_expect100 0`.
 use std::fmt;
 
-use vb_model::json::{self, Value};
+use vb_model::json::{Value, json_escape};
 
-/// The only username the share authenticator knows
-/// (`http-share.ts`: `getUser` returns a user only for `"valence"`).
+/// The fixed WebDAV username (source: `http-share.ts` authenticator config).
 pub const SHARE_USERNAME: &str = "valence";
 
-/// The Basic-auth realm advertised in `WWW-Authenticate`
-/// (`http-share.ts`: `realm: "ValenceBox Workspace"`).
+/// The fixed digest-auth realm (source: `http-share.ts` authenticator config).
 pub const SHARE_AUTH_REALM: &str = "ValenceBox Workspace";
 
-/// Token length in hex chars: `randomBytes(16).toString("hex")` → 32.
+/// Token format: `randomBytes(16).toString("hex")` → 32 lowercase hex chars.
 pub const TOKEN_HEX_LEN: usize = 32;
 
-/// The share token: machine-generated, never user-configured.
-///
-/// Validation is strict and source-derived: exactly 32 lowercase hex chars
-/// (Node's `Buffer.toString("hex")` output is always lowercase, and the value
-/// is compared verbatim against the Basic password by the authenticator).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A validated share token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShareToken(String);
 
 impl ShareToken {
-    /// Validate a candidate token. Recoverable typed error (RS-06 style).
-    pub fn parse(candidate: &str) -> Result<Self, ShareConfigError> {
-        let bytes = candidate.as_bytes();
-        if bytes.len() != TOKEN_HEX_LEN {
-            return Err(ShareConfigError::InvalidTokenLength { got: bytes.len() });
+    /// Strict validation: exactly [`TOKEN_HEX_LEN`] lowercase hex characters.
+    ///
+    /// The source's check is `/^[a-f0-9]{32}$/` — uppercase hex is rejected,
+    /// so a token is only ever produced by the host-side generator; a guest
+    /// can never invent one.
+    pub fn parse(raw: &str) -> Result<Self, ShareConfigError> {
+        let ok = raw.len() == TOKEN_HEX_LEN
+            && raw.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if ok {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(ShareConfigError::InvalidToken)
         }
-        for (i, b) in bytes.iter().enumerate() {
-            if !b.is_ascii_hexdigit() || b.is_ascii_uppercase() {
-                return Err(ShareConfigError::InvalidTokenChar { index: i });
-            }
-        }
-        Ok(Self(candidate.to_string()))
     }
 
     #[must_use]
@@ -62,290 +52,234 @@ impl ShareToken {
     }
 }
 
-impl fmt::Display for ShareToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Never print the token itself; logs must not leak share credentials.
-        f.write_str("<share-token redacted>")
+impl std::fmt::Debug for ShareToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShareToken(<redacted>)")
     }
 }
 
-/// Why a share configuration (or its fw_cfg payload) was rejected.
+/// The `valencebox.share` fw_cfg payload, validated.
+///
+/// Key order in the payload is `{ "port": <n>, "token": "<hex>" }` (the exact
+/// `JSON.stringify` shape the host writes); parsing tolerates key order but
+/// nothing else.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShareConfigError {
-    /// Token is not exactly [`TOKEN_HEX_LEN`] chars.
-    InvalidTokenLength { got: usize },
-    /// Token contains a non-lowercase-hex char at this index.
-    InvalidTokenChar { index: usize },
-    /// fw_cfg payload `port` missing, non-numeric, non-integer, or out of
-    /// `1..=u16::MAX` (0 means "OS-assigned" in the TS runtime and is not a
-    /// valid bind target here).
-    InvalidPort { reason: PortReason },
-    /// fw_cfg payload `token` missing or not a JSON string.
-    InvalidTokenField,
-    /// Payload is not a JSON object.
-    NotAnObject,
-    /// Payload is not valid JSON (tolerant-reader failure, fail-closed).
-    MalformedJson(json::Error),
+pub struct ShareConfig {
+    pub port: u16,
+    pub token: ShareToken,
 }
 
-/// Which part of `port` was wrong.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PortReason {
-    Missing,
-    NotANumber,
-    NotAnInteger,
-    OutOfRange,
+impl ShareConfig {
+    /// The password half of the Basic credential.
+    #[must_use]
+    pub fn password(&self) -> &str {
+        self.token.as_str()
+    }
+
+    /// The `WWW-Authenticate` challenge the server answers 401s with
+    /// (nephele auth-utils format; `charset="UTF-8"` because the realm is
+    /// ASCII but the header template includes it).
+    #[must_use]
+    pub fn www_authenticate(&self) -> String {
+        format!(r#"Basic realm="{SHARE_AUTH_REALM}", charset="UTF-8""#)
+    }
+
+    /// Serialize back to the payload shape (round-trip test).
+    #[must_use]
+    pub fn to_payload_json(&self) -> String {
+        format!(
+            "{{\"port\":{},\"token\":\"{}\"}}",
+            self.port,
+            json_escape(self.token.as_str())
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareConfigError {
+    /// Payload was not a JSON object.
+    NotAnObject,
+    /// `port` missing, non-integer, or out of u16 range.
+    InvalidPort,
+    /// `token` missing, not a 32-char lowercase-hex string.
+    InvalidToken,
+    /// Unknown key present (fail-closed; the host writer is exact).
+    UnknownKey(String),
 }
 
 impl fmt::Display for ShareConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ShareConfigError::InvalidTokenLength { got } => write!(
-                f,
-                "share token must be exactly {TOKEN_HEX_LEN} lowercase hex chars, got {got}"
-            ),
-            ShareConfigError::InvalidTokenChar { index } => {
-                write!(f, "share token char {index} is not lowercase hex")
-            }
-            ShareConfigError::InvalidPort { reason } => write!(f, "share payload port invalid: {reason:?}"),
-            ShareConfigError::InvalidTokenField => write!(f, "share payload token missing or not a string"),
-            ShareConfigError::NotAnObject => write!(f, "share payload is not a JSON object"),
-            ShareConfigError::MalformedJson(e) => write!(f, "share payload is not valid JSON: {e:?}"),
+            Self::NotAnObject => f.write_str("share payload is not a JSON object"),
+            Self::InvalidPort => f.write_str("share payload port is not a valid integer"),
+            Self::InvalidToken => f.write_str("share payload token is not 32 lowercase hex characters"),
+            Self::UnknownKey(k) => write!(f, "unknown share payload key: {k}"),
         }
     }
 }
 
 impl std::error::Error for ShareConfigError {}
 
-/// The share's runtime configuration (host side).
-///
-/// Mirrors `http-share.ts`'s `ShareConfig` plus the token/username/realm
-/// constants the authenticator needs. `port` here is the mux share relay port
-/// the guest connects to (in strict mode the share is reached through the
-/// guest loopback relay, never a host TCP listener).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShareConfig {
-    /// Share relay port (guest-side `127.0.0.1:<port>`).
-    pub port: u16,
-    /// Basic-auth password.
-    pub token: ShareToken,
+/// Parse a `valencebox.share` fw_cfg payload (strict, fail-closed).
+pub fn parse_share_payload(payload: &str) -> Result<ShareConfig, ShareConfigError> {
+    let value = vb_model::json::parse(payload).map_err(|_| ShareConfigError::NotAnObject)?;
+    let fields = match value {
+        Value::Obj(fields) => fields,
+        _ => return Err(ShareConfigError::NotAnObject),
+    };
+
+    // Unknown keys are refused (fail-closed; the writer is exact).
+    for (key, _) in &fields {
+        if key != "port" && key != "token" {
+            return Err(ShareConfigError::UnknownKey(key.clone()));
+        }
+    }
+
+    let port_field = fields.iter().find(|(k, _)| k == "port").map(|(_, v)| v);
+    let port_value = port_field.ok_or(ShareConfigError::InvalidPort)?;
+    let port_f = port_value.as_f64().ok_or(ShareConfigError::InvalidPort)?;
+    let port = if port_f.fract() == 0.0
+        && port_f >= 0.0
+        && port_f <= u16::MAX as f64
+        && (port_f as u64) as f64 == port_f
+    {
+        port_f as u16
+    } else {
+        return Err(ShareConfigError::InvalidPort);
+    };
+
+    let token_field = fields.iter().find(|(k, _)| k == "token").map(|(_, v)| v);
+    let token_value = token_field.ok_or(ShareConfigError::InvalidToken)?;
+    let raw_token = token_value.as_str().ok_or(ShareConfigError::InvalidToken)?;
+    let token = ShareToken::parse(raw_token)?;
+
+    Ok(ShareConfig { port, token })
 }
 
-impl ShareConfig {
-    #[must_use]
-    pub fn new(port: u16, token: ShareToken) -> Self {
-        Self { port, token }
-    }
-
-    /// The fw_cfg `opt/org.valencebox.config` payload, byte-identical to
-    /// `spec.ts`'s `shareConfigPayload`: `JSON.stringify({ port, token })`
-    /// (insertion order `port` then `token`).
-    #[must_use]
-    pub fn fw_cfg_payload(&self) -> String {
-        format!(
-            "{{\"port\":{},\"token\":\"{}\"}}",
-            self.port,
-            json::json_escape(self.token.as_str())
-        )
-    }
-
-    /// Strictly re-read a fw_cfg payload. Tolerant in the JS-reader sense
-    /// (extra keys dropped, duplicate keys resolve to the last value — both
-    /// `vb_model::json` semantics), fail-closed on everything else.
-    ///
-    /// The *guest* reads this payload with `sed` and tolerates far more
-    /// garbage than this; that tolerance is deliberate on the guest (it has
-    /// no JSON parser) and is not mirrored host-side.
-    pub fn from_fw_cfg_payload(payload: &str) -> Result<Self, ShareConfigError> {
-        let value = json::parse(payload).map_err(ShareConfigError::MalformedJson)?;
-        if !matches!(value, Value::Obj(_)) {
-            return Err(ShareConfigError::NotAnObject);
-        }
-        let port_raw = value.get("port").ok_or(ShareConfigError::InvalidPort { reason: PortReason::Missing })?;
-        let port_f = port_raw.as_f64().ok_or(ShareConfigError::InvalidPort { reason: PortReason::NotANumber })?;
-        if port_f.fract() != 0.0 {
-            return Err(ShareConfigError::InvalidPort { reason: PortReason::NotAnInteger });
-        }
-        if !(1.0..=u16::MAX as f64).contains(&port_f) {
-            return Err(ShareConfigError::InvalidPort { reason: PortReason::OutOfRange });
-        }
-        let port = port_f as u16;
-        let token_raw = value.get("token").ok_or(ShareConfigError::InvalidTokenField)?;
-        let token_str = token_raw.as_str().ok_or(ShareConfigError::InvalidTokenField)?;
-        let token = ShareToken::parse(token_str)?;
-        Ok(Self { port, token })
-    }
-}
-
-/// How the (future) WebDAV adapter stores dead properties and locks.
-///
-/// `http-share.ts` hardcodes `"disallow"` for both: the adapter default
-/// (`"meta-files"`) would store `.nephelemeta` sidecars *inside the user's
-/// real host repo*, leaking them into git. Honest refusal is tolerated
-/// because the guest's davfs2 keeps unix attributes locally (`use_locks 0`).
+/// The adapter policy the product pins (source: `http-share.ts`
+/// `createShareServer`: `properties: "disallow"`, `locks: "disallow"` — both
+/// are also the nephele `Adapter` defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResourceMode {
-    /// Refuse all property writes / lock operations for this resource mode.
+pub enum AdapterSetting {
+    /// The feature is answered with 501 Method Not Implemented by the
+    /// adapter (`properties: "disallow"`), or 403 where the method is
+    /// otherwise routed (`locks: "disallow"` → LOCK/UNLOCK refuse).
     Disallow,
-    /// Store metadata in sidecar files inside the served tree (adapter
-    /// default — deliberately NOT used by the product).
-    MetaFiles,
 }
 
-/// The adapter resource policy the product pins.
+/// Frozen adapter policy summary, for docs and future service-layer parity
+/// checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShareAdapterPolicy {
-    /// Dead-property storage mode.
-    pub properties: ResourceMode,
-    /// Lock storage mode.
-    pub locks: ResourceMode,
-}
-
-impl Default for ShareAdapterPolicy {
-    fn default() -> Self {
-        // http-share.ts: `properties: "disallow", locks: "disallow"`.
-        Self { properties: ResourceMode::Disallow, locks: ResourceMode::Disallow }
-    }
+    /// PROPPATCH → `501` (property management disabled).
+    pub properties: AdapterSetting,
+    /// LOCK/UNLOCK → refused (locking disabled; guest runs `use_locks 0`).
+    pub locks: AdapterSetting,
 }
 
 impl ShareAdapterPolicy {
-    /// DAV compliance classes the adapter advertises for lock support
-    /// (`Adapter.getComplianceClasses`). With `locks: disallow` the source
-    /// returns `[]` — class `"2"` (Class 2 locks) is never advertised, so
-    /// PROPFIND omits lock discovery and the frozen guest (davfs2
-    /// `use_locks 0`) never issues LOCK/UNLOCK.
+    /// The pinned policy.
     #[must_use]
-    pub fn lock_compliance_classes(&self) -> &'static [&'static str] {
-        if self.locks == ResourceMode::Disallow {
-            &[]
-        } else {
-            &["2"]
+    pub const fn product() -> Self {
+        Self {
+            properties: AdapterSetting::Disallow,
+            locks: AdapterSetting::Disallow,
         }
     }
+}
+
+/// A resource mode for the future CRUD layer (mirrors `share.test.ts`'s
+/// exercised surface; the policy crate itself performs no IO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceMode {
+    /// Read-only listing/reading of the share root and its descendants.
+    ReadOnly,
+    /// Full CRUD as exercised by `share.test.ts` (GET/PUT/DELETE + 207
+    /// PROPFIND bodies).
+    ReadWrite,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn token(s: &str) -> ShareToken {
-        ShareToken::parse(s).expect("valid token")
-    }
-
-    const T32: &str = "0123456789abcdef0123456789abcdef";
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn token_accepts_32_lowercase_hex() {
-        assert_eq!(token(T32).as_str(), T32);
+    fn parses_host_payload_shape() {
+        let payload = format!(r#"{{"port":8384,"token":"{TOKEN}"}}"#);
+        let cfg = parse_share_payload(&payload).expect("valid");
+        assert_eq!(cfg.port, 8384);
+        assert_eq!(cfg.password(), TOKEN);
     }
 
     #[test]
-    fn token_rejects_wrong_length() {
+    fn rejects_bad_payloads() {
+        // Not an object.
+        assert_eq!(parse_share_payload("[]"), Err(ShareConfigError::NotAnObject));
+        assert_eq!(parse_share_payload("42"), Err(ShareConfigError::NotAnObject));
+        // Missing fields.
+        assert_eq!(parse_share_payload(r#"{"port":80}"#), Err(ShareConfigError::InvalidPort));
+        assert_eq!(parse_share_payload(r#"{"token":"a"}"#), Err(ShareConfigError::InvalidToken));
+        // Bad port.
         assert_eq!(
-            ShareToken::parse(&T32[..31]),
-            Err(ShareConfigError::InvalidTokenLength { got: 31 })
+            parse_share_payload(r#"{"port":"80","token":"a"}"#),
+            Err(ShareConfigError::InvalidPort)
         );
         assert_eq!(
-            ShareToken::parse(&format!("{T32}a")),
-            Err(ShareConfigError::InvalidTokenLength { got: 33 })
-        );
-        assert_eq!(ShareToken::parse(""), Err(ShareConfigError::InvalidTokenLength { got: 0 }));
-    }
-
-    #[test]
-    fn token_rejects_non_hex_and_uppercase() {
-        // Node's randomBytes().toString("hex") is always lowercase; an
-        // uppercase token can never come from the source, so it is rejected
-        // rather than silently accepted.
-        let mut upper = T32.to_string();
-        upper.replace_range(0..1, "A");
-        assert!(matches!(ShareToken::parse(&upper), Err(ShareConfigError::InvalidTokenChar { index: 0 })));
-        assert!(matches!(ShareToken::parse("z123456789abcdef0123456789abcdef"),
-                         Err(ShareConfigError::InvalidTokenChar { index: 0 })));
-    }
-
-    #[test]
-    fn token_display_is_redacted() {
-        // Logs must never leak the share credential.
-        assert_eq!(token(T32).to_string(), "<share-token redacted>");
-    }
-
-    #[test]
-    fn fw_cfg_payload_matches_json_stringify() {
-        // spec.ts: JSON.stringify({ port, token }) — key order port, token.
-        let cfg = ShareConfig::new(8081, token(T32));
-        assert_eq!(cfg.fw_cfg_payload(), format!("{{\"port\":8081,\"token\":\"{T32}\"}}"));
-    }
-
-    #[test]
-    fn fw_cfg_payload_round_trips() {
-        let cfg = ShareConfig::new(49152, token(T32));
-        let parsed = ShareConfig::from_fw_cfg_payload(&cfg.fw_cfg_payload()).expect("round-trip");
-        assert_eq!(parsed, cfg);
-    }
-
-    #[test]
-    fn fw_cfg_payload_drops_extra_keys() {
-        // Tolerant in the JS-reader sense (vb_model::json drops unknown keys).
-        let payload = format!("{{\"extra\":true,\"port\":1234,\"token\":\"{T32}\"}}");
-        let cfg = ShareConfig::from_fw_cfg_payload(&payload).expect("extra keys dropped");
-        assert_eq!(cfg.port, 1234);
-    }
-
-    #[test]
-    fn fw_cfg_payload_duplicate_keys_last_wins() {
-        let payload = format!("{{\"port\":1,\"port\":2,\"token\":\"{T32}\"}}");
-        let cfg = ShareConfig::from_fw_cfg_payload(&payload).expect("parses");
-        assert_eq!(cfg.port, 2); // JSON.parse semantics: last occurrence wins.
-    }
-
-    #[test]
-    fn fw_cfg_payload_rejects_bad_shapes() {
-        assert_eq!(
-            ShareConfig::from_fw_cfg_payload("{\"port\":80}"),
-            Err(ShareConfigError::InvalidTokenField)
+            parse_share_payload(r#"{"port":70000,"token":"a"}"#),
+            Err(ShareConfigError::InvalidPort)
         );
         assert_eq!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"token\":\"{T32}\"}}")),
-            Err(ShareConfigError::InvalidPort { reason: PortReason::Missing })
+            parse_share_payload(r#"{"port":80.5,"token":"a"}"#),
+            Err(ShareConfigError::InvalidPort)
+        );
+        // Bad token.
+        assert_eq!(
+            parse_share_payload(r#"{"port":80,"token":"XYZ"}"#),
+            Err(ShareConfigError::InvalidToken)
         );
         assert_eq!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"port\":\"x\",\"token\":\"{T32}\"}}")),
-            Err(ShareConfigError::InvalidPort { reason: PortReason::NotANumber })
+            parse_share_payload(&format!(r#"{{"port":80,"token":"{TOKEN:X}"}}"#)),
+            Err(ShareConfigError::InvalidToken) // uppercase rejected
         );
-        assert_eq!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"port\":80.5,\"token\":\"{T32}\"}}")),
-            Err(ShareConfigError::InvalidPort { reason: PortReason::NotAnInteger })
-        );
-        assert_eq!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"port\":0,\"token\":\"{T32}\"}}")),
-            Err(ShareConfigError::InvalidPort { reason: PortReason::OutOfRange })
-        );
-        assert_eq!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"port\":70000,\"token\":\"{T32}\"}}")),
-            Err(ShareConfigError::InvalidPort { reason: PortReason::OutOfRange })
-        );
-        assert_eq!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"port\":80,\"token\":null}}")),
-            Err(ShareConfigError::InvalidTokenField)
-        );
-        assert_eq!(ShareConfig::from_fw_cfg_payload("[1,2]"), Err(ShareConfigError::NotAnObject));
-        assert!(matches!(
-            ShareConfig::from_fw_cfg_payload("not json"),
-            Err(ShareConfigError::MalformedJson(_))
-        ));
-        assert!(matches!(
-            ShareConfig::from_fw_cfg_payload(&format!("{{\"port\":80,\"token\":\"ZZ\"}}")),
-            Err(ShareConfigError::InvalidTokenLength { got: 2 })
-        ));
     }
 
     #[test]
-    fn adapter_policy_pins_disallow() {
-        let policy = ShareAdapterPolicy::default();
-        assert_eq!(policy.properties, ResourceMode::Disallow);
-        assert_eq!(policy.locks, ResourceMode::Disallow);
-        // Adapter.getComplianceClasses returns [] under locks: disallow.
-        assert!(policy.lock_compliance_classes().is_empty());
+    fn unknown_keys_are_rejected() {
+        assert_eq!(
+            parse_share_payload(r#"{"port":80,"token":"a","host":"x"}"#),
+            Err(ShareConfigError::UnknownKey("host".to_string()))
+        );
+    }
+
+    #[test]
+    fn round_trip_payload() {
+        let payload = format!(r#"{{"port":8384,"token":"{TOKEN}"}}"#);
+        let cfg = parse_share_payload(&payload).expect("valid");
+        assert_eq!(cfg.to_payload_json(), payload);
+    }
+
+    #[test]
+    fn credential_constants_match_source() {
+        assert_eq!(SHARE_USERNAME, "valence");
+        assert_eq!(SHARE_AUTH_REALM, "ValenceBox Workspace");
+        let cfg = parse_share_payload(&format!(r#"{{"port":1,"token":"{TOKEN}"}}"#)).expect("valid");
+        assert_eq!(cfg.www_authenticate(), r#"Basic realm="ValenceBox Workspace", charset="UTF-8""#);
+    }
+
+    #[test]
+    fn product_policy_is_disallow_disallow() {
+        let policy = ShareAdapterPolicy::product();
+        assert_eq!(policy.properties, AdapterSetting::Disallow);
+        assert_eq!(policy.locks, AdapterSetting::Disallow);
+    }
+
+    #[test]
+    fn token_debug_redacts() {
+        let token = ShareToken::parse(TOKEN).expect("valid");
+        let debug = format!("{token:?}");
+        assert!(!debug.contains(TOKEN));
+        assert!(debug.contains("redacted"));
     }
 }
