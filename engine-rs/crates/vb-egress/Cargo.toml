@@ -21,14 +21,8 @@ description = "ValenceBox transport-independent egress policy/proxy codec and po
 [dependencies]
 vb-model = { path = "../vb-model" }
 
-# Same static lint posture as the engine-rs workspace members (RS-07),
-# declared locally because this crate is intentionally NOT a workspace member
-# yet (the engine-rs workspace manifest is owned by a different work item).
+# Same static lint posture as the rest of the workspace (RS-07); the
+# workspace [lints] table enforces this at the workspace level too.
 [lints.rust]
 unsafe_code = "forbid"
 
-# Standalone package: the empty [workspace] table detaches this crate from the
-# parent engine-rs workspace so it builds and tests on its own without
-# touching the workspace manifest:
-#   cargo test --manifest-path crates/vb-egress/Cargo.toml
-[workspace]

@@ -300,11 +300,13 @@ fn parse_head(head: &[u8]) -> Result<(WebDavMethod, String, HttpVersion, Headers
     // ---- header fields ----
     let mut headers = Headers::new();
     for line in lines {
-        // The element after the final CRLF CRLF is the empty tail.
+        // Strip the CR first: the element after the blank line's \r\n is a
+        // lone "\r", which becomes empty once stripped — that is the head
+        // terminator, not a header line.
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             break;
         }
-        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.starts_with(' ') || line.starts_with('\t') {
             return Err(RequestParseError::ObsFold);
         }
@@ -423,10 +425,10 @@ mod tests {
     #[test]
     fn body_waits_for_full_content_length() {
         let mut parser = RequestParser::new();
-        parser.feed(b"PUT /f HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+        parser.feed(b"PUT /f HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc");
         assert_eq!(parser.try_parse().expect("ok"), None, "body incomplete");
         parser.feed(b"defgh");
-        assert_eq!(parser.try_parse().expect("ok"), None, "9 of 10 bytes");
+        assert_eq!(parser.try_parse().expect("ok"), None, "8 of 9 bytes");
         parser.feed(b"i");
         let req = parser.try_parse().expect("ok").expect("complete");
         assert_eq!(req.body, b"abcdefghi");

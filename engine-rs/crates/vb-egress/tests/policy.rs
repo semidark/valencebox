@@ -77,8 +77,12 @@ fn allowlist_mode_denies_unlisted() {
     assert!(!host_allowed("evil.example", EgressPolicy::Allowlist, &allow, &[]));
     // Empty allowlist in allowlist mode denies everything.
     assert!(!host_allowed("anything", EgressPolicy::Allowlist, &[], &[]));
-    // Host is normalized before matching (trailing dot / case / port).
-    assert!(host_allowed("PyPI.ORG.:443", EgressPolicy::Allowlist, &allow, &[]));
+    // Host is normalized before matching (lowercase, port stripped). Note the
+    // oracle quirk: the trailing dot is stripped BEFORE the port, so
+    // "PyPI.ORG.:443" → "pypi.org." (dot kept) and does NOT match.
+    assert!(host_allowed("PyPI.ORG:443", EgressPolicy::Allowlist, &allow, &[]));
+    assert!(host_allowed("PyPI.ORG.", EgressPolicy::Allowlist, &allow, &[]));
+    assert!(!host_allowed("PyPI.ORG.:443", EgressPolicy::Allowlist, &allow, &[]));
 }
 
 // ---- port policy ----
@@ -170,9 +174,9 @@ fn auth_empty_token_allows() {
 #[test]
 fn auth_gating() {
     let token = "psbx-sec-000000000000000000000000";
-    let good = format!("Basic {}", vb_egress::base64::encode(format!("valencebox:{token}")));
-    let wrong = format!("Basic {}", vb_egress::base64::encode("valencebox:nope"));
-    let no_colon = format!("Basic {}", vb_egress::base64::encode(token));
+    let good = format!("Basic {}", vb_egress::base64::encode(format!("valencebox:{token}").as_bytes()));
+    let wrong = format!("Basic {}", vb_egress::base64::encode(b"valencebox:nope"));
+    let no_colon = format!("Basic {}", vb_egress::base64::encode(token.as_bytes()));
 
     assert!(authenticate(Some(&good), token));
     assert!(!authenticate(None, token)); // missing header
@@ -185,7 +189,7 @@ fn auth_gating() {
     assert!(authenticate(Some("basic dXNlcjp0b2s="), "tok")); // scheme case-insensitive
     // Token containing colons: only the FIRST colon splits user/token.
     assert!(authenticate(
-        Some(&format!("Basic {}", vb_egress::base64::encode("valencebox:a:b"))),
+        Some(&format!("Basic {}", vb_egress::base64::encode(b"valencebox:a:b"))),
         "a:b"
     ));
 }

@@ -19,6 +19,7 @@ members = [
     "crates/vb-transform",
     "crates/vb-hash",
     "crates/vb-qmp",
+    "crates/vb-egress",
 ]
 
 [workspace.package]

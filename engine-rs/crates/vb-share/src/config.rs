@@ -70,6 +70,13 @@ pub struct ShareConfig {
 }
 
 impl ShareConfig {
+    /// Construct from validated parts (used by tests and by the future
+    /// worker/service layer after [`parse_share_payload`]).
+    #[must_use]
+    pub const fn new(port: u16, token: ShareToken) -> Self {
+        Self { port, token }
+    }
+
     /// The password half of the Basic credential.
     #[must_use]
     pub fn password(&self) -> &str {
@@ -173,7 +180,9 @@ pub enum AdapterSetting {
 pub struct ShareAdapterPolicy {
     /// PROPPATCH → `501` (property management disabled).
     pub properties: AdapterSetting,
-    /// LOCK/UNLOCK → refused (locking disabled; guest runs `use_locks 0`).
+    /// LOCK/UNLOCK are routed but never persisted (`locks: "disallow"` →
+    /// `saveMetadataFile` silently drops them) and no DAV compliance class is
+    /// advertised (`getComplianceClasses` → `[]`); the guest runs `use_locks 0`.
     pub locks: AdapterSetting,
 }
 
@@ -218,9 +227,9 @@ mod tests {
         // Not an object.
         assert_eq!(parse_share_payload("[]"), Err(ShareConfigError::NotAnObject));
         assert_eq!(parse_share_payload("42"), Err(ShareConfigError::NotAnObject));
-        // Missing fields.
-        assert_eq!(parse_share_payload(r#"{"port":80}"#), Err(ShareConfigError::InvalidPort));
-        assert_eq!(parse_share_payload(r#"{"token":"a"}"#), Err(ShareConfigError::InvalidToken));
+        // Missing fields (port is validated first, then token).
+        assert_eq!(parse_share_payload(r#"{"port":80}"#), Err(ShareConfigError::InvalidToken));
+        assert_eq!(parse_share_payload(r#"{"token":"a"}"#), Err(ShareConfigError::InvalidPort));
         // Bad port.
         assert_eq!(
             parse_share_payload(r#"{"port":"80","token":"a"}"#),
@@ -240,7 +249,7 @@ mod tests {
             Err(ShareConfigError::InvalidToken)
         );
         assert_eq!(
-            parse_share_payload(&format!(r#"{{"port":80,"token":"{TOKEN:X}"}}"#)),
+            parse_share_payload(&format!(r#"{{"port":80,"token":"{}"}}"#, TOKEN.to_uppercase())),
             Err(ShareConfigError::InvalidToken) // uppercase rejected
         );
     }

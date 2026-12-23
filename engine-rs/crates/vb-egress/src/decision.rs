@@ -18,6 +18,7 @@ use alloc::string::{String, ToString};
 
 use crate::base64;
 use crate::host::normalize_host;
+use crate::ip::parse_ipv6;
 use crate::policy::EgressPolicyConfig;
 
 /// A proxy request as the policy layer sees it (transport-agnostic: the same
@@ -196,7 +197,13 @@ pub fn parse_connect_target(target: &str) -> Result<(String, u16), ConnectTarget
     }
     let (host_raw, port_str) = if let Some(rest) = target.strip_prefix('[') {
         let close = rest.find(']').ok_or(ConnectTargetError::Empty)?;
-        let host = alloc::format!("[{}]", &rest[..close]); // keep brackets (normalize_host semantics)
+        let inner = &rest[..close];
+        // Fail closed: brackets must contain a valid IPv6 literal (the TS
+        // oracle would accept garbage here).
+        if parse_ipv6(inner).is_none() {
+            return Err(ConnectTargetError::Empty);
+        }
+        let host = alloc::format!("[{inner}]"); // keep brackets (normalize_host semantics)
         let remainder = &rest[close + 1..];
         match remainder.strip_prefix(':') {
             Some(p) => (host, p.to_string()),
@@ -224,7 +231,7 @@ pub fn parse_connect_target(target: &str) -> Result<(String, u16), ConnectTarget
         return Err(ConnectTargetError::InvalidPort(port_str));
     }
     let port: u32 = port_str.parse().unwrap_or(u32::MAX);
-    if port < 1 || port > 65535 {
+    if !(1..=65535).contains(&port) {
         return Err(ConnectTargetError::PortOutOfRange(port));
     }
     Ok((host, port as u16))
@@ -261,7 +268,7 @@ pub fn parse_transparent_target(target: &str) -> Result<(String, u16), Transpare
         return Err(TransparentTargetError::InvalidPort(port_str.to_string()));
     }
     let port: u32 = port_str.parse().unwrap_or(u32::MAX);
-    if port < 1 || port > 65535 {
+    if !(1..=65535).contains(&port) {
         return Err(TransparentTargetError::PortOutOfRange(port));
     }
     let host = normalize_host(raw_host);

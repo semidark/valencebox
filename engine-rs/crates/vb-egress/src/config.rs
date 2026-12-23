@@ -26,7 +26,8 @@ use core::fmt;
 
 use crate::no_proxy::{parse_upstream_no_proxy_entries, parse_upstream_no_proxy, UpstreamNoProxySet};
 use crate::policy::EgressPolicyConfig;
-use crate::secrets::{validate_secret_spec_shape, SecretSpecShape};use crate::upstream::{parse_upstream_proxy, UpstreamProxy, UpstreamProxyError};
+use crate::secrets::{validate_secret_spec_shape, SecretSpecShape};
+use crate::upstream::{parse_upstream_proxy, UpstreamProxy, UpstreamProxyError};
 use vb_model::domain::EgressPolicy;
 use vb_model::json::Value;
 

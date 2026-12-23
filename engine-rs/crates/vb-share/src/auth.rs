@@ -248,8 +248,9 @@ pub fn authenticate(
     }
 }
 
-/// Build the Basic credential a client must send (helper for tests and for
-/// future client-side code, e.g. the guest-side tooling).
+/// Build the `Authorization` header value a client must send
+/// (`Basic <base64(username:password)>`) — helper for tests and for
+/// future client-side code, e.g. the guest-side tooling.
 #[must_use]
 pub fn basic_authorization_value(username: &str, password: &str) -> String {
     // Standard base64 of "username:password" (the encode direction is exact;
@@ -257,7 +258,7 @@ pub fn basic_authorization_value(username: &str, password: &str) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut input = format!("{username}:{password}").into_bytes();
-    let mut out = String::new();
+    let mut out = String::from("Basic ");
     while input.len() >= 3 {
         let chunk = [input[0], input[1], input[2]];
         let n = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
@@ -306,10 +307,10 @@ mod tests {
     #[test]
     fn basic_encoding_matches_node() {
         // Verified against Node: Buffer.from("valence:0123…").toString("base64")
-        assert_eq!(basic("valence", TOKEN), "dmFsZW5jZTowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZg==");
-        assert_eq!(basic("Ali Baba", "open sesame"), "QWxpIEJhYmE6b3BlbiBzZXNhbWU=");
-        assert_eq!(basic("a", "b"), "YTpi");
-        assert_eq!(basic("ab", "c"), "YWI6Yw==");
+        assert_eq!(basic("valence", TOKEN), "Basic dmFsZW5jZTowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZg==");
+        assert_eq!(basic("Ali Baba", "open sesame"), "Basic QWxpIEJhYmE6b3BlbiBzZXNhbWU=");
+        assert_eq!(basic("a", "b"), "Basic YTpi");
+        assert_eq!(basic("ab", "c"), "Basic YWI6Yw==");
     }
 
     // ---- header parsing ----
@@ -398,10 +399,8 @@ mod tests {
     #[test]
     fn authenticate_wrong_token() {
         // share.test.ts: wrong token ("deadbeef" × 4) with user "valence" → 401.
-        let wrong = ShareToken::parse(&"deadbeef".repeat(4)).expect("fixture token");
-        let cfg = ShareConfig::new(8081, wrong);
         let header = basic("valence", &"deadbeef".repeat(4));
-        assert_eq!(authenticate(Some(&header), &cfg), Err(AuthError::BadCredentials));
+        assert_eq!(authenticate(Some(&header), &config()), Err(AuthError::BadCredentials));
     }
 
     #[test]

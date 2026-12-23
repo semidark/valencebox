@@ -163,7 +163,10 @@ fn is_label(label: &str) -> bool {
     if b.len() > 1 && !(b[b.len() - 1].is_ascii_alphanumeric()) {
         return false;
     }
-    b[1..b.len() - 1].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    if b.len() > 2 {
+        return b[1..b.len() - 1].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-');
+    }
+    true
 }
 
 /// Parse a no_proxy spec string (comma/whitespace separated), fail-closed.
@@ -223,7 +226,7 @@ pub fn matches_upstream_no_proxy(host: &str, set: &UpstreamNoProxySet) -> bool {
         return true;
     }
     let h = no_proxy_host(host);
-    if set.ips.iter().any(|ip| *ip == h) {
+    if set.ips.contains(&h) {
         return true;
     }
     for d in &set.domains {

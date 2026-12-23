@@ -152,6 +152,9 @@ pub fn ip_in_cidr(ip: &IpValue, base: &IpValue, bits: u8) -> bool {
         return false;
     }
     let shift = total - u32::from(bits);
+    if bits == 0 {
+        return true; // /0: whole family matches; also avoids a 128-bit shift
+    }
     (ip.value >> shift) == (base.value >> shift)
 }
 

@@ -16,7 +16,10 @@ fn ipv4_matching() {
     assert_eq!(ip.family, IpFamily::V4);
     let base = parse_ip("10.0.0.0").unwrap();
     assert!(ip_in_cidr(&ip, &base, 8));
-    assert!(!ip_in_cidr(&ip, &base, 9));
+    // /9 boundary: 10.0.0.0/9 spans 10.0–10.127, so 10.1.2.3 is INSIDE;
+    // 10.128.0.0/9 excludes it.
+    assert!(ip_in_cidr(&ip, &base, 9));
+    assert!(!ip_in_cidr(&ip, &parse_ip("10.128.0.0").unwrap(), 9));
     assert!(ip_in_cidr(&ip, &parse_ip("10.1.2.3").unwrap(), 32));
     // Different second octet ⇒ outside a /16 of 10.2.0.0; inside 10.0.0.0/8.
     assert!(!ip_in_cidr(&ip, &parse_ip("10.2.0.0").unwrap(), 16));
@@ -28,7 +31,10 @@ fn ipv6_matching() {
     let ip = parse_ip("fe80::abcd:1").unwrap();
     assert_eq!(ip.family, IpFamily::V6);
     assert!(ip_in_cidr(&ip, &parse_ip("fe80::").unwrap(), 10));
-    assert!(!ip_in_cidr(&ip, &parse_ip("fe90::").unwrap(), 10));
+    // fe80::/10 and fe90::/10 overlap (both start 0b11111110 10…); a real
+    // exclusion needs a different high-order pattern, e.g. fec0::/10.
+    assert!(ip_in_cidr(&ip, &parse_ip("fe90::").unwrap(), 10));
+    assert!(!ip_in_cidr(&ip, &parse_ip("fec0::").unwrap(), 10));
     // Loopback /128.
     let one = parse_ip("::1").unwrap();
     assert!(ip_in_cidr(&one, &parse_ip("::1").unwrap(), 128));

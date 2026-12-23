@@ -1,0 +1,42 @@
+# vb-worker — transport-independent worker ownership / lifecycle state model
+# (worker bootstrap lock, control-plane handshake policy, instance phases,
+# staged shutdown, QEMU child-survival policy, and reconcile decisions).
+#
+# Mirrors the worker-lifecycle invariants of:
+#   sandbox/src/core/worker-main.ts  (lock bind → pidfile/nonce publication,
+#                                     stale-owner refusal, early-socket drain)
+#   sandbox/src/core/mux-rpc.ts      (session gating order, six error codes)
+#   sandbox/src/core/client.ts       (nonce read, mismatch pid parse, stop
+#                                     escape hatch)
+#   sandbox/src/core/vm-instance.ts  (phases, stop/failure classification)
+#   sandbox/src/core/shutdown.ts     (staged coordinator, deadline, exit-once)
+#   sandbox/src/core/state.ts        (deriveState / stateLine)
+#   sandbox/src/core/registry.ts     (reconcile guards + unclean-host records)
+#   sandbox/src/core/qemu.ts         (win32-detached vs POSIX-group survival)
+#
+# Hard boundary: `#![no_std]` + alloc-only — no process spawning, socket
+# binding, filesystem, environment, clock, or async runtime is reachable from
+# this crate (ARCHITECTURE.md §3 compile-enforced layering). Liveness, clock
+# progression, socket state and process discovery are INJECTED observations;
+# this crate is a deterministic state model, not native lifecycle interop.
+#
+# Standalone crate: declares its own (empty) `[workspace]` so the engine-rs
+# workspace manifest and its lockfile are never touched (same pattern as
+# vb-rpc/vb-hash). One direct dependency: vb-model (path) for the domain
+# enums, VmId, the last-exit DTO and the JSON value model. No third-party
+# crates.
+[package]
+name = "vb-worker"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+license = "UNLICENSED"
+description = "Deterministic worker ownership/lifecycle state model: bind-before-publication lock, handshake gating, instance phases, staged shutdown, QEMU survival and reconcile decisions."
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+vb-model = { path = "../vb-model" }
