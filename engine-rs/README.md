@@ -4,9 +4,11 @@ Direct Rust replacement of the ValenceBox host core and CLI (PLAN.md). The
 original TS code in `sandbox/` remains the behavioral oracle; these crates are
 built as small, cumulative, testable responsibilities with separate ownership.
 
-**Current state:** 24 crates (23 integrated + I/O adapters in flight), all
-green under `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
-See the commit history on `plan/rust-rewrite` for per-crate integration.
+**Current state:** 25 crates integrated (all pure-model crates + the first tokio
+I/O adapters `vb-share-http` and `vb-qmp-io`), all green under
+`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+Adapters in flight: `vb-webdav`, `vb-mux-io`, `vb-egress-io`, `vb-bin`,
+`vb-share-fs`. See the commit history on `plan/rust-rewrite` for per-crate integration.
 
 ## Crate map (by milestone/ownership)
 
