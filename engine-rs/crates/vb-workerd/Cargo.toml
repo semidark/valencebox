@@ -28,6 +28,21 @@ vb-worker = { path = "../vb-worker" }
 vb-registry = { path = "../vb-registry" }
 vb-config = { path = "../vb-config" }
 vb-paths = { path = "../vb-paths" }
+vb-qemu-proc = { path = "../vb-qemu-proc" }
+vb-qmp-io = { path = "../vb-qmp-io" }
+vb-mux = { path = "../vb-mux" }
+vb-mux-svc = { path = "../vb-mux-svc" }
+vb-egress = { path = "../vb-egress" }
+vb-egress-io = { path = "../vb-egress-io" }
+vb-share = { path = "../vb-share" }
+vb-share-fs = { path = "../vb-share-fs" }
+vb-share-http = { path = "../vb-share-http" }
+vb-forwards = { path = "../vb-forwards" }
+vb-serial = { path = "../vb-serial" }
+vb-serial-io = { path = "../vb-serial-io" }
+
+[dev-dependencies]
+vb-workerd-testkit = { path = "../vb-workerd-testkit" }
 
 [lints]
 workspace = true

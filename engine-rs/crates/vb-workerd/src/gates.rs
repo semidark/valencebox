@@ -10,6 +10,7 @@ use std::path::Path;
 use vb_hash::base::{
     upgrade_hint_text, verify_base_image_decision, HintSide, ManifestProbe,
 };
+use vb_model::dto::last_exit::{format_last_exit, LastExit};
 use vb_model::json::Value;
 use vb_registry::meta::{parse_meta, VmMeta};
 
@@ -148,4 +149,17 @@ pub fn record_config_error(vm_dir: &Path, msg: &str, at: &str) -> Result<(), Gat
 pub fn load_host_config(path: &Path) -> Result<Value, GateError> {
     let text = std::fs::read_to_string(path).map_err(|e| GateError(format!("host-config: {e}")))?;
     vb_model::json::parse(&text).map_err(|e| GateError(format!("host-config: {e:?}")))
+}
+
+/// `writeLastExit`: persist a derived last-exit record via tmp+rename
+/// (byte-faithful to the oracle: `formatLastExit(record) + "\n"`, best
+/// effort — reconcile derives from process truth anyway).
+pub fn write_last_exit(vm_dir: &Path, record: &LastExit) -> Result<(), GateError> {
+    let state_dir = vm_dir.join("state");
+    std::fs::create_dir_all(&state_dir).map_err(|e| GateError(e.to_string()))?;
+    let file = state_dir.join("last-exit");
+    let tmp = format!("{}.tmp-{}", file.display(), std::process::id());
+    std::fs::write(&tmp, format!("{}\n", format_last_exit(record)))
+        .map_err(|e| GateError(e.to_string()))?;
+    std::fs::rename(&tmp, &file).map_err(|e| GateError(e.to_string()))
 }

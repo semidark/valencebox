@@ -12,10 +12,14 @@
 //!   early-socket queueing. Decisions delegate to `vb_worker::ownership`.
 
 pub mod args;
+pub mod assembly;
+pub mod child;
 pub mod gates;
 pub mod lock;
 pub mod nonce;
 
 pub use args::{parse_worker_argv, WorkerArgs};
+pub use assembly::{BootFailure, Milestones, VmAssembly, WorkerPlan};
+pub use child::{ChildExit, ChildHandle, ProcChild, QemuProcess};
 pub use lock::{LockError, LockedWorker};
 pub use nonce::new_nonce;

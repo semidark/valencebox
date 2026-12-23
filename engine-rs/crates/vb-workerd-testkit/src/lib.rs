@@ -273,6 +273,18 @@ pub struct FakeQemuHandle {
 }
 
 impl FakeQemuHandle {
+    /// A cheap, `Clone` view of the fake's recorded state plus a kill
+    /// switch, so a test can assert (and force the "process" dead) while a
+    /// child wrapper owns the handle itself.
+    #[must_use]
+    pub fn probe(&self) -> FakeQemuProbe {
+        FakeQemuProbe {
+            shared: Arc::clone(&self.shared),
+            exit_rx: self.exit_rx.clone(),
+            shutdown_tx: self.shutdown_tx.clone(),
+        }
+    }
+
     /// All recorded events, in order.
     #[must_use]
     pub fn events(&self) -> Vec<FakeEvent> {
@@ -367,5 +379,79 @@ impl Drop for FakeQemuHandle {
         let _ = self.shutdown_tx.send(true);
         // Supervisor exits promptly; the thread is detached here because
         // Drop cannot await.
+    }
+}
+
+/// A `Clone` view of the fake's state: recorded events, the exit watch and
+/// a kill switch. Lets a test assert on QMP/mux activity and force the
+/// "process" dead while a [`vb_workerd::child::QemuProcess`] wrapper owns
+/// the real handle.
+#[derive(Clone)]
+pub struct FakeQemuProbe {
+    shared: Arc<supervisor::Shared>,
+    exit_rx: watch::Receiver<Option<FakeExit>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl FakeQemuProbe {
+    /// All recorded events, in order.
+    #[must_use]
+    pub fn events(&self) -> Vec<FakeEvent> {
+        self.shared.snapshot()
+    }
+
+    /// The QMP command names seen, in order.
+    #[must_use]
+    pub fn qmp_commands(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                FakeEvent::QmpCommand(cmd) => Some(cmd),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The mux stream targets opened toward the fake guest, in order.
+    #[must_use]
+    pub fn mux_targets(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                FakeEvent::MuxStreamOpened(target) => Some(target),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The recorded exit, if the fake has exited.
+    #[must_use]
+    pub fn exit(&self) -> Option<FakeExit> {
+        *self.exit_rx.borrow()
+    }
+
+    /// Wait up to `timeout` for the fake to exit; `None` on timeout.
+    pub async fn wait_for_exit(&self, timeout: Duration) -> Option<FakeExit> {
+        let mut rx = self.exit_rx.clone();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(exit) = *rx.borrow_and_update() {
+                return Some(exit);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Force the fake to stop now (supervisor tears down sessions and
+    /// removes sockets; no exit is recorded — the caller synthesizes one,
+    /// mirroring a kill).
+    pub fn kill(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 }
