@@ -240,26 +240,36 @@ impl DiskStore {
 
     /// Remove `host` and every descendant. Symlink descendants are unlinked
     /// as links (never followed); directories are removed only once empty.
+    ///
+    /// Iterative by explicit stack (M5/W5-F3): recursive DELETE over a deep
+    /// MKCOL tree would overflow the stack; the walk keeps pending paths in
+    /// a heap stack and removes directories post-order (children before
+    /// parents), so `remove_dir` only ever sees empty directories.
     fn remove_tree(&self, host: &Path) -> Result<(), StoreError> {
-        let meta = std::fs::symlink_metadata(host).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                StoreError::NotFound
-            } else {
-                StoreError::Forbidden
+        let mut stack: Vec<PathBuf> = vec![host.to_path_buf()];
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        while let Some(path) = stack.pop() {
+            match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == ErrorKind::NotFound => return Err(StoreError::NotFound),
+                Err(_) => return Err(StoreError::Forbidden),
+                Ok(meta) if meta.is_symlink() => remove_file_lenient(&path)?,
+                Ok(meta) if meta.is_dir() => {
+                    let entries = std::fs::read_dir(&path).map_err(|_| StoreError::Forbidden)?;
+                    dirs.push(path);
+                    for entry in entries {
+                        let entry = entry.map_err(|_| StoreError::Forbidden)?;
+                        stack.push(entry.path());
+                    }
+                }
+                Ok(_) => remove_file_lenient(&path)?,
             }
-        })?;
-        if meta.is_symlink() {
-            return remove_file_lenient(host);
         }
-        if meta.is_dir() {
-            let entries = std::fs::read_dir(host).map_err(|_| StoreError::Forbidden)?;
-            for entry in entries {
-                let entry = entry.map_err(|_| StoreError::Forbidden)?;
-                self.remove_tree(&entry.path())?;
-            }
-            return std::fs::remove_dir(host).map_err(|_| StoreError::Forbidden);
+        // Post-order: children were discovered after their parent, so the
+        // reversed push order removes innermost directories first.
+        for dir in dirs.iter().rev() {
+            std::fs::remove_dir(dir).map_err(|_| StoreError::Forbidden)?;
         }
-        remove_file_lenient(host)
+        Ok(())
     }
 }
 
@@ -554,6 +564,28 @@ mod tests {
             root_stat.mtime.is_some(),
             "the root collection reports its mtime (H2), got {root_stat:?}"
         );
+    }
+
+    #[test]
+    fn delete_deep_tree_is_iterative_and_completes() {
+        // M5/W5-F3: recursive DELETE walked one stack frame per directory
+        // level (deep MKCOL trees → stack overflow → worker abort). The
+        // explicit-stack walk removes ~1900 levels (single-char names; Linux
+        // PATH_MAX bounds deeper on-disk trees) in bounded stack, post-order.
+        const DEPTH: usize = 1900;
+        let tmp = TempDir::new("deep-tree");
+        let mut path = tmp.path().to_path_buf();
+        for _ in 0..DEPTH {
+            path = path.join("d");
+        }
+        std::fs::create_dir_all(&path).expect("create deep tree");
+        std::fs::write(path.join("deepest.txt"), b"bottom").expect("deepest file");
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let top = StorePath::from_segments(vec!["d".to_string()]);
+        assert!(store.delete(&top).is_ok(), "1900-level DELETE completes");
+        assert_eq!(store.kind(&top), None);
+        assert_eq!(store.list(&StorePath::root()), Ok(vec![]));
     }
 
     #[test]

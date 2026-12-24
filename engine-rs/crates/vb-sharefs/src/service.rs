@@ -260,13 +260,21 @@ impl<S: ShareStore> ShareFs<S> {
     /// Full recursive subtree as entries (depth infinity). Symlink members
     /// are listed but never followed, so the walk is cycle-free by
     /// construction (root-anchored tree + no link traversal).
+    ///
+    /// Iterative by explicit stack (M5/W5-F3): recursion would overflow the
+    /// stack on a deep MKCOL tree (the XML parser caps at 128 levels, but
+    /// Depth:infinity has no such bound); the stack holds only the pending
+    /// level lists, never the call frame.
     fn append_subtree(&self, children: &[StorePath], out: &mut Vec<PropfindEntry>) {
-        for child in children {
-            if let Some(stat) = self.store.stat(child) {
-                out.push(PropfindEntry::for_path(child, &stat));
-                if stat.kind == EntryKind::Collection {
-                    if let Ok(grandchildren) = self.store.list(child) {
-                        self.append_subtree(&grandchildren, out);
+        let mut stack: Vec<Vec<StorePath>> = vec![children.to_vec()];
+        while let Some(level) = stack.pop() {
+            for child in &level {
+                if let Some(stat) = self.store.stat(child) {
+                    out.push(PropfindEntry::for_path(child, &stat));
+                    if stat.kind == EntryKind::Collection {
+                        if let Ok(grandchildren) = self.store.list(child) {
+                            stack.push(grandchildren);
+                        }
                     }
                 }
             }
@@ -697,6 +705,113 @@ mod tests {
         assert_eq!(outcome.status, 207);
         assert_eq!(urls_of(&outcome), vec!["/", "/seeded.txt"]);
         assert_eq!(kinds_of(&outcome), vec![EntryKind::Collection, EntryKind::File]);
+    }
+
+    /// Test-only chain store: a single-child collection per level (`level-0`
+    /// → `level-1` → … → `deepest.txt`), so `stat`/`list` are O(1) per node —
+    /// the deep-walk test isolates the walk's stack depth from MemStore's
+    /// range-scan cost (4096 levels run in milliseconds).
+    struct ChainStore {
+        /// One collection name per level, root-adjacent first.
+        chain: Vec<String>,
+    }
+
+    impl ShareStore for ChainStore {
+        fn stat(&self, path: &StorePath) -> Option<crate::model::EntryStat> {
+            let segs = path.segments();
+            if segs.is_empty() {
+                return Some(crate::model::EntryStat {
+                    kind: EntryKind::Collection,
+                    size: None,
+                    mtime: None,
+                });
+            }
+            if segs.len() <= self.chain.len() {
+                if segs.iter().eq(self.chain[..segs.len()].iter()) {
+                    return Some(crate::model::EntryStat {
+                        kind: EntryKind::Collection,
+                        size: None,
+                        mtime: None,
+                    });
+                }
+                return None;
+            }
+            // One level below the deepest collection: the file.
+            if segs.len() == self.chain.len() + 1
+                && segs[..self.chain.len()] == self.chain[..]
+                && segs.last().map(String::as_str) == Some("deepest.txt")
+            {
+                return Some(crate::model::EntryStat {
+                    kind: EntryKind::File,
+                    size: Some(6),
+                    mtime: None,
+                });
+            }
+            None
+        }
+
+        fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
+            match self.stat(path) {
+                Some(stat) if stat.kind == EntryKind::File => Ok(b"bottom".to_vec()),
+                Some(_) => Err(StoreError::WrongKind),
+                None => Err(StoreError::NotFound),
+            }
+        }
+
+        fn write_file(&mut self, _path: &StorePath, _contents: &[u8]) -> Result<(), StoreError> {
+            Err(StoreError::Forbidden)
+        }
+
+        fn mkcol(&mut self, _path: &StorePath) -> Result<(), StoreError> {
+            Err(StoreError::Exists)
+        }
+
+        fn delete(&mut self, _path: &StorePath) -> Result<(), StoreError> {
+            Err(StoreError::Forbidden)
+        }
+
+        fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
+            let segs = path.segments();
+            if segs.len() > self.chain.len() {
+                return Err(StoreError::NotFound);
+            }
+            if !segs.iter().eq(self.chain[..segs.len()].iter()) {
+                return Err(StoreError::NotFound);
+            }
+            // The deepest collection's only child is the file.
+            let mut child = if segs.len() == self.chain.len() {
+                self.chain.clone()
+            } else {
+                self.chain[..=segs.len()].to_vec()
+            };
+            if segs.len() == self.chain.len() {
+                child.push("deepest.txt".to_string());
+            }
+            Ok(vec![StorePath::from_segments(child)])
+        }
+    }
+
+    #[test]
+    fn propfind_depth_infinity_walks_a_deep_tree_iteratively() {
+        // M5/W5-F3: Depth:infinity on a 4096-level MKCOL tree must complete
+        // (the old recursive walk deepened one stack frame per level — a
+        // worker stack overflow on deep trees). The explicit-stack walk
+        // covers every level and the deepest file is reachable. A dedicated
+        // O(1)-per-level chain store isolates the walk depth from MemStore's
+        // range-scan cost so 4096 levels run in milliseconds.
+        const DEPTH: usize = 4096;
+        let mut fs = ShareFs::new(ChainStore {
+            chain: (0..DEPTH).map(|level| format!("level-{level}")).collect(),
+        });
+        let outcome = fs.handle(&WebDavMethod::Propfind, &np("/"), PropfindDepth::Infinity, None);
+        assert_eq!(outcome.status, 207);
+        let urls = urls_of(&outcome);
+        // Root + DEPTH collections + the deepest file — every level listed.
+        assert_eq!(urls.len(), 1 + DEPTH + 1, "{:?}", &urls[..5]);
+        let deep_url = format!("/{}", (0..DEPTH).map(|l| format!("level-{l}")).collect::<Vec<_>>().join("/"));
+        // URL renderer appends a trailing slash to collections.
+        assert!(urls.contains(&format!("{deep_url}/")), "deepest collection url");
+        assert!(urls.contains(&format!("{deep_url}/deepest.txt")), "deepest file url");
     }
 
     #[test]
