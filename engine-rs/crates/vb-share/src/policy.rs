@@ -182,24 +182,40 @@ pub fn evaluate(config: &ShareConfig, req: &PolicyRequest<'_>) -> PolicyOutcome 
     }
 }
 
-/// The access class `Adapter.isAuthorized` requires for a method, before the
-/// (filesystem-backed) permission checks. Pure reference data for the future
-/// service layer; the actual check (uid/gid/mode walks over the share root)
-/// is the adapter's job, not this crate's.
+/// The access class the oracle's `Adapter.isAuthorized` requires for a
+/// method, before any (filesystem-backed) permission check. **Reference
+/// data, not enforced policy** (W5-F10): nothing in the share crates calls
+/// this function today — the actual check (uid/gid/mode walks over the share
+/// root) is the adapter's job, not this crate's. It is kept because the
+/// mapping is a single reviewed, compiled, total function: `required_access`
+/// matches exhaustively, so a new `WebDavMethod` variant cannot enter the
+/// system without an explicit class decision, and a reviewer can diff the
+/// table against the source in one place instead of hunting through
+/// handlers.
 ///
-/// Source: `@nephele/adapter-file-system` `Adapter.isAuthorized`:
-/// - read (`r`): GET, HEAD, COPY, OPTIONS, PROPFIND
-/// - write (`w`): POST, PUT, DELETE, MOVE, MKCOL, PROPPATCH, LOCK, UNLOCK
-/// - execute (`x`): SEARCH (never routed here → 501 before this matters)
-/// - anything else: `'u'` → denied.
+/// The oracle (`@nephele/adapter-file-system` `Adapter.isAuthorized`)
+/// classifies by regex, then the HTTP router shapes what actually reaches
+/// authorization:
+/// - read (`r`): GET, HEAD, COPY, OPTIONS, PROPFIND — all dispatched here;
+/// - write (`w`): POST, PUT, DELETE, MOVE, MKCOL, PROPPATCH, LOCK, UNLOCK —
+///   POST is 'w' *by regex*, but the router 405s it before authorization
+///   (the oracle's method table has no POST), so the effective class
+///   [`AccessClass::Deny`] is what a service layer would see;
+/// - execute (`x`): SEARCH — unreachable from this enum (no `Search`
+///   variant; it arrives as `Other` → Deny), and the router 501s SEARCH
+///   before authorization;
+/// - anything else (`'u'`): denied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessClass {
     Read,
     Write,
     Execute,
-    /// Unknown method (the source's `'u'` fallback → `false`). POST/PATCH/
-    /// unknown methods never reach authorization in practice (405/501 first),
-    /// but the mapping is total so the future service can rely on it.
+    /// Unknown or router-rejected-before-authorization method (the source's
+    /// `'u'` fallback → `false`, plus POST/PATCH/SEARCH-class shapes that
+    /// never arrive). POST/PATCH/unknown never reach authorization in
+    /// practice (405/501 first), but the mapping is total so the future
+    /// service can rely on it. `Execute` is never produced today: SEARCH
+    /// exists only as the doc-level class above.
     Deny,
 }
 
@@ -514,8 +530,41 @@ mod tests {
         for method in ["PUT", "DELETE", "MOVE", "MKCOL", "PROPPATCH", "LOCK", "UNLOCK"] {
             assert_eq!(required_access(&WebDavMethod::parse(method)), AccessClass::Write, "{method}");
         }
-        for method in ["POST", "PATCH", "FOO", "get"] {
+        for method in ["POST", "PATCH", "FOO", "get", "SEARCH"] {
             assert_eq!(required_access(&WebDavMethod::parse(method)), AccessClass::Deny, "{method}");
+        }
+    }
+
+    #[test]
+    fn required_access_pins_every_method_variant_directly() {
+        // W5-F10: the mapping is reference data for a future service layer.
+        // Pin every variant by construction (not via `parse`, so a parse
+        // regression cannot mask a flipped class) against the doc contract:
+        // read = GET/HEAD/COPY/OPTIONS/PROPFIND, write = PUT/DELETE/MOVE/
+        // MKCOL/PROPPATCH/LOCK/UNLOCK, everything else — including SEARCH,
+        // the oracle's execute (`x`) class, which arrives as `Other` and is
+        // Denied (the router 501s it before authorization) — is Deny.
+        use AccessClass::{Deny, Read, Write};
+        let cases = [
+            (WebDavMethod::Options, Read),
+            (WebDavMethod::Get, Read),
+            (WebDavMethod::Head, Read),
+            (WebDavMethod::Copy, Read),
+            (WebDavMethod::Propfind, Read),
+            (WebDavMethod::Put, Write),
+            (WebDavMethod::Delete, Write),
+            (WebDavMethod::Move, Write),
+            (WebDavMethod::Mkcol, Write),
+            (WebDavMethod::Proppatch, Write),
+            (WebDavMethod::Lock, Write),
+            (WebDavMethod::Unlock, Write),
+            (WebDavMethod::Post, Deny),
+            (WebDavMethod::Patch, Deny),
+            (WebDavMethod::Other("SEARCH".to_string()), Deny),
+            (WebDavMethod::Other("get".to_string()), Deny),
+        ];
+        for (method, expected) in cases {
+            assert_eq!(required_access(&method), expected, "{method:?}");
         }
     }
 
