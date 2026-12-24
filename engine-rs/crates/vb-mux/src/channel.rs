@@ -905,6 +905,53 @@ mod tests {
     }
 
     #[test]
+    fn seeded_clock_open_survives_first_epoch_tick() {
+        // Regression guard for the clock-seed fix (review W3 F1): pending
+        // opens expire on `now_ms - opened_at_ms > OPEN_TIMEOUT_MS`, so an
+        // open recorded while the clock is still zeroed (`opened_at_ms == 0`)
+        // would expire on the first epoch-scale tick (epoch_ms - 0 is huge).
+        // The transport (vb-bin `mux_transport`) therefore seeds the channel
+        // clock to epoch ms *before* the command loop can record an open.
+        // This test pins the channel-level contract the seed relies on, in
+        // the transport's exact order.
+        const EPOCH_MS: u64 = 1_798_070_400_000; // 2026-12-24T00:00:00Z
+
+        // The failure mode the seed prevents: an open made on a zeroed clock
+        // dies on the first epoch tick. The guest role isolates the open
+        // expiry path from host liveness (which would also kill the channel).
+        let mut stale = guest();
+        let stale_id = stale.open_stream("proxy").unwrap(); // now_ms == 0
+        stale.drain_out();
+        stale.tick(EPOCH_MS);
+        let events = stale.drain_out();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Refused { id, .. } if *id == stale_id)));
+        assert_eq!(stale.stream_count(), 0);
+
+        // Seeded order (as the transport runs it): tick to epoch ms before
+        // HELLO (no liveness side effects yet), then open, then the first
+        // command-loop tick. The freshly opened stream must still be live.
+        let mut h = host();
+        h.tick(EPOCH_MS); // seed; HELLO not seen -> no liveness/ping yet
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap(); // opened_at_ms = EPOCH_MS
+        h.drain_out();
+        h.tick(EPOCH_MS + 1_000); // first tick of the command loop
+        let events = h.drain_out();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Refused { id: r, .. } if *r == id)),
+            "fresh open must not expire on the first epoch tick"
+        );
+        assert!(!events.iter().any(|e| matches!(e, Event::LivenessTimeout)));
+        assert_eq!(h.stream_count(), 1);
+        assert!(!h.closed());
+    }
+
+    #[test]
     fn fin_before_open_ok_fails_fast() {
         let mut h = host();
         h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());

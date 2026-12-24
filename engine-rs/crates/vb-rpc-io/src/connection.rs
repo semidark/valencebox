@@ -256,6 +256,14 @@ pub(crate) async fn run(
                 }
             }
             _ = ticker.tick() => {
+                // The channel clock starts at 0 and advances with elapsed
+                // time; `last_pong_ms`/`last_ping_ms` staying 0 until the
+                // first PING/PONG (or HELLO) is safe because the first tick
+                // is scheduled at `tick_interval` (interval_at above), so
+                // the first `now_ms - last_pong_ms` delta is bounded by one
+                // interval (default 5 s, well under PONG_TIMEOUT_MS). Ticks
+                // here never jump to epoch scale, so no seed tick is needed
+                // (unlike vb-bin, whose injected clock is epoch ms).
                 let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 pump.channel.tick(now_ms);
                 if let Some(end) = pump.pump().await { break end; }

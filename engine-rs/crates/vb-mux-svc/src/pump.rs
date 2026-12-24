@@ -4,9 +4,13 @@
 //! One loop iteration is: flush every live stream's bounded queues (inbound
 //! drain from the channel buffer, outbound write under send credit), write
 //! all emitted frames, then wait for transport bytes / a liveness tick / a
-//! handler queue event. All queues are bounded (RS-05): a stalled consumer
-//! holds mux credit instead of growing memory, and a dead or panicking
-//! handler only ever kills its own stream (isolation).
+//! handler queue event. The data-path queues are bounded (RS-05): a stalled
+//! consumer holds mux credit instead of growing memory, and a dead or
+//! panicking handler only ever kills its own stream (isolation). The
+//! control-plane command path (`Cmd`, fed by `MuxBridge::open`) is the one
+//! intentional exception: it stays unbounded because opens are low-rate
+//! control traffic; the client side is being bounded there as a follow-up
+//! (review W3 F3). Do not read "bounded queues" as covering this path.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
