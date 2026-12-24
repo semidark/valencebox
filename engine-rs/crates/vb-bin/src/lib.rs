@@ -69,10 +69,12 @@ pub fn real_effects() -> Effects<'static> {
     static CONNECTOR: mux_transport::MuxConnector = mux_transport::MuxConnector;
     static SPAWN: spawn::NativeWorkerSpawn = spawn::NativeWorkerSpawn;
     static CLOCK: envio::SystemClock = envio::SystemClock;
+    static PROBE: vb_arbitrate::SystemProbe = vb_arbitrate::SystemProbe;
     Effects {
         connector: &CONNECTOR,
         spawn: &SPAWN,
         clock: &CLOCK,
+        probe: &PROBE,
     }
 }
 

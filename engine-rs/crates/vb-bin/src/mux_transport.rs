@@ -353,7 +353,9 @@ pub struct MuxConnector;
 impl Connector for MuxConnector {
     fn connect(&self, req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportError> {
         let address = PathBuf::from(&req.runtime_dir).join("worker.sock");
-        let std_sock = connect_std(&address)?;
+        // F4: `connect_timeout_ms` bounds the connect (the oracle's
+        // per-attempt budget); expiry → NoResponse.
+        let std_sock = connect_std(&address, req.connect_timeout_ms)?;
         std_sock
             .set_nonblocking(true)
             .map_err(|e| TransportError::Other(format!("{}: {e}", address.display())))?;
@@ -387,19 +389,55 @@ impl Connector for MuxConnector {
 
 /// ENOENT (2) / ECONNREFUSED (111 linux, 61 macOS) → `NotRunning`, exactly
 /// like the oracle's `client.ts:200-210` mapping.
-fn connect_std(address: &PathBuf) -> Result<std::os::unix::net::UnixStream, TransportError> {
-    match std::os::unix::net::UnixStream::connect(address) {
-        Ok(stream) => Ok(stream),
-        Err(err) if matches!(err.raw_os_error(), Some(2) | Some(111) | Some(61)) => {
-            Err(TransportError::NotRunning {
-                address: address.display().to_string(),
-            })
+fn map_connect_error(err: std::io::Error, address: &Path) -> TransportError {
+    if matches!(err.raw_os_error(), Some(2) | Some(111) | Some(61)) {
+        TransportError::NotRunning {
+            address: address.display().to_string(),
         }
-        Err(err) => Err(TransportError::Other(format!(
-            "{}: {err}",
-            address.display()
-        ))),
+    } else {
+        TransportError::Other(format!("{}: {err}", address.display()))
     }
+}
+
+/// Connect to the worker socket with a real deadline (F4). The OS `connect`
+/// on an AF_UNIX socket can block indefinitely (full accept backlog, or a
+/// peer that never accepts); the oracle bounds every attempt by
+/// `connect_timeout_ms`. The blocking connect runs on a detached helper
+/// thread and the caller bounds the wait with `recv_timeout` — on expiry
+/// the attempt is abandoned and [`TransportError::NoResponse`] returned.
+/// The helper thread stays pinned until the OS answers (it cannot be
+/// cancelled); that mirrors the oracle abandoning the attempt.
+fn connect_std_with(
+    address: &Path,
+    connect_timeout_ms: u64,
+    connect: impl FnOnce(&Path) -> std::io::Result<std::os::unix::net::UnixStream>,
+) -> Result<std::os::unix::net::UnixStream, TransportError> {
+    let owned = PathBuf::from(address);
+    let (tx, rx) = channel::<std::io::Result<std::os::unix::net::UnixStream>>();
+    thread::Builder::new()
+        .name("vb-connect".to_string())
+        .spawn(move || {
+            let _ = tx.send(connect(&owned));
+        })
+        .map_err(|e| TransportError::Other(format!("connect thread: {e}")))?;
+    match rx.recv_timeout(Duration::from_millis(connect_timeout_ms)) {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(map_connect_error(err, address)),
+        Err(_) => Err(TransportError::NoResponse {
+            address: address.display().to_string(),
+        }),
+    }
+}
+
+/// ENOENT / ECONNREFUSED → `NotRunning`; the connect is bounded by
+/// `connect_timeout_ms`, expiry → `NoResponse` (F4).
+fn connect_std(
+    address: &Path,
+    connect_timeout_ms: u64,
+) -> Result<std::os::unix::net::UnixStream, TransportError> {
+    connect_std_with(address, connect_timeout_ms, |a| {
+        std::os::unix::net::UnixStream::connect(a)
+    })
 }
 
 /// A live control connection: the pump's command queue + the socket address

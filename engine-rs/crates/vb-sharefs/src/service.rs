@@ -122,13 +122,25 @@ impl<S: ShareStore> ShareFs<S> {
         match self.store.kind(&path) {
             None => Outcome::not_found(),
             Some(EntryKind::Collection) => Outcome::get_file(204, None),
-            Some(EntryKind::File) => match self.store.read(&path) {
-                Ok(contents) => {
-                    let contents = if is_head { None } else { Some(contents) };
-                    Outcome::get_file(200, contents)
+            Some(EntryKind::File) if is_head => {
+                // HEAD never reads the payload (H3: no slurp of a large
+                // file just to discard it; `Content-Length: 0` is the
+                // documented wire deviation).
+                Outcome::get_file(200, None)
+            }
+            Some(EntryKind::File) => {
+                // GET streams (H3/W5-F2): the wire layer drains the store in
+                // bounded chunks with Content-Length from the stat size. A
+                // store that cannot report a size falls back to the buffered
+                // path (never reachable for the filesystem adapter).
+                match self.store.stat(&path).and_then(|stat| stat.size) {
+                    Some(size) => Outcome::stream_file(size),
+                    None => match self.store.read(&path) {
+                        Ok(contents) => Outcome::get_file(200, Some(contents)),
+                        Err(err) => self.store_error(err),
+                    },
                 }
-                Err(err) => self.store_error(err),
-            },
+            }
             Some(EntryKind::Symlink) => Outcome::forbidden(),
         }
     }
@@ -333,11 +345,13 @@ mod tests {
     }
 
     #[test]
-    fn get_file_returns_200_with_contents() {
+    fn get_file_returns_200_as_stream_with_the_reported_size() {
         let mut fs = seeded();
         let outcome = fs.handle(&WebDavMethod::Get, &np("/seeded.txt"), PropfindDepth::Zero, None);
-        assert_eq!(outcome.status, 200);
-        assert_eq!(contents(&outcome), Some(&b"hello"[..]));
+        // GET is streamed (H3): the wire layer drains the store in bounded
+        // chunks; the size the stat reported becomes Content-Length.
+        assert_eq!(outcome, out(200, BodyClass::StreamFile { size: 5 }));
+        assert_eq!(fs.store().contents(&sp(&["seeded.txt"])), Some(&b"hello"[..]));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::client::{
 use crate::env::{
     resolve_node_binary, sanitize_worker_env, NO_SYSTEM_NODE_ERROR, WORKER_ENV_DENY,
 };
-use crate::methods::{StartAck, StopAck, VmGetResult};
+use crate::methods::{Condition, EgressStats, HostTraffic, SelfStats, StartAck, StopAck, VmGetResult};
 use crate::spawn::{
     build_worker_argv, spawn_and_connect, Spawn, SpawnAndConnectOptions, SpawnedWorker,
     SpawnRequest, WorkerArgs, ATTEMPT_CONNECT_TIMEOUT_MS, LOG_TAIL_LINES,
@@ -934,6 +934,99 @@ fn vm_get_decodes_the_nested_vm_status_shape() {
     // A missing `status` decodes as Null (oracle `undefined`).
     let got = decode(r#"{"state":{"state":"stopping"}}"#).expect("no status");
     assert_eq!(got.status, vb_rpc::json::Value::Null);
+}
+
+#[test]
+fn vm_get_tolerates_the_m7_optional_status_fields() {
+    // M7: `egressStats`, `conditions` and `selfStats` ride inside `status`
+    // (the oracle `verbLs` reads `g.status.conditions`). Decode must be
+    // defensive: absent, foreign-typed or malformed values never error.
+    let decode = |text: &str| VmGetResult::decode(&parse(text).expect("json"));
+
+    // Full shape from the worker: conditions with a missing code (renders
+    // `?`), selfStats with null-able rss/fd, egressStats with per-host
+    // counters.
+    let got = decode(
+        r#"{"state":{"state":"running"},"status":{
+            "pid":7,
+            "conditions":[
+              {"name":"port-forward-bind","code":"BIND","message":"could not bind 127.0.0.1:8080"},
+              {"name":"mount-late","message":"share mounted after boot"}
+            ],
+            "selfStats":{"rssMb":123,"fdCount":null,"muxStreams":3,"proxyConnections":2},
+            "egressStats":{"activeConnections":1,"hosts":{"pypi.org":{"in":100,"out":200}}}
+        }}"#,
+    )
+    .expect("full m7 shape");
+    assert_eq!(
+        got.conditions,
+        vec![
+            Condition {
+                name: "port-forward-bind".to_string(),
+                code: Some("BIND".to_string()),
+                message: "could not bind 127.0.0.1:8080".to_string(),
+            },
+            Condition {
+                name: "mount-late".to_string(),
+                code: None,
+                message: "share mounted after boot".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        got.self_stats,
+        SelfStats {
+            rss_mb: Some(123),
+            fd_count: None,
+            mux_streams: 3,
+            proxy_connections: 2,
+        }
+    );
+    assert_eq!(
+        got.egress_stats,
+        Some(EgressStats {
+            active_connections: 1,
+            hosts: vec![HostTraffic {
+                host: "pypi.org".to_string(),
+                in_bytes: 100,
+                out_bytes: 200,
+            }],
+        })
+    );
+
+    // Pre-M7 worker: the fields are simply absent — the decode stays exact
+    // on state and refuses nothing.
+    let got = decode(
+        r#"{"state":{"state":"stopped","reason":"user-stop"},"status":{"pid":7}}"#,
+    )
+    .expect("pre-m7 shape");
+    assert_eq!(got.state.state, VmState::Stopped);
+    assert_eq!(got.conditions, Vec::<Condition>::new());
+    assert_eq!(got.self_stats, SelfStats::default());
+    assert_eq!(got.egress_stats, None);
+    assert_eq!(got.status.to_json(), r#"{"pid":7}"#);
+
+    // Malformed new fields: wrong types, partial conditions, NaN counters —
+    // all tolerated (state stays strict).
+    let got = decode(
+        r#"{"state":{"state":"running"},"status":{
+            "conditions":[{"name":"only-name"}, 42, "junk"],
+            "selfStats":{"muxStreams":"x","proxyConnections":true},
+            "egressStats":{"activeConnections":"nope","hosts":[1,2,3]}
+        }}"#,
+    )
+    .expect("malformed m7 fields tolerated");
+    assert_eq!(
+        got.conditions,
+        vec![Condition {
+            name: "only-name".to_string(),
+            code: None,
+            message: String::new(),
+        }],
+        "valid elements survive, malformed ones are skipped"
+    );
+    assert_eq!(got.self_stats, SelfStats::default(), "malformed selfStats -> defaults");
+    assert_eq!(got.egress_stats, None, "malformed egressStats -> None");
 }
 
 #[test]

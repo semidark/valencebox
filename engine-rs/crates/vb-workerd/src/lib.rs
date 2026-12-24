@@ -14,7 +14,9 @@
 pub mod args;
 pub mod assembly;
 pub mod child;
+pub mod conditions;
 pub mod gates;
+pub mod lifecycle;
 pub mod lock;
 pub mod nonce;
 pub mod rpc;
@@ -24,6 +26,8 @@ pub use assembly::{
     BootFailure, ChildLauncher, LaunchFacts, Milestones, VmAssembly, WorkerPlan,
 };
 pub use child::{ChildExit, ChildHandle, ProcChild, QemuProcess};
+pub use conditions::{ConditionSink, VmCondition};
+pub use lifecycle::{race_start_with_stop, StartRace, StopSignal};
 pub use lock::{LockError, LockedWorker};
 pub use nonce::new_nonce;
 pub use rpc::{EgressSummary, WorkerCmd, WorkerCore, WorkerPhase};

@@ -16,12 +16,14 @@
 //! - anything else: refused with `unsupported target '<t>'`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch};
-use vb_model::domain::{EgressPolicy, StopReason};
+use vb_egress_io::ProxyServer;
+use vb_forwards::registry::MUX_OPEN_FAILED;
+use vb_model::domain::EgressPolicy;
 use vb_model::dto::last_exit::parse_last_exit;
 use vb_mux_svc::MuxBridge;
 use vb_rpc::json::Value;
@@ -29,8 +31,9 @@ use vb_rpc::{fwd_port, fwd_target, is_fwd_target, ATTACH_TARGET};
 use vb_rpc_io::{MethodRegistry, StreamGateFn, StreamHandle, StreamHandlerFn};
 use vb_transform::state::{derive_state, StateInputs};
 
-use crate::assembly::Milestones;
+use crate::assembly::{Milestones, StreamCountGuard};
 use crate::child::ChildHandle;
+use crate::conditions::ConditionSink;
 
 /// Commands from the RPC surface to the main task (which owns the
 /// assembly's `&mut`). `vm.stop` never blocks the connection: the main
@@ -107,6 +110,12 @@ pub struct WorkerCore {
     milestones: Mutex<Milestones>,
     child_slot: Arc<Mutex<Option<ChildHandle>>>,
     bridge_slot: Arc<Mutex<Option<MuxBridge>>>,
+    /// Shared bounded condition list (M7 `vm.get` conditions).
+    conditions: Arc<ConditionSink>,
+    /// Worker-opened mux stream counter (`selfStats.muxStreams`).
+    mux_streams: Arc<AtomicUsize>,
+    /// The running proxy handle (`egressStats`/`proxyConnections`).
+    proxy_slot: Arc<Mutex<Option<Arc<ProxyServer>>>>,
     hello: watch::Receiver<bool>,
     serial_tx: broadcast::Sender<Vec<u8>>,
     serial_in: mpsc::Sender<Vec<u8>>,
@@ -136,6 +145,9 @@ impl WorkerCore {
         serial_in: mpsc::Sender<Vec<u8>>,
         cmd_tx: mpsc::UnboundedSender<WorkerCmd>,
         egress: EgressSummary,
+        conditions: Arc<ConditionSink>,
+        mux_streams: Arc<AtomicUsize>,
+        proxy_slot: Arc<Mutex<Option<Arc<ProxyServer>>>>,
     ) -> Self {
         WorkerCore {
             vm_dir,
@@ -145,12 +157,21 @@ impl WorkerCore {
             milestones: Mutex::new(Milestones::default()),
             child_slot,
             bridge_slot,
+            conditions,
+            mux_streams,
+            proxy_slot,
             hello,
             serial_tx,
             serial_in,
             cmd_tx,
             egress,
         }
+    }
+
+    /// Record a structured VM condition (M7: surfaced via `vm.get` and
+    /// rendered by `vb ls`; capped at 32 inside the sink).
+    pub fn record_condition(&self, name: &str, code: &str, message: &str) {
+        self.conditions.record(name, code, message);
     }
 
     /// Publish a lifecycle transition (main task → facts).
@@ -231,38 +252,71 @@ impl WorkerCore {
             .milestones
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let proxy = self
+            .proxy_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let proxy_connections = proxy.as_ref().map_or(0, ProxyServer::active_connections);
+        // M7 `conditions`: the bounded structured-condition list (oracle
+        // `recordCondition` sink, cap 32; `vb ls` renders `name/code:
+        // message`). `at` is epoch ms like `Date.now()`.
+        let conditions = Value::Arr(
+            self.conditions
+                .snapshot()
+                .iter()
+                .map(condition_value)
+                .collect(),
+        );
+        let mut status = vec![
+            ("helloObserved".to_string(), Value::Bool(hello)),
+            ("stopInProgress".to_string(), Value::Bool(stopping)),
+            ("qemuRunning".to_string(), Value::Bool(qemu_running)),
+            ("bootComplete".to_string(), Value::Bool(phase == WorkerPhase::Running)),
+            ("milestones".to_string(), Value::Obj(vec![
+                ("spawn".to_string(), opt_ms(milestones.spawn)),
+                ("qmp".to_string(), opt_ms(milestones.qmp)),
+                ("muxHello".to_string(), opt_ms(milestones.mux_hello)),
+                ("login".to_string(), opt_ms(milestones.login)),
+            ])),
+            (
+                "bootMs".to_string(),
+                match (milestones.spawn, milestones.login) {
+                    (Some(s), Some(l)) if l >= s => Value::Number(f64::from((l - s) as u32)),
+                    _ => Value::Null,
+                },
+            ),
+            ("egressPolicy".to_string(), Value::Obj(vec![
+                ("policy".to_string(), Value::Str(policy_str(self.egress.policy).into())),
+                ("allowCount".to_string(), Value::Number(self.egress.allow_count as f64)),
+                ("denyCount".to_string(), Value::Number(self.egress.deny_count as f64)),
+                ("allowAll".to_string(), Value::Bool(self.egress.allow_all)),
+            ])),
+            ("conditions".to_string(), conditions),
+        ];
+        // M7 `egressStats`: mirrors the oracle's optional
+        // `this.proxy?.getStats()` — omitted entirely while no proxy runs.
+        if let Some(proxy) = &proxy {
+            status.push((
+                "egressStats".to_string(),
+                Value::Obj(vec![
+                    (
+                        "activeConnections".to_string(),
+                        Value::Number(proxy.active_connections() as f64),
+                    ),
+                    // The Rust proxy does not track per-host byte counters;
+                    // the object stays additive/backward-compatible.
+                    ("hosts".to_string(), Value::Obj(vec![])),
+                ]),
+            ));
+        }
+        status.push((
+            "selfStats".to_string(),
+            self_stats_value(&self.mux_streams, proxy_connections),
+        ));
         Value::Obj(vec![
             ("state".to_string(), status_to_value(&derived)),
-            ("status".to_string(), Value::Obj(vec![
-                ("helloObserved".to_string(), Value::Bool(hello)),
-                ("stopInProgress".to_string(), Value::Bool(stopping)),
-                ("qemuRunning".to_string(), Value::Bool(qemu_running)),
-                ("bootComplete".to_string(), Value::Bool(phase == WorkerPhase::Running)),
-                ("milestones".to_string(), Value::Obj(vec![
-                    ("spawn".to_string(), opt_ms(milestones.spawn)),
-                    ("qmp".to_string(), opt_ms(milestones.qmp)),
-                    ("muxHello".to_string(), opt_ms(milestones.mux_hello)),
-                    ("login".to_string(), opt_ms(milestones.login)),
-                ])),
-                (
-                    "bootMs".to_string(),
-                    match (milestones.spawn, milestones.login) {
-                        (Some(s), Some(l)) if l >= s => Value::Number(f64::from((l - s) as u32)),
-                        _ => Value::Null,
-                    },
-                ),
-                ("egressPolicy".to_string(), Value::Obj(vec![
-                    ("policy".to_string(), Value::Str(policy_str(self.egress.policy).into())),
-                    ("allowCount".to_string(), Value::Number(self.egress.allow_count as f64)),
-                    ("denyCount".to_string(), Value::Number(self.egress.deny_count as f64)),
-                    ("allowAll".to_string(), Value::Bool(self.egress.allow_all)),
-                ])),
-                // Gap: `egressStats` (proxy counters) and `conditions`
-                // (degraded-condition list) have no host-side source in the
-                // Rust crates yet; the oracle reports proxy stats here.
-                ("conditions".to_string(), Value::Arr(vec![])),
-                ("selfStats".to_string(), self_stats_value()),
-            ])),
+            ("status".to_string(), Value::Obj(status)),
         ])
     }
 
@@ -371,18 +425,41 @@ async fn attach_bridge(core: &WorkerCore, stream: StreamHandle) {
     let _ = wr.half_close().await;
 }
 
-/// `fwd:<port>`: client ↔ guest mux stream (30 s open deadline).
+/// `fwd:<port>`: client ↔ guest mux stream. The ~30 s open deadline covers
+/// the tunnel wait AND the OPEN confirmation (W2-F6); a refused or
+/// timed-out open closes the client and records the oracle's
+/// `MUX_OPEN_FAILED` condition (M7). A successful open counts on
+/// `selfStats.muxStreams` for the stream's lifetime.
 async fn fwd_bridge(core: &WorkerCore, stream: StreamHandle, guest_port: u16) {
     let Some(bridge) = core.bridge() else {
         let _ = stream.close().await;
         return;
     };
     let target = fwd_target(guest_port);
-    let opened = tokio::time::timeout(std::time::Duration::from_secs(30), bridge.open(&target)).await;
-    let Ok(Ok(mut mux)) = opened else {
-        let _ = stream.close().await;
-        return;
+    let opened =
+        tokio::time::timeout(std::time::Duration::from_secs(30), bridge.open(&target)).await;
+    let mut mux = match opened {
+        Ok(Ok(mux)) => mux,
+        Ok(Err(e)) => {
+            core.record_condition(
+                "port-forward",
+                MUX_OPEN_FAILED,
+                &format!("{target}: stream open failed: {e}"),
+            );
+            let _ = stream.close().await;
+            return;
+        }
+        Err(_) => {
+            core.record_condition(
+                "port-forward",
+                MUX_OPEN_FAILED,
+                &format!("{target}: stream open failed: open deadline exceeded"),
+            );
+            let _ = stream.close().await;
+            return;
+        }
     };
+    let _guard = StreamCountGuard::acquire(&core.mux_streams);
     let (mut rd, wr) = stream.split();
     let (mut mr, mut mw) = tokio::io::split(&mut mux);
     let mut gbuf = vec![0u8; 8192];
@@ -429,13 +506,26 @@ fn status_to_value(s: &vb_transform::state::VmStatus) -> Value {
     if let Some(code) = s.exit_code {
         fields.push(("exitCode".to_string(), Value::Number(code)));
     }
-    let _ = StopReason::UserStop; // keep the import meaningful for callers
     Value::Obj(fields)
 }
 
+/// Serialize one `VmCondition` (oracle `VmCondition` order: name, code,
+/// message, `at` epoch ms).
+fn condition_value(c: &crate::conditions::VmCondition) -> Value {
+    Value::Obj(vec![
+        ("name".to_string(), Value::Str(c.name.clone())),
+        ("code".to_string(), Value::Str(c.code.clone())),
+        ("message".to_string(), Value::Str(c.message.clone())),
+        ("at".to_string(), Value::Number(c.at as f64)),
+    ])
+}
+
 /// Best-effort self stats (oracle `selfStats`): RSS + fd count on Linux,
-/// `null` elsewhere (the TS reads `process.memoryUsage`/`/proc` too).
-fn self_stats_value() -> Value {
+/// `null` elsewhere, plus M7 live counters — worker-opened mux streams
+/// (`muxStreams`) and proxy connections (`proxyConnections`; 0 while no
+/// proxy runs, like the TS `?.act ?? 0`). Counters are best-effort, not
+/// complete resource accounting (source caveat).
+fn self_stats_value(mux_streams: &AtomicUsize, proxy_connections: usize) -> Value {
     let (rss_mb, fds) = read_self_stats();
     Value::Obj(vec![
         (
@@ -445,6 +535,14 @@ fn self_stats_value() -> Value {
         (
             "fdCount".to_string(),
             fds.map_or(Value::Null, |v| Value::Number(v as f64)),
+        ),
+        (
+            "muxStreams".to_string(),
+            Value::Number(mux_streams.load(Ordering::SeqCst) as f64),
+        ),
+        (
+            "proxyConnections".to_string(),
+            Value::Number(proxy_connections as f64),
         ),
     ])
 }

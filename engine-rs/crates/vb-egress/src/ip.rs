@@ -11,6 +11,8 @@
 //!     matching `config.ts` (its group parser rejects dotted groups), and
 //!     `::` may not expand to zero groups (`fill < 1` rejection).
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -158,6 +160,38 @@ pub fn ip_in_cidr(ip: &IpValue, base: &IpValue, bits: u8) -> bool {
     (ip.value >> shift) == (base.value >> shift)
 }
 
+/// Format a parsed [`IpValue`] back to text (the inverse of [`parse_ip`]):
+/// IPv4 as dotted octets, IPv6 fully expanded to eight 1–4 hex-digit groups.
+/// The output always re-parses to the same value, so it is safe to round-trip
+/// (used to re-serialize parsed `upstreamNoProxy` CIDR entries for the
+/// service layer, which re-parses raw entries).
+#[must_use]
+pub fn format_ip(ip: &IpValue) -> String {
+    match ip.family {
+        IpFamily::V4 => {
+            let v = ip.value as u32;
+            format!(
+                "{}.{}.{}.{}",
+                (v >> 24) & 0xff,
+                (v >> 16) & 0xff,
+                (v >> 8) & 0xff,
+                v & 0xff
+            )
+        }
+        IpFamily::V6 => {
+            let mut out = String::new();
+            for g in 0..8 {
+                let group = ((ip.value >> (16 * (7 - g))) & 0xffff) as u16;
+                if g > 0 {
+                    out.push(':');
+                }
+                out.push_str(&format!("{group:x}"));
+            }
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +251,21 @@ mod tests {
         assert!(!ip_in_cidr(&a, &v6base, 8));
         // /0 matches everything within the family.
         assert!(ip_in_cidr(&a, &parse_ip("0.0.0.0").unwrap(), 0));
+    }
+
+    #[test]
+    fn format_round_trips() {
+        for raw in ["10.0.0.1", "127.0.0.1", "255.255.255.255", "01.2.3.4"] {
+            let ip = parse_ip(raw).unwrap();
+            let text = format_ip(&ip);
+            assert_eq!(parse_ip(&text), Some(ip), "v4 round trip: {raw} -> {text}");
+        }
+        for raw in ["::", "::1", "fe80::1", "2001:db8::ff00:42:8329", "1:2:3:4:5:6:7:8"] {
+            let ip = parse_ip(raw).unwrap();
+            let text = format_ip(&ip);
+            assert_eq!(parse_ip(&text), Some(ip), "v6 round trip: {raw} -> {text}");
+        }
+        assert_eq!(format_ip(&parse_ip("10.0.0.0").unwrap()), "10.0.0.0");
+        assert_eq!(format_ip(&parse_ip("::1").unwrap()), "0:0:0:0:0:0:0:1");
     }
 }

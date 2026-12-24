@@ -15,7 +15,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,12 +26,13 @@ use tokio::time::Instant;
 use vb_egress::config::EgressConfigInput;
 use vb_egress_io::{ProxyConfig, ProxyServer};
 use vb_forwards::name::{forward_socket_path, fwd_target};
+use vb_forwards::registry::{ForwardPolicy, ForwardRegistry, MUX_OPEN_FAILED};
 use vb_forwards::ForwardConfig;
 use vb_model::domain::{FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
 use vb_mux::{MuxChannel, Role};
 use vb_mux_svc::MuxBridge;
-use vb_qmp_io::{IoConfig, IoEvent, QmpEndpoint, QmpIo};
+use vb_qmp_io::{IoConfig, IoEvent, QmpEndpoint, QmpIo, Settled};
 use vb_serial::SerialEvent;
 use vb_serial_io::{Address as SerialAddress, Console, ConsoleEvent, ConsoleOptions, Retry};
 use vb_share::config::{ShareConfig, ShareToken};
@@ -39,6 +40,7 @@ use vb_share_fs::DiskStore;
 use vb_share_http::{ShareHttp, ShareHttpServer};
 
 use crate::child::{ChildExit, ChildHandle, QemuProcess};
+use crate::conditions::ConditionSink;
 use crate::gates::write_last_exit;
 use crate::nonce::new_nonce;
 
@@ -161,6 +163,36 @@ impl ForwardBridges {
     }
 }
 
+/// Forward-open deadline for one accepted client (W2-F6: bounds the tunnel
+/// wait AND the mux OPEN confirmation, mirroring the oracle's
+/// `openStream(target, 30_000)`).
+const FORWARD_OPEN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// RAII increment on a successfully opened **worker-side** mux stream
+/// (M7 `selfStats.muxStreams`; the oracle's `mux.streamCount()` counts live
+/// streams). Released when the stream is dropped.
+///
+/// Countability limitation: only streams this layer opens are countable —
+/// guest-initiated streams (`proxy`/`share`/`tproxy:`) live inside
+/// vb-mux-svc and are not observable from here, so the counter is a floor on
+/// the tunnel's live streams, not a complete accounting.
+pub(crate) struct StreamCountGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl StreamCountGuard {
+    pub(crate) fn acquire(count: &Arc<AtomicUsize>) -> StreamCountGuard {
+        count.fetch_add(1, Ordering::SeqCst);
+        StreamCountGuard { count: Arc::clone(count) }
+    }
+}
+
+impl Drop for StreamCountGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The per-VM service assembly. One instance per worker process; `start`
 /// then `stop` mirror the oracle's `VmInstance.start()` / `doStop()`.
 pub struct VmAssembly {
@@ -172,6 +204,15 @@ pub struct VmAssembly {
     /// thread starts.
     child_slot: Arc<Mutex<Option<ChildHandle>>>,
     bridge_slot: Arc<Mutex<Option<MuxBridge>>>,
+    /// Shared condition sink (M7): bounded `VmCondition` list read by the
+    /// RPC surface (`vm.get` → `vb ls` condition lines).
+    conditions: Arc<ConditionSink>,
+    /// Worker-opened mux stream counter (M7 `selfStats.muxStreams`; see
+    /// [`StreamCountGuard`] for what is countable from this layer).
+    mux_streams: Arc<AtomicUsize>,
+    /// The running proxy handle, published for `vm.get` counters
+    /// (`egressStats`/`proxyConnections`); `None` before pre-spawn.
+    proxy_slot: Arc<Mutex<Option<Arc<ProxyServer>>>>,
     phase: Phase,
     milestones: Milestones,
     share: Option<ShareHttpServer>,
@@ -214,6 +255,9 @@ impl VmAssembly {
             child: None,
             child_slot: Arc::new(Mutex::new(None)),
             bridge_slot: Arc::new(Mutex::new(None)),
+            conditions: Arc::new(ConditionSink::new()),
+            mux_streams: Arc::new(AtomicUsize::new(0)),
+            proxy_slot: Arc::new(Mutex::new(None)),
             phase: Phase::New,
             milestones: Milestones::default(),
             share: None,
@@ -246,6 +290,26 @@ impl VmAssembly {
     #[must_use]
     pub fn bridge_slot(&self) -> Arc<Mutex<Option<MuxBridge>>> {
         Arc::clone(&self.bridge_slot)
+    }
+
+    /// The shared condition sink (the RPC surface reads `vm.get` conditions
+    /// through it; the worker task records gate/boot-failure conditions).
+    #[must_use]
+    pub fn condition_sink(&self) -> Arc<ConditionSink> {
+        Arc::clone(&self.conditions)
+    }
+
+    /// The worker-opened mux stream counter (`selfStats.muxStreams`).
+    #[must_use]
+    pub fn mux_streams(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.mux_streams)
+    }
+
+    /// The running proxy handle slot (`egressStats`/`proxyConnections`),
+    /// populated by pre-spawn.
+    #[must_use]
+    pub fn proxy_slot(&self) -> Arc<Mutex<Option<Arc<ProxyServer>>>> {
+        Arc::clone(&self.proxy_slot)
     }
 
     /// Subscribe to guest serial output (login detection, `attach`).
@@ -601,15 +665,19 @@ impl VmAssembly {
             listen_port: 0,
             policy,
             upstream: plan.egress.upstream_proxy.clone(),
-            // Gap: `upstreamNoProxy` arrives pre-parsed (vb-config) while
-            // vb-egress-io re-parses raw entries; upstream chaining is not
-            // exercised by the M6 gates.
-            no_proxy_entries: Vec::new(),
+            // M1: wire the resolved `upstreamNoProxy` set through the only
+            // connecting layer. `upstream_no_proxy_entries()` re-serializes
+            // the parsed set (domains normalized, CIDRs canonicalized); the
+            // service re-parses it with the always-loopback set appended,
+            // exactly like the TS `EgressProxy` constructor.
+            no_proxy_entries: plan.egress.upstream_no_proxy_entries(),
             ..Default::default()
         };
         let proxy = ProxyServer::start(proxy_cfg).map_err(StartError)?;
+        let proxy = Arc::new(proxy);
         let proxy_port = proxy.local_addr().port();
-        self.proxy = Some(Arc::new(proxy));
+        self.proxy = Some(Arc::clone(&proxy));
+        *self.proxy_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(proxy);
         self.proxy_token = proxy_token;
 
         // Per-VM credentials AND listener ports (host-side only, 0600): the
@@ -664,8 +732,48 @@ impl VmAssembly {
                 None => return Err("qmp event stream ended".into()),
             }
         }
+        // H4 (review W4-1): negotiate before any command. Real QEMU rejects
+        // every command except `qmp_capabilities` pre-negotiation, so the
+        // balloon command and the stop-path powerdown fallback would have
+        // been silently rejected (submit is ack-only, rejections dropped by
+        // the drain). Submit, then await this command's settle — nothing
+        // else is in flight, so the first settlement is its reply.
+        let submit = tokio::time::timeout(
+            Duration::from_secs(5),
+            qmp.submit("qmp_capabilities", None, 5_000),
+        )
+        .await;
+        match submit {
+            Err(_) => return Err("qmp: qmp_capabilities submit timed out".into()),
+            Ok(Err(e)) => return Err(format!("qmp: {e}")),
+            Ok(Ok(())) => {}
+        }
+        let settle = async {
+            loop {
+                match events.next_async().await {
+                    Some(IoEvent::Settled(Settled::Ok { .. })) => return Ok(()),
+                    Some(IoEvent::Settled(Settled::Err { .. })) | Some(IoEvent::Rejected(_)) => {
+                        return Err("qmp: qmp_capabilities rejected".to_string())
+                    }
+                    Some(IoEvent::Disconnected) => return Err("qmp disconnected".to_string()),
+                    Some(IoEvent::ConnectFailed(_)) | Some(IoEvent::GreetingRejected(_)) => {
+                        return Err("qmp connect failed".to_string())
+                    }
+                    Some(_) => continue, // e.g. a QMP event; skip
+                    None => return Err("qmp event stream ended".to_string()),
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(5), settle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => return Err(message),
+            Err(_) => return Err("qmp: qmp_capabilities settle timed out".into()),
+        }
         // Drain QMP events (SHUTDOWN etc.) so the bounded queue never
-        // stalls the pump; the oracle only logs them.
+        // stalls the pump; the oracle only logs them. W3-F3 note: this
+        // drain is the consumer of `event_queue_cap` (RS-05) — a burst of
+        // unconsumed events drops at the bounded channel instead of growing
+        // memory on the QMP pump thread.
         tokio::spawn(async move {
             while events.next_async().await.is_some() {}
         });
@@ -723,6 +831,22 @@ impl VmAssembly {
     }
 
     async fn start_forwards(&self, bridge: MuxBridge) -> io::Result<ForwardBridges> {
+        // M2 (review W2-F3): duplicate socket names are a hard config error,
+        // exactly like the oracle's throw inside `startForwardSockets` — two
+        // forwards resolving to the same `<name>.sock` would shadow each
+        // other on a raw first-wins bind. Reuse the registry's duplicate
+        // check before binding anything; the forward limit is set to the
+        // actual plan size so only the duplicate rule can fire here.
+        let mut registry = ForwardRegistry::new(ForwardPolicy {
+            max_forwards: self.plan.forwards.len().max(1),
+            max_connections_per_forward: 128,
+        });
+        for fwd in &self.plan.forwards {
+            registry
+                .register(fwd.clone())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        }
+
         let mut tasks = Vec::new();
         let mut paths = Vec::new();
         for fwd in &self.plan.forwards {
@@ -733,6 +857,9 @@ impl VmAssembly {
             let target = fwd_target(fwd.guest_port);
             let ready = self.mux_ready.clone();
             let accept_bridge = bridge.clone();
+            let label = fwd.label_or_default();
+            let conditions = Arc::clone(&self.conditions);
+            let streams = Arc::clone(&self.mux_streams);
             tasks.push(tokio::spawn(async move {
                 loop {
                     let Ok((client, _)) = listener.accept().await else {
@@ -741,16 +868,47 @@ impl VmAssembly {
                     let bridge = accept_bridge.clone();
                     let target = target.clone();
                     let mut ready = ready.clone();
+                    let label = label.clone();
+                    let conditions = Arc::clone(&conditions);
+                    let streams = Arc::clone(&streams);
                     tokio::spawn(async move {
-                        // Wait for the tunnel (bounded by the open deadline
-                        // below), then bridge bytes both ways.
-                        let _ = ready.wait_for(|r| *r).await;
-                        let opened =
-                            tokio::time::timeout(Duration::from_secs(30), bridge.open(&target))
-                                .await;
-                        if let Ok(Ok(mut stream)) = opened {
-                            let mut client = client;
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await;
+                        // W2-F6 (review W2-F6): the whole open — tunnel wait
+                        // plus OPEN confirmation — is bounded by one ~30 s
+                        // deadline, mirroring the oracle's
+                        // `openStream(target, 30_000)`: a client accepted
+                        // before the guest HELLO must not hang forever. On
+                        // timeout or refusal the client is dropped and the
+                        // oracle's `MUX_OPEN_FAILED` condition recorded.
+                        let opened = tokio::time::timeout(FORWARD_OPEN_DEADLINE, async {
+                            let _ = ready.wait_for(|r| *r).await;
+                            bridge.open(&target).await
+                        })
+                        .await;
+                        match opened {
+                            Ok(Ok(mut stream)) => {
+                                // M7: a successfully opened worker-side
+                                // stream counts on `selfStats.muxStreams`
+                                // for its whole lifetime (guard dropped with
+                                // the stream).
+                                let _guard = StreamCountGuard::acquire(&streams);
+                                let mut client = client;
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut client, &mut stream).await;
+                            }
+                            Ok(Err(e)) => {
+                                conditions.record(
+                                    "port-forward",
+                                    MUX_OPEN_FAILED,
+                                    format!("{label}: stream open failed: {e}"),
+                                );
+                            }
+                            Err(_) => {
+                                conditions.record(
+                                    "port-forward",
+                                    MUX_OPEN_FAILED,
+                                    format!("{label}: stream open failed: open deadline exceeded"),
+                                );
+                            }
                         }
                     });
                 }
@@ -772,6 +930,11 @@ impl VmAssembly {
         // Serial hub (oracle `serial:data` broadcast + `sendInput`): owns
         // the console; fans output bytes to subscribers (login detection,
         // `attach`) and forwards queued host input to the guest.
+        // W3-F3 note: every queue this hub relies on is bounded — the
+        // output fan-out is a bounded broadcast (`SERIAL_HUB_CAPACITY`;
+        // lagged subscribers skip rather than buffer) and host→guest input
+        // is a bounded mpsc (`SERIAL_INPUT_QUEUE`); no unbounded buffering
+        // is introduced here.
         let mut in_rx = self
             .serial_in_rx
             .take()

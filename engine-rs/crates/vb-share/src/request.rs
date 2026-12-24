@@ -17,6 +17,10 @@
 //!   node does.
 //! - `Content-Length`: required for bodies; duplicate headers with the same
 //!   value are tolerated, conflicting values are refused (node behaviour).
+//!   The declared body is capped at [`MAX_BODY_BYTES`]: a larger declared
+//!   body is refused with a 413 (the source stack has no cap — this is
+//!   availability hardening for the worker context, which owns QEMU and every
+//!   other VM service; see HARDENING/H3 in review findings-w5 F2).
 //! - `Transfer-Encoding` (chunked and anything else) is a typed rejection:
 //!   the source stack (node + express + nephele) would decode chunked
 //!   transparently, but the frozen guest never sends it (davfs2 is configured
@@ -37,6 +41,16 @@ use crate::method::WebDavMethod;
 /// Node's default `maxHeaderSize` (16 KiB): request line + header fields +
 /// the terminating blank line must fit in this many bytes.
 pub const MAX_HEADER_BLOCK_BYTES: usize = 16 * 1024;
+
+/// Hard cap on any single request body (`Content-Length`), 64 MiB. The
+/// oracle (node http + express + nephlele) has no body cap and buffers
+/// whole declared bodies; the worker that owns QEMU and every other VM
+/// service must not let one guest request pin tens of gigabytes of RAM
+/// (H3 / review findings-w5 F2). A declared body above the cap is refused
+/// with 413 before any body byte is buffered; the cap is re-exported by the
+/// wire layer (`vb-share-http`) so the transport and its tests share one
+/// number.
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// The HTTP versions the codec accepts (node's HTTP/1 parser).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,14 +161,24 @@ pub enum RequestParseError {
     /// it fail-closed until the M4 service implements chunked framing.
     /// The frozen guest never sends it.
     TransferEncodingUnsupported,
+    /// `Content-Length` above [`MAX_BODY_BYTES`]. Availability hardening
+    /// (the source stack buffers whole declared bodies with no cap): the
+    /// codec refuses before buffering a single body byte, and the wire
+    /// layer answers 413.
+    BodyTooLarge,
 }
 
 impl RequestParseError {
     /// The status the source stack would answer with for this failure
-    /// (node/express → 400 for every head-level error).
+    /// (node/express → 400 for every head-level error). The one exception
+    /// is [`Self::BodyTooLarge`] → 413: no oracle status exists (the oracle
+    /// has no cap), and 413 is the RFC 9110 shape for it.
     #[must_use]
     pub fn status(&self) -> u16 {
-        400
+        match self {
+            Self::BodyTooLarge => 413,
+            _ => 400,
+        }
     }
 }
 
@@ -171,6 +195,7 @@ impl fmt::Display for RequestParseError {
             Self::InvalidContentLength => f.write_str("invalid Content-Length"),
             Self::ConflictingContentLength => f.write_str("conflicting Content-Length values"),
             Self::TransferEncodingUnsupported => f.write_str("Transfer-Encoding is not supported by this codec"),
+            Self::BodyTooLarge => write!(f, "Content-Length exceeds the {MAX_BODY_BYTES}-byte body cap"),
         }
     }
 }
@@ -247,6 +272,13 @@ impl RequestParser {
             }
         }
         let body_len = body_len.unwrap_or(0);
+
+        // Body cap: a declared body above MAX_BODY_BYTES is refused before
+        // a single body byte is buffered (H3; the parser only ever holds
+        // at most the cap + one head in memory).
+        if body_len > MAX_BODY_BYTES {
+            return Err(RequestParseError::BodyTooLarge);
+        }
 
         // Wait for the full body.
         let total = head_end + body_len;
@@ -540,6 +572,60 @@ mod tests {
         let req = feed_parse(b"PUT /f HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
             .expect("same-value duplicates ok");
         assert_eq!(req.body, b"hello");
+    }
+
+    #[test]
+    fn body_over_the_cap_is_413_before_any_body_byte() {
+        // H3: a declared body over MAX_BODY_BYTES is refused at head parse
+        // time — the error is 413 and no body bytes are consumed/buffered.
+        let head = format!("PUT /f HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
+        let mut parser = RequestParser::new();
+        parser.feed(head.as_bytes());
+        let err = parser.try_parse().expect_err("over-cap declared body");
+        assert_eq!(err, RequestParseError::BodyTooLarge);
+        assert_eq!(err.status(), 413, "the wire layer answers 413");
+        // The head was not consumed: the codec gives up entirely (the wire
+        // layer closes the connection after any parse error).
+        assert_eq!(parser.buffered(), head.len());
+
+        // Exactly the cap is still accepted (the boundary, not a blanket
+        // range: davfs2 PUTs of a full 64 MiB file must keep working).
+        let body = vec![b'x'; MAX_BODY_BYTES];
+        let mut exactly = b"PUT /f HTTP/1.1\r\nContent-Length: ".to_vec();
+        exactly.extend_from_slice(MAX_BODY_BYTES.to_string().as_bytes());
+        exactly.extend_from_slice(b"\r\n\r\n");
+        exactly.extend_from_slice(&body);
+        let req = feed_parse(&exactly).expect("exactly at the cap parses");
+        assert_eq!(req.body.len(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn multi_chunk_body_stays_bounded_and_parses() {
+        // H3: a body arriving in many chunks must parse without the parser
+        // ever holding more than the declared (capped) body; the store then
+        // drains it in bounded chunks (vb-share-fs). Feeding 1 MiB in small
+        // chunks yields the identical request, and the parser's buffer is
+        // empty afterwards (pipelining invariant preserved).
+        let mut parser = RequestParser::new();
+        parser.feed(b"PUT /f HTTP/1.1\r\nContent-Length: 1048576\r\n\r\n");
+        assert_eq!(parser.try_parse().expect("ok"), None, "head parsed, body pending");
+        const CHUNK: usize = 4096;
+        const TOTAL: usize = 1024 * 1024;
+        let body = vec![b'a'; TOTAL];
+        let mut req: Option<ParsedRequest> = None;
+        for start in (0..TOTAL).step_by(CHUNK) {
+            let end = (start + CHUNK).min(TOTAL);
+            parser.feed(&body[start..end]);
+            match parser.try_parse().expect("ok") {
+                Some(parsed) if end == TOTAL => req = Some(parsed),
+                Some(_) => panic!("request completed before the declared end"),
+                None => {}
+            }
+        }
+        let req = req.expect("the final chunk completes the request");
+        assert_eq!(req.body.len(), TOTAL);
+        assert!(req.body.iter().all(|b| *b == b'a'));
+        assert_eq!(parser.buffered(), 0, "nothing left after the body");
     }
 
     #[test]

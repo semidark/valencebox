@@ -72,6 +72,17 @@ async fn send_frames(host: &mut MuxChannel, wr: &mut OwnedWriteHalf) {
     }
 }
 
+/// Negotiate a fresh fake QMP session (H4: real QEMU rejects everything but
+/// `qmp_capabilities` pre-negotiation; the fake enforces the same rule).
+async fn negotiate(
+    lines: &mut tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    wr: &mut OwnedWriteHalf,
+) {
+    wr.write_all(b"{\"execute\":\"qmp_capabilities\",\"id\":\"0\"}\n").await.unwrap();
+    let reply = lines.next_line().await.unwrap().expect("capabilities reply");
+    assert!(reply.contains("\"return\""), "capabilities reply: {reply}");
+}
+
 #[tokio::test]
 async fn qmp_greeting_then_query_status_via_vb_qmp_session() {
     let qmp = tmp_path("qmp.sock");
@@ -248,6 +259,59 @@ async fn die_after_records_the_qemu_exit() {
 }
 
 #[tokio::test]
+async fn commands_before_qmp_capabilities_are_refused() {
+    // H4: like real QEMU, the fake refuses every pre-negotiation command
+    // (including `quit`) with CommandNotSupported; qmp_capabilities unlocks
+    // the session, and a duplicate qmp_capabilities stays accepted.
+    let qmp = tmp_path("qmp.sock");
+    let fake = FakeQemu::builder().qmp_unix(&qmp).spawn().expect("spawn fake");
+    let stream = UnixStream::connect(&qmp).await.expect("qmp connect");
+    let (rd, mut wr) = stream.into_split();
+    let mut lines = BufReader::new(rd).lines();
+    let _greeting = lines.next_line().await.unwrap().expect("greeting line");
+
+    wr.write_all(b"{\"execute\":\"query-status\",\"id\":\"1\"}\n").await.unwrap();
+    let refused = lines.next_line().await.unwrap().expect("refused reply");
+    assert!(
+        refused.contains("CommandNotSupported") && refused.contains("\"id\":\"1\""),
+        "pre-negotiation query-status must be refused: {refused}"
+    );
+
+    wr.write_all(b"{\"execute\":\"quit\",\"id\":\"2\"}\n").await.unwrap();
+    let refused = lines.next_line().await.unwrap().expect("refused reply");
+    assert!(
+        refused.contains("CommandNotSupported") && !refused.contains("\"return\""),
+        "pre-negotiation quit must be refused: {refused}"
+    );
+    assert!(
+        fake.wait_for_exit(Duration::from_millis(200)).await.is_none(),
+        "refused quit must not exit the fake"
+    );
+
+    // Negotiation unlocks the session; a duplicate stays legal (idempotent).
+    negotiate(&mut lines, &mut wr).await;
+    wr.write_all(b"{\"execute\":\"qmp_capabilities\",\"id\":\"3\"}\n").await.unwrap();
+    let reply = lines.next_line().await.unwrap().expect("dup capabilities reply");
+    assert!(reply.contains("\"return\""), "duplicate capabilities: {reply}");
+
+    wr.write_all(b"{\"execute\":\"query-status\",\"id\":\"4\"}\n").await.unwrap();
+    let reply = lines.next_line().await.unwrap().expect("query-status reply");
+    assert!(reply.contains("\"return\"") && reply.contains("\"id\":\"4\""), "reply: {reply}");
+
+    assert_eq!(
+        fake.qmp_commands(),
+        vec![
+            "query-status".to_owned(),
+            "quit".to_owned(),
+            "qmp_capabilities".to_owned(),
+            "qmp_capabilities".to_owned(),
+            "query-status".to_owned(),
+        ]
+    );
+    fake.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn system_powerdown_is_recorded_and_exits() {
     let qmp = tmp_path("qmp.sock");
     let fake = FakeQemu::builder().qmp_unix(&qmp).spawn().expect("spawn fake");
@@ -255,6 +319,7 @@ async fn system_powerdown_is_recorded_and_exits() {
     let (rd, mut wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
     let _greeting = lines.next_line().await.unwrap().expect("greeting line");
+    negotiate(&mut lines, &mut wr).await;
 
     wr.write_all(b"{\"execute\":\"system_powerdown\",\"id\":\"1\"}\n").await.unwrap();
     let reply = lines.next_line().await.unwrap().expect("powerdown reply");
@@ -278,6 +343,7 @@ async fn stall_mode_answers_powerdown_but_never_exits() {
     let (rd, mut wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
     let _greeting = lines.next_line().await.unwrap().expect("greeting line");
+    negotiate(&mut lines, &mut wr).await;
 
     wr.write_all(b"{\"execute\":\"system_powerdown\",\"id\":\"1\"}\n").await.unwrap();
     let reply = lines.next_line().await.unwrap().expect("powerdown reply");
@@ -306,6 +372,7 @@ async fn quit_exits_and_shutdown_cleans_all_sockets() {
     let (rd, mut wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
     let _greeting = lines.next_line().await.unwrap().expect("greeting line");
+    negotiate(&mut lines, &mut wr).await;
 
     wr.write_all(b"{\"execute\":\"quit\",\"id\":\"1\"}\n").await.unwrap();
     let exit = fake.wait_for_exit(Duration::from_secs(5)).await.expect("quit exit");

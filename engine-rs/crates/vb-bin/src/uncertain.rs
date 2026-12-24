@@ -14,6 +14,7 @@
 //! call is covered too. A clean stop (`stopped(user-stop)` or a never-booted
 //! VM) clears the marker.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use vb_model::domain::{StopReason, VmState};
@@ -21,6 +22,11 @@ use vb_registry::state::VmStatus;
 
 /// Marker file under `<vm dir>/state/`.
 const MARKER_FILE: &str = "stop-uncertain.json";
+
+/// Per-writer atomic counter for the tmp-file suffix (L3 — the oracle's
+/// `writeFileAtomic` uses a pid-unique tmp so concurrent writers never race
+/// the same fixed name; the seq breaks pid reuse within one process).
+static TMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Why the final sync is unconfirmed, already phrased for the refusal.
 pub type Detail = String;
@@ -48,6 +54,9 @@ fn json_escape(s: &str) -> String {
 }
 
 /// Record that a stop path left the final guest→host sync unconfirmed.
+/// Written durably (fsync before the rename makes it visible) through a
+/// pid+seq-unique tmp file, so a concurrent writer can never clobber this
+/// write mid-way (L3, oracle `writeFileAtomic`).
 pub fn record(vm_dir: &Path, reason: &str, recorded_at: &str) -> std::io::Result<()> {
     let path = marker_path(vm_dir);
     if let Some(parent) = path.parent() {
@@ -58,16 +67,30 @@ pub fn record(vm_dir: &Path, reason: &str, recorded_at: &str) -> std::io::Result
         json_escape(reason),
         json_escape(recorded_at)
     );
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body)?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{MARKER_FILE}.{}.{seq}.tmp", std::process::id()));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        // L3 durability: flush data + metadata to disk before the rename
+        // promotes the tmp to the marker (no crash-window loss).
+        file.sync_all()?;
+    }
     std::fs::rename(&tmp, &path)
 }
 
-/// Read the recorded uncertainty reason. A marker that exists but does not
-/// parse counts as uncertain (fail closed): its presence alone proves a stop
-/// path recorded doubt.
+/// Read the recorded uncertainty reason. `None` only when the marker file is
+/// absent (fresh VM / never uncertain). A marker that EXISTS but cannot be
+/// read (EACCES/ENOTDIR/EIO — L2) or parsed counts as uncertain (fail
+/// closed): its presence alone proves a stop path recorded doubt.
 pub fn read(vm_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(marker_path(vm_dir)).ok()?;
+    let text = match std::fs::read_to_string(marker_path(vm_dir)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some("recorded stop uncertainty (marker unreadable)".to_string());
+        }
+    };
     match vb_model::json::parse(&text) {
         Ok(value) => value
             .get("reason")
@@ -151,10 +174,67 @@ mod tests {
 
     #[test]
     fn unreadable_marker_is_uncertain() {
+        // Parse garbage: the marker's presence alone proves doubt.
         let dir = tmp_vm_dir("junk");
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::write(dir.join("state").join(MARKER_FILE), "not json").unwrap();
         assert!(read(&dir).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_marker_file_refuses_not_absent() {
+        // L2: a read I/O error (here: the marker path is a directory, so
+        // read_to_string yields EISDIR, not NotFound) must be uncertainty,
+        // NOT treated as "no marker".
+        let dir = tmp_vm_dir("eisdir");
+        std::fs::create_dir_all(dir.join("state").join(MARKER_FILE)).unwrap();
+        assert_eq!(
+            read(&dir).as_deref(),
+            Some("recorded stop uncertainty (marker unreadable)")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_leaves_no_tmp_leftover() {
+        // L3: the unique tmp is renamed away; nothing partial stays behind.
+        let dir = tmp_vm_dir("l3");
+        record(&dir, "reason", "2026-12-24T00:00:00Z").unwrap();
+        let state = dir.join("state");
+        let leftovers: Vec<String> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "tmp file must be renamed into place: {leftovers:?}"
+        );
+        assert_eq!(read(&dir).as_deref(), Some("reason"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_records_do_not_clobber_each_other() {
+        // L3: two writers on the same marker each own a unique tmp, so both
+        // records succeed and the final marker is one complete body.
+        let dir = tmp_vm_dir("l3c");
+        let dir2 = dir.clone();
+        let t1 = std::thread::spawn(move || {
+            record(&dir, "first", "2026-12-24T00:00:00Z").unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            record(&dir2, "second", "2026-12-24T00:00:00Z").unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let reason = read(&dir).expect("marker present");
+        assert!(
+            reason == "first" || reason == "second",
+            "marker is a complete record, got: {reason:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

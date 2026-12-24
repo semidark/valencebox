@@ -11,6 +11,8 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::signal::unix::{signal, SignalKind};
@@ -18,8 +20,11 @@ use tokio::sync::mpsc;
 use vb_arbitrate::{run_arbitration, ArbitrationInput};
 use vb_config::defaults::resolve_stop_grace_ms;
 use vb_egress::config::egress_config_from_json;
+use vb_egress_io::ProxyServer;
 use vb_forwards::config::validate_forward;
-use vb_forwards::{ForwardCandidate, Protocol};
+use vb_forwards::ForwardCandidate;
+use vb_model::domain::FailureKind;
+use vb_model::dto::last_exit::LastExit;
 use vb_model::json::Value;
 use vb_paths::{EnvContext, Exists, GuestArch, Paths, PathsOptions};
 use vb_qemu::profile::{machine_for_resolved, Accel, Arch};
@@ -36,6 +41,7 @@ use vb_workerd::child::ProcChild;
 use vb_workerd::gates::{
     base_gate, load_host_config, load_meta, record_config_error, write_boot_generation,
 };
+use vb_workerd::lifecycle::{race_start_with_stop, StartRace, StopSignal};
 use vb_workerd::lock::{acquire_lock, LockedWorker};
 use vb_workerd::nonce::new_nonce;
 use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore, WorkerPhase};
@@ -119,7 +125,16 @@ async fn run(args: WorkerArgs) -> ! {
         assembly.serial_input(),
         cmd_tx,
         setup.egress,
+        assembly.condition_sink(),
+        assembly.mux_streams(),
+        assembly.proxy_slot(),
     ));
+    // M7: non-fatal §2 gate outcomes surface as structured `gate`
+    // conditions (`BASE_MISMATCH` / `ARBITRATION`), so `vb ls` shows them
+    // even after the worker's log line is long gone.
+    for (code, message) in &setup.gate_warnings {
+        core.record_condition("gate", code, message);
+    }
     let mut opts = ControlServerOptions::new(
         ServerConfig::new(
             vb_rpc::PROTOCOL_VERSION,
@@ -157,7 +172,7 @@ async fn run(args: WorkerArgs) -> ! {
         &nonce[..8],
         args.op.as_ref().map_or_else(String::new, |o| format!(", op={o}"))
     ));
-    tokio::spawn(stats_task());
+    tokio::spawn(stats_task(assembly.mux_streams(), assembly.proxy_slot()));
 
     // Stop requests (`vm.stop` and SIGTERM/SIGINT) fold into one signal so
     // the boot wait and the running wait share a seam; the assembly's `&mut`
@@ -180,18 +195,9 @@ async fn run(args: WorkerArgs) -> ! {
     }
 
     core.set_phase(WorkerPhase::Starting);
-    let start_res = {
-        let start = assembly.start();
-        tokio::pin!(start);
-        loop {
-            tokio::select! {
-                res = &mut start => break res,
-                _ = stop.wait() => {}
-            }
-        }
-    };
+    let start_res = race_start_with_stop(assembly.start(), &stop).await;
     let code: i32 = match start_res {
-        Ok(()) => {
+        StartRace::Finished(Ok(())) => {
             core.set_phase(WorkerPhase::Running);
             let milestones = *assembly.milestones();
             core.set_milestones(milestones);
@@ -211,39 +217,35 @@ async fn run(args: WorkerArgs) -> ! {
             }
             graceful_stop(&mut assembly, &core).await
         }
-        Err(failure) => {
-            // The assembly already recorded the honest last-exit.
+        StartRace::Finished(Err(failure)) => {
+            // The assembly already recorded the honest last-exit; surface
+            // the failure as a structured `boot` condition too (M7), so
+            // `vb ls` shows it even if the last-exit file was lost.
+            let code = match failure.record {
+                LastExit::Failed {
+                    failure: kind, ..
+                } => match kind {
+                    FailureKind::BootTimeout => "BOOT_TIMEOUT",
+                    FailureKind::QemuExit => "QEMU_EXIT",
+                    FailureKind::ConfigError => "CONFIG_ERROR",
+                },
+                LastExit::Stopped { .. } => "BOOT_STOPPED",
+            };
+            core.record_condition("boot", code, &failure.message);
             core.set_phase(WorkerPhase::Failed);
             log_line(&format!("vm failed ({}) — worker exiting", failure.message));
             1
         }
+        StartRace::StopRequested => {
+            // W4-4: the stop request broke the boot wait immediately; run
+            // the same §5 stop ladder over the partially-started assembly
+            // (was_running=false → UserStop last-exit) and exit 0 — no
+            // deferred `vm.stop`, no spurious stop-uncertainty.
+            log_line("vm stopped during boot");
+            graceful_stop(&mut assembly, &core).await
+        }
     };
     begin_exit(&pidfile_path, &sock_path, code).await
-}
-
-/// First-wins stop latch shared by the RPC surface and the signal forwarder
-/// (`notify_one` stores a permit, so a request racing the waits is never
-/// lost).
-#[derive(Default)]
-struct StopSignal {
-    requested: std::sync::atomic::AtomicBool,
-    notify: tokio::sync::Notify,
-}
-
-impl StopSignal {
-    fn request(&self) {
-        if !self.requested.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.notify.notify_one();
-        }
-    }
-
-    fn requested(&self) -> bool {
-        self.requested.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    async fn wait(&self) {
-        self.notify.notified().await;
-    }
 }
 
 /// `vm.stop` / signal path: run the §5 stop ladder, then exit 0 (the
@@ -267,14 +269,25 @@ async fn begin_exit(pidfile_path: &Path, sock_path: &Path, code: i32) -> ! {
     std::process::exit(code);
 }
 
-/// 30 s self-stats line (oracle `selfStats`): RSS/fd from `/proc` on Linux;
-/// mux stream / proxy connection counters are a documented gap (`n/a`).
-async fn stats_task() {
+/// 30 s self-stats line (oracle `selfStats`, M7/F-03): RSS/fd from `/proc`
+/// on Linux, plus the live worker-opened mux-stream count
+/// (`muxStreams` — a floor: guest-initiated streams are not countable from
+/// this layer) and proxy connections (`proxyConns`, 0 while no proxy runs).
+async fn stats_task(
+    mux_streams: Arc<AtomicUsize>,
+    proxy_slot: Arc<Mutex<Option<Arc<ProxyServer>>>>,
+) {
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
         let (rss, fds) = self_stats();
+        let streams = mux_streams.load(Ordering::SeqCst);
+        let conns = proxy_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, ProxyServer::active_connections);
         log_line(&format!(
-            "stats rss={}MiB fds={} muxStreams=n/a proxyConns=n/a",
+            "stats rss={}MiB fds={} muxStreams={streams} proxyConns={conns}",
             rss.map_or_else(|| "n/a".to_string(), |v| v.to_string()),
             fds.map_or_else(|| "n/a".to_string(), |v| v.to_string()),
         ));
@@ -316,6 +329,10 @@ struct Prepared {
     plan: WorkerPlan,
     launcher: LauncherSetup,
     egress: EgressSummary,
+    /// §2 gate warnings surfaced as structured `gate` conditions (M7):
+    /// `(code, message)` pairs — `BASE_MISMATCH` (base-hash gate) and
+    /// `ARBITRATION` (host arbitration warnings).
+    gate_warnings: Vec<(String, String)>,
 }
 
 struct RealFs;
@@ -430,11 +447,13 @@ async fn prepare(
     .map_err(|e| e.to_string())?;
 
     // Base-hash refusal (design item 22), override = --allow-base-mismatch.
+    let mut gate_warnings: Vec<(String, String)> = Vec::new();
     if let Some(warning) =
         base_gate(&paths.bases_dir(), paths.images_dir(), &meta.base_hash, args.allow_base_mismatch)
             .map_err(|e| e.to_string())?
     {
         log_line(&warning);
+        gate_warnings.push(("BASE_MISMATCH".to_string(), warning));
     }
     // Boot-generation marker (`start` writes it; reconcile reads it).
     write_boot_generation(vm_dir, &meta.generation, nonce).map_err(|e| e.to_string())?;
@@ -476,6 +495,7 @@ async fn prepare(
     .map_err(|e| e.to_string())?;
     for warning in arbitration.warnings {
         log_line(&format!("WARNING: {warning}"));
+        gate_warnings.push(("ARBITRATION".to_string(), warning));
     }
 
     // Egress config (fail-closed) + guest CA (tilde-expanded).
@@ -504,10 +524,17 @@ async fn prepare(
                     .and_then(Value::as_f64)
                     .ok_or("portForwards: guestPort must be a number")? as u32,
                 host_port: item.get("hostPort").and_then(Value::as_f64).map(|v| v as u32),
-                protocol: item
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .map(|p| if p == "udp" { Protocol::Udp } else { Protocol::Tcp }),
+                protocol: match item.get("protocol") {
+                    // Missing/null → `None` → TCP by validation default; only
+                    // the exact string "tcp" is legal (M3): everything else
+                    // maps to UDP so `validate_forward` rejects it with the
+                    // oracle's message ("protocol: \"udp\" port forwards are
+                    // not supported: … Remove the rule."). No silent
+                    // coercion of e.g. "sctp" to TCP anymore.
+                    None | Some(Value::Null) => None,
+                    Some(Value::Str(protocol)) if protocol == "tcp" => Some(vb_forwards::Protocol::Tcp),
+                    _ => Some(vb_forwards::Protocol::Udp),
+                },
                 host_ip: item.get("hostIp").and_then(Value::as_str).map(str::to_string),
                 label: item.get("label").and_then(Value::as_str).map(str::to_string),
             };
@@ -583,6 +610,7 @@ async fn prepare(
             seed_image,
         },
         egress: EgressSummary::from_input(&egress),
+        gate_warnings,
     })
 }
 

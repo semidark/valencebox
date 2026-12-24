@@ -7,6 +7,8 @@
 //! VM-level concern (documented gap in the crate docs).
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,7 +16,8 @@ use tokio::net::TcpStream;
 
 use vb_share::auth::basic_authorization_value;
 use vb_share::config::{ShareConfig, ShareToken};
-use vb_share_http::{ShareHttp, ShareHttpServer, load_share_config};
+use vb_share_fs::DiskStore;
+use vb_share_http::{ShareHttp, ShareHttpServer, load_share_config, MAX_BODY_BYTES};
 
 /// The fixture token the pure crates use (32 lowercase hex chars).
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -139,6 +142,76 @@ async fn read_response(stream: &mut TcpStream) -> ParsedResponse {
         stream.read_exact(&mut body).await.expect("body");
     }
     ParsedResponse { status, headers, body }
+}
+
+/// A unique temp dir removed on drop (test hygiene; mirrors store_parity).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vb-share-http-e2e-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---- H3: body cap + streamed file I/O (review findings-w5 F2) ----
+
+#[tokio::test]
+async fn oversized_put_is_413_and_nothing_is_written() {
+    let (addr, _server) = spawn_server().await;
+    // Declared body one byte over the cap: the codec refuses at head parse,
+    // before a single body byte is buffered; the server answers 413 + close.
+    let request = format!(
+        "PUT /too-big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        auth_header(),
+        MAX_BODY_BYTES + 1
+    );
+    let resp = one_shot(addr, request.as_bytes()).await;
+    assert_eq!(resp.status, 413, "over-cap declared body");
+    // Refused before any bytes were accepted: nothing was created.
+    let resp = one_shot(addr, &authed("GET", "/too-big.bin", &[])).await;
+    assert_eq!(resp.status, 404);
+}
+
+#[tokio::test]
+async fn large_get_streams_out_of_the_disk_store() {
+    // A file bigger than the request-body cap is served in full: GET bodies
+    // stream in bounded chunks (never capped, never materialized whole —
+    // the open_read path H3 wires).
+    let tmp = TempDir::new("h3-stream");
+    let size = MAX_BODY_BYTES + 4096;
+    let pattern: Vec<u8> = (0..size as u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(tmp.path().join("big.bin"), &pattern).expect("seed 64 MiB+ file");
+    let server = ShareHttp::new(config())
+        .with_store(DiskStore::new(tmp.path().to_path_buf()))
+        .bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let resp = one_shot(addr, &authed("GET", "/big.bin", &[])).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.header("Content-Length"),
+        Some(size.to_string().as_str()),
+        "Content-Length is the store-reported size"
+    );
+    assert_eq!(resp.body, pattern, "the full file arrives intact");
 }
 
 // ---- authentication ----

@@ -68,6 +68,7 @@ use vb_share::method::WebDavMethod;
 use vb_share::policy::{self, PolicyOutcome, PolicyRequest};
 use vb_share::request::{HttpVersion, ParsedRequest, RequestParser, RequestParseError};
 use vb_sharefs::model::{BodyClass, PropfindDepth};
+use vb_sharefs::path::StorePath;
 use vb_sharefs::service::ShareFs;
 use vb_sharefs::store::{MemStore, ShareStore};
 
@@ -356,8 +357,18 @@ async fn serve_connection(shared: Arc<Shared>, mut stream: TcpStream, shutdown: 
         match outcome {
             ReadOutcome::Request(req) => {
                 let mode = if request_wants_close(&req) { ConnMode::Close } else { ConnMode::KeepAlive };
-                let response = handle_request(&shared, &req, mode);
-                if stream.write_all(&response.serialize()).await.is_err() {
+                let mut response = handle_request(&shared, &req, mode);
+                // Streamed GET bodies (H3): write the head, then drain the
+                // store's reader in bounded chunks instead of buffering the
+                // whole file in memory.
+                if let Some(mut reader) = response.take_stream() {
+                    if stream.write_all(&response.head_bytes()).await.is_err() {
+                        return;
+                    }
+                    if pump_reader(&mut stream, &mut reader).await.is_err() {
+                        return;
+                    }
+                } else if stream.write_all(&response.serialize()).await.is_err() {
                     return;
                 }
                 if mode == ConnMode::Close {
@@ -430,6 +441,27 @@ fn request_wants_close(req: &ParsedRequest) -> bool {
     }
 }
 
+/// Chunk size for streamed response bodies (H3): the store reader fills it,
+/// the socket drains it, repeat — no file is ever materialized whole. This
+/// is the same bounded-chunk contract as `vb_share_fs::DISK_IO_CHUNK_BYTES`
+/// (kept local: the wire layer must not grow a dependency on the adapter).
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Pump a blocking reader to the socket in bounded chunks. Blocking file
+/// reads in the async task mirror the existing dispatch (the whole store
+/// call happens under a std mutex); buffered `File` reads on a local
+/// workspace are short syscall bursts.
+async fn pump_reader(stream: &mut TcpStream, reader: &mut (dyn std::io::Read + Send)) -> io::Result<()> {
+    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        stream.write_all(&chunk[..n]).await?;
+    }
+}
+
 /// Policy + service dispatch for one request → wire response.
 fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Response {
     // MKCOL with a body is refused by the wire layer before the service
@@ -447,9 +479,27 @@ fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Respo
             // (ignored by the policy for other methods) falls back to it.
             let depth =
                 PropfindDepth::from_header(req.headers.get("Depth")).unwrap_or(PropfindDepth::Infinity);
-            let outcome = {
+            let (outcome, stream) = {
                 let mut fs = shared.fs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                fs.handle(&req.method, &path, depth, Some(&req.body))
+                let outcome = fs.handle(&req.method, &path, depth, Some(&req.body));
+                // A streamed GET's reader is opened under the same lock as
+                // the dispatch (the service just validated existence/kind);
+                // a store error here is the race answer the service would
+                // have mapped itself.
+                let stream = match &outcome.body {
+                    BodyClass::StreamFile { .. } => {
+                        let store_path = StorePath::from(&path);
+                        match fs.store().open_read(&store_path) {
+                            Ok(reader) => Some(reader),
+                            Err(err) => {
+                                drop(fs);
+                                return response::from_store_error(&err, mode);
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                (outcome, stream)
             };
             // PROPFIND 207s render through the vb-webdav codec, honoring the
             // request body's prop/allprop/include/propname selection (the
@@ -463,7 +513,11 @@ fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Respo
                     };
                 }
             }
-            response::from_outcome(&outcome, mode)
+            let response = response::from_outcome(&outcome, mode);
+            match stream {
+                Some(reader) => response.with_stream(reader),
+                None => response,
+            }
         }
         PolicyOutcome::Refused(err) => response::from_share_error(&err, mode),
     }

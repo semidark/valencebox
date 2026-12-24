@@ -14,6 +14,7 @@ use vb_bin::cli::Effects;
 use vb_bin::envio::{MapEnv, SystemClock};
 use vb_bin::mux_transport::MuxConnector;
 use vb_bin::{run, RunOutput};
+use vb_arbitrate::HostProbe;
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
 use vb_rpc::json::{parse, Value};
 use vb_rpc::session::MethodHandler;
@@ -370,6 +371,7 @@ fn run_with(env: &MapEnv, spawn: &FakeSpawn, argv: &[&str]) -> RunOutput {
         connector: &CONNECTOR,
         spawn,
         clock: &CLOCK,
+        probe: &vb_arbitrate::DEFAULT_HOST_PROBE,
     };
     let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     run(&owned, env, &effects)
@@ -398,9 +400,41 @@ fn run_with_clock(env: &MapEnv, spawn: &FakeSpawn, clock: &FastClock, argv: &[&s
         connector: &CONNECTOR,
         spawn,
         clock,
+        probe: &vb_arbitrate::DEFAULT_HOST_PROBE,
     };
     let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     run(&owned, env, &effects)
+}
+
+/// `run_with` with an injected host probe (M4: pins the free-disk exit 3 and
+/// the memory-overcommit warning deterministically).
+fn run_with_probe(env: &MapEnv, spawn: &FakeSpawn, probe: &dyn HostProbe, argv: &[&str]) -> RunOutput {
+    static CONNECTOR: MuxConnector = MuxConnector;
+    static CLOCK: SystemClock = SystemClock;
+    let effects = Effects {
+        connector: &CONNECTOR,
+        spawn,
+        clock: &CLOCK,
+        probe,
+    };
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    run(&owned, env, &effects)
+}
+
+/// Fixed-number host probe for the M4 arbitration legs.
+#[derive(Clone, Copy)]
+struct FixedProbe {
+    free_bytes: u64,
+    total_mem_mb: i64,
+}
+
+impl HostProbe for FixedProbe {
+    fn free_bytes(&self, _at_path: &std::path::Path) -> u64 {
+        self.free_bytes
+    }
+    fn total_mem_mb(&self) -> i64 {
+        self.total_mem_mb
+    }
 }
 
 fn simple(argv: &[&str]) -> (Fix, RunOutput) {
@@ -821,6 +855,68 @@ fn create_fails_closed_when_base_sources_are_missing() {
             fx.images_dir().display()
         )),
         "stderr: {out:?}"
+    );
+    assert!(!fx.vm_dir("fresh").exists());
+}
+
+#[test]
+fn create_refuses_below_disk_floor_exit_3() {
+    // M4 acceptance: the oracle `checkFreeDisk` floor (10 GiB) refuses the
+    // create with exit 3 — `ExitCode::DiskFloor` was previously unreachable.
+    // The injected probe reports zero free bytes, so the refusal fires
+    // deterministically before the base import.
+    let fx = Fix::new("create-diskfloor");
+    let ws = fx.root.join("ws").display().to_string();
+    let spawn = FakeSpawn::new("running");
+    let probe = FixedProbe {
+        free_bytes: 0,
+        total_mem_mb: 64 * 1024,
+    };
+    let out = run_with_probe(&fx.env(), &spawn, &probe, &["create", "fresh", "--workspace", &ws, "--yes"]);
+    assert_eq!(out.code, 3, "exit 3: {out:?}");
+    assert!(
+        out.stderr.contains("insufficient free disk"),
+        "stderr: {out:?}"
+    );
+    // The refusal happens before import/create: no VM dir may be left behind.
+    assert!(!fx.vm_dir("fresh").exists());
+}
+
+#[test]
+fn create_memory_overcommit_warns_but_never_refuses() {
+    // M4: `checkMemoryCommitment` is a warning, never a refusal (the oracle
+    // computes it in `runArbitration`; `verbStart` prints `warning: …` to
+    // stderr). With a tiny-RAM probe the create must still pass the disk
+    // floor (no exit 3) and proceed to the base import — the memory leg only
+    // emits a warning on fd 2. The import then fails for the fixture's
+    // missing image, which is exactly the observable contract: the memory
+    // check never stopped the create.
+    let fx = Fix::new("create-memwarn");
+    let ws = fx.root.join("ws").display().to_string();
+    let spawn = FakeSpawn::new("running");
+    let probe = FixedProbe {
+        // Disk: 2 TiB free (≫ 10 GiB floor) — the disk leg must PASS.
+        free_bytes: 2 * 1024 * 1024 * 1024 * 1024,
+        // RAM: 64 MiB — the default 4096 MiB spec overcommits → warning.
+        total_mem_mb: 64,
+    };
+    let out = run_with_probe(
+        &fx.env(),
+        &spawn,
+        &probe,
+        &["create", "fresh", "--workspace", &ws, "--yes"],
+    );
+    assert_eq!(
+        out.code, 1,
+        "memory overcommit must not refuse (oracle: warning only): {out:?}"
+    );
+    assert!(
+        !out.stderr.contains("insufficient free disk"),
+        "disk floor must pass: {out:?}"
+    );
+    assert!(
+        out.stderr.contains("base source missing"),
+        "the create reaches the import step (memory leg is last arbitration step): {out:?}"
     );
     assert!(!fx.vm_dir("fresh").exists());
 }

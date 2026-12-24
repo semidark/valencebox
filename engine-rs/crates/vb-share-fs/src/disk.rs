@@ -29,15 +29,16 @@
 //! root. Recursive delete unlinks descendant symlinks as links (never
 //! follows them).
 //!
-//! Known limits (see crate docs): no streaming reads (`ShareStore::read`
-//! buffers), metadata-level symlink checks leave a TOCTOU window against
+//! Known limits (see crate docs): the legacy buffered `ShareStore::read`
+//! materializes whole files (the streaming `open_read` is the wire layer's
+//! GET path), metadata-level symlink checks leave a TOCTOU window against
 //! concurrent host-side mutation, unexpected I/O errors map to `Forbidden`
 //! (the taxonomy has no I/O variant), and Windows path semantics are not
 //! differentially tested.
 
 use std::ffi::OsStr;
 use std::fs::{Metadata, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -49,6 +50,13 @@ use vb_sharefs::{EntryKind, EntryStat, ShareStore, StoreError, StorePath};
 /// this prefix out (interrupted writes can leave litter; it is never a
 /// resource). Exported so transport/listing layers can apply the same filter.
 pub const TMP_PREFIX: &str = ".vb-sharefs-tmp-";
+
+/// Bounded I/O chunk for file reads/writes (≥64 KiB): the wire layer GETs in
+/// chunks via [`ShareStore::open_read`], PUT temp-file writes drain their
+/// body in chunks, and the legacy buffered [`ShareStore::read`] never issues
+/// one unbounded slurp (H3/W5-F2: the worker must not pin multi-GB buffers
+/// for a large workspace file).
+pub const DISK_IO_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A [`ShareStore`] over a host workspace directory.
 ///
@@ -186,8 +194,10 @@ impl DiskStore {
 
     /// Same-directory temp file + rename publish (the oracle's
     /// `writeFileAtomic` guarantee level: atomic visibility, no `fsync`).
-    /// The file handle is dropped before the rename so Windows can replace
-    /// the target. On failure the temp file is removed.
+    /// The body is drained into the temp file in bounded
+    /// [`DISK_IO_CHUNK_BYTES`] chunks (never one unbounded write); the file
+    /// handle is dropped before the rename so Windows can replace the
+    /// target. On failure the temp file is removed.
     fn atomic_write(&mut self, host: &Path, contents: &[u8]) -> Result<(), StoreError> {
         let parent = host.parent().expect("non-root host paths have a parent");
         let name = host.file_name().and_then(OsStr::to_str).unwrap_or("file");
@@ -203,7 +213,9 @@ impl DiskStore {
                 .create_new(true)
                 .open(&tmp)
                 .map_err(|_| StoreError::Forbidden)?;
-            file.write_all(contents).map_err(|_| StoreError::Forbidden)?;
+            for chunk in contents.chunks(DISK_IO_CHUNK_BYTES) {
+                file.write_all(chunk).map_err(|_| StoreError::Forbidden)?;
+            }
             drop(file);
             std::fs::rename(&tmp, host).map_err(|_| StoreError::Forbidden)
         })();
@@ -270,9 +282,38 @@ impl ShareStore for DiskStore {
             Some(EntryKind::Symlink) => Err(StoreError::Symlink),
             Some(EntryKind::File) => {
                 let host = self.host_path(path)?;
-                // Whole-file buffering is the trait's contract (`Vec<u8>`);
-                // streaming is a transport-layer concern (crate-docs gap).
-                std::fs::read(&host).map_err(|_| StoreError::Forbidden)
+                // Buffered by trait contract (Vec<u8>); reads happen in
+                // bounded chunks so no single slurp pins one huge buffer.
+                // The wire layer's GET path never calls this — it streams
+                // via open_read (H3).
+                let mut file = std::fs::File::open(&host).map_err(|_| StoreError::Forbidden)?;
+                let mut out = Vec::new();
+                let mut chunk = [0u8; DISK_IO_CHUNK_BYTES];
+                loop {
+                    let n = file.read(&mut chunk).map_err(|_| StoreError::Forbidden)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Streaming reads (H3): the wire layer's GET path drains the open file
+    /// in bounded chunks instead of materializing it whole. The stat-walk
+    /// (symlink containment) runs before the file is opened, exactly as in
+    /// [`Self::read`].
+    fn open_read(&self, path: &StorePath) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        match self.stat_walk(path)?.map(|stat| stat.kind) {
+            None => Err(StoreError::NotFound),
+            Some(EntryKind::Collection) => Err(StoreError::WrongKind),
+            Some(EntryKind::Symlink) => Err(StoreError::Symlink),
+            Some(EntryKind::File) => {
+                let host = self.host_path(path)?;
+                let file = std::fs::File::open(&host).map_err(|_| StoreError::Forbidden)?;
+                Ok(Box::new(file))
             }
         }
     }
@@ -692,6 +733,38 @@ mod tests {
     }
 
     #[test]
+    fn write_read_stream_h3_bounded_chunks_round_trip() {
+        use std::io::Read as _;
+
+        let tmp = TempDir::new("h3-chunks");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let path = sp(&["big.bin"]);
+        // 1 MiB body: spans 16 atomic-write chunks of DISK_IO_CHUNK_BYTES.
+        let body: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        assert!(store.write_file(&path, &body).is_ok());
+        assert_eq!(store.read(&path).expect("buffered read"), body);
+        // The streaming reader (the wire layer's GET path) drains the same
+        // bytes through odd-sized bounded chunks.
+        let mut reader = store.open_read(&path).expect("open_read");
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 7_777]; // misaligned with the 64 KiB store chunk
+        loop {
+            let n = reader.read(&mut chunk).expect("read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(got, body);
+        // Chunked writes still publish atomically: no temp litter.
+        let dir_entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+            .collect();
+        assert_eq!(dir_entries, vec!["big.bin".to_string()]);
+    }
+
+    #[test]
     fn missing_root_reports_absent() {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
@@ -739,7 +812,10 @@ mod tests {
         );
         let get = fs.handle(&WebDavMethod::Get, &np("/a.txt"), PropfindDepth::Zero, None);
         assert_eq!(get.status, 200);
-        assert_eq!(get.body, BodyClass::GetFile { contents: Some(b"v2".to_vec()) });
+        // GET is streamed (H3): the outcome carries the size; the bytes
+        // themselves are drained by the wire layer via open_read.
+        assert_eq!(get.body, BodyClass::StreamFile { size: 2 });
+        assert_eq!(fs.store().read(&sp(&["a.txt"])).unwrap(), b"v2");
 
         // MKCOL → 201; nested PUT → 201; DELETE subtree → 204.
         assert_eq!(

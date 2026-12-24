@@ -52,8 +52,10 @@ impl Entry {
 /// without a clock, a filesystem whose mtime is unavailable) reports `None`,
 /// and the wire layer renders that live property as a 404 propstat — the
 /// oracle's own shape for a property a resource does not expose. Collections
-/// carry neither (the oracle's `getLength`/`getStats` data is only rendered
-/// for non-collections here; see `vb-share-http`'s multistatus adapter).
+/// carry an `mtime` when the store can compute it (the oracle serves
+/// `stats.mtime` for every resource; W5-F1/H2 — the DiskStore does), but
+/// never a `size` (the oracle answers `getcontentlength` only for
+/// non-collections; see `vb-share-http`'s multistatus adapter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryStat {
     pub kind: EntryKind,
@@ -137,6 +139,14 @@ pub enum BodyClass {
     /// `contents: None` with status 204 (source: `mediaType == null ? 204 :
     /// 200` in `Methods/GET_HEAD.js`).
     GetFile { contents: Option<Vec<u8>> },
+    /// `get-file` streamed — GET of a file whose size the store reported,
+    /// served by the wire layer in bounded chunks straight out of the store
+    /// (`ShareStore::open_read`) instead of materializing the file in
+    /// memory. Availability hardening for the worker (H3 / W5-F2: an
+    /// unbounded file must never be slurped whole); the oracle streams GET
+    /// bodies. `size` is the store-reported byte count — it becomes the
+    /// response's `Content-Length`.
+    StreamFile { size: u64 },
     /// `created` — 201 with an empty body (PUT create, MKCOL).
     Created,
     /// `put-ok` — 204 with an empty body (PUT overwrite, DELETE success).
@@ -181,6 +191,16 @@ impl Outcome {
         Self {
             status,
             body: BodyClass::GetFile { contents },
+        }
+    }
+
+    /// 200 with a streamed file body: the wire layer drains the store in
+    /// bounded chunks and answers with `Content-Length: size`.
+    #[must_use]
+    pub fn stream_file(size: u64) -> Self {
+        Self {
+            status: 200,
+            body: BodyClass::StreamFile { size },
         }
     }
 
@@ -313,6 +333,13 @@ mod tests {
     }
 
     #[test]
+    fn stream_file_outcome_is_200_with_the_reported_size() {
+        let outcome = Outcome::stream_file(9_876_543_210);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(outcome.body, BodyClass::StreamFile { size: 9_876_543_210 });
+    }
+
+    #[test]
     fn propfind_entry_for_path_keeps_url_rules_and_live_prop_data() {
         let dir = StorePath::from_segments(vec!["subdir".into()]);
         let collection = PropfindEntry::for_path(
@@ -326,7 +353,8 @@ mod tests {
         assert_eq!(collection.url, "/subdir/");
         assert_eq!(collection.kind, EntryKind::Collection);
         // The stat data rides through unchanged — the render layer decides
-        // liveness (collections never expose size/mtime).
+        // liveness (collections expose mtime when the store computed it,
+        // never size).
         assert_eq!(collection.size, Some(4096));
         assert_eq!(collection.mtime, Some(100));
 

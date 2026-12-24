@@ -45,7 +45,9 @@ pub(crate) struct Shared {
     pub(crate) connect_slot: ConnectSlot,
     pub(crate) cfg: ProxyConfig,
     pub(crate) epoch: Instant,
-    pub(crate) active: AtomicUsize,
+    /// Live session-task counter, shared with the server handle so the
+    /// worker can surface `egressStats.activeConnections` (M7).
+    pub(crate) active: Arc<AtomicUsize>,
     pub(crate) stopping: Arc<AtomicBool>,
     pub(crate) drained: Notify,
 }

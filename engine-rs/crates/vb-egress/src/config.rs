@@ -156,6 +156,16 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
 
     let allow_all = bool_field(value, "allowAll")?;
     let enable_mitm = bool_field(value, "enableMitm")?;
+    // H1: the MITM TLS interception path has no implementation in the
+    // native runtime (the pure machine only ships `NoMitm`, which refuses).
+    // The knob must never be a silent no-op: fail closed at load.
+    if enable_mitm {
+        return Err(ConfigError::new(
+            "egress.enableMitm is not implemented in the native runtime: TLS interception is \
+             not wired, so the knob would be silently inert. Remove \"egress.enableMitm\" from \
+             sandbox.config.json.",
+        ));
+    }
 
     // secrets
     let mut secrets = Vec::new();
@@ -164,6 +174,16 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
         for (i, item) in arr.iter().enumerate() {
             secrets.push(secret_spec(item, i)?);
         }
+    }
+    // H1 (same rule as enableMitm): nonempty `secrets` cannot be honored —
+    // shape-validated above so a mangled entry still reports its own error,
+    // then rejected wholesale.
+    if !secrets.is_empty() {
+        return Err(ConfigError::new(
+            "egress.secrets is not implemented in the native runtime: secret placeholder \
+             injection is not wired, so the entries would be silently ignored. Remove \
+             \"egress.secrets\" from sandbox.config.json.",
+        ));
     }
 
     // upstreamProxy: parsed eagerly (validateNetworkConfig behavior).
@@ -239,6 +259,32 @@ impl EgressConfigInput {
             allow_all: self.allow_all,
             auth_token: String::new(),
         }
+    }
+
+    /// The parsed `upstreamNoProxy` set re-serialized to raw entry strings,
+    /// for the service layer which re-parses raw entries (M1 wiring: the
+    /// `EgressProxy` constructor re-parses `[LOOPBACK, ...entries]`; here the
+    /// entries are re-materialized from the validated set, so round-tripping
+    /// cannot reintroduce malformed text). Empty when no set was configured.
+    ///
+    /// Domains were normalized at parse (lowercased, leading dot stripped)
+    /// and CIDR prefixes are canonicalized via [`crate::ip::format_ip`];
+    /// both re-parse to the same matching semantics.
+    #[must_use]
+    pub fn upstream_no_proxy_entries(&self) -> Vec<String> {
+        let Some(set) = &self.upstream_no_proxy else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        if set.wildcard {
+            entries.push("*".to_string());
+        }
+        entries.extend(set.domains.iter().cloned());
+        entries.extend(set.ips.iter().cloned());
+        for cidr in &set.cidrs {
+            entries.push(alloc::format!("{}/{}", crate::ip::format_ip(&cidr.prefix), cidr.bits));
+        }
+        entries
     }
 }
 

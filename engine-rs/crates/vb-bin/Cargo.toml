@@ -35,6 +35,7 @@ description = "ValenceBox `vb` CLI executable: real registry/worker-socket/worke
 
 [dependencies]
 tokio = { version = "=1.55.0", features = ["rt", "time", "net", "io-util", "sync"] }
+vb-arbitrate = { path = "../vb-arbitrate" }
 vb-cli = { path = "../vb-cli" }
 vb-client = { path = "../vb-client" }
 vb-hash = { path = "../vb-hash" }

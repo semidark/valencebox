@@ -1,6 +1,12 @@
 //! Fake QMP server: greeting + the command surface the worker uses
 //! (`qmp_capabilities`, `query-status`, `query-balloon`, `balloon`,
 //! `system_powerdown`, `quit`), mirroring sandbox/test/fake-qemu.js.
+//!
+//! Protocol fidelity (H4, review W4-1): real QMP rejects every command
+//! except `qmp_capabilities` until the session is negotiated, so this fake
+//! tracks a per-session `negotiated` flag and answers pre-negotiation
+//! commands (including `quit`) with a `CommandNotSupported` error. Duplicate
+//! `qmp_capabilities` remain accepted (idempotent, like real QEMU).
 
 use std::io;
 use std::sync::Arc;
@@ -27,6 +33,7 @@ async fn session(stream: UnixStream, shared: &Shared, cfg: &Config) -> io::Resul
     let (rd, mut wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
     wr.write_all(GREETING.as_bytes()).await?;
+    let mut negotiated = false;
     while let Some(line) = lines.next_line().await? {
         let Some(cmd) = string_field(&line, "execute") else {
             continue; // not a command line (tolerant, like the TS fake)
@@ -34,24 +41,37 @@ async fn session(stream: UnixStream, shared: &Shared, cfg: &Config) -> io::Resul
         let id = string_field(&line, "id");
         shared.record(FakeEvent::QmpCommand(cmd.clone()));
         let mut exit: Option<FakeExit> = None;
-        let reply = match cmd.as_str() {
-            "qmp_capabilities" | "balloon" => ok_reply("{}", &id),
-            "query-status" => {
-                ok_reply(r#"{"status":"running","running":true,"singlestep":false}"#, &id)
-            }
-            "query-balloon" => ok_reply(&format!("{{\"actual\":{}}}", cfg.balloon_bytes), &id),
-            "system_powerdown" => {
-                shared.record(FakeEvent::Powerdown);
-                if cfg.poweroff_on_shutdown {
-                    exit = Some(FakeExit::exit_code(0, ExitReason::SystemPowerdown));
+        let reply = if !negotiated && cmd != "qmp_capabilities" {
+            // Real QMP: pre-negotiation, only qmp_capabilities is legal.
+            err_reply(
+                "CommandNotSupported",
+                &format!("fake-qemu: command '{cmd}' requires qmp_capabilities first"),
+                &id,
+            )
+        } else {
+            match cmd.as_str() {
+                "qmp_capabilities" => {
+                    negotiated = true;
+                    ok_reply("{}", &id)
                 }
-                ok_reply("{}", &id)
+                "balloon" => ok_reply("{}", &id),
+                "query-status" => {
+                    ok_reply(r#"{"status":"running","running":true,"singlestep":false}"#, &id)
+                }
+                "query-balloon" => ok_reply(&format!("{{\"actual\":{}}}", cfg.balloon_bytes), &id),
+                "system_powerdown" => {
+                    shared.record(FakeEvent::Powerdown);
+                    if cfg.poweroff_on_shutdown {
+                        exit = Some(FakeExit::exit_code(0, ExitReason::SystemPowerdown));
+                    }
+                    ok_reply("{}", &id)
+                }
+                "quit" => {
+                    exit = Some(FakeExit::exit_code(0, ExitReason::QmpQuit));
+                    ok_reply("{}", &id)
+                }
+                other => err_reply("GenericError", &format!("fake-qemu: unsupported command '{other}'"), &id),
             }
-            "quit" => {
-                exit = Some(FakeExit::exit_code(0, ExitReason::QmpQuit));
-                ok_reply("{}", &id)
-            }
-            other => err_reply(other, &id),
         };
         // Flush the reply before the exit tears the socket down.
         wr.write_all(reply.as_bytes()).await?;
@@ -70,10 +90,8 @@ fn ok_reply(ret: &str, id: &Option<String>) -> String {
     }
 }
 
-fn err_reply(cmd: &str, id: &Option<String>) -> String {
-    let body = format!(
-        "{{\"class\":\"GenericError\",\"desc\":\"fake-qemu: unsupported command '{cmd}'\"}}"
-    );
+fn err_reply(class: &str, desc: &str, id: &Option<String>) -> String {
+    let body = format!("{{\"class\":\"{class}\",\"desc\":\"{desc}\"}}");
     match id {
         Some(id) => format!("{{\"error\":{body},\"id\":\"{id}\"}}\n"),
         None => format!("{{\"error\":{body}}}\n"),

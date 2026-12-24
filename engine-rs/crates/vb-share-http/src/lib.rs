@@ -41,12 +41,13 @@
 //!   property the oracle answers (`getetag`, `creationdate`, `getcontenttype`,
 //!   `supportedlock`, quotas) stays in the 404 propstat (precise gap:
 //!   `src/multistatus.rs`).
-//! - **No streaming bodies.** Request bodies are fully buffered by the codec
-//!   (davfs2 PUTs with `Content-Length`, `use_expect100 0`); response bodies
-//!   are written from memory. `Expect: 100-continue` is *not* acted on (the
-//!   codec yields head+body atomically, so a body-waiting client would stall —
-//!   the frozen guest never sends it). Large-upload bounding is a follow-up
-//!   (RS-05 applies to the future streaming path, not to this buffered one).
+//! - **Bounded buffering, streamed GET bodies.** Request bodies are fully
+//!   buffered by the codec (davfs2 PUTs with `Content-Length`,
+//!   `use_expect100 0`) but capped at [`MAX_BODY_BYTES`] (413 beyond — H3);
+//!   file GET responses stream out of the store in bounded chunks
+//!   (never materialized whole). `Expect: 100-continue` is *not* acted on
+//!   (the codec yields head+body atomically, so a body-waiting client would
+//!   stall — the frozen guest never sends it).
 //! - **No mux-injected connection path yet.** Strict network mode hands the
 //!   TS share mux streams via `injectConnection`; here the listener is the
 //!   only transport. The per-connection handler is transport-shape-neutral
@@ -73,3 +74,6 @@ pub mod server;
 
 pub use fwcfg::{load_share_config, loopback_bind_address};
 pub use server::{DEFAULT_IDLE_TIMEOUT, ShareHttp, ShareHttpServer, ShutdownHandle};
+/// The wire transport re-exports the codec's body cap so the server and its
+/// end-to-end tests share one number with the parser (H3).
+pub use vb_share::request::MAX_BODY_BYTES;

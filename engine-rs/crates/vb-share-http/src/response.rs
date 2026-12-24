@@ -25,6 +25,7 @@
 use vb_share::error::ShareError;
 use vb_share::request::RequestParseError;
 use vb_sharefs::model::{BodyClass, Outcome};
+use vb_sharefs::store::StoreError;
 
 use crate::multistatus::render_multistatus;
 
@@ -39,20 +40,52 @@ pub enum ConnMode {
 }
 
 /// A fully constructed HTTP/1.1 response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Streamed GET bodies (H3): when `stream` is `Some`, the head is written
+/// and then the reader is drained in bounded chunks by the connection
+/// driver ([`crate::server`]) — `body` stays empty and `Content-Length` was
+/// already attached from the store-reported size. Also not
+/// `Clone`/`Debug`/`Eq` anymore: a boxed reader has none of those.
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
+    /// Streaming body (overrides `body` when set): never materialized whole.
+    pub stream: Option<Box<dyn std::io::Read + Send>>,
     pub mode: ConnMode,
 }
 
 impl Response {
+    /// Attach the streamed body the connection driver drains after the head.
+    #[must_use]
+    pub fn with_stream(mut self, stream: Box<dyn std::io::Read + Send>) -> Self {
+        self.stream = Some(stream);
+        self
+    }
+
+    /// Detach the streamed body, if any (the driver drains it in bounded
+    /// chunks — see [`Self::head_bytes`]).
+    pub fn take_stream(&mut self) -> Option<Box<dyn std::io::Read + Send>> {
+        self.stream.take()
+    }
+
     /// Serialize to wire bytes (status line + `Connection` + headers +
-    /// blank line + body).
+    /// blank line + body). For responses with a `stream` body this emits
+    /// only the head — the driver writes the drained body afterwards.
     #[must_use]
     pub fn serialize(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128 + self.body.len());
+        let mut out = self.head_bytes();
+        if self.stream.is_none() {
+            out.extend_from_slice(&self.body);
+        }
+        out
+    }
+
+    /// The wire head: status line + `Connection` + headers + blank line.
+    /// The streaming driver writes this, then drains [`Self::stream`].
+    #[must_use]
+    pub fn head_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
         out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", self.status, reason_phrase(self.status)).as_bytes());
         // The connection decision travels on the wire (HTTP/1.1: `close`
         // must be explicit; `keep-alive` is the default but sent for
@@ -66,7 +99,6 @@ impl Response {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
         out
     }
 }
@@ -91,6 +123,7 @@ pub fn reason_phrase(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         412 => "Precondition Failed",
+        413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         423 => "Locked",
         424 => "Failed Dependency",
@@ -109,7 +142,7 @@ fn text_body(status: u16) -> Vec<u8> {
 }
 
 fn base(status: u16, mode: ConnMode) -> Response {
-    Response { status, headers: vec![], body: vec![], mode }
+    Response { status, headers: vec![], body: vec![], stream: None, mode }
 }
 
 /// Map a [`ShareError`] (policy refusal) to its wire response. 401s carry
@@ -127,14 +160,16 @@ pub fn from_share_error(err: &ShareError, mode: ConnMode) -> Response {
     resp
 }
 
-/// Map a codec failure to its wire response: 400, minimal body. The
-/// connection driver closes the socket after this (the codec contract: a
-/// broken head is never re-parsed).
+/// Map a codec failure to its wire response: the codec's status (400 for
+/// every head-level failure; [`RequestParseError::BodyTooLarge`] → 413),
+/// minimal body. The connection driver closes the socket after this (the
+/// codec contract: a broken head is never re-parsed).
 #[must_use]
-pub fn from_parse_error(_err: &RequestParseError, mode: ConnMode) -> Response {
-    let mut resp = base(400, mode);
+pub fn from_parse_error(err: &RequestParseError, mode: ConnMode) -> Response {
+    let status = err.status();
+    let mut resp = base(status, mode);
     resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
-    resp.body = text_body(400);
+    resp.body = text_body(status);
     set_content_length(&mut resp);
     resp
 }
@@ -174,6 +209,26 @@ pub fn unsupported_media_type(mode: ConnMode) -> Response {
     resp
 }
 
+/// Map a store error the wire layer surfaces directly (the streamed-GET
+/// reader open, which happens outside the service's own mapping) to the
+/// statuses `ShareFs::store_error` produces for the same error.
+#[must_use]
+pub fn from_store_error(err: &StoreError, mode: ConnMode) -> Response {
+    let status = match err {
+        StoreError::NotFound => 404,
+        StoreError::Exists => 405,
+        StoreError::ParentMissing => 409,
+        StoreError::ParentNotCollection => 403,
+        StoreError::WrongKind => 405,
+        StoreError::Symlink | StoreError::Forbidden => 403,
+    };
+    let mut resp = base(status, mode);
+    resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
+    resp.body = text_body(status);
+    set_content_length(&mut resp);
+    resp
+}
+
 /// Map a [`vb_sharefs`] outcome to its wire response (status + body class →
 /// status line, headers, bytes).
 #[must_use]
@@ -195,6 +250,12 @@ pub fn from_outcome(outcome: &Outcome, mode: ConnMode) -> Response {
                 set_content_length(&mut resp);
             }
         },
+        // Streamed GET (H3): the head carries Content-Length from the
+        // store-reported size; the connection driver attches the reader via
+        // `with_stream` and drains it in bounded chunks.
+        BodyClass::StreamFile { size } => {
+            resp.headers.push(("Content-Length", size.to_string()));
+        }
         BodyClass::Created => set_content_length(&mut resp),
         // 204: no body, no Content-Length.
         BodyClass::PutOk => {}
@@ -284,6 +345,17 @@ mod tests {
         let resp = from_parse_error(&RequestParseError::RequestLineMalformed, ConnMode::Close);
         assert_eq!(resp.status, 400);
         assert!(String::from_utf8(resp.serialize()).expect("ascii").starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    #[test]
+    fn body_too_large_is_413_payload_too_large() {
+        // H3: an over-cap declared body is the one 413 this wire layer can
+        // produce (no oracle status exists — the oracle has no cap).
+        let resp = from_parse_error(&RequestParseError::BodyTooLarge, ConnMode::Close);
+        assert_eq!(resp.status, 413);
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "{text}");
+        assert!(text.contains("Connection: close\r\n"), "{text}");
     }
 
     #[test]

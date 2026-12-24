@@ -59,7 +59,23 @@ pub trait ShareStore {
     }
 
     /// Read a file's bytes. `WrongKind` if the entry is not a file.
+    ///
+    /// **Buffered by contract** (the caller asked for the bytes); stores
+    /// that can serve large files should prefer [`Self::open_read`] so the
+    /// wire layer never materializes a file whole (H3 / W5-F2).
     fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError>;
+
+    /// Open a file for bounded-chunk streaming reads (the wire layer's GET
+    /// path: it fills an 8 KiB-class buffer, writes to the socket, repeats).
+    /// Harbors the same errors as [`Self::read`]; the returned reader may
+    /// only be used on the thread that opened it. Defaults to a buffered
+    /// [`Self::read`] behind a `Cursor` — stores that can stream (the real
+    /// filesystem adapter) override it so a large file never exists twice
+    /// in memory.
+    fn open_read(&self, path: &StorePath) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        let bytes = self.read(path)?;
+        Ok(Box::new(std::io::Cursor::new(bytes)))
+    }
 
     /// Write (create or overwrite) a file at `path`.
     fn write_file(&mut self, path: &StorePath, contents: &[u8]) -> Result<(), StoreError>;
@@ -88,6 +104,9 @@ impl<S: ShareStore + ?Sized> ShareStore for Box<S> {
     }
     fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
         (**self).read(path)
+    }
+    fn open_read(&self, path: &StorePath) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        (**self).open_read(path)
     }
     fn write_file(&mut self, path: &StorePath, contents: &[u8]) -> Result<(), StoreError> {
         (**self).write_file(path, contents)

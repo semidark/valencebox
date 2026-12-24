@@ -30,29 +30,103 @@ fn full_block_round_trips() {
             "denyHosts": ["evil.example"],
             "allowPorts": [443],
             "allowAll": false,
-            "enableMitm": true,
-            "secrets": [
-                { "env": "OPENAI_KEY", "fromEnv": "OPENAI_API_KEY", "hosts": ["api.openai.com"] }
-            ],
+            "enableMitm": false,
             "upstreamProxy": "http://user:pass@proxy.corp:8080",
-            "upstreamNoProxy": ".corp.example, 10.0.0.0/8"
+            "upstreamNoProxy": ".corp.example, 10.0.0.0/8, 2001:db8::/32"
         }"#,
     );
     let cfg = egress_config_from_json(&v).unwrap();
     assert_eq!(cfg.policy, EgressPolicy::Allowlist);
     assert_eq!(cfg.allow_hosts, vec!["pypi.org".to_string(), "*.pythonhosted.org".to_string()]);
     assert_eq!(cfg.allow_ports, vec![443]);
-    assert!(cfg.enable_mitm);
-    assert_eq!(cfg.secrets.len(), 1);
-    assert_eq!(cfg.secrets[0].env, "OPENAI_KEY");
-    assert_eq!(cfg.secrets[0].from_env.as_deref(), Some("OPENAI_API_KEY"));
+    assert!(!cfg.enable_mitm);
+    assert!(cfg.secrets.is_empty());
     let up = cfg.upstream_proxy.as_ref().unwrap();
     assert_eq!(up.host, "proxy.corp");
     assert_eq!(up.port, 8080);
     assert_eq!(up.auth_header.as_deref(), Some("Basic dXNlcjpwYXNz"));
     let np = cfg.upstream_no_proxy.as_ref().unwrap();
     assert!(np.domains.contains(&"corp.example".to_string()));
-    assert_eq!(np.cidrs.len(), 1);
+    assert_eq!(np.cidrs.len(), 2);
+}
+
+#[test]
+fn rejects_enable_mitm_true_fail_closed() {
+    // H1: the MITM path has no implementation; the knob must not be inert.
+    let err = egress_config_from_json(&parse(r#"{ "enableMitm": true }"#)).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("enableMitm"), "{msg}");
+    assert!(msg.contains("not implemented"), "{msg}");
+    assert!(msg.contains("Remove \"egress.enableMitm\""), "{msg}");
+    // false (or absent) stays accepted.
+    assert!(egress_config_from_json(&parse(r#"{ "enableMitm": false }"#)).is_ok());
+    assert!(egress_config_from_json(&parse(r#"{}"#)).is_ok());
+    // Non-boolean is still a shape error, not the rejection.
+    let err = egress_config_from_json(&parse(r#"{ "enableMitm": "yes" }"#)).unwrap_err();
+    assert!(err.to_string().contains("must be a boolean"), "{err}");
+}
+
+#[test]
+fn rejects_nonempty_secrets_fail_closed() {
+    // H1: a well-formed nonempty secret list cannot be honored either.
+    let v = parse(
+        r#"{ "secrets": [
+            { "env": "OPENAI_KEY", "fromEnv": "OPENAI_API_KEY", "hosts": ["api.openai.com"] }
+        ] }"#,
+    );
+    let err = egress_config_from_json(&v).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("secrets"), "{msg}");
+    assert!(msg.contains("not implemented"), "{msg}");
+    assert!(msg.contains("Remove \"egress.secrets\""), "{msg}");
+    // An empty array stays accepted.
+    let cfg = egress_config_from_json(&parse(r#"{ "secrets": [] }"#)).unwrap();
+    assert!(cfg.secrets.is_empty());
+    // A malformed entry still reports its own shape error first.
+    let err = egress_config_from_json(&parse(r#"{ "secrets": [{ "env": "9K", "value": "v", "hosts": ["a"] }] }"#)).unwrap_err();
+    assert!(err.to_string().contains("env"), "{err}");
+}
+
+#[test]
+fn upstream_no_proxy_entries_round_trip() {
+    // M1: the parsed set re-serializes to raw entries the service layer can
+    // re-parse (with the always-loopback set) to the same matching behavior.
+    use vb_egress::no_proxy::{parse_upstream_no_proxy_entries, matches_upstream_no_proxy};
+
+    let cfg = egress_config_from_json(&parse(
+        r#"{ "upstreamNoProxy": ".corp.example, 10.0.0.0/8, 2001:db8::/32, 198.51.100.7, *" }"#,
+    ))
+    .unwrap();
+    let entries = cfg.upstream_no_proxy_entries();
+    // Domains: normalized (leading dot stripped); wildcard first; IP literals
+    // verbatim; CIDR prefixes canonicalized.
+    assert_eq!(
+        entries,
+        vec![
+            "*".to_string(),
+            "corp.example".to_string(),
+            "198.51.100.7".to_string(),
+            "10.0.0.0/8".to_string(),
+            "2001:db8:0:0:0:0:0:0/32".to_string(),
+        ]
+    );
+    // Re-parsing the entries yields an equivalent set (matches the same
+    // hosts; the loopback set is appended by the service layer itself).
+    let re = parse_upstream_no_proxy_entries(&entries).expect("re-parse entries");
+    assert!(re.wildcard);
+    assert_eq!(re.domains, vec!["corp.example".to_string()]);
+    assert_eq!(re.ips, vec!["198.51.100.7".to_string()]);
+    assert_eq!(re.cidrs.len(), 2);
+    assert!(matches_upstream_no_proxy("10.2.3.4", &re));
+    assert!(matches_upstream_no_proxy("2001:db8::1", &re));
+    assert!(matches_upstream_no_proxy("api.corp.example", &re));
+    assert!(!re.cidrs[0].family.eq(&vb_egress::ip::IpFamily::V6));
+    assert_eq!(re.cidrs[0].bits, 8);
+    assert_eq!(re.cidrs[1].bits, 32);
+
+    // No set configured → empty (the proxy then only has the loopback set).
+    let plain = egress_config_from_json(&parse(r#"{}"#)).unwrap();
+    assert!(plain.upstream_no_proxy_entries().is_empty());
 }
 
 #[test]

@@ -8,9 +8,12 @@
 //! emulates the full boot surface:
 //!
 //! - **QMP socket**: greeting `{"QMP":{"version":{"fake":true},...}}`,
-//!   `qmp_capabilities`, `query-status` (running), `query-balloon`,
-//!   `balloon`, `system_powerdown` (recorded; exits unless poweroff is off),
-//!   `quit` (exits), everything else answered with a `GenericError`.
+//!   negotiation-gated like real QEMU (only `qmp_capabilities` is legal
+//!   pre-negotiation — everything else, including `quit`, gets a
+//!   `CommandNotSupported` error — H4), then `query-status` (running),
+//!   `query-balloon`, `balloon`, `system_powerdown` (recorded; exits unless
+//!   poweroff is off), `quit` (exits), everything else answered with a
+//!   `GenericError`.
 //! - **mux chardev**: a real `vb-mux` guest-role [`MuxChannel`] — HELLO on
 //!   connect, PING→PONG, incoming OPEN accepted and recorded; `proxy`/
 //!   `share`/`fwd:*`/`tproxy:*` streams echo bytes back (simulating guest

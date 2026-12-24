@@ -58,12 +58,18 @@ impl std::error::Error for InjectError {}
 
 /// MITM is out of scope for this transport crate: the leaf provider always
 /// fails, so the machine's secret-host gate answers 502 (see crate report).
+/// H1: `egress.enableMitm` / nonempty `egress.secrets` are rejected at
+/// config load, so this provider is never reached with a real knob set.
 struct NoMitm;
 
 impl MitmLeafProvider for NoMitm {
     fn leaf(&mut self, host: &str, port: u16) -> LeafStatus {
         let _ = (host, port);
-        LeafStatus::Failed("MITM TLS interception is not implemented by vb-egress-io".to_string())
+        LeafStatus::Failed(
+            "MITM TLS interception is not implemented in the native runtime \
+             (egress.enableMitm/egress.secrets are rejected at config load)"
+                .to_string(),
+        )
     }
 }
 
@@ -83,6 +89,8 @@ pub struct ProxyServer {
     local_addr: SocketAddr,
     control: tokio_mpsc::UnboundedSender<Control>,
     stopping: Arc<AtomicBool>,
+    /// Live session-task counter (the machine's `activeConnections`).
+    active: Arc<AtomicUsize>,
     thread: StdMutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -94,7 +102,9 @@ impl ProxyServer {
         let (addr_tx, addr_rx) = std_mpsc::channel::<Result<SocketAddr, String>>();
         let (control_tx, control_rx) = tokio_mpsc::unbounded_channel::<Control>();
         let stopping = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
         let thread_stopping = Arc::clone(&stopping);
+        let thread_active = Arc::clone(&active);
         let thread = std::thread::Builder::new()
             .name("vb-egress-io".to_string())
             .spawn(move || {
@@ -106,7 +116,7 @@ impl ProxyServer {
                     }
                 };
                 let local = tokio::task::LocalSet::new();
-                local.block_on(&rt, run_server(cfg, control_rx, thread_stopping, addr_tx));
+                local.block_on(&rt, run_server(cfg, control_rx, thread_stopping, thread_active, addr_tx));
             })
             .map_err(|e| format!("spawn proxy thread: {e}"))?;
         match addr_rx.recv() {
@@ -114,6 +124,7 @@ impl ProxyServer {
                 local_addr,
                 control: control_tx,
                 stopping,
+                active,
                 thread: StdMutex::new(Some(thread)),
             }),
             Ok(Err(e)) => Err(e),
@@ -129,6 +140,13 @@ impl ProxyServer {
 
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Live session count (`egressStats.activeConnections`, oracle
+    /// `proxy.getStats()`).
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
     }
 
     /// Adopt a mux transparent stream (`injectTransparentConnection`): the
@@ -178,6 +196,7 @@ async fn run_server(
     cfg: ProxyConfig,
     mut control_rx: tokio_mpsc::UnboundedReceiver<Control>,
     stopping: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
     addr_tx: std_mpsc::Sender<Result<SocketAddr, String>>,
 ) {
     let connect_slot: ConnectSlot = Arc::new(StdMutex::new(None));
@@ -221,7 +240,7 @@ async fn run_server(
         connect_slot,
         cfg,
         epoch: Instant::now(),
-        active: AtomicUsize::new(0),
+        active,
         stopping: Arc::clone(&stopping),
         drained: Notify::new(),
     });

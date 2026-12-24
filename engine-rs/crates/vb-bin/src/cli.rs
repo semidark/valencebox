@@ -20,6 +20,7 @@ use vb_cli::egress::EgressConfig;
 use vb_cli::exit::CliError;
 use vb_cli::messages;
 use vb_cli::ssh::{build_ssh_proxy_command, QuoteStyle};
+use vb_arbitrate::{HostProbe, MemSpec};
 use vb_client::client::read_worker_nonce;
 use vb_client::spawn::{spawn_and_connect, Spawn, SpawnAndConnectOptions, WorkerArgs};
 use vb_client::transport::{Clock, ConnectRequest, Connector};
@@ -43,6 +44,10 @@ pub struct Effects<'a> {
     pub connector: &'a dyn Connector,
     pub spawn: &'a dyn Spawn,
     pub clock: &'a dyn Clock,
+    /// Host reads for the arbitration legs (free disk / total RAM; M4). The
+    /// binary wires [`vb_arbitrate::DEFAULT_HOST_PROBE`]; tests inject fixed
+    /// numbers to pin exit-code 3 and the memory warning.
+    pub probe: &'a dyn HostProbe,
 }
 
 /// Map a typed client failure onto the CLI exit-code contract (protocol
@@ -60,6 +65,13 @@ pub fn client_err(err: ClientError) -> CliError {
 
 fn registry_err(err: vb_registry::RegistryError) -> CliError {
     CliError::generic(err.to_string())
+}
+
+/// Map an arbitration refusal onto the CLI exit-code contract (the
+/// `ArbitrationError` carries its own `vb` exit code — 3 for the disk floor,
+/// 1 for the gate).
+fn arbitrate_err(err: vb_arbitrate::ArbitrationError) -> CliError {
+    CliError::with_code(err.exit_code, err.message)
 }
 
 /// The live CLI: resolved paths + config + injected effects.
@@ -160,24 +172,13 @@ impl<'a> Cli<'a> {
                 // Oracle `verbLs`: `status = g.state` then `stateLine(status)`
                 // — the worker's VmStatus object renders the one-liner.
                 state = state_line(&got.state);
-                if let Some(vb_rpc::json::Value::Arr(conds)) =
-                    got.status.get("conditions")
-                {
-                    for cond in conds {
-                        let name = cond
-                            .get("name")
-                            .and_then(vb_rpc::json::Value::as_str)
-                            .unwrap_or("?");
-                        let code = cond
-                            .get("code")
-                            .and_then(vb_rpc::json::Value::as_str)
-                            .unwrap_or("?");
-                        let msg = cond
-                            .get("message")
-                            .and_then(vb_rpc::json::Value::as_str)
-                            .unwrap_or("");
-                        detail.push(format!("{name}/{code}: {msg}"));
-                    }
+                // M7: conditions are typed by the client decode now (they
+                // ride inside `status`; a pre-M7 worker yields an empty
+                // vec). Rendered like the oracle `verbLs`:
+                // `\t! ${name}/${code}: ${message}`.
+                for cond in &got.conditions {
+                    let code = cond.code.as_deref().unwrap_or("?");
+                    detail.push(format!("{}/{code}: {}", cond.name, cond.message));
                 }
             }
             client.close();
@@ -185,8 +186,11 @@ impl<'a> Cli<'a> {
         (state, detail)
     }
 
-    /// The `vb ls` columns for a resolved spec payload.
-    fn spec_columns(spec: Option<&Value>) -> (String, String) {
+    /// The `vb ls` columns for a resolved spec payload. `host_gen` feeds the
+    /// M8 drift marker (oracle `verbLs`): the sizing column gains
+    /// ` (config changed)` when the spec's `configGeneration` differs from
+    /// the current host-config generation.
+    fn spec_columns(spec: Option<&Value>, host_gen: Option<&str>) -> (String, String) {
         let Some(spec) = spec.filter(|s| matches!(s, Value::Obj(_))) else {
             return ("—".to_string(), "—".to_string());
         };
@@ -194,8 +198,17 @@ impl<'a> Cli<'a> {
         let egress = egress.map(|e| e.summary()).unwrap_or_else(|| "—".to_string());
         let mem = spec.get("memMb").and_then(Value::as_f64);
         let smp = spec.get("smp").and_then(Value::as_f64);
+        let drift = match (spec.get("configGeneration").and_then(Value::as_str), host_gen) {
+            (Some(spec_gen), Some(host_gen)) if spec_gen != host_gen => " (config changed)",
+            _ => "",
+        };
         let sizing = match (mem, smp) {
-            (Some(m), Some(c)) => format!("{}MiB/{}cpu", json_number(m), json_number(c)),
+            (Some(m), Some(c)) => format!(
+                "{}MiB/{}cpu{}",
+                json_number(m),
+                json_number(c),
+                drift
+            ),
             _ => "—".to_string(),
         };
         (egress, sizing)
@@ -216,7 +229,15 @@ impl<'a> Cli<'a> {
 
     /// Persist that the final guest→host sync is unconfirmed (M6-R1).
     fn record_uncertain(&self, id: &str, reason: &str) {
-        let _ = uncertain::record(&self.vm_dir(id), reason, &crate::envio::now_iso());
+        if let Err(err) = uncertain::record(&self.vm_dir(id), reason, &crate::envio::now_iso()) {
+            // L2: the marker is best-effort but never silently dropped — a
+            // failed write is logged (the destructive verb still refuses on
+            // derived-state uncertainty; the marker only strengthens it).
+            eprintln!(
+                "warning: could not record stop uncertainty for '{}': {}",
+                id, err
+            );
+        }
     }
 
     /// M6-R1: the VM's persisted spec grace (`meta.json` → `spec.stopGraceMs`)
@@ -421,10 +442,14 @@ impl VmCommand for Cli<'_> {
             return Ok(CommandOutcome::message(messages::no_vms_hint()));
         }
         let mut lines: Vec<String> = Vec::new();
+        // M8: config-generation baseline for the drift marker — a VM whose
+        // spec was resolved from an older host config shows " (config
+        // changed)" (oracle `verbLs`: `configGenerationOf(loadHost(...).host)`).
+        let host_gen = vb_hash::config_generation_of_json(&json_text(&self.cfg)).ok();
         for entry in &entries {
             let (state, conditions) = self.live_status(entry);
             let meta = entry.meta.as_ref();
-            let (egress, sizing) = Self::spec_columns(meta.map(|m| &m.spec));
+            let (egress, sizing) = Self::spec_columns(meta.map(|m| &m.spec), host_gen.as_deref());
             let workspace = match meta {
                 Some(m) => m.workspace_dir.clone(),
                 None => format!("({})", entry.meta_error.as_deref().unwrap_or("no meta")),
@@ -486,6 +511,17 @@ impl VmCommand for Cli<'_> {
                 ));
             }
         }
+        // M4: free-disk floor (oracle `checkFreeDisk` → exit 3) on the state
+        // dir — the filesystem the overlay grows on. At create there is no
+        // overlay yet, so the growth reserve is 0 (the oracle passes
+        // `overlayActualBytes: undefined → 0` at create).
+        vb_arbitrate::check_free_disk(vb_arbitrate::DiskCheckInput {
+            state_dir: self.paths.state_dir(),
+            overlay_actual_bytes: 0,
+            probe: Some(self.effects.probe),
+            floor_bytes: None,
+        })
+        .map_err(arbitrate_err)?;
         // Guest arch (oracle: --guest > cfg.guest > selectGuest asset probe).
         let arch = self.resolve_guest_arch(cmd.guest);
         // resolveVmSpec + the flag overrides (`--mem`/`--cpus`/`--egress`).
@@ -498,6 +534,57 @@ impl VmCommand for Cli<'_> {
             },
         )
         .map_err(CliError::generic)?;
+        // M4: memory-overcommit warning (oracle `checkMemoryCommitment` —
+        // overcommit is allowed, the warning is the contract). The
+        // commitment counts this VM plus every non-terminal VM.
+        let mut committed = vec![MemSpec {
+            mem_mb: spec
+                .get("memMb")
+                .and_then(Value::as_f64)
+                .map(|m| m as i64)
+                .unwrap_or(0),
+            balloon_floor_mb: spec
+                .get("balloonFloorMb")
+                .and_then(Value::as_f64)
+                .map(|b| b as i64)
+                .unwrap_or(0),
+        }];
+        for entry in self.registry().list().map_err(registry_err)? {
+            if entry.id == id {
+                continue;
+            }
+            let Some(m) = entry.meta.as_ref() else {
+                continue;
+            };
+            if matches!(
+                entry.status.state,
+                VmState::Starting | VmState::Running | VmState::Stopping | VmState::Orphaned
+            ) {
+                committed.push(MemSpec {
+                    mem_mb: m
+                        .spec
+                        .get("memMb")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as i64)
+                        .unwrap_or(0),
+                    balloon_floor_mb: m
+                        .spec
+                        .get("balloonFloorMb")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as i64)
+                        .unwrap_or(0),
+                });
+            }
+        }
+        if let Some(warning) =
+            vb_arbitrate::check_memory_commitment(&committed, self.effects.probe)
+        {
+            // Oracle `verbStart` surfaces warnings as stderr
+            // `warning: …` lines; the oracle create computes the same
+            // warning inside `runArbitration` but never prints it — surfacing
+            // it here is the parity the review asked for.
+            eprintln!("warning: {warning}");
+        }
         // Base import: content-addressed copy into bases/<hash>, idempotent.
         let bases_dir = self.paths.bases_dir();
         let images_dir = self.paths.images_dir().to_path_buf();

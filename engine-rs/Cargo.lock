@@ -223,6 +223,7 @@ name = "vb-bin"
 version = "0.0.0"
 dependencies = [
  "tokio",
+ "vb-arbitrate",
  "vb-cli",
  "vb-client",
  "vb-config",
