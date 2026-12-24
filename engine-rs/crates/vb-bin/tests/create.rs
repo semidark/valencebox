@@ -399,6 +399,7 @@ fn run_create(env: &MapEnv, argv: &[&str]) -> RunOutput {
         connector: &CONNECTOR,
         spawn: &NoopSpawn,
         clock: &CLOCK,
+        probe: &vb_arbitrate::DEFAULT_HOST_PROBE,
     };
     let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     run(&owned, env, &effects)

@@ -221,12 +221,13 @@ mod tests {
         // L3: two writers on the same marker each own a unique tmp, so both
         // records succeed and the final marker is one complete body.
         let dir = tmp_vm_dir("l3c");
-        let dir2 = dir.clone();
+        let t1_dir = dir.clone();
+        let t2_dir = dir.clone();
         let t1 = std::thread::spawn(move || {
-            record(&dir, "first", "2026-12-24T00:00:00Z").unwrap();
+            record(&t1_dir, "first", "2026-12-24T00:00:00Z").unwrap();
         });
         let t2 = std::thread::spawn(move || {
-            record(&dir2, "second", "2026-12-24T00:00:00Z").unwrap();
+            record(&t2_dir, "second", "2026-12-24T00:00:00Z").unwrap();
         });
         t1.join().unwrap();
         t2.join().unwrap();

@@ -5,6 +5,7 @@
 //! No QEMU, no workerd, no guest — the fake `Spawn` records the launch
 //! intent and serves the RPC contract in-process.
 
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,9 +14,13 @@ use std::time::Duration;
 use vb_bin::cli::Effects;
 use vb_bin::envio::{MapEnv, SystemClock};
 use vb_bin::mux_transport::MuxConnector;
+use vb_bin::transport::bridge_socket_with;
 use vb_bin::{run, RunOutput};
 use vb_arbitrate::HostProbe;
+use vb_client::client::read_worker_nonce;
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
+use vb_client::transport::{ConnectRequest, Connector};
+use vb_client::{ConnectOptions, VmClient};
 use vb_rpc::json::{parse, Value};
 use vb_rpc::session::MethodHandler;
 use vb_rpc::ServerConfig;
@@ -919,6 +924,218 @@ fn create_memory_overcommit_warns_but_never_refuses() {
         "the create reaches the import step (memory leg is last arbitration step): {out:?}"
     );
     assert!(!fx.vm_dir("fresh").exists());
+}
+
+// ---- L1 regression tests (review W3 F1/F2) ----
+
+/// Writer double for `bridge_socket_with` that mirrors Rust's `LineWriter`
+/// (which is what `std::io::stdout()` gives the bridge): bytes only become
+/// visible when the pump flushes, so a missing per-chunk flush leaves them
+/// stuck in the line buffer — the SSH KEX bug. `committed` is everything
+/// flushed so far; `flushes` counts flushes.
+struct LineSink {
+    committed: Arc<Mutex<Vec<u8>>>,
+    flushes: Arc<AtomicUsize>,
+    pending: Vec<u8>,
+}
+
+impl Write for LineSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.committed.lock().unwrap().extend_from_slice(&self.pending);
+        self.pending.clear();
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn sshbridge_round_trips_newline_free_binary_bytes() {
+    // L1a (review W3 F2): the `vb __sshbridge` flush-per-chunk data path
+    // must round-trip newline-free binary (the SSH KEX payloads that broke
+    // on the unchanged `LineWriter` stdout) byte-for-byte *before* the peer
+    // closes. The real stdin/stdout are process-global and uncapturable
+    // in-process, so the bridge runs against in-memory endpoints via
+    // `bridge_socket_with` (honest deviation); the writer double is
+    // LineWriter-shaped and the test asserts the reply is flushed *while
+    // the peer connection is still open* — with the per-chunk flush missing
+    // it would only ever surface at the final EOF flush, after this check.
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "vb-sshbridge-l1a-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("ssh.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+    // Newline-free on both legs, byte-distinct per leg so a direction swap
+    // is caught. The payload exceeds the pump's 64 KiB read buffer
+    // (multi-chunk inbound); the reply is a single small chunk so the
+    // mid-flight flush check is about flushing, not chunking.
+    let mut payload: Vec<u8> = (0u8..=255).cycle().take(80 * 1024).collect();
+    for b in &mut payload {
+        if *b == b'\n' {
+            *b = 0xE5;
+        }
+    }
+    let mut reply: Vec<u8> = (0x33u8..=0xEF).cycle().take(4096).collect();
+    for b in &mut reply {
+        if *b == b'\n' {
+            *b = 0x4C;
+        }
+    }
+    assert!(!payload.contains(&b'\n') && !reply.contains(&b'\n'));
+
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(Mutex::new(Vec::new()));
+
+    // The bridge: connect, copy the (newline-free) payload into the socket,
+    // then pump the reply back out into the LineWriter-shaped sink.
+    let payload_for_bridge = payload.clone();
+    let out = {
+        let committed = Arc::clone(&committed);
+        let flushes = Arc::clone(&flushes);
+        let writer = LineSink {
+            committed,
+            flushes,
+            pending: Vec::new(),
+        };
+        std::thread::spawn(move || {
+            bridge_socket_with(
+                &sock_path,
+                Cursor::new(payload_for_bridge),
+                writer,
+            )
+        })
+    };
+
+    // The SSH end of the ProxyCommand: reads the payload to EOF, writes the
+    // reply, then holds the connection open until the mid-flight flush has
+    // been observed — only dropping it (→ EOF) after the assertion.
+    let (mut conn, _) = listener.accept().expect("bridge connects");
+    let mut got = Vec::new();
+    conn.read_to_end(&mut got).expect("payload arrives before EOF");
+    *received.lock().unwrap() = got;
+    conn.write_all(&reply).unwrap();
+
+    // Bounded wait for the per-chunk flush while the peer is still open.
+    // Without the flush-per-chunk fix the reply would sit in `pending`
+    // until the EOF flush below and this loop would time out.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let flushed_mid_flight = loop {
+        if *committed.lock().unwrap() == reply {
+            break true;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reply not flushed while the peer connection is still open — \
+             the per-chunk flush is missing"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(flushed_mid_flight);
+    assert!(
+        flushes.load(Ordering::SeqCst) >= 1,
+        "the writer must have seen a flush before EOF"
+    );
+
+    drop(conn); // EOF → the socket→writer pump exits → the bridge returns
+    let res = out.join().expect("bridge thread joins");
+    assert!(res.is_ok(), "bridge_socket_with: {res:?}");
+    assert_eq!(
+        &*received.lock().unwrap(),
+        &payload,
+        "the newline-free payload must arrive byte-for-byte"
+    );
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clock_seeded_stream_survives_first_epoch_tick() {
+    // L1b (review W3 F1): the transport-level regression for the clock-seed
+    // fix — a control stream opened for `vm.get` must survive the first
+    // epoch-scale pump tick. Pre-fix the channel clock started at 0, so the
+    // first command-loop tick at epoch ms would expire any pending open
+    // (epoch − 0 > OPEN_TIMEOUT_MS) and drop a fresh session. The sharp
+    // kill-switch is the vb-mux channel test
+    // (`seeded_clock_open_survives_first_epoch_tick`); with the fast
+    // in-process fake worker a pending open never straddles the first tick
+    // (the RPC replies in microseconds), so this pins the transport wiring
+    // the reviewer asked for: MuxConnector → fake worker, an open spanning
+    // one real 500 ms pump tick, still answers.
+    let fx = Fix::new("l1b");
+    let runtime = fx.runtime_dir().join("l1b");
+    let runtime_dir = runtime.display().to_string();
+    std::fs::create_dir_all(&runtime).unwrap();
+
+    let spawn = FakeSpawn::new("running");
+    // Provision the runtime dir + in-process control server (writes
+    // worker.pid with the `test-nonce`, binds `worker.sock`).
+    let argv = vec![String::from("--runtime-dir"), runtime_dir.clone()];
+    spawn
+        .spawn(&SpawnRequest {
+            worker_binary: "fake",
+            argv: &argv,
+            env: &[],
+        })
+        .expect("fake spawn provisions the runtime dir");
+    // The fake control server binds `worker.sock` from its own thread; the
+    // CLI path hides this window with spawn_and_connect's retry loop, so
+    // this direct test waits for the file before connecting.
+    let sock_path = runtime.join("worker.sock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sock_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake worker.sock never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let conn = MuxConnector
+        .connect(&ConnectRequest {
+            runtime_dir: runtime_dir.clone(),
+            connect_timeout_ms: 2_000,
+        })
+        .expect("MuxConnector reaches the fake worker");
+    let nonce = spawn
+        .read_pidfile(&runtime_dir)
+        .as_deref()
+        .and_then(read_worker_nonce);
+    assert_eq!(nonce.as_deref(), Some(NONCE));
+    let mut client = VmClient::connect(
+        conn,
+        ConnectOptions {
+            build_version: None,
+            nonce,
+            op: Some("l1b".to_string()),
+        },
+    )
+    .expect("vm.hello handshake");
+
+    // Sleep past the pump's 500 ms tick: the real machine's epoch-scale
+    // clock must not expire the session the pre-fix zeroed clock would have
+    // killed.
+    let first = client.get().expect("vm.get before the first tick");
+    std::thread::sleep(Duration::from_millis(700));
+    let second = client.get().expect("vm.get must survive the first epoch tick");
+    for (label, s) in [("first", &first), ("second", &second)] {
+        assert_eq!(
+            s.state.state.as_str(),
+            "running",
+            "{label} get returned the fake worker's state"
+        );
+    }
+
+    client.close();
+    spawn.inner.worker_up.store(false, Ordering::SeqCst);
 }
 
 #[test]

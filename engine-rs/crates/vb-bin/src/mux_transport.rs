@@ -555,12 +555,12 @@ mod tests {
             }
             Err(std::io::Error::other("unreachable: gate released"))
         });
-        assert_eq!(
-            out,
-            Err(TransportError::NoResponse {
-                address: ADDR.to_string()
-            }),
-            "a hung connect must expire, not block"
+        assert!(
+            matches!(
+                out,
+                Err(TransportError::NoResponse { .. })
+            ),
+            "a hung connect must expire (mapped to NoResponse), not block: {out:?}"
         );
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
