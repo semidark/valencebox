@@ -238,6 +238,13 @@ for https through an http proxy (the guest's `https_proxy` path is CONNECT)
 — so recorded rather than fixed. Found in the 2026-12-24 integration-pass
 refusal sweep.
 
+**D-17 — REVERSED (leniency): Rust `vb ls` tolerates a corrupt `meta.json`
+(`"spec": null`); the TS oracle crashes listing it.**
+TS: `vb.ts:301` dereferences `spec.configGeneration` unguarded → unhandled
+rejection on a corrupt entry. Rust: `cli.rs:212` treats the missing spec as
+no-drift and lists the entry. Discovered by the 2026-12-24 foreign-scan
+triage (fixture observation); Rust's behavior is strictly more robust.
+
 ## 6. Summary counts
 
 - **Verbs:** 12/12 implemented Rust-side (`ls`, `create`, `start`, `stop`,
@@ -249,12 +256,12 @@ refusal sweep.
 - **Config knobs:** 11 top-level TS knobs — 9 IMPL, 2 N/A (Electron-shell
   scope: `gpuEnabled`, `swapCtrlCmd`); egress 13/13 keys + 4 dropped-knob
   rejection behaviors at parity; 1 reversed strictness deviation (D-15).
-- **Recorded deviations: 16** (D-01…D-16), **2 resolved during the session**
+- **Recorded deviations: 17** (D-01…D-17), **2 resolved during the session**
   (D-01 chunked MITM bodies, D-10 create confirmation gate — both fixed and
-  test-proven 2026-12-24). Remaining 14: behavioral 6 (D-02, D-03, D-07,
+  test-proven 2026-12-24). Remaining 15: behavioral 6 (D-02, D-03, D-07,
   D-11, D-12, D-16), stricter-than-oracle 4 (D-08, D-09, D-14, D-15),
-  wording 1 (D-13), platform/verification 1 (D-04), build-dependency note 1
-  (D-05), security-labeling 1 (D-06).
+  reversed leniency 1 (D-17), wording 1 (D-13), platform/verification 1
+  (D-04), build-dependency note 1 (D-05), security-labeling 1 (D-06).
 - **Superseded review findings (working tree moved past the snapshot):**
   1. `vb ls` "(config changed)" drift marker — recorded MISSING
      (`REVIEW-2026-12-24.md:60,197,277` M8; `findings-w6.md:9` F-01), now
