@@ -846,7 +846,14 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
             return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream write failed\n").await;
         }
     }
-    let _ = up_tls.shutdown().await; // close_notify: the request is complete
+    // Do NOT half-close the upstream here (no `up_tls.shutdown()`): the request
+    // is already complete by framing (the terminating 0-chunk above, or a
+    // bodyless head) and `connection: close` was sent, so the origin answers
+    // without waiting for EOF. A TLS close_notify (and the FIN tokio-rustls
+    // forwards with it) puts the socket in FIN_WAIT_1/2 and collapses the
+    // download window exactly as `forward_plain` documents — see the NOTE in
+    // `forward.rs`. The TS oracle matches: it pipes the body into
+    // `https.request`, which ends the message, not the socket.
 
     // 11. Response head: sanitize (strip HSTS/HPKP/Expect-CT) and relay;
     //     body relayed raw until upstream EOF.

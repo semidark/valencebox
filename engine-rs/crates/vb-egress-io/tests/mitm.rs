@@ -13,6 +13,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,6 +117,10 @@ type RecordedRequest = (String, Vec<u8>);
 struct UpstreamHandle {
     port: u16,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    /// Set when the peer half-closed (TLS close_notify / FIN) after sending the
+    /// request and before this origin answered. That is the throughput bug the
+    /// NOTE in `forward.rs` documents, so `first_request` refuses it.
+    early_close: Arc<AtomicBool>,
 }
 
 impl UpstreamHandle {
@@ -123,6 +128,12 @@ impl UpstreamHandle {
     fn first_request(&self) -> RecordedRequest {
         for _ in 0..200 {
             if let Some(r) = self.requests.lock().unwrap().first().cloned() {
+                assert!(
+                    !self.early_close.load(Ordering::SeqCst),
+                    "the proxy half-closed the upstream after sending the request; \
+                     that FIN puts the socket in FIN_WAIT_1/2 and collapses the \
+                     receive window (see the NOTE in forward.rs)"
+                );
                 return r;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -131,10 +142,12 @@ impl UpstreamHandle {
     }
 }
 
-/// TLS origin: accepts one request (head + chunked body until EOF), records
-/// it, and answers with an HSTS-bearing response (which the proxy must strip).
+/// TLS origin: accepts one request (head + body up to its HTTP framing
+/// boundary), records it, and answers with an HSTS-bearing response (which the
+/// proxy must strip).
 fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
     let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let early_close = Arc::new(AtomicBool::new(false));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -142,6 +155,7 @@ fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
     let (key, cert) = origin_leaf(ca_key);
     let acceptor = TlsAcceptor::from(server_tls_config(&key, &cert));
     let task_requests = Arc::clone(&requests);
+    let task_early_close = Arc::clone(&early_close);
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         rt.block_on(async move {
@@ -151,6 +165,7 @@ fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
                 let Ok((sock, _)) = listener.accept().await else { continue };
                 let acceptor = acceptor.clone();
                 let requests = Arc::clone(&task_requests);
+                let early_close = Arc::clone(&task_early_close);
                 tokio::spawn(async move {
                     let Ok(Ok(mut tls)) = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(sock)).await else {
                         return;
@@ -168,15 +183,62 @@ fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
                     let head_end = idx + 4;
                     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                     let mut body = buf[head_end..].to_vec();
-                    // Chunked body until EOF (the proxy ends the request with
-                    // close_notify after the terminating 0-chunk).
+                    // Read the body to its HTTP framing boundary, exactly like a
+                    // conformant origin: the terminating 0-chunk (the proxy always
+                    // re-frames a rewritten body as chunked) or the declared
+                    // Content-Length — never "until EOF". Waiting for EOF would
+                    // require the proxy to half-close the upstream after sending
+                    // the request, and that FIN is precisely what collapses the
+                    // download window (see the NOTE in `forward.rs`).
+                    let lower = head.to_ascii_lowercase();
+                    let chunked = lower.contains("transfer-encoding:")
+                        && lower.contains("chunked");
+                    let content_length = lower
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let complete = |body: &[u8]| -> bool {
+                        if !chunked {
+                            return body.len() >= content_length;
+                        }
+                        let mut rest = body;
+                        loop {
+                            let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+                                return false;
+                            };
+                            let Ok(size) = usize::from_str_radix(
+                                std::str::from_utf8(&rest[..crlf]).unwrap_or("").trim(),
+                                16,
+                            ) else {
+                                return false;
+                            };
+                            if size == 0 {
+                                // last chunk + empty trailer section
+                                return rest.len() >= crlf + 4;
+                            }
+                            if rest.len() < crlf + 2 + size + 2 {
+                                return false;
+                            }
+                            rest = &rest[crlf + 2 + size + 2..];
+                        }
+                    };
                     let mut chunk_tmp = [0u8; 4096];
-                    loop {
+                    while !complete(&body) {
                         match tls.read(&mut chunk_tmp).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => body.extend_from_slice(&chunk_tmp[..n]),
                         }
                     }
+                    // The request is complete by framing now, so the proxy has no
+                    // reason to close its write side. A FIN/close_notify here is
+                    // the FIN_WAIT_1/2 throughput bug, not a protocol necessity.
+                    let mut probe = [0u8; 1];
+                    let closed_first = matches!(
+                        tokio::time::timeout(Duration::from_millis(150), tls.read(&mut probe)).await,
+                        Ok(Ok(0))
+                    );
+                    early_close.store(closed_first, Ordering::SeqCst);
                     let resp = "HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=63072000\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
                     let _ = tls.write_all(resp.as_bytes()).await;
                     let _ = tls.shutdown().await;
@@ -186,7 +248,11 @@ fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
         });
     });
     let port = port_rx.recv().expect("origin port");
-    UpstreamHandle { port, requests }
+    UpstreamHandle {
+        port,
+        requests,
+        early_close,
+    }
 }
 
 // ---- blocking helpers (blind-tunnel test) ---------------------------------

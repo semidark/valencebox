@@ -134,7 +134,19 @@ where
             remaining -= n as u64;
         }
     }
-    let _ = upstream.shutdown().await; // one request per connection
+    // NOTE: the upstream write side is deliberately NOT half-closed here.
+    // Sending a FIN before the response arrives moves the socket into
+    // FIN_WAIT_1/FIN_WAIT_2, where Linux services reads on the TCP slow path
+    // (`tcp_rcv_state_process`): receive-buffer autotuning and the
+    // established-path ACK heuristics stop applying, the effective window
+    // collapses to roughly one segment per (delayed-)RTT, and a WAN download
+    // that streams 11 MB/s from userspace drops to ~0.3 MB/s. Measured on
+    // this host/URL: 11.3 MB/s without the half-close vs 0.26 MB/s with it
+    // (`Connection: close` and `TCP_NODELAY` change neither number). The TS
+    // oracle never half-closes either: Node's `forwardReq.end()` finishes the
+    // HTTP request message, not the TCP write side (`forwardRequest`).
+    // `Connection: close` above already tells the origin this is one request
+    // per connection, so the response still ends at upstream EOF.
 
     // Raw response relay until upstream EOF (Connection: close guarantees
     // the end), accounting through the machine like the TS byte counters.

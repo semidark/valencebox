@@ -321,6 +321,12 @@ async fn inject_transparent(mut stream: MuxStream, proxy: &ProxyServer, target: 
         return;
     };
     let Ok((server, _)) = listener.accept() else { return };
+    // Close the seam's listener immediately: it has served its one connection,
+    // and keeping it alive for the stream's lifetime leaves an anonymous
+    // loopback listener that still completes the TCP handshake but has no
+    // acceptor — anything that dials it (a curious operator, a port scanner)
+    // hangs forever with zero bytes and looks exactly like a wedged proxy.
+    drop(listener);
     if proxy.inject_transparent(server, target).is_err() {
         // Stopping or bad target: drop -> RESET toward the guest.
         return;

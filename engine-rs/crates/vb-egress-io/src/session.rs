@@ -69,8 +69,18 @@ impl Shared {
     }
 }
 
-/// Counts live session tasks so `shutdown` can await the drain.
-pub(crate) struct ActiveGuard(pub(crate) Rc<Shared>);
+/// Counts live session tasks so `shutdown` can await the drain. The count is
+/// raised on construction and released on drop, so it is exactly the number of
+/// session tasks between those two points (a decrement-only counter would
+/// underflow `active` and make the shutdown drain wait out its whole grace).
+pub(crate) struct ActiveGuard(Rc<Shared>);
+
+impl ActiveGuard {
+    pub(crate) fn new(shared: Rc<Shared>) -> Self {
+        shared.active.fetch_add(1, Ordering::SeqCst);
+        Self(shared)
+    }
+}
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
@@ -240,7 +250,7 @@ fn raw_response(status: u16, reason: &str, body: &str) -> Vec<u8> {
 }
 
 pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
-    let _guard = ActiveGuard(shared.clone());
+    let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
     let Some(head) = read_head(&mut rr).await else { return };
@@ -499,7 +509,7 @@ async fn tunnel_relay(
 // ---- Transparent (tproxy) pipeline -----------------------------------------
 
 pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host: String, port: u16) {
-    let _guard = ActiveGuard(shared.clone());
+    let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
     let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
