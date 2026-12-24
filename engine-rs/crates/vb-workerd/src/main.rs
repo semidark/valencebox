@@ -367,6 +367,20 @@ struct LauncherSetup {
     smp: u32,
     base_image: String,
     seed_image: Option<String>,
+    /// PTY chardev transport (oracle `allocPtyTransport`, `qemu.ts:112`): the
+    /// oracle allocates it on EVERY start and `buildArgs` emits it whenever it
+    /// exists, so the native worker must too — the guest image enables
+    /// `pty-daemon.service`, which opens `/dev/virtio-ports/pty` and exits(1)
+    /// (then restart-loops) when the port is absent, leaving every native boot
+    /// `degraded`. QEMU binds it `server=on,wait=off` (never a boot blocker)
+    /// and the oracle dials it after spawn (`vm-manager.ts:65` →
+    /// `PtyChannel.connect`); the worker mirrors that with
+    /// [`spawn_pty_keepalive`], which is why the transport lives here next to
+    /// the argv builder rather than in `WorkerPlan`/`LaunchFacts` (no dial
+    /// backend needs it). unix: `<runtimeDir>/pty.sock` (oracle `tmpDir` ==
+    /// the per-VM runtime dir); win32: the loopback port allocated in
+    /// `prepare()`.
+    pty: Transport,
     /// win32: loopback TCP ports of the qmp/serial/mux chardevs, allocated
     /// in `prepare()` (TS `allocQmpTransport`/`allocSerialTransport`/
     /// `allocMuxTransport`; QEMU binds `server,nowait` and the worker
@@ -632,17 +646,35 @@ async fn prepare(
 
     // win32 chardev transports: allocate the loopback TCP ports BEFORE the
     // plan/launcher are built, in the oracle's allocation order (serial,
-    // qmp, mux — `transports.ts` `allocSerialTransport`/`allocQmpTransport`/
-    // `allocMuxTransport`). QEMU binds each port with `server,nowait`; the
-    // worker dials it after spawn. The ephemeral-bind-then-drop allocation
+    // qmp, pty, mux — `qemu.ts:110-113` calls `allocSerialTransport`/
+    // `allocQmpTransport`/`allocPtyTransport`/`allocMuxTransport` in exactly
+    // that order, so the ephemeral ports are drawn in that order). QEMU binds
+    // each with `server,nowait`/`server=on,wait=off`; the worker dials
+    // qmp/serial/mux after spawn and the pty port via
+    // [`spawn_pty_keepalive`] (oracle `PtyChannel`). The ephemeral-bind-then-drop allocation
     // carries the oracle's inherent "port may be retaken before QEMU binds"
     // race (documented in `transports.ts:80-88`; no rebind protection).
     #[cfg(not(unix))]
-    let (serial_port, qmp_port, mux_port) = (
+    let (serial_port, qmp_port, pty_port, mux_port) = (
         alloc_loopback_port("serial")?,
         alloc_loopback_port("qmp")?,
+        alloc_loopback_port("pty")?,
         alloc_loopback_port("mux")?,
     );
+    // POSIX pty chardev path: `<runtimeDir>/pty.sock` (oracle
+    // `allocPtyTransport(tmpDir)`). Nothing binds it here — QEMU is the server
+    // (`server=on,wait=off`), so there is no stale file to unlink: a leftover
+    // file from a previous boot is unlinked by QEMU itself when it binds, the
+    // same as the qmp/serial/mux chardev sockets (no worker-side cleanup for
+    // any of them).
+    #[cfg(unix)]
+    let pty = Transport::Unix {
+        path: runtime_dir.join("pty.sock").display().to_string(),
+    };
+    #[cfg(not(unix))]
+    let pty = Transport::Tcp {
+        port: pty_port.to_string(),
+    };
 
     // Guest profile + argv inputs (oracle worker-main §3 tail).
     let (guest_arch, qemu_arch) = match meta.guest {
@@ -712,6 +744,7 @@ async fn prepare(
             smp: spec_i64(&spec, "smp").max(1) as u32,
             base_image,
             seed_image,
+            pty,
             #[cfg(not(unix))]
             qmp_port,
             #[cfg(not(unix))]
@@ -743,6 +776,138 @@ fn alloc_loopback_port(what: &str) -> Result<u16, String> {
     Ok(port)
 }
 
+/// Retry budget of the oracle's `PtyChannel.connect(retries = 60, delayMs =
+/// 1000)` (`pty-channel.ts:20`): QEMU binds the chardev at startup, so the
+/// first attempt normally wins; the budget only covers a slow bind.
+const PTY_CONNECT_RETRIES: u32 = 60;
+const PTY_CONNECT_DELAY: Duration = Duration::from_millis(1000);
+
+/// The host side of the pty chardev: a boxed reader over the AF_UNIX socket
+/// (POSIX) or loopback TCP socket (win32) QEMU bound for it.
+type PtyStream = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+/// Dial the pty chardev using the same two shapes `Transport` renders into
+/// `-chardev` (unix path / `127.0.0.1:<port>`).
+async fn dial_pty(pty: &Transport) -> std::io::Result<PtyStream> {
+    match pty {
+        #[cfg(unix)]
+        Transport::Unix { path } => Ok(Box::new(tokio::net::UnixStream::connect(path).await?)),
+        #[cfg(not(unix))]
+        Transport::Unix { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unix pty transport on a non-POSIX host",
+        )),
+        Transport::Tcp { port } => {
+            let port: u16 = port.parse().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("pty port {port}: {e}"),
+                )
+            })?;
+            Ok(Box::new(
+                tokio::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+                    .await?,
+            ))
+        }
+    }
+}
+
+/// Hold the pty chardev's host connection open for the VM's lifetime — the
+/// oracle's `PtyChannel`, dialed by `VmManager.start()` → `connectPty()`
+/// (`vm-manager.ts:65`) right after spawn.
+///
+/// The connection is load-bearing, not cosmetic: with no host client the
+/// virtio-serial port reads as closed to the guest, `pty-daemon.py`'s first
+/// `os.read` returns EOF, it exits 0, `Restart=always` burns the start limit
+/// and the unit lands in `failed (start-limit-hit)` → `is-system-running:
+/// degraded`. Verified in a real native boot: emitting the args alone leaves
+/// it `failed`; a host client that connects and drains flips `pty-daemon` to
+/// `active` and the system to `running` (the live TS worker holds the same
+/// connection — `ss -xp` shows `pty.sock` ESTAB).
+///
+/// The Rust worker has no consumer for the pty stream yet (the oracle's
+/// `pty:data` UI fan-out is a separate unported surface), so frames are read
+/// and discarded; draining also keeps the guest's write side unblocked. The
+/// task ends when QEMU closes the socket (child exit) or the retry budget is
+/// exhausted.
+/// Oracle parity (`qemu.ts:190-196` + `chmodSocket` at 327-338): retry-chmod
+/// each QEMU chardev unix socket to 0600 for up to 5 s (50 ms steps) after
+/// spawn — QEMU creates them asynchronously with the worker's umask, so they
+/// can be group/world-accessible until tightened. Non-fatal on timeout (the
+/// oracle stays silent; the socket keeps working), logged here for
+/// observability. unix-only: win32 chardevs are loopback TCP.
+fn spawn_socket_hardening(paths: Vec<PathBuf>) {
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in paths {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).is_ok()
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    log_line(&format!(
+                        "socket hardening: could not chmod {} within 5 s (left as created)",
+                        path.display()
+                    ));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    });
+    #[cfg(not(unix))]
+    let _ = paths;
+}
+
+fn spawn_pty_keepalive(pty: Transport) {    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+        for attempt in 1..=PTY_CONNECT_RETRIES {
+            #[cfg(unix)]
+            if let Transport::Unix { path } = &pty {
+                // Oracle parity (`qemu.ts:193` chmods the pty socket after
+                // spawn): QEMU creates the chardev socket with the worker's
+                // umask, so it can be group/world-accessible — and the pty
+                // port is a root shell once the guest daemon is up. Tighten
+                // it to 0600 as soon as the file exists. (serial/qmp/mux are
+                // hardened by [`spawn_socket_hardening`] right after spawn.)
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+            match dial_pty(&pty).await {
+                Ok(mut stream) => {
+                    log_line(&format!("pty: host side connected ({})", pty.connect_path()));
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) => {
+                                log_line("pty: chardev closed (child exited)");
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log_line(&format!("pty: read failed: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if attempt == PTY_CONNECT_RETRIES {
+                        log_line(&format!(
+                            "pty: no host connection after {PTY_CONNECT_RETRIES} tries: {e}"
+                        ));
+                    }
+                    tokio::time::sleep(PTY_CONNECT_DELAY).await;
+                }
+            }
+        }
+    });
+}
+
 /// The QEMU spawn closure the assembly runs inside `start()`, after the
 /// share/proxy/fw_cfg setup produced the [`LaunchFacts`] embedded here
 /// (oracle ordering: tokens and fw_cfg files exist before boot).
@@ -754,7 +919,7 @@ fn build_launcher(setup: LauncherSetup) -> ChildLauncher {
         // `transports.ts`, `docs/mux-protocol.md`). `Transport::Tcp`
         // renders the exact oracle win32 arg shapes (`qemu.ts`: `-qmp
         // tcp:127.0.0.1:<port>,server,nowait`, `-serial
-        // tcp:127.0.0.1:<port>,server,nowait`, mux `-chardev socket,id=mux,
+        // tcp:127.0.0.1:<port>,server,nowait`, mux/pty `-chardev socket,id=mux,
         // host=127.0.0.1,port=<port>,server=on,wait=off`).
         #[cfg(unix)]
         let qmp = Transport::Unix { path: facts.qmp_path.display().to_string() };
@@ -797,9 +962,36 @@ fn build_launcher(setup: LauncherSetup) -> ChildLauncher {
             mitm_ca_file: facts.mitm_ca_file.as_ref().map(|p| p.display().to_string()),
             tunnel_loss: None,
         };
-        let argv = env.build(&setup.profile, &opts, setup.machine, None, Some(&mux));
+        let argv = env.build(
+            &setup.profile,
+            &opts,
+            setup.machine,
+            // The pty chardev is always emitted (oracle parity: the transport
+            // is always allocated) and dialed right after spawn by
+            // [`spawn_pty_keepalive`] — without a host client the guest's
+            // pty-daemon EOF-exits into start-limit failure.
+            Some(&setup.pty),
+            Some(&mux),
+        );
         let spec = vb_qemu_proc::SpawnSpec::new(setup.binary.clone(), argv);
         let child = vb_qemu_proc::QemuChild::spawn(spec).map_err(|e| e.to_string())?;
+        // Oracle parity (`qemu.ts:190-196`): QEMU creates its chardev unix
+        // sockets under the worker's umask (0777-capable); the oracle
+        // chmods serial/qmp/pty/mux to 0600 right after spawn. `qmp.sock`
+        // controls the VM and `mux.sock` is the guest↔host tunnel, so the
+        // native worker must not leave them world-readable. The pty socket
+        // is hardened by its own keepalive dialer below.
+        spawn_socket_hardening(vec![
+            facts.qmp_path.clone(),
+            facts.serial_path.clone(),
+            facts.mux_path.clone(),
+        ]);
+        // Oracle parity: the host side of the pty chardev is dialed right
+        // after spawn (`vm-manager.ts:65` → `PtyChannel.connect`) and held
+        // open for the VM's lifetime — without a host client the guest's
+        // pty-daemon reads EOF and the unit fails (see
+        // `spawn_pty_keepalive`).
+        spawn_pty_keepalive(setup.pty.clone());
         Ok(Box::new(ProcChild(child)) as Box<dyn vb_workerd::child::QemuProcess>)
     })
 }

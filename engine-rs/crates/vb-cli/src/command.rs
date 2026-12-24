@@ -151,6 +151,11 @@ pub struct SshCommand {
 pub struct SshBridgeCommand {
     pub id: VmId,
     pub forward: ForwardName,
+    /// The oracle's `verbSshBridge` resolves paths from the full args
+    /// (`vb.ts:616` `makePaths(f)`), and the `ssh` verb forwards the global
+    /// flags into the generated ProxyCommand (`ssh.ts` builder) — so the
+    /// bridge must honor `--runtime-dir`/`--state-dir` like every verb.
+    pub globals: GlobalArgs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +165,9 @@ pub struct LogsCommand {
     pub file: Option<String>,
     /// `-f` / `--follow`.
     pub follow: bool,
+    /// The oracle's `verbLogs` resolves paths from the full args
+    /// (`vb.ts:630` `makePaths(f)`), so the global flags apply.
+    pub globals: GlobalArgs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,12 +258,14 @@ impl ParsedCommand {
                 Ok(ParsedCommand::SshBridge(SshBridgeCommand {
                     id,
                     forward: ForwardName::new(name)?,
+                    globals,
                 }))
             }
             Verb::Logs => Ok(ParsedCommand::Logs(LogsCommand {
                 id: required_id(a)?,
                 file: a.positional.get(1).cloned(),
                 follow: a.has("follow"),
+                globals,
             })),
             Verb::Rebuild => Ok(ParsedCommand::Rebuild(RebuildCommand {
                 id: required_id(a)?,
@@ -384,6 +394,34 @@ mod tests {
             panic!()
         };
         assert_eq!(b.forward.as_str(), "ssh");
+    }
+
+    #[test]
+    fn sshbridge_and_logs_carry_global_flags() {
+        // The oracle resolves bridge and log paths from the full args
+        // (`vb.ts:616`/`vb.ts:630` `makePaths(f)`) and the ssh verb
+        // forwards the globals into the generated ProxyCommand, so the
+        // parse must retain them (regression: they were dropped, pinning
+        // the bridge to the default runtime dir).
+        let Ok(ParsedCommand::SshBridge(b)) = parse(&[
+            "--runtime-dir",
+            "/tmp/rt",
+            "--state-dir",
+            "/tmp/st",
+            "__sshbridge",
+            "web",
+            "ssh",
+        ]) else {
+            panic!()
+        };
+        assert_eq!(b.globals.runtime_dir.as_deref(), Some("/tmp/rt"));
+        assert_eq!(b.globals.state_dir.as_deref(), Some("/tmp/st"));
+        let Ok(ParsedCommand::Logs(l)) = parse(&["--state-dir", "/tmp/st", "logs", "web", "-f"])
+        else {
+            panic!()
+        };
+        assert_eq!(l.globals.state_dir.as_deref(), Some("/tmp/st"));
+        assert!(l.follow);
     }
 
     #[test]

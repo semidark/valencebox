@@ -204,6 +204,271 @@ fn golden_aarch64_virt_hvf() {
     assert_strict_invariants(&args);
 }
 
+// ---- Live-path goldens: pty transport present (oracle ALWAYS allocates it)
+//
+// `QemuProcess.start()` calls `allocPtyTransport()` unconditionally
+// (`qemu.ts:112`) and `buildArgs` emits the block whenever the transport
+// exists (`qemu.ts:448-457`), so the live TS argv is ALWAYS
+// `-chardev socket,id=pty,…` + `-device virtio-serial${suffix}` +
+// `-device virtserialport,chardev=pty,name=pty`, spliced between
+// `-device virtio-balloon${suffix}` and the mux block. The virtio-serial
+// CONTROLLER is emitted once per block (two `-device virtio-serial*` entries
+// when pty and mux are both present — confirmed against a live TS boot argv),
+// it is NOT shared. The vectors below mirror the pty=None goldens above with
+// the pty block inserted at the oracle's position.
+
+fn pty_unix() -> Transport {
+    Transport::Unix { path: "/tmp/pty.sock".to_string() }
+}
+
+#[test]
+fn golden_x86_64_pc_tcg_with_pty() {
+    let opts = QemuOptions {
+        memory_mb: 2048,
+        smp: 4,
+        root_image: Some("/images/root.qcow2".to_string()),
+        workspace_image: Some("/images/ws.qcow2".to_string()),
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        share_port: Some(8081),
+        proxy_port: Some(3128),
+        proxy_token: Some("abc123def456".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(
+        &p_full(),
+        &opts,
+        Machine::Pc,
+        Some("tcg,thread=multi"),
+        Some(&pty_unix()),
+        Some(&mux_unix()),
+    );
+    assert_vec(
+        &[
+            "-machine", "pc",
+            "-m", "2048",
+            "-smp", "4",
+            "-no-user-config",
+            "-nographic",
+            "-no-reboot",
+            "-nodefaults",
+            "-cpu", "max",
+            "-kernel", "/images/vmlinuz-virt",
+            "-initrd", "/images/initramfs-virt",
+            "-append",
+            "console=ttyS0 root=/dev/vda quiet valencebox.proxy_port=3128 valencebox.proxy_token=abc123def456 valencebox.share_port=8081 valencebox.tunnel_loss=poweroff",
+            "-blockdev", "driver=file,node-name=vb-root-ovl,filename=/images/root.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-root,file=vb-root-ovl",
+            "-device", "virtio-blk-pci,drive=vb-root,serial=vbroot",
+            "-blockdev", "driver=file,node-name=vb-ws-file,filename=/images/ws.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-ws,file=vb-ws-file",
+            "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
+            "-nic", "none",
+            "-device", "virtio-rng-pci",
+            "-device", "virtio-balloon-pci",
+            "-chardev", "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off",
+            "-device", "virtio-serial-pci",
+            "-device", "virtserialport,chardev=pty,name=pty",
+            "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
+            "-device", "virtio-serial-pci",
+            "-device", "virtserialport,chardev=mux,name=mux",
+        ],
+        &args,
+    );
+    assert_strict_invariants(&args);
+}
+
+#[test]
+fn golden_x86_64_microvm_kvm_with_pty() {
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(
+        &p_full(),
+        &opts,
+        Machine::Microvm,
+        Some("kvm"),
+        Some(&pty_unix()),
+        Some(&mux_unix()),
+    );
+    assert_vec(
+        &[
+            "-machine", "microvm",
+            "-m", "512",
+            "-smp", "2",
+            "-no-user-config",
+            "-nographic",
+            "-no-reboot",
+            "-nodefaults",
+            "-cpu", "host",
+            "-kernel", "/images/vmlinuz-virt",
+            "-initrd", "/images/initramfs-virt",
+            "-append", "reboot=t console=ttyS0 root=/dev/vda quiet valencebox.tunnel_loss=poweroff",
+            "-blockdev", "driver=file,node-name=vb-root-ovl,filename=/images/root.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-root,file=vb-root-ovl",
+            "-device", "virtio-blk-device,drive=vb-root,serial=vbroot",
+            "-blockdev", "driver=file,node-name=vb-ws-file,filename=/images/ws.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-ws,file=vb-ws-file",
+            "-device", "virtio-blk-device,drive=vb-ws,serial=vbws",
+            "-nic", "none",
+            "-device", "virtio-rng-device",
+            "-device", "virtio-balloon-device",
+            "-chardev", "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off",
+            "-device", "virtio-serial-device",
+            "-device", "virtserialport,chardev=pty,name=pty",
+            "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
+            "-device", "virtio-serial-device",
+            "-device", "virtserialport,chardev=mux,name=mux",
+        ],
+        &args,
+    );
+    assert_strict_invariants(&args);
+}
+
+#[test]
+fn golden_aarch64_virt_hvf_with_pty() {
+    let profile = GuestProfile::aarch64(
+        "/images/root-arm64.qcow2",
+        "/images/ws-arm64.qcow2",
+        None,
+        None,
+    );
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyAMA0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let args = build_qemu_args(
+        &profile,
+        &opts,
+        Machine::Virt,
+        Some("hvf"),
+        Some(&pty_unix()),
+        Some(&mux_unix()),
+    );
+    assert_vec(
+        &[
+            "-machine", "virt,gic-version=3",
+            "-m", "512",
+            "-smp", "2",
+            "-no-user-config",
+            "-nographic",
+            "-no-reboot",
+            "-cpu", "host",
+            "-append", "console=ttyAMA0 root=/dev/vda quiet valencebox.tunnel_loss=poweroff",
+            "-blockdev", "driver=file,node-name=vb-root-ovl,filename=/images/root-arm64.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-root,file=vb-root-ovl",
+            "-device", "virtio-blk-pci,drive=vb-root,serial=vbroot",
+            "-blockdev", "driver=file,node-name=vb-ws-file,filename=/images/ws-arm64.qcow2",
+            "-blockdev", "driver=qcow2,node-name=vb-ws,file=vb-ws-file",
+            "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
+            "-nic", "none",
+            "-device", "virtio-rng-pci",
+            "-device", "virtio-balloon-pci",
+            "-chardev", "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off",
+            "-device", "virtio-serial-pci",
+            "-device", "virtserialport,chardev=pty,name=pty",
+            "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
+            "-device", "virtio-serial-pci",
+            "-device", "virtserialport,chardev=mux,name=mux",
+        ],
+        &args,
+    );
+    assert!(!args.iter().any(|a| a == "-nodefaults"), "no -nodefaults for virt");
+    assert_strict_invariants(&args);
+}
+
+/// win32 shape of the live path: both virtio-serial chardevs are loopback TCP
+/// (TS `allocPtyTransport`/`allocMuxTransport` → `getRandomFreePort()`).
+#[test]
+fn golden_x86_64_pc_tcg_with_pty_tcp_win32_shape() {
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let pty = Transport::Tcp { port: "47111".to_string() };
+    let mux = Transport::Tcp { port: "47112".to_string() };
+    let args = build_qemu_args(&p_full(), &opts, Machine::Pc, Some("tcg,thread=multi"), Some(&pty), Some(&mux));
+    // The pty+mux pair is the emitted tail (12 argv entries, oracle order).
+    assert!(args.len() >= 12);
+    let tail = &args[args.len() - 12..];
+    assert_vec(
+        &[
+            "-chardev",
+            "socket,id=pty,host=127.0.0.1,port=47111,server=on,wait=off",
+            "-device",
+            "virtio-serial-pci",
+            "-device",
+            "virtserialport,chardev=pty,name=pty",
+            "-chardev",
+            "socket,id=mux,host=127.0.0.1,port=47112,server=on,wait=off",
+            "-device",
+            "virtio-serial-pci",
+            "-device",
+            "virtserialport,chardev=mux,name=mux",
+        ],
+        tail,
+    );
+}
+
+/// Structural invariants of the pty+mux pair: one virtio-serial controller per
+/// emitted block (pty first), and the pty block never leaks into the None case.
+#[test]
+fn pty_and_mux_emit_one_controller_each_in_oracle_order() {
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    for machine in [Machine::Microvm, Machine::Pc, Machine::Virt] {
+        let suffix = match machine {
+            Machine::Microvm => "device",
+            _ => "pci",
+        };
+        let args = build_qemu_args(
+            &p_full(),
+            &opts,
+            machine,
+            None,
+            Some(&pty_unix()),
+            Some(&mux_unix()),
+        );
+        let controllers: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == format!("virtio-serial-{suffix}"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            controllers.len(),
+            2,
+            "{machine:?}: pty and mux each emit their own controller: {args:#?}"
+        );
+        // Order inside each block: chardev, controller, virtserialport
+        // (indices are relative to the controller *value*, so the flag
+        // entries sit at ±1).
+        assert_eq!(args[controllers[0] - 1], "-device");
+        assert_eq!(args[controllers[0] - 2], "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off");
+        assert_eq!(args[controllers[0] - 3], "-chardev");
+        assert_eq!(args[controllers[0] + 2], "virtserialport,chardev=pty,name=pty");
+        assert_eq!(args[controllers[1] - 2], "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off");
+        assert_eq!(args[controllers[1] + 2], "virtserialport,chardev=mux,name=mux");
+        // The pty block sits after the balloon device (oracle splice point).
+        let balloon = args
+            .iter()
+            .position(|a| a == &format!("virtio-balloon-{suffix}"))
+            .expect("balloon device");
+        assert!(balloon < controllers[0], "pty block follows the balloon device");
+        // pty=None keeps exactly one controller (the mux block) and no pty argv.
+        let args = build_qemu_args(&p_full(), &opts, machine, None, None, Some(&mux_unix()));
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == format!("virtio-serial-{suffix}"))
+                .count(),
+            1
+        );
+        assert!(!args.iter().any(|a| a.contains("pty")), "no pty argv when pty=None");
+    }
+}
+
 // ---- Accel resolution: tcg fallback always last
 
 #[test]
