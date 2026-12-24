@@ -300,8 +300,11 @@ impl<S: RegistryStore> Registry<S> {
     /// Refuse-or-destroy decision (TS `Registry.destroy`,
     /// `registry.ts:655-671`). A live VM (non-terminal state) refuses
     /// without `force`; with `force` the worker is stopped through the store
-    /// first. The host workspaceDir is NEVER touched — nothing in this crate
-    /// can reach it.
+    /// first — the store's `kill_worker` owns the full oracle escalation
+    /// (SIGTERM → bounded wait ≤ 15 s → SIGKILL) and only returns `Ok` once
+    /// the worker is dead or force-killed, so `remove_vm` here never runs
+    /// under a live worker. The host workspaceDir is NEVER touched — nothing
+    /// in this crate can reach it.
     pub fn destroy(&self, id: &str, force: bool) -> Result<(), RegistryError> {
         let entry = self.status(id)?;
         let live = !is_terminal_state(entry.status.state);
@@ -808,7 +811,7 @@ fn truncate_chars(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
     use alloc::vec;
-    use crate::store::{MemVm, MemoryStore};
+    use crate::store::{MemVm, MemoryStore, StoreError};
     use vb_model::domain::FailureKind;
     use vb_model::json::Value;
 
@@ -1105,6 +1108,32 @@ mod tests {
             vec![("d3".to_string(), Some(555))]
         );
         assert!(!reg.store().removed_vms.borrow().is_empty());
+    }
+
+    #[test]
+    fn destroy_force_does_not_delete_when_worker_survives_sigkill() {
+        // H5 fail-closed gate (review W4-2): the store's `kill_worker` owns
+        // TERM→wait→KILL and reports `Err` when the worker survives SIGKILL.
+        // `destroy --force` must then NOT delete the VM dir (the adapter can
+        // unlink the overlay under a live QEMU and strand the process).
+        let mut store = base_store();
+        add_vm(&mut store, "d4");
+        store.vms.get_mut("d4").unwrap().pidfile_pid = Some(666);
+        store.live_pids.insert(666);
+        store.kill_worker_err = Some(StoreError::Io(
+            "worker pid 666 survived SIGKILL".to_string(),
+        ));
+        let reg = Registry::new(store);
+        let err = reg.destroy("d4", true).unwrap_err().to_string();
+        assert!(err.contains("survived SIGKILL"), "err: {err}");
+        assert!(
+            reg.store().removed_vms.borrow().is_empty(),
+            "the VM dir must survive a kill failure"
+        );
+        assert!(
+            reg.store().removed_runtimes.borrow().is_empty(),
+            "the runtime dir must survive a kill failure"
+        );
     }
 
     // ---- reconcile ----

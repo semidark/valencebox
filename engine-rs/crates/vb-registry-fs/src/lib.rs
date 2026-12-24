@@ -15,8 +15,15 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use vb_registry::store::{QemuProcess, RegistryStore, StoreError, TmpRoot};
+
+/// Oracle `killWorker` deadlines (`registry.ts:1007-1014`): SIGTERM budget,
+/// poll cadence and the post-SIGKILL grace.
+const KILL_TERM_BUDGET: Duration = Duration::from_secs(15);
+const KILL_POLL: Duration = Duration::from_millis(100);
+const KILL_GRACE: Duration = Duration::from_millis(500);
 
 /// `worker.sock` connect probe (fail-closed: any error means unreachable).
 fn socket_connects(path: &Path) -> bool {
@@ -192,24 +199,92 @@ fn pid_alive(pid: i64) -> bool {
     }
 }
 
-/// Best-effort SIGTERM of a worker pid via the platform `kill` tool (no libc
-/// dependency). Missing pid = nothing to do.
-fn terminate(pid: Option<i64>) -> Result<(), StoreError> {
-    let Some(pid) = pid else {
-        return Ok(());
-    };
+/// PID liveness with an "unknown" state: `Some(false)` = definitely dead,
+/// `Some(true)` = alive, `None` = no probe on this platform (non-Linux —
+/// documented gap: liveness there relies on the `worker.sock` probe half of
+/// the state derivation). `kill_worker` treats `None` as alive-so-signal
+/// without attempting the wait/escalation it cannot observe.
+fn pid_liveness(pid: i64) -> Option<bool> {
+    if pid <= 0 {
+        return Some(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(Path::new(&format!("/proc/{pid}")).exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Best-effort delivery of one signal to a worker/qemu pid via the platform
+/// `kill` tool (no libc dependency): `sig` is `TERM` or `KILL`. win32 has no
+/// SIGTERM equivalent — both spell `taskkill /F` (the only portable stop).
+fn signal(pid: i64, sig: &str) -> Result<(), StoreError> {
     let status = if cfg!(windows) {
         Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/F"])
             .status()
     } else {
-        Command::new("kill").arg(pid.to_string()).status()
+        // util-linux/procps `kill` need the signal spelled with a leading
+        // dash (`kill -TERM <pid>`); the bare name is rejected.
+        Command::new("kill")
+            .args([format!("-{sig}"), pid.to_string()])
+            .status()
     };
     match status {
         Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(StoreError::Io(format!("kill {pid} failed: exit {s}"))),
-        Err(e) => Err(StoreError::Io(format!("kill {pid}: {e}"))),
+        Ok(s) => Err(StoreError::Io(format!("kill {pid} (SIG{sig}) failed: exit {s}"))),
+        Err(e) => Err(StoreError::Io(format!("kill {pid} (SIG{sig}): {e}"))),
     }
+}
+
+/// Poll `alive` every [`KILL_POLL`] until it reports false or `budget`
+/// elapses (the oracle's `killWorker` wait loop). `sleep` is injected so the
+/// unit tests exercise the ladder without wall-clock.
+fn wait_for_death(
+    alive: &mut dyn FnMut() -> bool,
+    sleep: &mut dyn FnMut(Duration),
+    budget: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if !alive() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return !alive();
+        }
+        sleep(KILL_POLL);
+    }
+}
+
+/// Oracle `killWorker` escalation (`registry.ts:996-1016`): SIGTERM, wait up
+/// to `term_budget`, SIGKILL, wait `kill_grace`. `signal`/`alive`/`sleep` are
+/// injected so tests exercise the full ladder with fake closures.
+///
+/// - `Ok(true)` — the pid died on SIGTERM (no escalation).
+/// - `Ok(false)` — it needed the SIGKILL escalation and then died.
+/// - `Err` — it was still alive after SIGKILL (fail-closed: the caller must
+///   NOT proceed to delete the VM dir while the worker is still running).
+fn escalate_worker(
+    pid: i64,
+    signal: &dyn Fn(&str) -> Result<(), StoreError>,
+    alive: &mut dyn FnMut() -> bool,
+    sleep: &mut dyn FnMut(Duration),
+    term_budget: Duration,
+    kill_grace: Duration,
+) -> Result<bool, StoreError> {
+    signal("TERM")?;
+    if wait_for_death(alive, sleep, term_budget) {
+        return Ok(true);
+    }
+    signal("KILL")?;
+    if wait_for_death(alive, sleep, kill_grace) {
+        return Ok(false);
+    }
+    Err(StoreError::Io(format!("worker pid {pid} survived SIGKILL")))
 }
 
 impl RegistryStore for FsRegistryStore {
@@ -318,13 +393,52 @@ impl RegistryStore for FsRegistryStore {
         arg_abs == Path::new(staged_dir).join(name)
     }
 
+    /// Oracle `killWorker` (`registry.ts:996-1016`): SIGTERM → bounded wait
+    /// (≤ 15 s, 100 ms polls) → SIGKILL, then succeed or fail. The caller
+    /// (`Registry::destroy --force`) deletes the VM dir only when this
+    /// returns `Ok`, so a worker that survives escalation is never unlinked
+    /// under. A `None` pid falls back to re-reading the pidfile (oracle:
+    /// `killWorker` re-reads `worker.pid` when the snapshot carried no pid);
+    /// no pid anywhere → nothing to do (success).
     fn kill_worker(&self, id: &str, pid: Option<i64>) -> Result<(), StoreError> {
-        let _ = id;
-        terminate(pid)
+        let mut pid = pid;
+        if pid.is_none() {
+            pid = self.read_pidfile_pid(id);
+        }
+        let Some(pid) = pid else {
+            return Ok(());
+        };
+        // Oracle early-return: an already-dead pid is success
+        // (`if (!pidAlive(target)) return`, registry.ts:1005).
+        if pid_liveness(pid) == Some(false) {
+            return Ok(());
+        }
+        if cfg!(target_os = "linux") {
+            let mut alive = || pid_alive(pid);
+            let mut sleep = std::thread::sleep;
+            let _ = escalate_worker(
+                pid,
+                &|sig| signal(pid, sig),
+                &mut alive,
+                &mut sleep,
+                KILL_TERM_BUDGET,
+                KILL_GRACE,
+            )?;
+            Ok(())
+        } else {
+            // No liveness probe on this platform (documented gap): deliver
+            // SIGTERM (`taskkill /F` on win32 — the only portable stop) and
+            // return; the wait/escalation leg needs an observable pid.
+            signal(pid, "TERM")
+        }
     }
 
+    /// Orphan reap: SIGKILL directly, like the oracle (`registry.ts:842`
+    /// `process.kill(p.pid, "SIGKILL")`) — no escalation leg. The normal-stop
+    /// path (which wants the guest flush to run first) lives in
+    /// [`Self::kill_worker`].
     fn kill_qemu(&self, pid: i64) -> Result<(), StoreError> {
-        terminate(Some(pid))
+        signal(pid, "KILL")
     }
 
     fn remove_vm(&self, id: &str) -> Result<(), StoreError> {
@@ -402,6 +516,148 @@ impl RegistryStore for FsRegistryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escalation_dead_on_term_never_sends_kill() {
+        // The fake pid is already dead when the ladder starts: the first TERM
+        // probe reports false and no KILL is ever sent (oracle early-return:
+        // `if (!pidAlive(target)) return`).
+        let (sent, result) = run_fake_escalation(Some(Duration::ZERO));
+        assert_eq!(result, Ok(true), "died on TERM");
+        assert_eq!(sent, vec!["TERM"]);
+    }
+
+    #[test]
+    fn escalation_ignores_term_then_kills() {
+        // The fake pid ignores TERM (outlives term_budget) and dies shortly
+        // after SIGKILL lands (before kill_grace elapses): escalated → Ok(false).
+        let (sent, result) = run_fake_escalation(Some(FAKE_TERM_BUDGET + Duration::from_millis(10)));
+        assert_eq!(result, Ok(false), "escalated then died");
+        assert_eq!(sent, vec!["TERM", "KILL"]);
+    }
+
+    #[test]
+    fn escalation_refuses_when_pid_survives_sigkill() {
+        // Still alive after the KILL grace → Err (fail-closed): the caller
+        // must NOT delete the VM dir under a live worker.
+        let (sent, result) = run_fake_escalation(None);
+        assert!(
+            matches!(result, Err(StoreError::Io(ref m)) if m.contains("survived SIGKILL")),
+            "must refuse to delete under a live worker: {result:?}"
+        );
+        assert_eq!(sent, vec!["TERM", "KILL"]);
+    }
+
+    /// Real budgets (tens of ms) so the escalation ladder is exercised against
+    /// wall-clock without a 15 s test. Must stay well below the 100 ms
+    /// [`KILL_POLL`] so a single injected-sleep-free poll passes the deadline
+    /// check deterministically.
+    const FAKE_TERM_BUDGET: Duration = Duration::from_millis(40);
+    const FAKE_KILL_GRACE: Duration = Duration::from_millis(200);
+
+    /// Drive [`escalate_worker`] with an injected signal record and a fake pid
+    /// that "dies" `death_after` after the ladder starts — `None` = never
+    /// dies. The injected sleep is a no-op, so liveness is wall-clock-bounded
+    /// by the budgets and every test finishes in well under a second. Returns
+    /// (signals sent, outcome).
+    fn run_fake_escalation(death_after: Option<Duration>) -> (Vec<String>, Result<bool, StoreError>) {
+        let start = std::time::Instant::now();
+        let sent: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let result = escalate_worker(
+            42,
+            &|sig| {
+                sent.borrow_mut().push(sig.to_string());
+                Ok(())
+            },
+            &mut move || death_after.is_none_or(|d| start.elapsed() < d),
+            &mut |_d: Duration| {},
+            FAKE_TERM_BUDGET,
+            FAKE_KILL_GRACE,
+        );
+        (sent.into_inner(), result)
+    }
+
+    /// Spawn a real detached sleeper that is reparented to init (shell
+    /// double-fork), so when it dies there is no unreaped zombie left in this
+    /// process — exactly how a detached worker behaves in production. Returns
+    /// the sleeper's pid.
+    fn spawn_detached_sleeper() -> i64 {
+        let script = "nohup /bin/sleep 30 >/dev/null 2>&1 </dev/null & echo $!";
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("sh -c");
+        let pid = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<i64>()
+            .expect("child pid on stdout");
+        // Give the parent shell time to exit so init owns the sleeper before
+        // the liveness assertions below start probing /proc.
+        std::thread::sleep(Duration::from_millis(50));
+        pid
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_worker_terms_a_real_child_within_budget() {
+        // Real-path TERM: a cooperative detached child dies fast; the
+        // fake-signal tests above cover the escalation ordering and the
+        // fail-closed refusal.
+        let pid = spawn_detached_sleeper();
+        assert!(pid_alive(pid), "precondition: sleeper alive");
+        let store = FsRegistryStore::new("/tmp", "/tmp", None, None);
+        store.kill_worker("vm", Some(pid)).expect("kill_worker ok");
+        assert!(!pid_alive(pid), "TERM must reap the child");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_qemu_sigkills_a_real_child() {
+        // Reap path (W4-3): SIGKILL directly, no escalation (oracle
+        // `registry.ts:842`).
+        let pid = spawn_detached_sleeper();
+        assert!(pid_alive(pid), "precondition: sleeper alive");
+        let store = FsRegistryStore::new("/tmp", "/tmp", None, None);
+        store.kill_qemu(pid).expect("kill_qemu ok");
+        // `signal` returns when the `kill` tool exits — the dying task may not
+        // have been torn down from /proc yet. Poll briefly (the production
+        // kill_qemu is oracle-faithful fire-and-forget; the poll is test-side).
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid), "SIGKILL must reap the child");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_worker_none_pid_falls_back_to_pidfile() {
+        // No pid in the snapshot → the adapter re-reads worker.pid (oracle
+        // `killWorker`). A real child whose pid lives in the pidfile is
+        // reaped even though `pid: None` was passed.
+        let runtime_root = std::env::temp_dir().join(format!(
+            "vb-registry-fs-pidfile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&runtime_root);
+        std::fs::create_dir_all(runtime_root.join("vm")).unwrap();
+        let pid = spawn_detached_sleeper();
+        std::fs::write(
+            runtime_root.join("vm").join("worker.pid"),
+            format!("{{\"pid\":{pid},\"nonce\":\"x\"}}"),
+        )
+        .unwrap();
+        let store = FsRegistryStore::new("/tmp", &runtime_root, None, None);
+        store
+            .kill_worker("vm", None)
+            .expect("kill_worker via pidfile fallback");
+        assert!(
+            !pid_alive(pid),
+            "pidfile fallback must reap the child"
+        );
+        let _ = std::fs::remove_dir_all(&runtime_root);
+    }
 
     #[test]
     fn qemu_arg_matches_the_ts_regex() {

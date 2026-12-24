@@ -211,6 +211,10 @@ pub struct MemoryStore {
     pub overlay_results: BTreeMap<String, Result<String, String>>,
     /// Tmp entries per root (swept by doctor).
     pub tmp: BTreeMap<TmpRoot, Vec<String>>,
+    /// When set, `kill_worker` fails with this error instead of recording
+    /// success — simulates a worker that survives SIGKILL so tests can pin
+    /// the "destroy --force must not delete the VM dir" gate.
+    pub kill_worker_err: Option<StoreError>,
     // ---- recorded mutations (assertion targets) ----
     /// `(id, pid)` of every `kill_worker` call.
     pub killed_workers: RefCell<Vec<(String, Option<i64>)>>,
@@ -315,6 +319,9 @@ impl RegistryStore for MemoryStore {
     }
 
     fn kill_worker(&self, id: &str, pid: Option<i64>) -> Result<(), StoreError> {
+        if let Some(err) = &self.kill_worker_err {
+            return Err(err.clone());
+        }
         self.killed_workers
             .borrow_mut()
             .push((id.to_string(), pid));
