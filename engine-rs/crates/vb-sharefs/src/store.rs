@@ -132,10 +132,15 @@ impl<S: ShareStore + ?Sized> ShareStore for Box<S> {
 pub struct MemStore {
     kinds: BTreeMap<StorePath, EntryKind>,
     files: BTreeMap<StorePath, Vec<u8>>,
-    /// Seeded modification times (epoch seconds) for file entries. `write_file`
+    /// Seeded modification times (epoch seconds) for entries. `write_file`
     /// never invents a clock value: an entry's mtime is whatever was seeded,
-    /// or `None` — keeping the model deterministic.
+    /// or `None` — keeping the model deterministic. Collections can carry a
+    /// seeded mtime too (a filesystem adapter reports directory mtimes;
+    /// W5-F1/H2), so parsity tests can mirror both store sides.
     mtimes: BTreeMap<StorePath, u64>,
+    /// Seeded modification time for the root collection (the workspace dir's
+    /// mtime a filesystem adapter would report; never invented by writes).
+    root_mtime: Option<u64>,
 }
 
 impl MemStore {
@@ -169,9 +174,18 @@ impl MemStore {
     }
 
     /// Record a modification time (epoch seconds) for an existing entry
-    /// (test/init helper).
+    /// (test/init helper). Collections may be seeded an mtime too — a
+    /// filesystem adapter reports directory mtimes (H2/W5-F1), and parity
+    /// tests mirror it.
     pub fn set_mtime(&mut self, path: StorePath, mtime: u64) -> &mut Self {
         self.mtimes.insert(path, mtime);
+        self
+    }
+
+    /// Record a modification time (epoch seconds) for the root collection —
+    /// the workspace dir's mtime a filesystem adapter reports (H2/W5-F1).
+    pub fn set_root_mtime(&mut self, mtime: u64) -> &mut Self {
+        self.root_mtime = Some(mtime);
         self
     }
 
@@ -226,19 +240,23 @@ impl MemStore {
 impl ShareStore for MemStore {
     fn stat(&self, path: &StorePath) -> Option<EntryStat> {
         if path.is_root() {
-            return Some(EntryStat::kind_only(EntryKind::Collection));
+            return Some(EntryStat {
+                kind: EntryKind::Collection,
+                size: None,
+                mtime: self.root_mtime,
+            });
         }
         let kind = self.kinds.get(path).copied()?;
-        // Live-property data exists only for files: size is the recorded
-        // contents' length, mtime whatever was seeded (None = unavailable).
-        let (size, mtime) = if kind == EntryKind::File {
-            (
-                self.files.get(path).map(|bytes| bytes.len() as u64),
-                self.mtimes.get(path).copied(),
-            )
+        // Live-property data: files carry size (the recorded contents'
+        // length) and whatever mtime was seeded; collections carry only the
+        // mtime, when seeded (a filesystem adapter reports directory
+        // mtimes; H2/W5-F1).
+        let size = if kind == EntryKind::File {
+            self.files.get(path).map(|bytes| bytes.len() as u64)
         } else {
-            (None, None)
+            None
         };
+        let mtime = self.mtimes.get(path).copied();
         Some(EntryStat { kind, size, mtime })
     }
 

@@ -17,8 +17,10 @@
 //! - `getcontentlength` — the entry's size in bytes, only for non-collections
 //!   whose store reported one (the oracle's `getLength`);
 //! - `getlastmodified` — the entry's mtime as an RFC 1123 HTTP-date (the
-//!   oracle's `stats.mtime.toUTCString()`), only for non-collections whose
-//!   store reported one.
+//!   oracle's `stats.mtime.toUTCString()`), for any entry — collections
+//!   included — whose store reported one (H2/W5-F1: the oracle serves
+//!   `stats.mtime` for every resource, and the heartbeat/`dirFastCheck`
+//!   coherence contract refreshes directory mtimes through this property).
 //!
 //! A property the entry cannot compute is *unavailable*: a `<prop>` selection
 //! answers it in the grouped 404 propstat (the oracle's `PropertyNotFound`
@@ -105,15 +107,16 @@ fn live_value(name: &QName, entry: &PropfindEntry) -> Option<PropValue> {
             EntryKind::Collection => PropValue::Collection,
             EntryKind::File | EntryKind::Symlink => PropValue::Empty,
         }),
-        // The oracle answers both only for non-collections; a store that
-        // could not compute the datum makes the property unavailable (404
-        // group / omitted from allprop), never a fabricated value.
+        // The oracle answers getcontentlength only for non-collections; a
+        // store that could not compute the datum makes the property
+        // unavailable (404 group / omitted from allprop), never a fabricated
+        // value.
         "getcontentlength" if entry.kind != EntryKind::Collection => {
             entry.size.map(|size| PropValue::Text(size.to_string()))
         }
-        "getlastmodified" if entry.kind != EntryKind::Collection => {
-            entry.mtime.map(|mtime| PropValue::Text(http_date(mtime)))
-        }
+        // getlastmodified is live for every resource — collections included
+        // (H2/W5-F1: the oracle serves `stats.mtime` for all resources).
+        "getlastmodified" => entry.mtime.map(|mtime| PropValue::Text(http_date(mtime))),
         _ => None,
     }
 }
@@ -438,9 +441,11 @@ mod tests {
     }
 
     #[test]
-    fn collection_omits_getcontentlength_and_getlastmodified() {
-        // allprop: the unavailable live props are simply absent (the oracle's
-        // `getAll` swallows the miss).
+    fn collection_without_mtime_data_omits_both_live_props() {
+        // A collection whose store reported no mtime (e.g. MemStore without
+        // a seeded clock): getlastmodified is unavailable like everything
+        // else. allprop: the unavailable live props are simply absent (the
+        // oracle's `getAll` swallows the miss).
         let xml = render_one(entry("/dir/", EntryKind::Collection), None);
         assert!(!xml.contains("getcontentlength"), "{xml}");
         assert!(!xml.contains("getlastmodified"), "{xml}");
@@ -451,6 +456,29 @@ mod tests {
         );
         assert!(xml.contains(
             "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getcontentlength, getlastmodified properties were not found.</responsedescription><prop><getcontentlength/><getlastmodified/></prop></propstat>"
+        ), "{xml}");
+    }
+
+    #[test]
+    fn collection_with_mtime_renders_getlastmodified_200() {
+        // H2/W5-F1: the oracle serves `stats.mtime` for every resource, so
+        // the davfs2 selection against a collection whose store reported an
+        // mtime answers getlastmodified 200; getcontentlength stays in the
+        // 404 group (collections never report a size).
+        let xml = render_one(
+            PropfindEntry {
+                url: "/dir/".to_string(),
+                kind: EntryKind::Collection,
+                size: None,
+                mtime: Some(1_769_430_000),
+            },
+            Some(r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#),
+        );
+        assert!(xml.contains(
+            r#"<propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype><getlastmodified>Mon, 26 Jan 2026 12:20:00 GMT</getlastmodified></prop></propstat>"#
+        ), "{xml}");
+        assert!(xml.contains(
+            "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getcontentlength property was not found.</responsedescription><prop><getcontentlength/></prop></propstat>"
         ), "{xml}");
     }
 

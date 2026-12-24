@@ -411,6 +411,18 @@ fn spec_i64(spec: &Value, key: &str) -> i64 {
     spec.get(key).and_then(Value::as_f64).map(|v| v as i64).unwrap_or(0)
 }
 
+/// `spec.portForwards[].protocol` decoding (M3): missing/null → `None`
+/// (TCP by validation default); only the exact string `"tcp"` maps to TCP;
+/// every other value maps to UDP so `validate_forward` rejects it with the
+/// oracle's message — no silent coercion of e.g. `"sctp"` to TCP anymore.
+fn forward_protocol(value: Option<&Value>) -> Option<vb_forwards::Protocol> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(protocol)) if protocol == "tcp" => Some(vb_forwards::Protocol::Tcp),
+        _ => Some(vb_forwards::Protocol::Udp),
+    }
+}
+
 /// Tilde expansion for `egress.guestCaFile` (oracle `expandHome`).
 fn expand_home(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix('~') {
@@ -524,17 +536,7 @@ async fn prepare(
                     .and_then(Value::as_f64)
                     .ok_or("portForwards: guestPort must be a number")? as u32,
                 host_port: item.get("hostPort").and_then(Value::as_f64).map(|v| v as u32),
-                protocol: match item.get("protocol") {
-                    // Missing/null → `None` → TCP by validation default; only
-                    // the exact string "tcp" is legal (M3): everything else
-                    // maps to UDP so `validate_forward` rejects it with the
-                    // oracle's message ("protocol: \"udp\" port forwards are
-                    // not supported: … Remove the rule."). No silent
-                    // coercion of e.g. "sctp" to TCP anymore.
-                    None | Some(Value::Null) => None,
-                    Some(Value::Str(protocol)) if protocol == "tcp" => Some(vb_forwards::Protocol::Tcp),
-                    _ => Some(vb_forwards::Protocol::Udp),
-                },
+                protocol: forward_protocol(item.get("protocol")),
                 host_ip: item.get("hostIp").and_then(Value::as_str).map(str::to_string),
                 label: item.get("label").and_then(Value::as_str).map(str::to_string),
             };

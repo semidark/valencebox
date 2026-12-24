@@ -117,11 +117,19 @@ impl DiskStore {
     /// resource: only a real directory counts as a collection; a symlinked
     /// root is reported as a symlink (so the service refuses everything);
     /// anything else (missing, regular file, special) is reported absent.
-    /// The root is a collection, so it carries no live-property data.
+    /// The root is a collection, so it carries no live-property data — but
+    /// like any other collection it reports its mtime (H2/W5-F1: the oracle
+    /// serves `stats.mtime` for every resource, and the heartbeat/
+    /// `dirFastCheck` coherence contract refreshes directory mtimes through
+    /// PROPFIND `getlastmodified`).
     fn root_kind(&self) -> Option<EntryStat> {
         match std::fs::symlink_metadata(&self.root) {
             Ok(meta) if meta.is_symlink() => Some(EntryStat::kind_only(EntryKind::Symlink)),
-            Ok(meta) if meta.is_dir() => Some(EntryStat::kind_only(EntryKind::Collection)),
+            Ok(meta) if meta.is_dir() => Some(EntryStat {
+                kind: EntryKind::Collection,
+                size: None,
+                mtime: mtime_secs(&meta),
+            }),
             _ => None,
         }
     }
@@ -137,11 +145,12 @@ impl DiskStore {
     ///   (with `size`/`mtime` from the metadata just read), special file →
     ///   `None` (no `EntryKind` representation — fail-closed).
     ///
-    /// Live-property data is reported only for files: a directory's `len` is
-    /// meaningless and collections never expose these properties (render-side
-    /// rule, mirrored here for MemStore parity). A file mtime before the Unix
-    /// epoch (or unavailable) reports `None` — the wire layer then answers
-    /// `getlastmodified` as a 404 propstat.
+    /// Live-property data: files carry `size` and `mtime`; collections carry
+    /// `mtime` (H2/W5-F1 — the oracle serves `stats.mtime` for every
+    /// resource; the `dirFastCheck` coherence contract depends on it) but
+    /// never `len`. A mtime before the Unix epoch (or unavailable) reports
+    /// `None` — the wire layer then answers `getlastmodified` as a 404
+    /// propstat.
     ///
     /// Segment validation errors surface as `Err(Forbidden)`; `stat` maps
     /// them to `None`.
@@ -173,7 +182,11 @@ impl DiskStore {
             }
             if index + 1 == segments.len() {
                 return Ok(if meta.is_dir() {
-                    Some(EntryStat::kind_only(EntryKind::Collection))
+                    Some(EntryStat {
+                        kind: EntryKind::Collection,
+                        size: None,
+                        mtime: mtime_secs(&meta),
+                    })
                 } else if meta.is_file() {
                     Some(EntryStat {
                         kind: EntryKind::File,
@@ -523,15 +536,23 @@ mod tests {
             })
         );
 
-        // Collections (and the root) carry neither size nor mtime.
+        // Collections carry their mtime (H2/W5-F1: the oracle serves
+        // `stats.mtime` for every resource — the heartbeat/dirFastCheck
+        // coherence contract refreshes directory mtimes through PROPFIND)
+        // but never a size.
         store.mkcol(&sp(&["dir"])).expect("mkcol");
-        assert_eq!(
-            store.stat(&sp(&["dir"])),
-            Some(EntryStat::kind_only(EntryKind::Collection))
+        let dir_stat = store.stat(&sp(&["dir"])).expect("dir stat");
+        assert_eq!(dir_stat.kind, EntryKind::Collection);
+        assert_eq!(dir_stat.size, None);
+        assert!(
+            dir_stat.mtime.is_some(),
+            "collections report their mtime (H2), got {dir_stat:?}"
         );
-        assert_eq!(
-            store.stat(&StorePath::root()),
-            Some(EntryStat::kind_only(EntryKind::Collection))
+        let root_stat = store.stat(&StorePath::root()).expect("root stat");
+        assert_eq!(root_stat.kind, EntryKind::Collection);
+        assert!(
+            root_stat.mtime.is_some(),
+            "the root collection reports its mtime (H2), got {root_stat:?}"
         );
     }
 

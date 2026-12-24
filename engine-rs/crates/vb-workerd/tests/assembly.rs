@@ -9,18 +9,24 @@
 //! bridging through the tunnel, and share reachability on loopback.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use vb_egress::config::EgressConfigInput;
+use vb_egress::no_proxy::UpstreamNoProxySet;
+use vb_forwards::registry::MUX_OPEN_FAILED;
 use vb_forwards::{ForwardConfig, Protocol};
 use vb_model::domain::{EgressPolicy, FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
+use vb_model::json::Value;
 use vb_workerd::assembly::{ChildLauncher, VmAssembly, WorkerPlan};
 use vb_workerd::child::{ChildExit, QemuProcess};
+use vb_workerd::lifecycle::{race_start_with_stop, StartRace, StopSignal};
+use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore};
 use vb_workerd_testkit::{ExitReason, FakeExit, FakeQemu, FakeQemuBuilder, FakeQemuHandle, FakeQemuProbe};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -395,4 +401,319 @@ async fn stop_is_idempotent() {
     let first = asm.stop().await;
     let second = asm.stop().await;
     assert_eq!(first, second);
+}
+
+// ---- H4 / M2 / M7 / W4-4 acceptance tests ----------------------------------
+
+#[tokio::test]
+async fn qmp_negotiation_precedes_balloon() {
+    // H4: `qmp_capabilities` is submitted and settled before any command —
+    // with a balloon floor, `balloon` must come *right after* the
+    // negotiation (real QEMU rejects everything pre-negotiation).
+    let dirs = Dirs::new("h4neg");
+    let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    p.balloon_floor_mb = Some(256);
+    let (mut asm, probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    let cmds = probe.qmp_commands();
+    assert_eq!(
+        cmds.first().map(String::as_str),
+        Some("qmp_capabilities"),
+        "negotiation must be the first QMP command ever sent: {cmds:?}"
+    );
+    assert_eq!(
+        cmds.get(1).map(String::as_str),
+        Some("balloon"),
+        "balloon floor must follow the negotiation directly: {cmds:?}"
+    );
+    asm.stop().await;
+}
+
+#[tokio::test]
+async fn duplicate_forward_socket_names_fail_boot_like_oracle() {
+    // M2: two forwards resolving to the same `<name>.sock` are a hard
+    // config error (the oracle throws inside `startForwardSockets`); the
+    // registry's duplicate check fires before anything binds.
+    let dirs = Dirs::new("m2dup");
+    let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    p.forwards = vec![
+        ForwardConfig {
+            name: Some("ssh".to_string()),
+            guest_port: 22,
+            host_port: None,
+            protocol: Protocol::Tcp,
+            host_ip: None,
+            label: None,
+        },
+        ForwardConfig {
+            name: Some("ssh".to_string()),
+            guest_port: 23,
+            host_port: None,
+            protocol: Protocol::Tcp,
+            host_ip: None,
+            label: None,
+        },
+    ];
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+
+    let err = tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect_err("duplicate socket names must fail boot");
+    assert!(
+        err.message
+            .contains("port-forwards: duplicate socket name \"ssh\""),
+        "message must carry the registry duplicate error: {}",
+        err.message
+    );
+    match err.record {
+        LastExit::Failed {
+            failure: FailureKind::ConfigError,
+            ..
+        } => {}
+        other => panic!("expected config-error record, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn boot_with_upstream_no_proxy_wires_the_entries() {
+    // M1: `upstreamNoProxy` is re-serialized and handed to the proxy
+    // service (`ProxyConfig.no_proxy_entries`); a boot with a configured
+    // set exercises the wiring end-to-end (behavioral no_proxy matching is
+    // pinned by vb-egress-io's `no_proxy_entry_bypasses_upstream_chain`).
+    let dirs = Dirs::new("m1wire");
+    let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    p.egress.upstream_proxy = Some("http://127.0.0.1:9".to_string());
+    p.egress.upstream_no_proxy = Some(UpstreamNoProxySet {
+        wildcard: false,
+        domains: vec!["corp.example".to_string()],
+        ips: vec!["10.0.0.1".to_string()],
+        cidrs: Vec::new(),
+    });
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+    // The proxy pre-spawn published its handle → the wiring ran cleanly.
+    assert!(
+        asm.proxy_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some(),
+        "proxy must be published after pre-spawn"
+    );
+    asm.stop().await;
+}
+
+#[tokio::test]
+async fn stop_during_boot_breaks_the_wait_and_stops_cleanly() {
+    // W4-4: a stop request races the boot future; it must win immediately
+    // (login is deferred 60 s — the old code deferred the stop that long),
+    // and the §5 stop ladder then closes the partially-started assembly
+    // with a clean UserStop, exactly like the oracle's stop-during-boot.
+    let dirs = Dirs::new("w44");
+    let p = plan(&dirs, Duration::from_secs(30), Duration::from_secs(5));
+    let (mut asm, _probe) = harness(&dirs, p, |f| {
+        f.login_after(Duration::from_secs(60)).poweroff_on_shutdown(true)
+    });
+
+    let stop = Arc::new(StopSignal::default());
+    {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.request();
+        });
+    }
+    let raced = tokio::time::timeout(
+        Duration::from_secs(5),
+        race_start_with_stop(asm.start(), &stop),
+    )
+    .await
+    .expect("race resolves far below the boot timeout");
+    assert_eq!(raced, StartRace::StopRequested);
+
+    // Same ladder the worker's main task runs after the race:
+    let reason = tokio::time::timeout(TEST_TIMEOUT, asm.stop())
+        .await
+        .expect("stop resolves within grace");
+    assert_eq!(reason, StopReason::UserStop, "mid-boot stop is a user stop");
+    let rec = read_last_exit(&dirs.vm());
+    assert_eq!(rec.get("kind").unwrap().as_str().unwrap(), "stopped");
+    assert_eq!(rec.get("reason").unwrap().as_str().unwrap(), "user-stop");
+}
+
+#[tokio::test]
+async fn refused_forward_open_records_mux_open_failed_condition() {
+    // M7: an open that fails after the tunnel died (or times out) records
+    // the oracle's `MUX_OPEN_FAILED` condition (name "port-forward") and
+    // the client is dropped, instead of hanging for the full deadline.
+    let dirs = Dirs::new("m7fail");
+    let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    p.forwards = vec![ForwardConfig {
+        name: Some("ssh".to_string()),
+        guest_port: 22,
+        host_port: None,
+        protocol: Protocol::Tcp,
+        host_ip: None,
+        label: None,
+    }];
+    let (mut asm, probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    let sink = asm.condition_sink();
+    assert!(sink.is_empty(), "no conditions before the open failure");
+
+    // Kill the tunnel: the bridge's pump is gone, so the next OPEN fails
+    // fast (`NotConnected`), not after the 30 s deadline.
+    probe.kill();
+    let mut client = tokio::net::UnixStream::connect(dirs.runtime().join("ssh.sock"))
+        .await
+        .expect("forward socket accepts after tunnel death");
+
+    let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let conds = sink.snapshot();
+            if conds.iter().any(|c| c.code == MUX_OPEN_FAILED) {
+                return conds;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("MUX_OPEN_FAILED recorded in the sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|c| c.name == "port-forward" && c.code == MUX_OPEN_FAILED),
+        "condition must be a port-forward MUX_OPEN_FAILED: {recorded:?}"
+    );
+    let _ = client.shutdown().await;
+    asm.stop().await;
+}
+
+#[tokio::test]
+async fn mux_stream_counter_tracks_live_worker_streams() {
+    // M7 `selfStats.muxStreams`: a successfully opened worker-side stream
+    // counts for its whole lifetime (the guard drops with the stream).
+    let dirs = Dirs::new("m7cnt");
+    let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    p.forwards = vec![ForwardConfig {
+        name: Some("ssh".to_string()),
+        guest_port: 22,
+        host_port: None,
+        protocol: Protocol::Tcp,
+        host_ip: None,
+        label: None,
+    }];
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    let streams = asm.mux_streams();
+    assert_eq!(streams.load(Ordering::SeqCst), 0, "no streams yet");
+
+    let mut client = tokio::net::UnixStream::connect(dirs.runtime().join("ssh.sock"))
+        .await
+        .expect("forward socket exists");
+    // The open completes and the counter increments while the stream lives.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if streams.load(Ordering::SeqCst) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("counter reaches 1 while the stream is open");
+
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if streams.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("counter returns to 0 when the stream is gone");
+    asm.stop().await;
+}
+
+#[tokio::test]
+async fn vm_get_reports_conditions_egress_stats_and_self_stats() {
+    // M7 `vm.get`: conditions (bounded sink), `egressStats` (present once
+    // the proxy pre-spawned), and `selfStats.muxStreams`/`proxyConnections`
+    // — all oracle-shaped and JSON-additive.
+    let dirs = Dirs::new("m7get");
+    let p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    let egress_summary = EgressSummary::from_input(&p.egress);
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let core = WorkerCore::new(
+        dirs.vm(),
+        asm.child_slot(),
+        asm.bridge_slot(),
+        asm.mux_ready_rx(),
+        asm.serial_fanout(),
+        asm.serial_input(),
+        cmd_tx,
+        egress_summary,
+        asm.condition_sink(),
+        asm.mux_streams(),
+        asm.proxy_slot(),
+    );
+    core.record_condition("boot", "TEST_CONDITION", "unit-test condition");
+
+    let get = core.vm_get();
+    let status = get.get("status").expect("status object");
+    let Value::Arr(conditions) = status.get("conditions").expect("conditions field") else {
+        panic!("conditions must be an array");
+    };
+    assert_eq!(conditions.len(), 1);
+    let c = &conditions[0];
+    assert_eq!(c.get("name").unwrap().as_str().unwrap(), "boot");
+    assert_eq!(c.get("code").unwrap().as_str().unwrap(), "TEST_CONDITION");
+    assert_eq!(
+        c.get("message").unwrap().as_str().unwrap(),
+        "unit-test condition"
+    );
+    assert!(c.get("at").unwrap().as_f64().unwrap() > 0.0);
+
+    let egress = status.get("egressStats").expect("egressStats after pre-spawn");
+    assert_eq!(
+        egress.get("activeConnections").unwrap().as_f64().unwrap(),
+        0.0
+    );
+    assert!(
+        matches!(egress.get("hosts"), Some(Value::Obj(_))),
+        "hosts counters stay an empty object (additive shape)"
+    );
+
+    let self_stats = status.get("selfStats").expect("selfStats");
+    assert_eq!(self_stats.get("muxStreams").unwrap().as_f64().unwrap(), 0.0);
+    assert_eq!(
+        self_stats.get("proxyConnections").unwrap().as_f64().unwrap(),
+        0.0
+    );
+    asm.stop().await;
 }

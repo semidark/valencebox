@@ -1,8 +1,11 @@
 //! MemStore ↔ DiskStore parity: the same tree — same entries, same sizes,
 //! same mtimes — must produce byte-identical PROPFIND 207 bodies through
 //! `ShareFs` + this crate's multistatus adapter. The DiskStore side pins real
-//! file mtimes with `std::fs::FileTimes` (no external crates), so both stores
-//! carry provably identical live-property data before rendering.
+//! file *and* collection mtimes with `std::fs::FileTimes` (no external
+//! crates), so both stores carry provably identical live-property data
+//! before rendering — collections included (H2/W5-F1: the oracle serves
+//! `stats.mtime` for every resource, so directory mtimes must render as
+//! `getlastmodified`).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -14,6 +17,8 @@ use vb_share::path::{normalize_target, NormalizedPath};
 use vb_share_fs::DiskStore;
 use vb_share_http::multistatus::render_propfind;
 use vb_sharefs::model::{BodyClass, PropfindDepth, PropfindEntry};
+#[cfg(not(unix))]
+use vb_sharefs::model::EntryKind;
 use vb_sharefs::path::StorePath;
 use vb_sharefs::service::ShareFs;
 use vb_sharefs::store::{MemStore, ShareStore};
@@ -59,14 +64,26 @@ fn np(raw: &str) -> NormalizedPath {
     normalize_target(raw).expect("valid target")
 }
 
-/// The tree: `/note.txt` ("hello", mtime `MTIME`), `/sub/` (collection),
-/// `/sub/deep.txt` ("deep content", mtime `MTIME`).
+/// The tree: `/note.txt` ("hello", mtime `MTIME`), `/sub/` (collection,
+/// mtime `MTIME`), `/sub/deep.txt` ("deep content", mtime `MTIME`). The
+/// root collection carries mtime `MTIME` too — a filesystem adapter reports
+/// the workspace dir's mtime (H2/W5-F1), and parity requires it.
 fn mem_store() -> MemStore {
     let mut store = MemStore::new();
     store.seed_file_with_mtime(sp(&["note.txt"]), b"hello", MTIME);
     store.seed_collection(sp(&["sub"]));
+    store.set_mtime(sp(&["sub"]), MTIME);
     store.seed_file_with_mtime(sp(&["sub", "deep.txt"]), b"deep content", MTIME);
+    store.set_root_mtime(MTIME);
     store
+}
+
+fn pin_mtime(path: &Path) {
+    let file = File::open(path).expect("open for set_times");
+    file.set_times(
+        std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(MTIME)),
+    )
+    .expect("set_times");
 }
 
 fn disk_store(dir: &Path) -> DiskStore {
@@ -75,15 +92,15 @@ fn disk_store(dir: &Path) -> DiskStore {
     store.write_file(&sp(&["note.txt"]), b"hello").expect("write");
     store.write_file(&sp(&["sub", "deep.txt"]), b"deep content").expect("write");
     for name in ["note.txt", "sub/deep.txt"] {
-        let file = File::options()
-            .write(true)
-            .open(dir.join(name))
-            .expect("open for set_times");
-        file.set_times(
-            std::fs::FileTimes::new()
-                .set_modified(UNIX_EPOCH + Duration::from_secs(MTIME)),
-        )
-        .expect("set_times");
+        pin_mtime(&dir.join(name));
+    }
+    // Collection mtimes (H2): std can pin a directory's mtime on unix
+    // (read-only open + FileTimes). Without that capability (Windows), the
+    // disk side reports live dir mtimes and the parity assertions below
+    // degrade to the portable subset.
+    #[cfg(unix)]
+    for name in ["", "sub"] {
+        pin_mtime(&dir.join(name));
     }
     store
 }
@@ -102,39 +119,73 @@ fn mem_and_disk_stores_render_identical_propfind_bodies() {
     let tmp = TempDir::new("parity");
     let disk_entries = propfind_entries(disk_store(tmp.path()));
     let mem_entries = propfind_entries(mem_store());
-    assert_eq!(disk_entries, mem_entries, "store data must match");
 
     let disk_xml = render_propfind(&disk_entries, Some(DAVFS2_BODY)).expect("render disk");
     let mem_xml = render_propfind(&mem_entries, Some(DAVFS2_BODY)).expect("render mem");
-    assert_eq!(disk_xml, mem_xml, "identical data must render byte-identically");
+
+    #[cfg(unix)]
+    {
+        // Unix: directory mtimes are pinnable, so the models are identical —
+        // entries AND rendered bytes (collections included, H2).
+        assert_eq!(disk_entries, mem_entries, "store data must match");
+        assert_eq!(disk_xml, mem_xml, "identical data must render byte-identically");
+    }
+    #[cfg(not(unix))]
+    {
+        // Without a std way to pin directory mtimes, collection mtimes are
+        // live values on the disk side (never fabricated); the file data —
+        // the deterministic part — must still match exactly.
+        let strip = |entries: Vec<PropfindEntry>| -> Vec<PropfindEntry> {
+            entries
+                .into_iter()
+                .map(|mut e| {
+                    if e.kind == EntryKind::Collection {
+                        e.mtime = None;
+                    }
+                    e
+                })
+                .collect()
+        };
+        assert_eq!(strip(disk_entries), strip(mem_entries), "file data must match");
+    }
 
     // The exact values are present (not merely equal to each other): both
-    // files answer 200 with their size and the pinned RFC 1123 date.
+    // files answer 200 with their size and the pinned RFC 1123 date, and so
+    // does every collection whose mtime carries the pinned value (root +
+    // /sub/, H2).
     assert!(disk_xml.contains("<getcontentlength>5</getcontentlength>"), "{disk_xml}");
     assert!(disk_xml.contains("<getcontentlength>12</getcontentlength>"), "{disk_xml}");
-    assert_eq!(
-        disk_xml.matches(&format!("<getlastmodified>{MTIME_WIRE}</getlastmodified>")).count(),
-        2
-    );
+    let tagged = disk_xml.matches(&format!("<getlastmodified>{MTIME_WIRE}</getlastmodified>")).count();
+    #[cfg(unix)]
+    let expected_tagged = 4; // root, /sub/, and the two files
+    #[cfg(not(unix))]
+    let expected_tagged = 2; // the two files only
+    assert_eq!(tagged, expected_tagged, "{disk_xml}");
 }
 
 #[test]
-fn collection_responses_group_length_and_mtime_into_404() {
-    // Same tree, davfs2 selection: the two files answer 200; the root and
-    // /sub/ (collections) get the grouped 404 propstat (the oracle's shape
-    // for properties a resource does not expose).
+fn collection_responses_group_length_into_404_but_serve_mtime() {
+    // Same tree, davfs2 selection: the two files answer 200 for all three
+    // properties; root and /sub/ (collections) answer resourcetype +
+    // getlastmodified 200 (H2) and group only getcontentlength into the
+    // 404 propstat (collections never report a size).
     let entries = propfind_entries(mem_store());
     let xml = render_propfind(&entries, Some(DAVFS2_BODY)).expect("render");
+    // Exactly two grouped 404s, both naming only getcontentlength.
     assert_eq!(
         xml.matches(
-            "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getcontentlength, getlastmodified properties were not found.</responsedescription><prop><getcontentlength/><getlastmodified/></prop></propstat>"
+            "<propstat><status>HTTP/1.1 404 Not Found</status><responsedescription>The getcontentlength property was not found.</responsedescription><prop><getcontentlength/></prop></propstat>"
         )
         .count(),
         2,
         "{xml}"
     );
+    // getlastmodified is 200 everywhere: root + /sub/ + the two files.
     assert_eq!(
         xml.matches(&format!("<getlastmodified>{MTIME_WIRE}</getlastmodified>")).count(),
-        2
+        4,
+        "{xml}"
     );
+    // …and never lands in a 404 group.
+    assert!(!xml.contains("The getcontentlength, getlastmodified properties"), "{xml}");
 }

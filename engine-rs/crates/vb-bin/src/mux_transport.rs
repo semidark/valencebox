@@ -16,7 +16,7 @@
 //! message (e.g. the single-attach busy text) through `Other`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -410,7 +410,7 @@ fn map_connect_error(err: std::io::Error, address: &Path) -> TransportError {
 fn connect_std_with(
     address: &Path,
     connect_timeout_ms: u64,
-    connect: impl FnOnce(&Path) -> std::io::Result<std::os::unix::net::UnixStream>,
+    connect: impl FnOnce(&Path) -> std::io::Result<std::os::unix::net::UnixStream> + Send + 'static,
 ) -> Result<std::os::unix::net::UnixStream, TransportError> {
     let owned = PathBuf::from(address);
     let (tx, rx) = channel::<std::io::Result<std::os::unix::net::UnixStream>>();
@@ -529,5 +529,71 @@ impl ByteStream for MuxStream {
 
     fn close(&mut self) {
         let _ = self.cmd.send(Cmd::Reset { id: self.id });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn connect_expiry_maps_to_no_response_without_waiting() {
+        // W3-F4: a hung connect (the fake closure parks on a gate) must
+        // expire after `connect_timeout_ms` and map to NoResponse — never
+        // block the caller indefinitely. The gate is released after the
+        // assertion so the helper thread exits and the test binary does not
+        // leak a stuck thread.
+        const ADDR: &str = "/nonexistent/worker.sock";
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate2 = Arc::clone(&gate);
+        let out = connect_std_with(Path::new(ADDR), 30, move |_| {
+            let (lock, cv) = &*gate2;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Err(std::io::Error::other("unreachable: gate released"))
+        });
+        assert_eq!(
+            out,
+            Err(TransportError::NoResponse {
+                address: ADDR.to_string()
+            }),
+            "a hung connect must expire, not block"
+        );
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    #[test]
+    fn connect_success_returns_the_socket() {
+        // Real listen socket: the bounded connect succeeds within the budget.
+        static SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vb-connect-ok-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("worker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let out = connect_std(&sock_path, 2_000);
+        assert!(out.is_ok(), "connect to a live socket: {out:?}");
+        drop(listener);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn connect_missing_socket_maps_to_not_running() {
+        // ENOENT → NotRunning (oracle `client.ts` mapping), not a hang.
+        let out = connect_std(Path::new("/nonexistent/worker.sock"), 2_000);
+        assert!(matches!(
+            out,
+            Err(TransportError::NotRunning { .. })
+        ));
     }
 }
