@@ -53,6 +53,8 @@ members = [
     "crates/vb-workerd-testkit",
     "crates/vb-rpc-io",
     "crates/vb-accept-run",
+    "crates/vb-arbitrate",
+    "crates/vb-registry-fs",
 ]
 
 [workspace.package]

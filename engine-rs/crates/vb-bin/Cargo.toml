@@ -6,19 +6,21 @@
 # `vb-paths` (flag > env > platform default), enumerates the registry through
 # a real-fs adapter over `vb-registry`'s `RegistryStore` trait, talks to live
 # workers through a Unix-socket `Connector` implementing `vb-client`'s trait
-# (NDJSON RPC via the `vb-rpc` codec), and launches workers behind the
-# `vb-client` `Spawn` trait so tests inject a fake (no QEMU, no Node spawn in
-# tests).
+# (NDJSON RPC via the `vb-rpc` codec), and launches the native workerd behind
+# the `vb-client` `Spawn` trait so tests inject a fake (no QEMU, no workerd
+# spawn in tests).
 #
 # Standalone crate by design (same pattern as vb-qmp-io/vb-webdav): this
 # manifest declares its own (empty) [workspace] table so building/testing
 # here cannot touch engine-rs/Cargo.toml or its lockfile. RS-07 is
 # re-declared locally.
 #
-# Zero third-party dependencies: std only (Unix sockets, process spawn,
-# threads). tokio is deliberately NOT pulled in — vb-client's
+# Zero third-party dependencies in the shipped tree: std only (Unix sockets,
+# process spawn, threads). tokio is deliberately NOT pulled in — vb-client's
 # Connector/Spawn/Clock traits are synchronous, and a blocking std adapter
-# matches them exactly.
+# matches them exactly. The single dev-dependency (vb-workerd) exists only so
+# the test suite can cross-check the built worker argv against the workerd's
+# own argv parser; vb-workerd does not depend on vb-bin, so this is no cycle.
 [package]
 name = "vb-bin"
 version.workspace = true
@@ -31,10 +33,15 @@ description = "ValenceBox `vb` CLI executable: real registry/worker-socket/worke
 vb-cli = { path = "../vb-cli" }
 vb-client = { path = "../vb-client" }
 vb-registry = { path = "../vb-registry" }
+vb-registry-fs = { path = "../vb-registry-fs" }
 vb-paths = { path = "../vb-paths" }
 vb-config = { path = "../vb-config" }
 vb-rpc = { path = "../vb-rpc" }
 vb-model = { path = "../vb-model" }
+vb-transform = { path = "../vb-transform" }
+
+[dev-dependencies]
+vb-workerd = { path = "../vb-workerd" }
 
 [lints]
 workspace = true

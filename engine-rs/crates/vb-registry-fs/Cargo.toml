@@ -1,0 +1,24 @@
+# vb-registry-fs — the real-filesystem `RegistryStore` adapter for the pure
+# `vb-registry` decision layer (the production seam that crate documents as a
+# gap). Shared by every host-side binary (`vb-bin` verbs and the `vb-workerd`
+# worker's arbitration pass) so enumeration, meta reads and liveness probes
+# behave identically across clients.
+#
+# std-only, zero third-party crates: pid liveness via `/proc`, SIGTERM via the
+# platform `kill` tool, socket liveness via a connect probe, overlay checks via
+# the staged `qemu-img` (never `$PATH`).
+
+[package]
+name = "vb-registry-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Real-filesystem RegistryStore adapter for vb-registry (state-dir enumeration, pid/socket liveness, atomic last-exit writes)"
+
+[dependencies]
+vb-model = { path = "../vb-model" }
+vb-registry = { path = "../vb-registry" }
+
+[lints]
+workspace = true

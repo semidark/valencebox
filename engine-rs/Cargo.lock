@@ -208,6 +208,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-arbitrate"
+version = "0.0.0"
+dependencies = [
+ "vb-cli",
+ "vb-model",
+ "vb-paths",
+ "vb-qemu-img",
+ "vb-registry",
+]
+
+[[package]]
 name = "vb-bin"
 version = "0.0.0"
 dependencies = [
@@ -217,7 +228,10 @@ dependencies = [
  "vb-model",
  "vb-paths",
  "vb-registry",
+ "vb-registry-fs",
  "vb-rpc",
+ "vb-transform",
+ "vb-workerd",
 ]
 
 [[package]]
@@ -233,6 +247,7 @@ version = "0.0.0"
 dependencies = [
  "vb-model",
  "vb-rpc",
+ "vb-transform",
 ]
 
 [[package]]
@@ -365,6 +380,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-registry-fs"
+version = "0.0.0"
+dependencies = [
+ "vb-model",
+ "vb-registry",
+]
+
+[[package]]
 name = "vb-rpc"
 version = "0.0.0"
 
@@ -456,6 +479,7 @@ name = "vb-workerd"
 version = "0.0.0"
 dependencies = [
  "tokio",
+ "vb-arbitrate",
  "vb-cli",
  "vb-config",
  "vb-egress",
@@ -466,15 +490,20 @@ dependencies = [
  "vb-mux",
  "vb-mux-svc",
  "vb-paths",
+ "vb-qemu",
+ "vb-qemu-img",
  "vb-qemu-proc",
  "vb-qmp-io",
  "vb-registry",
+ "vb-registry-fs",
  "vb-rpc",
+ "vb-rpc-io",
  "vb-serial",
  "vb-serial-io",
  "vb-share",
  "vb-share-fs",
  "vb-share-http",
+ "vb-transform",
  "vb-worker",
  "vb-workerd-testkit",
 ]
