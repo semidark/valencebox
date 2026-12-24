@@ -141,6 +141,10 @@ VALENCEBOX_NODE=/path/to/node.";
 
 /// Resolve the Node binary the worker runs under (`findNodeBinary`).
 ///
+/// **Native-era note:** the workerd spawn path ([`crate::spawn`]) execs the
+/// native `vb-workerd` binary and never consults this; the function remains
+/// as the oracle's `findNodeBinary` mirror (characterization-pinned).
+///
 /// Order (`client.ts:80-102`): a non-empty `VALENCEBOX_NODE` wins; outside
 /// Electron the caller's own executable path is the answer; under Electron
 /// (where `exec_path` IS the Electron binary and must never be run as a

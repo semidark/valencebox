@@ -22,8 +22,8 @@ pub trait Env {
     fn vars(&self) -> Vec<(String, String)>;
     /// Whether stdin is an interactive terminal (the `--yes` gate).
     fn stdin_is_tty(&self) -> bool;
-    /// This executable's path (`current_exe`, fallback `"vb"`): the Node
-    /// fallback for the worker spawn and the ssh ProxyCommand entry.
+    /// This executable's path (`current_exe`, fallback `"vb"`): the ssh
+    /// ProxyCommand entry and the staged resources/images default root.
     fn exec_path(&self) -> String;
 }
 

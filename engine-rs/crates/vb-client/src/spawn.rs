@@ -4,13 +4,20 @@
 //! Process launch, log-file handling and pidfile reads are injected via
 //! [`Spawn`]; this module owns the *decision* layer: the exact argv
 //! (including `--protocol-version` and the observability `--op`), the
-//! sanitized environment handed to the child, the Node-binary resolution
-//! order, and the startup retry window (per-attempt 5 s connect budget,
-//! 100 ms retry interval, 15 s default total budget, 20-line log tail on
-//! expiry).
+//! sanitized environment handed to the child, and the startup retry window
+//! (per-attempt 5 s connect budget, 100 ms retry interval, 15 s default
+//! total budget, 20-line log tail on expiry).
+//!
+//! The spawn target is the **native workerd binary** (`vb-workerd`, the
+//! `worker-main.ts` replacement): the caller resolves the binary path and
+//! hands it as [`SpawnRequest::worker_binary`], and the argv is only the
+//! worker's flags — the Node-era script-path `argv[0]` and Node-binary
+//! resolution are gone (the oracle's `findNodeBinary` mirror stays in
+//! [`crate::env`] for characterization, unused by this path). The built argv
+//! is exactly what `vb-workerd`'s `parse_worker_argv` accepts.
 
 use crate::client::{read_worker_nonce, ClientError, ConnectOptions, VmClient};
-use crate::env::{resolve_node_binary, sanitize_worker_env};
+use crate::env::sanitize_worker_env;
 use crate::transport::{Clock, ConnectRequest, Connector};
 
 /// Total startup budget when the caller does not override
@@ -26,10 +33,9 @@ pub const LOG_TAIL_LINES: usize = 20;
 
 /// Everything the worker needs from its launcher (subset of
 /// `WorkerSpawnOptions` that shapes argv; paths are strings in the oracle).
+/// The native workerd needs no script path — the binary *is* the entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerArgs<'a> {
-    /// Path to `worker-main.js` (production: `dist/core/worker-main.js`).
-    pub worker_entry: &'a str,
     pub vm_id: &'a str,
     pub state_dir: &'a str,
     pub runtime_dir: &'a str,
@@ -43,11 +49,12 @@ pub struct WorkerArgs<'a> {
     pub extra_args: Vec<String>,
 }
 
-/// The exact argv `spawnWorker` hands to the Node binary
-/// (`client.ts:115-126`), protocol version included.
+/// The exact argv handed to the workerd binary — the oracle's flag list
+/// (`client.ts:115-126`), protocol version included, minus the Node-era
+/// script-path `argv[0]`. This is what `vb-workerd`'s `parse_worker_argv`
+/// parses.
 pub fn build_worker_argv(args: &WorkerArgs<'_>) -> Vec<String> {
     let mut argv = vec![
-        args.worker_entry.to_string(),
         "--vm-id".to_string(),
         args.vm_id.to_string(),
         "--state-dir".to_string(),
@@ -78,13 +85,13 @@ pub struct SpawnedWorker {
     pub log_file: String,
 }
 
-/// The full launch request: resolved Node binary, argv and the *already
-/// sanitized* environment. Implementations do the real work (detached
-/// spawn, stdio appended to the log file, unref); they must not assume the
-/// worker stays alive — connect proves it.
+/// The full launch request: resolved native workerd binary, its flag argv
+/// and the *already sanitized* environment. Implementations do the real
+/// work (detached spawn, stdio appended to the log file, unref); they must
+/// not assume the worker stays alive — connect proves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnRequest<'a> {
-    pub node_binary: &'a str,
+    pub worker_binary: &'a str,
     pub argv: &'a [String],
     pub env: &'a [(String, String)],
 }
@@ -111,15 +118,10 @@ pub struct SpawnAndConnectOptions<'a> {
     pub worker: WorkerArgs<'a>,
     /// The environment to sanitize and hand to the worker.
     pub env: Vec<(String, String)>,
-    /// Pre-resolved Node binary; when `None`, resolved via
-    /// [`resolve_node_binary`] against `exec_path`/`under_electron`.
-    pub node_binary: Option<String>,
-    /// `process.execPath` equivalent (only consulted when resolving).
-    pub exec_path: &'a str,
-    /// True under the Electron shell (execPath is the Electron binary).
-    pub under_electron: bool,
-    /// win32 selects `node.exe` + `;` delimiter in Node resolution.
-    pub windows: bool,
+    /// The resolved native workerd binary to exec. The caller owns the
+    /// resolution (env override → executable sibling → packaged resource);
+    /// this crate stays pure and never probes the filesystem.
+    pub worker_binary: String,
     /// Reported to the worker as `clientVersion`.
     pub build_version: Option<&'a str>,
     /// Operation id stamped onto every RPC of the session.
@@ -128,8 +130,8 @@ pub struct SpawnAndConnectOptions<'a> {
     pub connect_timeout_ms: Option<u64>,
 }
 
-/// `vb start` / Electron start: resolve Node, spawn the worker once, then
-/// retry the whole connect+handshake until the budget expires — the
+/// `vb start` / Electron start: spawn the workerd once, then retry the
+/// whole connect+handshake until the budget expires — the
 /// oracle's `try { return await VmClient.connect(...) } catch` wraps the
 /// handshake too, so an `auth-required` or transport failure during
 /// `vm.hello` is retried like a refused connection. On expiry the error
@@ -147,25 +149,13 @@ pub fn spawn_and_connect(
     spawn: &dyn Spawn,
     connector: &dyn Connector,
     clock: &dyn Clock,
-    executable: &dyn Fn(&str) -> bool,
     opts: &SpawnAndConnectOptions<'_>,
 ) -> Result<VmClient, ClientError> {
-    let node_binary = match &opts.node_binary {
-        Some(binary) => binary.clone(),
-        None => resolve_node_binary(
-            &opts.env,
-            opts.exec_path,
-            opts.under_electron,
-            opts.windows,
-            executable,
-        )
-        .map_err(ClientError::Spawn)?,
-    };
     let argv = build_worker_argv(&opts.worker);
     let sanitized = sanitize_worker_env(&opts.env);
     let spawned = spawn
         .spawn(&SpawnRequest {
-            node_binary: &node_binary,
+            worker_binary: &opts.worker_binary,
             argv: &argv,
             env: &sanitized,
         })

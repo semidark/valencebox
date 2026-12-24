@@ -27,9 +27,10 @@ pub const ENV_IMAGES_ROOT: &str = "VALENCEBOX_IMAGES_ROOT";
 pub const ENV_STATE_DIR: &str = "VALENCEBOX_STATE_DIR";
 pub const ENV_RUNTIME_DIR: &str = "VALENCEBOX_RUNTIME_DIR";
 pub const ENV_CONFIG: &str = "VALENCEBOX_CONFIG";
-/// Override for the worker entry (the TS oracle derives it from `__dirname`,
-/// which a compiled binary has no equivalent of).
-pub const ENV_WORKER_ENTRY: &str = "VALENCEBOX_WORKER_ENTRY";
+/// Override for the native workerd binary path (the TS oracle derived the
+/// worker entry JS from `__dirname`; the native worker is a real binary with
+/// a real resolution order, see [`workerd_path`]).
+pub const ENV_WORKERD: &str = "VALENCEBOX_WORKERD";
 
 /// The `EnvContext` facts `vb-paths` derives platform defaults from.
 pub fn env_context(env: &dyn Env) -> EnvContext {
@@ -99,19 +100,42 @@ pub fn make_paths(env: &dyn Env, globals: &GlobalArgs) -> Result<Paths<'static>,
     )
 }
 
-/// The staged worker entry the launcher spawns (TS `workerEntry()`:
-/// `<package root>/dist/core/worker-main.js`). A compiled binary has no
-/// `__dirname`, so the staged convention is `<resource root>/dist/core/
-/// worker-main.js`, overridable via `VALENCEBOX_WORKER_ENTRY`.
-pub fn worker_entry_path(paths: &Paths, env: &dyn Env) -> PathBuf {
-    match env.var(ENV_WORKER_ENTRY) {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => paths
-            .resource_root()
-            .join("dist")
-            .join("core")
-            .join("worker-main.js"),
+/// The file name of the native workerd binary (`vb-workerd`, the
+/// `worker-main.ts` replacement).
+pub const WORKERD_BIN: &str = if cfg!(windows) {
+    "vb-workerd.exe"
+} else {
+    "vb-workerd"
+};
+
+/// Resolve the native workerd binary the launcher execs. Order:
+/// 1. non-empty `VALENCEBOX_WORKERD` override (dev/testing escape hatch);
+/// 2. `vb-workerd` sibling of the current executable (dev builds and flat
+///    install layouts), when it exists;
+/// 3. the packaged staged convention `<resource root>/bin/vb-workerd`
+///    (the `resources` sibling layout [`make_paths`] defaults to).
+///
+/// When nothing exists on disk the executable-sibling candidate is returned
+/// so the spawn error names the most plausible location.
+pub fn workerd_path(env: &dyn Env, paths: &Paths) -> PathBuf {
+    if let Some(p) = env.var(ENV_WORKERD) {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
     }
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(WORKERD_BIN)));
+    if let Some(path) = &sibling {
+        if path.exists() {
+            return path.clone();
+        }
+    }
+    let packaged = paths.resource_root().join("bin").join(WORKERD_BIN);
+    if packaged.exists() {
+        return packaged;
+    }
+    sibling.unwrap_or_else(|| PathBuf::from(WORKERD_BIN))
 }
 
 /// A resolved host config: the loaded JSON object, its source path, and the

@@ -1,8 +1,9 @@
-//! The real worker launcher: a [`Spawn`] implementation that detaches a Node
-//! worker process (`client.ts` `spawnWorker`: detached, stdio appended to
-//! `<runtime dir>/worker.log`, sanitized env).
+//! The real worker launcher: a [`Spawn`] implementation that detaches the
+//! native workerd process (`vb-workerd`, the `worker-main.ts` replacement;
+//! oracle `client.ts` `spawnWorker` semantics kept: detached, stdio appended
+//! to `<runtime dir>/worker.log`, sanitized env).
 //!
-//! Tests never construct this — they inject a fake `Spawn` (no Node, no
+//! Tests never construct this — they inject a fake `Spawn` (no workerd, no
 //! QEMU). The launch is fire-and-forget: `spawn_and_connect` proves liveness
 //! by connecting, exactly like the oracle.
 
@@ -11,7 +12,7 @@ use std::process::{Command, Stdio};
 
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
 
-pub struct NodeWorkerSpawn;
+pub struct NativeWorkerSpawn;
 
 /// Pull `--runtime-dir <dir>` out of the built worker argv (the log file and
 /// pidfile live there; the oracle passes the same dir to both).
@@ -22,7 +23,7 @@ fn runtime_dir_from_argv(argv: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
-impl Spawn for NodeWorkerSpawn {
+impl Spawn for NativeWorkerSpawn {
     fn spawn(&self, req: &SpawnRequest<'_>) -> Result<SpawnedWorker, String> {
         let runtime_dir = runtime_dir_from_argv(req.argv)
             .ok_or_else(|| "worker argv is missing --runtime-dir".to_string())?;
@@ -34,7 +35,7 @@ impl Spawn for NodeWorkerSpawn {
             .open(&log_file)
             .map_err(|e| format!("open {log_file}: {e}"))?;
         let log_err = log.try_clone().map_err(|e| format!("clone log: {e}"))?;
-        let child = Command::new(req.node_binary)
+        let child = Command::new(req.worker_binary)
             .args(req.argv)
             .env_clear()
             .envs(req.env.iter().map(|(k, v)| (k, v)))

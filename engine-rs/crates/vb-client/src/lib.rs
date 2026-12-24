@@ -4,9 +4,14 @@
 //! probe → pidfile-nonce auth → `vm.hello` handshake → typed
 //! `vm.get`/`vm.start`/`vm.stop`, the protocol-mismatch escape hatch,
 //! attach/forward; `spawnWorker`/`spawnAndConnect`: worker argv, env
-//! sanitization, Node-binary resolution, startup retry) and the client role
-//! of `sandbox/src/core/mux-rpc.ts` (`RpcClient`: request serialization,
+//! sanitization, startup retry) and the client role of
+//! `sandbox/src/core/mux-rpc.ts` (`RpcClient`: request serialization,
 //! single-line response reads, frozen error handling).
+//!
+//! The spawn target is the **native workerd binary** (`vb-workerd`): the
+//! caller resolves the path and hands it to [`spawn::Spawn`]. The Node-era
+//! `findNodeBinary` mirror stays in [`env`] (characterization-pinned) but is
+//! unused by the spawn path.
 //!
 //! The wire codec, line decoder and session policy live in `vb-rpc`; this
 //! crate is the pure consumer-side state machine over *injected* effects:

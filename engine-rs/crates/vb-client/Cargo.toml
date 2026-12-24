@@ -19,8 +19,8 @@
 # or its lockfile. The RS-07 `unsafe_code = "forbid"` lint is re-declared
 # locally (a standalone workspace cannot inherit the engine-rs lint table).
 #
-# Zero third-party dependencies; path deps on vb-model (VmState) and vb-rpc
-# (RPC codec/line/session types) only.
+# Zero third-party dependencies; path deps on vb-model (domain enums), vb-rpc
+# (RPC codec/line/session types) and vb-transform (VmStatus decode) only.
 [package]
 name = "vb-client"
 version.workspace = true
@@ -35,3 +35,4 @@ workspace = true
 [dependencies]
 vb-model = { path = "../vb-model" }
 vb-rpc = { path = "../vb-rpc" }
+vb-transform = { path = "../vb-transform" }

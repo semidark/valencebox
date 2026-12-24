@@ -5,8 +5,9 @@
 //! shapes explicit so a misbehaving worker surfaces as a typed
 //! `ClientError::UnexpectedResult` instead of a silent misuse.
 
-use vb_model::domain::VmState;
+use vb_model::domain::{FailureKind, StopReason, VmState};
 use vb_rpc::json::Value;
+use vb_transform::state::VmStatus;
 
 /// Frozen method names the client invokes (`worker-main.ts` registry).
 pub const METHOD_HELLO: &str = "vm.hello";
@@ -29,31 +30,62 @@ pub fn parse_vm_state(s: &str) -> Option<VmState> {
     }
 }
 
-/// Result shape of the `vm.get` RPC (`client.ts:142-145`): worker-derived
-/// state plus the status detail object.
+/// Result shape of the `vm.get` RPC (`client.ts:142-145`): the worker-derived
+/// `VmStatus` (`worker-main.ts` `vmGet` returns `deriveState(...)` — a
+/// `state.ts` VmStatus **object**, not a bare string — as `state`) plus the
+/// status detail object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmGetResult {
-    pub state: VmState,
+    pub state: VmStatus,
     pub status: Value,
 }
 
 impl VmGetResult {
     /// Decode a `vm.get` result; `Err(got_json)` when the shape or the
-    /// state string is not what the worker contract promises. A missing
-    /// `status` decodes as `Value::Null` (the oracle's unchecked cast would
-    /// yield `undefined`).
+    /// state string is not what the worker contract promises (the `state`
+    /// key must be an object whose own `state` string is a known `VmState`).
+    /// A missing `status` decodes as `Value::Null` (the oracle's unchecked
+    /// cast would yield `undefined`).
+    ///
+    /// Documented deviation from the oracle: the TS client passes the
+    /// VmStatus through unchecked, so an unknown `reason`/`failure` string
+    /// would survive to the UI there. Our domain enums are closed, so an
+    /// unknown `reason`/`failure` string (or a non-numeric `exitCode`)
+    /// decodes as `None` instead of erroring — the state itself stays
+    /// strict.
     pub fn decode(value: &Value) -> Result<Self, String> {
         let got = value.to_json();
         let Value::Obj(_) = value else {
             return Err(got);
         };
-        let state = value
+        let status_obj = value
+            .get("state")
+            .filter(|v| matches!(v, Value::Obj(_)))
+            .ok_or_else(|| got.clone())?;
+        let state = status_obj
             .get("state")
             .and_then(Value::as_str)
             .and_then(parse_vm_state)
-            .ok_or(got)?;
+            .ok_or_else(|| got.clone())?;
+        let reason = status_obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .and_then(StopReason::parse);
+        let failure = status_obj
+            .get("failure")
+            .and_then(Value::as_str)
+            .and_then(FailureKind::parse);
+        let exit_code = status_obj.get("exitCode").and_then(Value::as_f64);
         let status = value.get("status").cloned().unwrap_or(Value::Null);
-        Ok(Self { state, status })
+        Ok(Self {
+            state: VmStatus {
+                state,
+                reason,
+                failure,
+                exit_code,
+            },
+            status,
+        })
     }
 }
 

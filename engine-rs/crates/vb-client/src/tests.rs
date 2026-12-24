@@ -11,9 +11,11 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use vb_model::domain::VmState;
+use vb_model::domain::{FailureKind, StopReason, VmState};
 use vb_rpc::codec::{RpcClientError, RpcErrorCode};
+use vb_rpc::json::parse;
 use vb_rpc::line::MAX_REQUEST_LINE;
+use vb_transform::state::VmStatus;
 
 use crate::client::{
     parse_mismatch_pid, read_worker_nonce, ClientError, ClientState, ConnectOptions, VmClient,
@@ -21,7 +23,7 @@ use crate::client::{
 use crate::env::{
     resolve_node_binary, sanitize_worker_env, NO_SYSTEM_NODE_ERROR, WORKER_ENV_DENY,
 };
-use crate::methods::{StartAck, StopAck};
+use crate::methods::{StartAck, StopAck, VmGetResult};
 use crate::spawn::{
     build_worker_argv, spawn_and_connect, Spawn, SpawnAndConnectOptions, SpawnedWorker,
     SpawnRequest, WorkerArgs, ATTEMPT_CONNECT_TIMEOUT_MS, LOG_TAIL_LINES,
@@ -78,7 +80,7 @@ enum StreamPlan {
     Raw(Vec<u8>),
 }
 
-/// One recorded spawn: (node_binary, argv, env).
+/// One recorded spawn: (worker_binary, argv, env).
 type SpawnRecord = (String, Vec<String>, Vec<(String, String)>);
 
 #[derive(Default)]
@@ -93,7 +95,7 @@ struct FakeState {
     stream_closes: usize,
     now_ms: u64,
     sleeps: Vec<u64>,
-    /// (node_binary, argv, env) per recorded spawn.
+    /// (worker_binary, argv, env) per recorded spawn.
     spawned: Vec<SpawnRecord>,
     pidfile_reads: Vec<String>,
     tail_calls: Vec<(String, usize)>,
@@ -229,7 +231,7 @@ impl Spawn for FakeSpawn {
             return Err(msg.clone());
         }
         self.st.borrow_mut().spawned.push((
-            req.node_binary.to_string(),
+            req.worker_binary.to_string(),
             req.argv.to_vec(),
             req.env.to_vec(),
         ));
@@ -449,7 +451,7 @@ fn handshake_happy_path_request_bytes() {
         b.stream_plan.push_back(StreamPlan::Response(ok_line(1, HELLO_OK)));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(
             2,
-            r#"{"state":"running","status":{"pid":4321,"accel":"kvm"}}"#,
+            r#"{"state":{"state":"running"},"status":{"pid":4321,"accel":"kvm"}}"#,
         )));
     }
     let mut client = VmClient::connect(
@@ -465,7 +467,15 @@ fn handshake_happy_path_request_bytes() {
     assert!(client.protocol_mismatch().is_none());
 
     let got = client.get().expect("vm.get");
-    assert_eq!(got.state, VmState::Running);
+    assert_eq!(
+        got.state,
+        VmStatus {
+            state: VmState::Running,
+            reason: None,
+            failure: None,
+            exit_code: None,
+        }
+    );
     assert_eq!(got.status.to_json(), r#"{"pid":4321,"accel":"kvm"}"#);
 
     let b = st.borrow();
@@ -494,7 +504,7 @@ fn request_ids_count_up_from_one_per_connection() {
         b.stream_plan.push_back(StreamPlan::Response(ok_line(1, HELLO_OK)));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(
             2,
-            r#"{"state":"stopped","status":{}}"#,
+            r#"{"state":{"state":"stopped"},"status":{}}"#,
         )));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(3, "\"starting\"")));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(4, "\"stopping\"")));
@@ -655,7 +665,7 @@ fn id_mismatch_response_is_rejected() {
     let st = Rc::new(RefCell::new(FakeState::default()));
     let mut client = connected_client(&st);
     st.borrow_mut().stream_plan.push_back(StreamPlan::Response(
-        r#"{"id":9,"ok":true,"result":{"state":"running"}}"#.to_string(),
+        r#"{"id":9,"ok":true,"result":{"state":{"state":"running"}}}"#.to_string(),
     ));
     assert_eq!(
         client.get(),
@@ -826,7 +836,7 @@ fn typed_acks_decode_and_wrong_shapes_refuse() {
         b.stream_plan.push_back(StreamPlan::Response(ok_line(1, HELLO_OK)));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(
             2,
-            r#"{"state":"weird","status":{}}"#,
+            r#"{"state":{"state":"weird"},"status":{}}"#,
         )));
     }
     let mut client = connected_client(&st);
@@ -834,7 +844,7 @@ fn typed_acks_decode_and_wrong_shapes_refuse() {
         client.get(),
         Err(ClientError::UnexpectedResult {
             method: "vm.get".to_string(),
-            got: r#"{"state":"weird","status":{}}"#.to_string(),
+            got: r#"{"state":{"state":"weird"},"status":{}}"#.to_string(),
         })
     );
 
@@ -853,6 +863,96 @@ fn typed_acks_decode_and_wrong_shapes_refuse() {
             got: "42".to_string(),
         })
     );
+}
+
+#[test]
+fn vm_get_decodes_the_nested_vm_status_shape() {
+    // Oracle shape (`worker-main.ts` `vmGet`): `state` is the `deriveState`
+    // VmStatus object, not a bare string.
+    let decode = |text: &str| VmGetResult::decode(&parse(text).expect("json"));
+
+    // Plain state (running): no reason/failure/exitCode.
+    let got = decode(r#"{"state":{"state":"running"},"status":{"pid":7}}"#).expect("running");
+    assert_eq!(
+        got.state,
+        VmStatus {
+            state: VmState::Running,
+            reason: None,
+            failure: None,
+            exit_code: None,
+        }
+    );
+    assert_eq!(got.status.to_json(), r#"{"pid":7}"#);
+
+    // stopped with a recorded reason.
+    let got = decode(
+        r#"{"state":{"state":"stopped","reason":"user-stop"},"status":{}}"#,
+    )
+    .expect("stopped+reason");
+    assert_eq!(
+        got.state,
+        VmStatus {
+            state: VmState::Stopped,
+            reason: Some(StopReason::UserStop),
+            failure: None,
+            exit_code: None,
+        }
+    );
+
+    // failed with failure kind + exit code.
+    let got = decode(
+        r#"{"state":{"state":"failed","failure":"qemu-exit","exitCode":1},"status":{}}"#,
+    )
+    .expect("failed+failure");
+    assert_eq!(
+        got.state,
+        VmStatus {
+            state: VmState::Failed,
+            reason: None,
+            failure: Some(FailureKind::QemuExit),
+            exit_code: Some(1.0),
+        }
+    );
+
+    // Unknown reason/failure strings and a non-numeric exitCode decode as
+    // None (documented deviation: the TS client passes them through, our
+    // enums are closed). The state itself still decodes.
+    let got = decode(
+        r#"{"state":{"state":"failed","failure":"wobble","reason":"ziggy","exitCode":"x"},"status":{}}"#,
+    )
+    .expect("unknown detail tolerated");
+    assert_eq!(
+        got.state,
+        VmStatus {
+            state: VmState::Failed,
+            reason: None,
+            failure: None,
+            exit_code: None,
+        }
+    );
+
+    // A missing `status` decodes as Null (oracle `undefined`).
+    let got = decode(r#"{"state":{"state":"stopping"}}"#).expect("no status");
+    assert_eq!(got.status, vb_rpc::json::Value::Null);
+}
+
+#[test]
+fn vm_get_refuses_non_object_or_unknown_state() {
+    let decode_err = |text: &str| {
+        let value = parse(text).expect("json");
+        VmGetResult::decode(&value).expect_err("must refuse")
+    };
+    // The legacy flat string shape is no longer the wire contract.
+    assert_eq!(decode_err(r#"{"state":"running","status":{}}"#), r#"{"state":"running","status":{}}"#);
+    // Missing `state` entirely.
+    assert_eq!(decode_err(r#"{"status":{}}"#), r#"{"status":{}}"#);
+    // Unknown state string inside the VmStatus object.
+    assert_eq!(
+        decode_err(r#"{"state":{"state":"weird"},"status":{}}"#),
+        r#"{"state":{"state":"weird"},"status":{}}"#
+    );
+    // Non-object result.
+    assert_eq!(decode_err("42"), "42");
 }
 
 // ---- streams, close, reconnect ---------------------------------------------
@@ -915,7 +1015,7 @@ fn reconnect_restarts_ids_at_one() {
         b.stream_plan.push_back(StreamPlan::Response(ok_line(1, HELLO_OK)));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(
             2,
-            r#"{"state":"running","status":{}}"#,
+            r#"{"state":{"state":"running"},"status":{}}"#,
         )));
         b.stream_plan.push_back(StreamPlan::Response(ok_line(1, HELLO_OK)));
     }
@@ -939,10 +1039,7 @@ fn spawn_opts<'a>(
     SpawnAndConnectOptions {
         worker,
         env: env_pairs,
-        node_binary: Some("/usr/bin/node".to_string()),
-        exec_path: "/electron",
-        under_electron: false,
-        windows: false,
+        worker_binary: "/usr/bin/vb-workerd".to_string(),
         build_version: Some("client-1.2.3"),
         op: Some("op-9"),
         connect_timeout_ms: Some(1_000),
@@ -951,7 +1048,6 @@ fn spawn_opts<'a>(
 
 fn worker_args<'a>(runtime_dir: &'a str, op: Option<&'a str>) -> WorkerArgs<'a> {
     WorkerArgs {
-        worker_entry: "dist/core/worker-main.js",
         vm_id: "vm-1",
         state_dir: "/state",
         runtime_dir,
@@ -987,7 +1083,7 @@ fn spawn_and_connect_sanitizes_spawns_and_retries() {
         env(&[("MY_TOKEN", "leak"), ("PATH", "/usr/bin"), ("HOME", "/h")]),
     );
 
-    let client = spawn_and_connect(&spawn, &connector, &clock, &|_: &str| true, &opts)
+    let client = spawn_and_connect(&spawn, &connector, &clock, &opts)
         .expect("worker comes up on the second attempt");
     assert_eq!(client.state(), ClientState::Connected);
 
@@ -1003,12 +1099,12 @@ fn spawn_and_connect_sanitizes_spawns_and_retries() {
             ("/rt".to_string(), ATTEMPT_CONNECT_TIMEOUT_MS),
         ]
     );
-    // The spawn got the resolved Node binary, the exact argv and the
+    // The spawn got the resolved workerd binary, the exact argv and the
     // *sanitized* env (MY_TOKEN stripped).
-    let (node, argv, spawn_env) = &b.spawned[0];
-    assert_eq!(node, "/usr/bin/node");
+    let (worker, argv, spawn_env) = &b.spawned[0];
+    assert_eq!(worker, "/usr/bin/vb-workerd");
     assert_eq!(spawn_env, &env(&[("PATH", "/usr/bin"), ("HOME", "/h")]));
-    assert_eq!(argv[0], "dist/core/worker-main.js");
+    assert_eq!(argv[0], "--vm-id");
     let pv = argv
         .iter()
         .position(|a| a == "--protocol-version")
@@ -1043,7 +1139,7 @@ fn spawn_and_connect_deadline_carries_log_tail() {
     let mut opts = spawn_opts(worker_args("/rt", None), env(&[]));
     opts.connect_timeout_ms = Some(250);
 
-    let err = spawn_and_connect(&spawn, &connector, &clock, &|_: &str| true, &opts)
+    let err = spawn_and_connect(&spawn, &connector, &clock, &opts)
         .expect_err("the budget expires");
     match err {
         ClientError::WorkerDidNotComeUp {
@@ -1083,7 +1179,7 @@ fn spawn_failure_propagates_as_spawn_error() {
     let connector = FakeConnector { st: st.clone() };
     let clock = FakeClock { st: st.clone() };
     let opts = spawn_opts(worker_args("/rt", None), env(&[]));
-    let err = spawn_and_connect(&spawn, &connector, &clock, &|_: &str| true, &opts)
+    let err = spawn_and_connect(&spawn, &connector, &clock, &opts)
         .expect_err("spawn fails");
     assert_eq!(err, ClientError::Spawn("failed to spawn worker".to_string()));
     let b = st.borrow();
@@ -1094,7 +1190,6 @@ fn spawn_failure_propagates_as_spawn_error() {
 #[test]
 fn worker_argv_is_exact() {
     let args = WorkerArgs {
-        worker_entry: "dist/core/worker-main.js",
         vm_id: "vm-1",
         state_dir: "/s",
         runtime_dir: "/r",
@@ -1106,7 +1201,6 @@ fn worker_argv_is_exact() {
     };
     let argv = build_worker_argv(&args);
     let expected: Vec<String> = [
-        "dist/core/worker-main.js",
         "--vm-id",
         "vm-1",
         "--state-dir",
@@ -1134,7 +1228,7 @@ fn worker_argv_is_exact() {
     let args = worker_args("/r", None);
     let argv = build_worker_argv(&args);
     assert!(!argv.contains(&"--op".to_string()));
-    assert_eq!(argv.len(), 15);
+    assert_eq!(argv.len(), 14);
 }
 
 // ---- pidfile nonce parsing ---------------------------------------------------

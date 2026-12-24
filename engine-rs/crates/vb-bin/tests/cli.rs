@@ -1,7 +1,7 @@
 //! End-to-end CLI tests: the whole `run()` pipeline against temp-dir
 //! registry fixtures and a fake worker speaking the real NDJSON RPC codec
-//! over `worker.sock`. No QEMU, no Node, no guest — the fake `Spawn` records
-//! the launch intent and serves the RPC contract in-process.
+//! over `worker.sock`. No QEMU, no workerd, no guest — the fake `Spawn`
+//! records the launch intent and serves the RPC contract in-process.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,7 +15,7 @@ use vb_bin::transport::UnixConnector;
 use vb_bin::{run, RunOutput};
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
 use vb_rpc::codec::{RpcErrorCode, RpcRequest, RpcResponse};
-use vb_rpc::json::Value;
+use vb_rpc::json::{parse, Value};
 
 const NONCE: &str = "test-nonce";
 /// A sha256-hex-shaped base hash (the registry's hash-shape gate).
@@ -127,7 +127,7 @@ impl Fix {
                     "VALENCEBOX_RESOURCES_ROOT".to_string(),
                     self.root.join("resources").display().to_string(),
                 ),
-                ("VALENCEBOX_WORKER_ENTRY".to_string(), "/bin/true".to_string()),
+                ("VALENCEBOX_WORKERD".to_string(), "/bin/true".to_string()),
             ],
             stdin_tty: false,
             exec_path: "/usr/local/bin/vb".to_string(),
@@ -143,19 +143,23 @@ impl Drop for Fix {
 
 // ---- fake worker ----
 
-/// Spawn recorder + in-process RPC server. `spawn` records the worker argv,
-/// writes a pidfile (nonce `test-nonce`, this process' pid) and binds
-/// `worker.sock` in the runtime dir the argv names, serving the frozen
-/// `vm.hello/get/start/stop` contract as bare NDJSON lines.
+/// Spawn recorder + in-process RPC server. `spawn` records the workerd
+/// binary and its argv, writes a pidfile (nonce `test-nonce`, this process'
+/// pid) and binds `worker.sock` in the runtime dir the argv names, serving
+/// the frozen `vm.hello/get/start/stop` contract as bare NDJSON lines.
 #[derive(Clone)]
 struct FakeSpawn {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    calls: Mutex<Vec<Vec<String>>>,
-    /// State the fake reports on `vm.get`.
+    /// (worker_binary, argv) per recorded spawn.
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    /// State string the fake wraps into its `vm.get` VmStatus object.
     get_state: String,
+    /// When set, a raw VmStatus JSON object served on `vm.get` verbatim
+    /// (overrides `get_state`) — for reason/failure/exitCode fixtures.
+    get_status: Option<String>,
     /// `vm.hello` answers `protocol-mismatch` instead of accepting.
     mismatch: AtomicBool,
     worker_up: AtomicBool,
@@ -167,6 +171,20 @@ impl FakeSpawn {
             inner: Arc::new(Inner {
                 calls: Mutex::new(Vec::new()),
                 get_state: get_state.to_string(),
+                get_status: None,
+                mismatch: AtomicBool::new(false),
+                worker_up: AtomicBool::new(true),
+            }),
+        }
+    }
+
+    /// Serve a full VmStatus object (verbatim JSON) on `vm.get`.
+    fn with_vm_status(status_json: &str) -> FakeSpawn {
+        FakeSpawn {
+            inner: Arc::new(Inner {
+                calls: Mutex::new(Vec::new()),
+                get_state: "running".to_string(),
+                get_status: Some(status_json.to_string()),
                 mismatch: AtomicBool::new(false),
                 worker_up: AtomicBool::new(true),
             }),
@@ -179,13 +197,33 @@ impl FakeSpawn {
     }
 
     fn calls(&self) -> Vec<Vec<String>> {
-        self.inner.calls.lock().unwrap().clone()
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, argv)| argv.clone())
+            .collect()
+    }
+
+    fn worker_binaries(&self) -> Vec<String> {
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(binary, _)| binary.clone())
+            .collect()
     }
 }
 
 impl Spawn for FakeSpawn {
     fn spawn(&self, req: &SpawnRequest<'_>) -> Result<SpawnedWorker, String> {
-        self.inner.calls.lock().unwrap().push(req.argv.to_vec());
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .push((req.worker_binary.to_string(), req.argv.to_vec()));
         let runtime_dir = req
             .argv
             .iter()
@@ -290,13 +328,17 @@ fn handle_conn(stream: UnixStream, inner: &Inner, runtime_dir: &str) {
                 }
             }
         }
-        "vm.get" => RpcResponse::ok(
-            req.id,
-            Some(obj(vec![
-                ("state", Value::Str(inner.get_state.clone())),
-                ("status", obj(vec![])),
-            ])),
-        ),
+        "vm.get" => {
+            // Oracle shape: `state` is the deriveState VmStatus object.
+            let status_obj = match &inner.get_status {
+                Some(raw) => parse(raw).unwrap_or(Value::Null),
+                None => obj(vec![("state", Value::Str(inner.get_state.clone()))]),
+            };
+            RpcResponse::ok(
+                req.id,
+                Some(obj(vec![("state", status_obj), ("status", obj(vec![]))])),
+            )
+        }
         "vm.start" => RpcResponse::ok(req.id, Some(Value::Str("starting".to_string()))),
         "vm.stop" => {
             // The worker shutting down: pidfile gone, listener stops.
@@ -322,14 +364,10 @@ fn handle_conn(stream: UnixStream, inner: &Inner, runtime_dir: &str) {
 fn run_with(env: &MapEnv, spawn: &FakeSpawn, argv: &[&str]) -> RunOutput {
     static CONNECTOR: UnixConnector = UnixConnector;
     static CLOCK: SystemClock = SystemClock;
-    fn exec_ok(_: &str) -> bool {
-        true
-    }
     let effects = Effects {
         connector: &CONNECTOR,
         spawn,
         clock: &CLOCK,
-        executable: &exec_ok,
     };
     let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     run(&owned, env, &effects)
@@ -478,11 +516,54 @@ fn start_prints_launch_intent_and_spawns_worker() {
     let calls = spawn.calls();
     assert_eq!(calls.len(), 1);
     let argv = &calls[0];
-    assert!(argv.contains(&"--vm-id".to_string()));
+    assert_eq!(argv[0], "--vm-id", "native workerd takes flags, no script path");
     assert!(argv.contains(&"demo".to_string()));
-    assert!(argv.contains(&"/bin/true".to_string()), "worker entry from env");
+    assert_eq!(
+        spawn.worker_binaries(),
+        vec!["/bin/true".to_string()],
+        "workerd binary from the VALENCEBOX_WORKERD override"
+    );
     // host-config.json was written for the worker.
     assert!(fx.vm_runtime_dir("demo").join("host-config.json").exists());
+}
+
+#[test]
+fn start_renders_failed_status_detail() {
+    // The worker's VmStatus detail must reach the one-liner (oracle
+    // `verbStart` prints `stateLine(g.state)`): failure kind + exit code
+    // render as `failed(qemu-exit code=1)`, not the bare state.
+    let fx = Fix::new("start-failed");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let spawn = FakeSpawn::with_vm_status(
+        r#"{"state":"failed","failure":"qemu-exit","exitCode":1}"#,
+    );
+    let out = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.starts_with("vm 'demo' failed(qemu-exit code=1) — worker started"),
+        "stdout: {out:?}"
+    );
+}
+
+#[test]
+fn ls_renders_stopped_status_with_reason() {
+    // Oracle `verbLs` renders `stateLine(g.state)`: a stopped VmStatus with
+    // a recorded reason prints `stopped(user-stop)`.
+    let fx = Fix::new("ls-reason");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let spawn =
+        FakeSpawn::with_vm_status(r#"{"state":"stopped","reason":"user-stop"}"#);
+    // Start first so the fake worker's socket exists for the ls probe.
+    let started = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(started.code, 0, "stderr: {}", started.stderr);
+    let out = run_with(&fx.env(), &spawn, &["ls"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.contains("demo\tstopped(user-stop)\t"),
+        "stdout: {out:?}"
+    );
 }
 
 #[test]
@@ -658,4 +739,52 @@ fn help_exits_zero() {
     let (_fx, out) = simple(&["help"]);
     assert_eq!(out.code, 0);
     assert!(out.stdout.contains("vb"));
+}
+
+// ---- workerd argv cross-check ----
+
+#[test]
+fn built_worker_argv_parses_with_the_native_workerd_parser() {
+    // The argv `vb-client`'s spawn module builds must be exactly what the
+    // native workerd's own parser accepts (`vb_workerd::args::
+    // parse_worker_argv`, the `worker-main.ts` `parseWorkerArgv` mirror).
+    // Cross-crate check is cycle-free: vb-workerd does not depend on
+    // vb-client or vb-bin (dev-dependency only).
+    use vb_client::spawn::{build_worker_argv, WorkerArgs};
+    let args = WorkerArgs {
+        vm_id: "demo",
+        state_dir: "/state",
+        runtime_dir: "/state/runtime/demo",
+        resource_root: "/res",
+        images_root: "/img",
+        host_config_path: "/state/runtime/demo/host-config.json",
+        op: Some("op-42"),
+        extra_args: vec!["--allow-base-mismatch".to_string()],
+    };
+    let argv = build_worker_argv(&args);
+    let parsed = vb_workerd::args::parse_worker_argv(&argv)
+        .expect("the workerd must accept the client-built argv");
+    assert_eq!(parsed.vm_id, "demo");
+    assert_eq!(parsed.state_dir, "/state");
+    assert_eq!(parsed.runtime_dir, "/state/runtime/demo");
+    assert_eq!(parsed.resource_root, "/res");
+    assert_eq!(parsed.images_root, "/img");
+    assert_eq!(
+        parsed.host_config_path,
+        "/state/runtime/demo/host-config.json"
+    );
+    assert_eq!(parsed.client_protocol_version, vb_rpc::PROTOCOL_VERSION);
+    assert_eq!(parsed.op.as_deref(), Some("op-42"));
+    assert!(parsed.allow_base_mismatch);
+
+    // Without op/extra args the workerd still parses (flags all present).
+    let args = WorkerArgs {
+        op: None,
+        extra_args: vec![],
+        ..args
+    };
+    let parsed = vb_workerd::args::parse_worker_argv(&build_worker_argv(&args))
+        .expect("minimal argv parses");
+    assert_eq!(parsed.op, None);
+    assert!(!parsed.allow_base_mismatch);
 }

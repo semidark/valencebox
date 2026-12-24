@@ -30,19 +30,18 @@ use vb_paths::Paths;
 use vb_registry::registry::{unclean_start_block, OverlayVerdict, Registry, RegistryEntry};
 use vb_registry::RegistryStore;
 use vb_rpc::codec::RpcErrorCode;
+use vb_transform::state::state_line;
 
 use crate::envio::Env;
-use crate::paths::worker_entry_path;
+use crate::paths::workerd_path;
 use crate::store::FsRegistryStore;
 
-/// The injected effects a `Cli` runs on. The binary uses [`Effects::real`];
+/// The injected effects a `Cli` runs on. The binary wires the real adapters;
 /// tests inject a fake worker connector and a recording spawn.
 pub struct Effects<'a> {
     pub connector: &'a dyn Connector,
     pub spawn: &'a dyn Spawn,
     pub clock: &'a dyn Clock,
-    /// Executability probe for Node-binary resolution.
-    pub executable: &'a dyn Fn(&str) -> bool,
 }
 
 /// Map a typed client failure onto the CLI exit-code contract (protocol
@@ -157,7 +156,9 @@ impl<'a> Cli<'a> {
         }
         if let Ok(mut client) = self.connect_vm(&entry.id, 1_500) {
             if let Ok(got) = client.get() {
-                state = got.state.as_str().to_string();
+                // Oracle `verbLs`: `status = g.state` then `stateLine(status)`
+                // — the worker's VmStatus object renders the one-liner.
+                state = state_line(&got.state);
                 if let Some(vb_rpc::json::Value::Arr(conds)) =
                     got.status.get("conditions")
                 {
@@ -421,23 +422,20 @@ impl VmCommand for Cli<'_> {
             }
         }
 
-        // Launch intent: staged worker path + the frozen worker argv. The
-        // real spawn is behind the injected `Spawn` trait.
+        // Launch intent: resolved workerd binary + the frozen worker argv.
+        // The real spawn is behind the injected `Spawn` trait.
         let runtime_dir = self.paths.vm_runtime_dir(id);
         create_dir_0700(&runtime_dir)?;
         let host_config_path = runtime_dir.join("host-config.json");
         std::fs::write(&host_config_path, json_text(&self.cfg))
             .map_err(|e| CliError::generic(format!("{host_config_path:?}: {e}")))?;
-        let worker_entry = worker_entry_path(&self.paths, self.env);
-        let exec_path = self.env.exec_path();
+        let worker_binary = workerd_path(self.env, &self.paths).display().to_string();
         let state_dir = self.state_dir_str();
         let runtime_dir_str = runtime_dir.display().to_string();
         let resource_root = self.paths.resource_root().display().to_string();
         let images_root = self.paths.images_root().display().to_string();
         let host_config_path_str = host_config_path.display().to_string();
-        let worker_entry_str = worker_entry.display().to_string();
         let worker = WorkerArgs {
-            worker_entry: &worker_entry_str,
             vm_id: id,
             state_dir: &state_dir,
             runtime_dir: &runtime_dir_str,
@@ -450,10 +448,7 @@ impl VmCommand for Cli<'_> {
         let opts = SpawnAndConnectOptions {
             worker,
             env: self.env.vars(),
-            node_binary: None,
-            exec_path: &exec_path,
-            under_electron: false,
-            windows: cfg!(windows),
+            worker_binary,
             build_version: Some(env!("CARGO_PKG_VERSION")),
             op: Some(&self.op),
             connect_timeout_ms: None,
@@ -462,15 +457,15 @@ impl VmCommand for Cli<'_> {
             self.effects.spawn,
             self.effects.connector,
             self.effects.clock,
-            self.effects.executable,
             &opts,
         )
         .map_err(client_err)?;
         let got = client.get().map_err(client_err)?;
         client.close();
+        // Oracle `verbStart`: `stateLine(g.state)` on the worker's VmStatus.
         Ok(CommandOutcome::message(format!(
             "vm '{id}' {} — worker started (op={}; poll with 'vb ls')",
-            got.state.as_str(),
+            state_line(&got.state),
             self.op
         )))
     }

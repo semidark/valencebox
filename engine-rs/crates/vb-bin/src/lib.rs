@@ -1,8 +1,8 @@
 //! `vb-bin` — the real `vb` CLI: the effectful outermost layer that turns the
 //! pure `vb-cli` decisions (the `VmCommand` trait) into behavior: a real
 //! filesystem registry (`store`), a real `worker.sock` RPC transport
-//! (`transport`), a real detached-Node worker launcher (`spawn`), and the
-//! env/path/config resolution glue (`envio`, `paths`).
+//! (`transport`), a real detached native workerd launcher (`spawn`, execs
+//! `vb-workerd`), and the env/path/config resolution glue (`envio`, `paths`).
 //!
 //! The binary (`main.rs`) is a three-line shell over [`run`], which returns
 //! captured [`RunOutput`] so the integration tests drive the whole CLI
@@ -59,16 +59,12 @@ impl RunOutput {
 /// `Effects` borrows are `'static`).
 pub fn real_effects() -> Effects<'static> {
     static CONNECTOR: transport::UnixConnector = transport::UnixConnector;
-    static SPAWN: spawn::NodeWorkerSpawn = spawn::NodeWorkerSpawn;
+    static SPAWN: spawn::NativeWorkerSpawn = spawn::NativeWorkerSpawn;
     static CLOCK: envio::SystemClock = envio::SystemClock;
-    fn executable(path: &str) -> bool {
-        envio::is_executable(path)
-    }
     Effects {
         connector: &CONNECTOR,
         spawn: &SPAWN,
         clock: &CLOCK,
-        executable: &executable,
     }
 }
 
