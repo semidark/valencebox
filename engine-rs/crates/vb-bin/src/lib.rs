@@ -27,6 +27,7 @@ pub mod spawn;
 pub mod spec;
 pub mod store;
 pub mod transport;
+pub mod uncertain;
 
 use vb_cli::command::ParsedCommand;
 use vb_cli::dispatch::dispatch;

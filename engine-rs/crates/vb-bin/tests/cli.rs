@@ -6,7 +6,7 @@
 //! intent and serves the RPC contract in-process.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -166,6 +166,8 @@ struct Inner {
     get_status: Option<String>,
     /// `vm.hello` answers `protocol-mismatch` instead of accepting.
     mismatch: AtomicBool,
+    /// `vm.stop` answers but the worker stays up (stop-timeout fixture).
+    stop_sticks: bool,
     worker_up: Arc<AtomicBool>,
 }
 
@@ -177,6 +179,7 @@ impl FakeSpawn {
                 get_state: get_state.to_string(),
                 get_status: None,
                 mismatch: AtomicBool::new(false),
+                stop_sticks: false,
                 worker_up: Arc::new(AtomicBool::new(true)),
             }),
         }
@@ -190,6 +193,22 @@ impl FakeSpawn {
                 get_state: "running".to_string(),
                 get_status: Some(status_json.to_string()),
                 mismatch: AtomicBool::new(false),
+                stop_sticks: false,
+                worker_up: Arc::new(AtomicBool::new(true)),
+            }),
+        }
+    }
+
+    /// `vm.stop` is accepted but the worker never exits: the CLI must exhaust
+    /// its grace window and record stop uncertainty (M6-R1 fixture).
+    fn sticky_stop() -> FakeSpawn {
+        FakeSpawn {
+            inner: Arc::new(Inner {
+                calls: Mutex::new(Vec::new()),
+                get_state: "running".to_string(),
+                get_status: None,
+                mismatch: AtomicBool::new(false),
+                stop_sticks: true,
                 worker_up: Arc::new(AtomicBool::new(true)),
             }),
         }
@@ -328,7 +347,13 @@ fn start_handler() -> MethodHandler {
 
 fn stop_handler(inner: &Inner, runtime_dir: String) -> MethodHandler {
     let worker_up = Arc::clone(&inner.worker_up);
+    let stop_sticks = inner.stop_sticks;
     Arc::new(move |_params, _session| {
+        if stop_sticks {
+            // M6-R1 stop-timeout fixture: the worker accepts the stop but
+            // never goes away, so the CLI must exhaust its grace window.
+            return Ok(Value::Str("stopping".to_string()));
+        }
         // The worker shutting down: pidfile gone, listener drains.
         let _ = std::fs::remove_file(format!("{runtime_dir}/worker.pid"));
         worker_up.store(false, Ordering::SeqCst);
@@ -345,6 +370,34 @@ fn run_with(env: &MapEnv, spawn: &FakeSpawn, argv: &[&str]) -> RunOutput {
         connector: &CONNECTOR,
         spawn,
         clock: &CLOCK,
+    };
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    run(&owned, env, &effects)
+}
+
+/// Clock whose `now_ms` jumps 20 s per call and whose sleeps are instant:
+/// drives the stop-grace timeout path without real waiting.
+struct FastClock(AtomicUsize);
+
+impl FastClock {
+    fn new() -> FastClock {
+        FastClock(AtomicUsize::new(1_000_000))
+    }
+}
+
+impl vb_client::Clock for FastClock {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(20_000, Ordering::SeqCst) as u64
+    }
+    fn sleep_ms(&self, _ms: u64) {}
+}
+
+fn run_with_clock(env: &MapEnv, spawn: &FakeSpawn, clock: &FastClock, argv: &[&str]) -> RunOutput {
+    static CONNECTOR: MuxConnector = MuxConnector;
+    let effects = Effects {
+        connector: &CONNECTOR,
+        spawn,
+        clock,
     };
     let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     run(&owned, env, &effects)
@@ -555,6 +608,136 @@ fn stop_lifecycle_through_fake_worker() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert!(out.stdout.starts_with("vm 'demo' stopped"), "stdout: {out:?}");
     assert!(!fx.vm_runtime_dir("demo").join("worker.pid").exists());
+}
+
+// ---- M6-R1: destructive-op sync gate ----
+
+fn write_last_exit(fx: &Fix, id: &str, json: &str) {
+    let dir = fx.vm_dir(id).join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("last-exit"), json).unwrap();
+}
+
+#[test]
+fn rm_refuses_when_stop_uncertainty_recorded() {
+    let fx = Fix::new("rm-uncertain");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    vb_bin::uncertain::record(
+        &fx.vm_dir("demo"),
+        "stop grace window expired",
+        "2026-12-24T00:00:00Z",
+    )
+    .unwrap();
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(&fx.env(), &spawn, &["rm", "demo", "--yes"]);
+    assert_eq!(out.code, 1, "stdout: {out:?}");
+    assert!(
+        out.stderr.contains("final guest-edit sync is unconfirmed"),
+        "stderr: {out:?}"
+    );
+    assert!(fx.vm_dir("demo").exists(), "VM dir must be preserved");
+}
+
+#[test]
+fn rm_force_after_uncertain_sync_deletes() {
+    let fx = Fix::new("rm-uncertain-force");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    vb_bin::uncertain::record(
+        &fx.vm_dir("demo"),
+        "the worker died without a clean stop",
+        "2026-12-24T00:00:00Z",
+    )
+    .unwrap();
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(&fx.env(), &spawn, &["rm", "demo", "--yes", "--force-after-uncertain-sync"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(!fx.vm_dir("demo").exists());
+}
+
+#[test]
+fn rm_refuses_after_failed_last_exit() {
+    let fx = Fix::new("rm-failed");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    write_last_exit(
+        &fx,
+        "demo",
+        r#"{"kind":"failed","failure":"qemu-exit","exitCode":1,"at":"2026-12-24T00:00:00Z"}"#,
+    );
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(&fx.env(), &spawn, &["rm", "demo", "--yes"]);
+    assert_eq!(out.code, 1, "stdout: {out:?}");
+    assert!(
+        out.stderr.contains("the last worker run failed"),
+        "stderr: {out:?}"
+    );
+    assert!(fx.vm_dir("demo").exists(), "VM dir must be preserved");
+}
+
+#[test]
+fn rm_refuses_after_unclean_stopped_last_exit() {
+    let fx = Fix::new("rm-crash");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    write_last_exit(
+        &fx,
+        "demo",
+        r#"{"kind":"stopped","reason":"worker-crash","at":"2026-12-24T00:00:00Z"}"#,
+    );
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(&fx.env(), &spawn, &["rm", "demo", "--yes"]);
+    assert_eq!(out.code, 1, "stdout: {out:?}");
+    assert!(
+        out.stderr.contains("the worker died without a clean stop"),
+        "stderr: {out:?}"
+    );
+}
+
+#[test]
+fn stop_timeout_records_uncertainty() {
+    let fx = Fix::new("stop-timeout");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let spawn = FakeSpawn::sticky_stop();
+    let started = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(started.code, 0, "stderr: {}", started.stderr);
+    let clock = FastClock::new();
+    let out = run_with_clock(&fx.env(), &spawn, &clock, &["stop", "demo"]);
+    assert_eq!(out.code, 1, "stdout: {out:?}");
+    assert!(
+        // The fake worker has no live QEMU process, so the derived state is
+        // `starting`; the point is that any non-terminal state times out.
+        out.stderr.contains("still starting after stop grace window"),
+        "stderr: {out:?}"
+    );
+    assert!(
+        vb_bin::uncertain::read(&fx.vm_dir("demo")).is_some(),
+        "stop timeout must record stop uncertainty"
+    );
+}
+
+#[test]
+fn clean_stop_clears_uncertainty_marker() {
+    let fx = Fix::new("stop-clear");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let spawn = FakeSpawn::new("running");
+    let started = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(started.code, 0, "stderr: {}", started.stderr);
+    vb_bin::uncertain::record(
+        &fx.vm_dir("demo"),
+        "stop grace window expired",
+        "2026-12-24T00:00:00Z",
+    )
+    .unwrap();
+    let out = run_with(&fx.env(), &spawn, &["stop", "demo"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        vb_bin::uncertain::read(&fx.vm_dir("demo")).is_none(),
+        "a clean stop must clear the marker"
+    );
 }
 
 // ---- ssh ----

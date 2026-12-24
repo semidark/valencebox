@@ -9,7 +9,7 @@
 //! console) fail closed with an explicit gap message instead of half-doing
 //! the work.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use vb_cli::command::{
     AttachCommand, CreateCommand, DoctorCommand, LogsCommand, LsCommand, ParsedCommand,
@@ -35,6 +35,7 @@ use vb_transform::state::state_line;
 use crate::envio::Env;
 use crate::paths::workerd_path;
 use crate::store::FsRegistryStore;
+use crate::uncertain;
 
 /// The injected effects a `Cli` runs on. The binary wires the real adapters;
 /// tests inject a fake worker connector and a recording spawn.
@@ -208,10 +209,80 @@ impl<'a> Cli<'a> {
     /// Best-effort graceful stop used by `rm --force` / `rebuild --force`
     /// (the oracle's `gracefulStop`; failures are tolerated — `destroy`
     /// still kills through the store).
-    fn stop_best_effort(&self, id: &str) {
-        if let Ok(mut client) = self.connect_vm(id, 3_000) {
-            let _ = client.stop();
+    /// `<vm dir>` for M6-R1 marker files (same dir as `meta.json`/`state/`).
+    fn vm_dir(&self, id: &str) -> PathBuf {
+        self.store.vm_dir(id)
+    }
+
+    /// Persist that the final guest→host sync is unconfirmed (M6-R1).
+    fn record_uncertain(&self, id: &str, reason: &str) {
+        let _ = uncertain::record(&self.vm_dir(id), reason, &crate::envio::now_iso());
+    }
+
+    /// M6-R1: the VM's persisted spec grace (`meta.json` → `spec.stopGraceMs`)
+    /// drives stop waits, not the current host config value.
+    fn effective_stop_grace_ms(&self, entry: &RegistryEntry) -> u64 {
+        entry
+            .meta
+            .as_ref()
+            .and_then(|m| m.spec.get("stopGraceMs"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as u64)
+            .unwrap_or(self.stop_grace_ms)
+    }
+
+    /// M6-R1: why a destructive verb must refuse for this (not-running) VM,
+    /// if it must. A recorded marker wins; otherwise the derived state itself
+    /// must positively prove a clean last shutdown.
+    fn sync_uncertainty(&self, id: &str) -> Option<String> {
+        if let Some(reason) = uncertain::read(&self.vm_dir(id)) {
+            return Some(format!("a previous stop attempt recorded unconfirmed sync ({reason})"));
+        }
+        uncertain::status_uncertainty(&self.status_entry(id).ok()?.status)
+    }
+
+    /// M6-R1: ask the worker for a clean stop and WAIT for a terminal state,
+    /// so the guest's shutdown flush is proven to have run. `Err(detail)`
+    /// when the final sync could not be confirmed (unreachable worker, RPC
+    /// failure, failed exit, or grace-window timeout).
+    fn stop_and_verify(&mut self, id: &str) -> Result<(), String> {
+        let entry = self.status_entry(id).map_err(|e| e.message)?;
+        let mut client = self.connect_vm(id, 3_000).map_err(|_| {
+            format!(
+                "the worker is unreachable while the vm is {} — a clean stop cannot be requested",
+                entry.status.state.as_str()
+            )
+        })?;
+        if let Err(err) = client.stop() {
             client.close();
+            return Err(format!("the stop request failed ({err})"));
+        }
+        let deadline =
+            self.effects.clock.now_ms() + self.effective_stop_grace_ms(&entry) + 15_000;
+        loop {
+            let entry = self.status_entry(id).map_err(|e| e.message)?;
+            if matches!(
+                entry.status.state,
+                VmState::Stopped | VmState::Failed
+            ) {
+                client.close();
+                return match uncertain::status_uncertainty(&entry.status) {
+                    None => {
+                        uncertain::clear(&self.vm_dir(id));
+                        Ok(())
+                    }
+                    Some(detail) => Err(detail),
+                };
+            }
+            if self.effects.clock.now_ms() > deadline {
+                client.close();
+                return Err(format!(
+                    "still {} after the stop grace window",
+                    entry.status.state.as_str()
+                ));
+            }
+            self.effects.clock.sleep_ms(500);
         }
     }
 
@@ -604,6 +675,7 @@ impl VmCommand for Cli<'_> {
 
     fn stop(&mut self, cmd: &StopCommand) -> Result<CommandOutcome, CliError> {
         let id = cmd.id.as_str();
+        let entry = self.status_entry(id)?;
         let mut client = match self.connect_vm(id, 3_000) {
             Ok(client) => client,
             // No-op contract: stopping a stopped VM succeeds.
@@ -611,10 +683,14 @@ impl VmCommand for Cli<'_> {
         };
         if let Err(err) = client.stop() {
             client.close();
+            self.record_uncertain(id, "the stop request failed before the worker accepted it");
             return Err(client_err(err));
         }
         // Wait out the stop grace so scripts can sequence on `vb stop`.
-        let deadline = self.effects.clock.now_ms() + self.stop_grace_ms + 15_000;
+        // M6-R1: the VM's persisted spec grace drives the wait.
+        let deadline = self.effects.clock.now_ms()
+            + self.effective_stop_grace_ms(&entry)
+            + 15_000;
         loop {
             let entry = self.status_entry(id)?;
             if matches!(
@@ -622,6 +698,13 @@ impl VmCommand for Cli<'_> {
                 VmState::Stopped | VmState::Failed
             ) {
                 client.close();
+                // M6-R1: a clean terminal stop proves the guest flush ran
+                // (clear any older marker); anything else records the
+                // uncertainty for the destructive-verb gate.
+                match uncertain::status_uncertainty(&entry.status) {
+                    None => uncertain::clear(&self.vm_dir(id)),
+                    Some(detail) => self.record_uncertain(id, &detail),
+                }
                 return Ok(CommandOutcome::message(format!(
                     "vm '{id}' {}",
                     entry.status.state_line()
@@ -629,6 +712,13 @@ impl VmCommand for Cli<'_> {
             }
             if self.effects.clock.now_ms() > deadline {
                 client.close();
+                self.record_uncertain(
+                    id,
+                    &format!(
+                        "still {} after the stop grace window",
+                        entry.status.state.as_str()
+                    ),
+                );
                 return Err(CliError::generic(format!(
                     "vm '{id}' still {} after stop grace window",
                     entry.status.state.as_str()
@@ -751,6 +841,10 @@ impl VmCommand for Cli<'_> {
             ),
             cmd.yes,
         )?;
+        // Gap (documented): re-materialization is not implemented yet, so
+        // nothing is destroyed here and the M6-R1 sync gate is not reached.
+        // When rebuild lands, it MUST apply the same `sync_uncertainty` /
+        // `stop_and_verify` refusal as `rm` (the workspace disk is discarded).
         Err(CliError::generic(
             "rebuild: overlay/workspace re-materialization (qemu-img) is not implemented in the Rust CLI yet — use the TypeScript CLI",
         ))
@@ -776,6 +870,15 @@ impl VmCommand for Cli<'_> {
         if running && !cmd.force {
             return Err(messages::refuse_remove_running(id, entry.status.state.as_str()));
         }
+        // M6-R1: a VM that is not running may still carry unconfirmed sync
+        // from its last run (crash, reap, failed exit, earlier bad stop).
+        if !running {
+            if let Some(detail) = self.sync_uncertainty(id) {
+                if !cmd.force_after_uncertain_sync {
+                    return Err(messages::refuse_uncertain_sync(id, &detail));
+                }
+            }
+        }
         self.confirm(
             &format!(
                 "delete vm '{id}'? The VM dir and its disks are removed; the host workspace '{workspace}' is NOT touched{}",
@@ -784,7 +887,15 @@ impl VmCommand for Cli<'_> {
             cmd.yes,
         )?;
         if running {
-            self.stop_best_effort(id);
+            // M6-R1: the forced stop must be VERIFIED (guest flush proven);
+            // an uncertain stop is recorded and refuses unless the separate
+            // --force-after-uncertain-sync override was given.
+            if let Err(detail) = self.stop_and_verify(id) {
+                self.record_uncertain(id, &detail);
+                if !cmd.force_after_uncertain_sync {
+                    return Err(messages::refuse_uncertain_sync(id, &detail));
+                }
+            }
         }
         self.registry().destroy(id, true).map_err(registry_err)?;
         Ok(CommandOutcome::message(format!(

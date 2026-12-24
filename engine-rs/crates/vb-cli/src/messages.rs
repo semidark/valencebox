@@ -56,6 +56,17 @@ pub fn refuse_remove_running(id: &str, state: &str) -> CliError {
     )
 }
 
+/// M6-R1 destructive-op data preservation refusal (exit 1). The last shutdown
+/// path could not confirm the final guest→host sync, so the workspace disk may
+/// hold the only copy of recent guest edits; the VM dir (and its recoverable
+/// disks) stay untouched until an explicit override.
+pub fn refuse_uncertain_sync(id: &str, detail: &str) -> CliError {
+    CliError::generic(format!(
+        "vm '{id}': {detail}; the final guest-edit sync is unconfirmed and the workspace disk may hold unsynced edits. \
+         Refusing to destroy (VM dir preserved). Establish a clean stop first, or override with --force-after-uncertain-sync"
+    ))
+}
+
 /// The `ssh` state gate — `vb.ts` `verbSsh`: "start it first" (exit 1).
 pub fn refuse_not_running(id: &str, state_line: &str) -> CliError {
     CliError::generic(format!("vm '{id}' is {state_line} — start it first"))

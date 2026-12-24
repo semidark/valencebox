@@ -169,6 +169,9 @@ pub struct RebuildCommand {
     pub yes: bool,
     /// `--force`: allow rebuild of a running VM (stops it first).
     pub force: bool,
+    /// `--force-after-uncertain-sync` (M6-R1): proceed despite an unconfirmed
+    /// final guest-edit sync (the workspace disk may hold unsynced edits).
+    pub force_after_uncertain_sync: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +181,9 @@ pub struct RmCommand {
     pub yes: bool,
     /// `--force`: allow deletion of a running VM (stops it first).
     pub force: bool,
+    /// `--force-after-uncertain-sync` (M6-R1): proceed despite an unconfirmed
+    /// final guest-edit sync (the workspace disk may hold unsynced edits).
+    pub force_after_uncertain_sync: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,12 +262,14 @@ impl ParsedCommand {
                 globals,
                 yes: a.yes(),
                 force: a.has("force"),
+                force_after_uncertain_sync: a.has("force-after-uncertain-sync"),
             })),
             Verb::Rm => Ok(ParsedCommand::Rm(RmCommand {
                 id: required_id(a)?,
                 globals,
                 yes: a.yes(),
                 force: a.has("force"),
+                force_after_uncertain_sync: a.has("force-after-uncertain-sync"),
             })),
             Verb::Doctor => Ok(ParsedCommand::Doctor(DoctorCommand {
                 globals,

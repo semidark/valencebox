@@ -30,13 +30,14 @@ use crate::exit::CliError;
 /// Flags that never take a value (`vb.ts` `Args.BOOL_FLAGS`). A bool flag is
 /// always registered as [`FlagValue::Bool(true)`], even when a bare token
 /// follows it.
-pub const BOOL_FLAGS: [&str; 6] = [
+pub const BOOL_FLAGS: [&str; 7] = [
     "yes",
     "follow",
     "repair",
     "allow-base-mismatch",
     "allow-unclean",
     "force",
+    "force-after-uncertain-sync",
 ];
 
 /// The value registered for one `--flag` occurrence. Mirrors the polymorphic
