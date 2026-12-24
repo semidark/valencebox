@@ -663,7 +663,7 @@
         }
       ],
       "expectedMarkers": [
-        "test result: ok. 12 passed; 0 failed; 0 ignored",
+        "test result: ok. 16 passed; 0 failed; 0 ignored",
         "test result: ok."
       ],
       "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",

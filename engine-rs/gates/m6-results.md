@@ -68,3 +68,26 @@ M6-R1 behavior additionally verified live against the disposable smoke VM
   marker recording with a sticky fake worker and fast clock, clean-stop
   clearing).
 
+## Post-review fix-wave re-run — 2026-12-24
+
+Engine under test: branch `plan/rust-rewrite` at `10acf90` (review fix wave:
+H1–H5 highs + Mediums + Low/Info findings from `engine-rs/review/REVIEW-2026-12-24.md`,
+commits `73c3249`…`f6867a0`, `65675ca`…`9107dce`, `efe5d27`, `b8d1a89`,
+`46f6a88`, `b8b63bc`, `10acf90`; `vb-bin`/`vb-workerd`/`vb-share-*` release
+binaries rebuilt at `10acf90`). Same manifest and host (Linux x86-64, KVM),
+disposable evidence under `/tmp/opencode/vb-accept-m6/evidence`.
+
+**Result: 17/17 PASS.**
+
+- `share-store-disk` marker updated: the `vb-share-fs` suite grew 12 → 16
+  tests during the fix wave (H2 collection mtimes, M5 deep-tree walks,
+  M6 backslash-on-unix segments, W5-F6 tmp-prefix consistency), and the
+  count-bearing marker is fail-closed by design
+  (gates/README.md "Known hazards" #1). The manifest pin now reads
+  `test result: ok. 16 passed; 0 failed; 0 ignored`; re-run PASS.
+- All 16 other gates re-ran PASS unchanged.
+- Workspace suite at `10acf90`: **1451 passed / 0 failed / 0 ignored**
+  (baseline 1403 + 48 new regression tests from the fix wave);
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- No live registry touched: gates use disposable scratch state dirs only.
+
