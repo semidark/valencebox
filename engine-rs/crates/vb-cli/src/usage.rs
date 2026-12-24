@@ -25,10 +25,11 @@ pub fn exit_codes_legend() -> String {
     )
 }
 
-/// The full help text — byte-for-byte compatible with `vb.ts` `help()`
-/// (verified against the oracle template line-by-line). Ends with a single
-/// trailing newline: print it without adding another (the TS `console.log`
-/// appends exactly one).
+/// The full help text — `vb.ts` `help()` shape plus one deliberate
+/// deviation: the M6-R1 data-preservation note (the Rust CLI supersedes the
+/// TS `gracefulStop` shortcut, so the override flag must be discoverable).
+/// Ends with a single trailing newline: print it without adding another (the
+/// TS `console.log` appends exactly one).
 pub fn help_text() -> String {
     format!(
         "vb — ValenceBox CLI\n\
@@ -47,6 +48,10 @@ pub fn help_text() -> String {
          \x20 rebuild <id> [--yes]                 discard overlay + workspace disk, re-materialize\n\
          \x20 rm <id> [--yes]                      delete the VM (host workspace is NEVER touched)\n\
          \x20 doctor [--repair]                    reconcile + integrity pass\n\
+         \n\
+         data preservation\n\
+         \x20 rm/rebuild refuse when the last stop could not confirm the final\n\
+         \x20 guest→host sync; override with --force-after-uncertain-sync\n\
          \n\
          global flags\n\
          \x20 --state-dir <dir> --runtime-dir <dir> --resources-root <dir> --images-root <dir>\n\
@@ -71,6 +76,7 @@ mod tests {
         assert!(h.contains("--egress none|allowlist:h1,h2"));
         assert!(h.contains("--config <file>   --yes"));
         assert!(h.contains("exit codes"));
+        assert!(h.contains("--force-after-uncertain-sync"));
         assert!(h.contains("0 ok/no-op · 1 error · 2 base-hash mismatch · 3 free-disk floor"));
         assert!(h.contains("4 workspace conflict/nested · 5 already running · 6 protocol-version mismatch"));
     }

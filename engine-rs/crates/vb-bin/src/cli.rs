@@ -221,10 +221,9 @@ impl<'a> Cli<'a> {
 
     /// M6-R1: the VM's persisted spec grace (`meta.json` → `spec.stopGraceMs`)
     /// drives stop waits, not the current host config value.
-    fn effective_stop_grace_ms(&self, entry: &RegistryEntry) -> u64 {
+    fn effective_stop_grace_ms(&self, entry: Option<&RegistryEntry>) -> u64 {
         entry
-            .meta
-            .as_ref()
+            .and_then(|e| e.meta.as_ref())
             .and_then(|m| m.spec.get("stopGraceMs"))
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -258,8 +257,9 @@ impl<'a> Cli<'a> {
             client.close();
             return Err(format!("the stop request failed ({err})"));
         }
-        let deadline =
-            self.effects.clock.now_ms() + self.effective_stop_grace_ms(&entry) + 15_000;
+        let deadline = self.effects.clock.now_ms()
+            + self.effective_stop_grace_ms(Some(&entry))
+            + 15_000;
         loop {
             let entry = self.status_entry(id).map_err(|e| e.message)?;
             if matches!(
@@ -675,7 +675,9 @@ impl VmCommand for Cli<'_> {
 
     fn stop(&mut self, cmd: &StopCommand) -> Result<CommandOutcome, CliError> {
         let id = cmd.id.as_str();
-        let entry = self.status_entry(id)?;
+        // Non-fatal: the no-op contract below must hold even for unknown or
+        // invalid ids (the oracle only asks the worker, never the registry).
+        let entry = self.status_entry(id).ok();
         let mut client = match self.connect_vm(id, 3_000) {
             Ok(client) => client,
             // No-op contract: stopping a stopped VM succeeds.
@@ -689,7 +691,7 @@ impl VmCommand for Cli<'_> {
         // Wait out the stop grace so scripts can sequence on `vb stop`.
         // M6-R1: the VM's persisted spec grace drives the wait.
         let deadline = self.effects.clock.now_ms()
-            + self.effective_stop_grace_ms(&entry)
+            + self.effective_stop_grace_ms(entry.as_ref())
             + 15_000;
         loop {
             let entry = self.status_entry(id)?;

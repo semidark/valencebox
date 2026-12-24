@@ -525,6 +525,12 @@ fn stop_noop_is_exit_0() {
     let out = run_with(&fx.env(), &spawn, &["stop", "demo"]);
     assert_eq!(out.code, 0);
     assert_eq!(out.stdout, "vm 'demo' not running (no-op)\n");
+    // Unknown ids keep the no-op contract (the oracle never consults the
+    // registry before the connect attempt). Invalid ids are rejected earlier,
+    // at parse time (pinned `invalid vm id` contract).
+    let out = run_with(&fx.env(), &spawn, &["stop", "ghost"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "vm 'ghost' not running (no-op)\n");
 }
 
 // ---- start / stop lifecycle ----
