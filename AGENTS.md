@@ -256,9 +256,17 @@ only by the Electron shell.
   skips host filtering (including deny rules). Authentication and nonempty
   `allowPorts` checks still apply; `allowAll` bypasses host filtering only.
 - Configuration must be strict JSON. The annotated `jsonc` example below is
-  explanatory: remove comments before saving it. Loading is **fail-closed**:
-  invalid JSON, unknown keys, or dropped knobs abort startup with a clear
-  error (they are never silently discarded).
+  explanatory: remove comments before saving it. Loading is **fail-closed** in a
+  defined scope: invalid JSON, a non-object document, a non-object `egress` block
+  or a non-array `portForwards` abort startup with the file path (and JSON
+  position) in the message; the dropped knobs `egress.listenPort`,
+  `egress.listenHost` and `egress.enforce` are rejected with removal messages; and
+  `protocol: "udp"` port forwards are rejected. Unknown keys are **not**
+  blanket-rejected: top-level unknown keys are ignored (by the TS loader and by
+  the Rust port alike), the native Rust runtime additionally rejects any
+  unrecognized key inside the `egress` object when the worker starts (stricter
+  than the TS oracle, which ignores it), and unrecognized keys inside a
+  `portForwards` entry are simply not read.
   This placeholder-free example enables host policy without provisioning secrets:
 
   ```jsonc

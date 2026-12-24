@@ -1,12 +1,10 @@
 # vb-serial-io — tokio transport adapter for the QEMU serial chardev (host
 # side of the serial console: guest output bytes in, host input bytes out).
 #
-# Standalone package by design (same pattern as vb-mux-io): the engine-rs
-# workspace manifest is NOT modified for this crate. An empty `[workspace]`
-# table (below) detaches this directory from engine-rs so building/testing
-# here cannot touch engine-rs/Cargo.toml or its lockfile. vb-serial is
-# consumed by path; it remains a member of the engine-rs workspace and builds
-# standalone as a path dependency.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so `cargo build`/`cargo test`
+# here resolve the engine-rs workspace and share its lockfile. vb-serial is
+# consumed by path.
 #
 # Listen-vs-dial decision (evidence, not convention): `vb-qemu/src/args.rs`
 # emits the serial chardev as `-serial unix:<path>,server,nowait` /

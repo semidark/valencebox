@@ -7,10 +7,9 @@
 # `sandbox/src/core/vm-instance.ts` and the target names in
 # `sandbox/guest/guest-mux/src/main.rs` + `sandbox/docs/mux-protocol.md`.
 #
-# Standalone package by design (same pattern as vb-mux-io): the engine-rs
-# workspace manifest is NOT modified; the empty `[workspace]` table below
-# detaches this directory so building/testing here cannot touch engine-rs
-# Cargo.toml or its lockfile.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so `cargo build`/`cargo test`
+# here resolve the engine-rs workspace and share its lockfile.
 #
 # Dependencies (RUST-STANDARDS.md RS-11; tokio pinned =1.55.0 per the spike
 # floor, feature-minimal with default-features = false):

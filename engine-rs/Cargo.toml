@@ -1,13 +1,22 @@
-# ValenceBox Rust core — M1 workspace (PLAN.md M1 row).
+# ValenceBox Rust core — engine-rs workspace (PLAN.md M1..M6).
 #
-# This is a deliberate, minimal zero-dependency scaffold. Dependency/crate
-# selection is deferred to a separately authorized, official-doc-verified spike
-# (ARCHITECTURE.md §8); nothing here pulls a third-party crate.
+# This is a deliberate, minimal dependency scaffold. Selection was made by the
+# separately authorized, official-doc-verified spike (ARCHITECTURE.md §8,
+# docs/rewrite/spike-dependencies.md), and the third-party surface is exactly
+# two pinned choices: `tokio = "=1.55.0"` (feature-minimal) in the 13 I/O
+# adapter crates, and `sha2 = "0.10"` in vb-hash for the SHA-256 digest both
+# TS oracles use. No other member pulls a third-party crate; the pure crates
+# are std or no_std + alloc.
 #
 # Static configuration is deliberately small per PLAN.md M1 ("actual compiler
 # and lint configuration" that can actually be run and proven):
-#   - crate-level `#![forbid(unsafe_code)]` (RS-07) is declared in every member
-#     AND re-enforced here at workspace level via [lints] (RUST-STANDARDS.rs).
+#   - `unsafe_code = "forbid"` (RS-07) is enforced HERE at workspace level via
+#     [workspace.lints]; members opt in with `[lints] workspace = true` (37 do;
+#     vb-egress and vb-hash declare the same forbid locally). Most members also
+#     re-declare `#![forbid(unsafe_code)]` at crate level, but the workspace
+#     lint is the gate. One documented exception: vb-qemu-proc declares the lint
+#     locally as `warn` so its single kill(2) FFI wrapper (src/signal.rs) is the
+#     audit surface (rationale in that crate's Cargo.toml and src/lib.rs).
 #   - `rust-version` pins the MSRV to the verified 1.93.1 toolchain.
 # No clippy::pedantic / CI / advisory / license gate is configured here because
 # none of those can be run and proven in this session; enabling unrun checks

@@ -35,12 +35,10 @@
 #   - Spawn must run inside a tokio runtime context (Linux + `rt` uses a
 #     pidfd reaper + PollEvented, which need the io driver).
 #
-# Standalone package by design (same pattern as vb-mux-svc/vb-serial-io):
-# the engine-rs workspace manifest is NOT modified; the empty `[workspace]`
-# table below detaches this directory so building/testing here cannot touch
-# engine-rs/Cargo.toml or its lockfile. vb-qemu is consumed by path; it
-# remains a member of the engine-rs workspace and builds standalone as a
-# path dependency.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so `cargo build`/`cargo test`
+# here resolve the engine-rs workspace and share its lockfile (same shape as
+# vb-mux-svc/vb-serial-io). vb-qemu is consumed by path.
 #
 # Dependencies (RS-11 justification; docs/rewrite/spike-dependencies.md):
 #   - tokio = "=1.55.0" (spike pin §3.1/§9), `default-features = false`:

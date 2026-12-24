@@ -6,7 +6,11 @@ confinement, or a claim that all hardening work is complete. Source and test fil
 were inspected for this docs-only update. `test:unit`, `test:share`, and
 `test:egress` passed, as did `tsc --noEmit -p .`. No integration tests, builds,
 UI tests, or VM boots were run. Passing those suites does not validate the
-uncovered guarantees discussed below. Paths are relative to `sandbox/`.
+uncovered guarantees discussed below. Paths are relative to `sandbox/`. Unless a
+bullet says otherwise, every claim here is about this TypeScript implementation;
+the native Rust rewrite in `../engine-rs/` is a separate implementation, and
+where a capability is TypeScript-only that is called out explicitly (see
+“MITM and credentials”).
 
 ## Filesystem boundary and renderer
 
@@ -127,6 +131,22 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`.
   outer HTTP request is limited when the limit is two.
 
 ## MITM and credentials
+
+**Scope of this section: everything below describes the TypeScript implementation
+in `sandbox/` (the behavioral oracle). The native Rust runtime (`engine-rs/`)
+does NOT implement MITM TLS interception or secret injection.** There is no CA or
+leaf-certificate generation crate in `engine-rs`; the pure proxy layer exposes
+the MITM seam (`engine-rs/crates/vb-proxy/src/mitm.rs`), but the only production
+leaf provider is `NoMitm`, which refuses (`vb-egress-io/src/server.rs`), and the
+worker's HTTPS path answers 501 (`vb-egress-io/src/session.rs`). The worker also
+builds its proxy with `enable_mitm: false` and an empty secret list
+(`vb-egress-io/src/server.rs`, `vb-workerd/src/main.rs` `proxy_secrets: None`),
+so `enableMitm: true` and nonempty `secrets` in `sandbox.config.json` never
+intercepted anything on a native-runtime VM. Per the 2026-12-24 review resolution
+(`engine-rs/review/REVIEW-2026-12-24.md`, H1/R3), the native runtime rejects
+`enableMitm: true` and nonempty `secrets` at config load (fail-closed) instead of
+accepting a silently inert knob. The bullets below are statements about the
+TypeScript code in `sandbox/`, not about `engine-rs`.
 
 - **Optional CONNECT interception uses a persistent CA.** With
   `enableMitm: true`, CONNECT to a declared secret host is TLS-terminated;
