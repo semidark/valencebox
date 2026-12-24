@@ -89,16 +89,30 @@ impl DiskStore {
     }
 
     /// Map a [`StorePath`] to its host path: validate every segment at the
-    /// boundary (traversal/separator/NUL segments are refused), join one
-    /// component per segment, then assert the containment invariant.
+    /// boundary (traversal/separator/NUL segments and the reserved temp
+    /// namespace are refused), join one component per segment, then assert
+    /// the containment invariant.
     fn host_path(&self, path: &StorePath) -> Result<PathBuf, StoreError> {
         let mut host = self.root.clone();
         for segment in path.segments() {
+            // `\` is a legal filename character on unix (M6/W5-F4: refusing
+            // it made such host files invisible/unsyncable — list showed
+            // them, stat/append skipped); on Windows it is the path
+            // separator and stays refused.
+            let backslash_forbidden = cfg!(windows) && segment.contains('\\');
+            // TMP_PREFIX is a reserved namespace (W5-F6): atomic-write
+            // publish works inside it, and anything there is never a
+            // resource. The boundary refuses it for every operation, so
+            // hide-or-show is consistent (list already filtered; pointer
+            // reads/stat would have disagreed with listing, and unison
+            // would delete the invisible files).
+            let tmp_reserved = segment.starts_with(TMP_PREFIX);
             if segment.is_empty()
                 || segment == "."
                 || segment == ".."
                 || segment.contains('/')
-                || segment.contains('\\')
+                || backslash_forbidden
+                || tmp_reserved
                 || segment.contains('\0')
             {
                 return Err(StoreError::Forbidden);
@@ -765,12 +779,23 @@ mod tests {
     fn traversal_shaped_segments_are_refused_at_the_boundary() {
         let tmp = TempDir::new("boundary");
         let mut store = DiskStore::new(tmp.path().to_path_buf());
+        // `\` is a path separator on Windows only (M6/W5-F4): refused there,
+        // legal on unix (see backslash_segments_are_legal_on_unix).
+        #[cfg(windows)]
         let bad_paths = [
             vec!["..".to_string(), "escape.txt".to_string()],
             vec!["/etc/passwd".to_string()],
             vec![String::new()],
             vec![".".to_string()],
             vec!["a\\b".to_string()],
+            vec!["nul\0segment".to_string()],
+        ];
+        #[cfg(not(windows))]
+        let bad_paths = [
+            vec!["..".to_string(), "escape.txt".to_string()],
+            vec!["/etc/passwd".to_string()],
+            vec![String::new()],
+            vec![".".to_string()],
             vec!["nul\0segment".to_string()],
         ];
         for bad in bad_paths {
@@ -783,6 +808,60 @@ mod tests {
         }
         // Nothing was created anywhere.
         assert_eq!(store.list(&StorePath::root()), Ok(vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backslash_segments_are_legal_on_unix() {
+        // M6/W5-F4: `\` is an ordinary filename character on unix; refusing
+        // it made such host files invisible/unsyncable (list showed them,
+        // stat/append skipped). The boundary now accepts them end to end:
+        // write, stat, list, overwrite and delete all work on the real name.
+        let tmp = TempDir::new("backslash");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let path = sp(&["a\\b"]);
+        store.write_file(&path, b"ok").expect("write");
+        assert_eq!(store.kind(&path), Some(EntryKind::File));
+        assert_eq!(store.read(&path).expect("read").as_slice(), b"ok");
+        assert_eq!(store.list(&StorePath::root()), Ok(vec![sp(&["a\\b"])]));
+        store.write_file(&path, b"ok2").expect("overwrite");
+        assert_eq!(store.read(&path).expect("re-read"), b"ok2");
+        store.delete(&path).expect("delete");
+        assert_eq!(store.kind(&path), None);
+        assert!(!tmp.path().join("a\\b").exists(), "host file removed");
+    }
+
+    #[test]
+    fn tmp_prefixed_names_are_hidden_and_refused_uniformly() {
+        // W5-F6: the TMP_PREFIX namespace is reserved for atomic-write
+        // publish; entries there are never resources. list() filters them
+        // and every other operation — pointer reads, stat, write, mkcol,
+        // delete — is refused at the boundary, so hide-or-show can never
+        // disagree (the old code hid them from list while pointer ops still
+        // reached them, and unison would delete the invisible files).
+        let tmp = TempDir::new("tmp-prefix");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let litter = format!("{TMP_PREFIX}junk-1-2");
+        std::fs::write(tmp.path().join(&litter), b"litter").expect("host litter");
+        let litter = litter.as_str();
+
+        let path = sp(&[litter]);
+        // Never a resource: invisible…
+        assert_eq!(store.list(&StorePath::root()), Ok(vec![]));
+        assert_eq!(store.kind(&path), None);
+        // …and unreachable by any pointer operation.
+        assert_eq!(store.read(&path), Err(StoreError::Forbidden));
+        assert_eq!(store.write_file(&path, b"x"), Err(StoreError::Forbidden));
+        assert_eq!(store.mkcol(&path), Err(StoreError::Forbidden));
+        assert_eq!(store.delete(&path), Err(StoreError::Forbidden));
+        assert_eq!(store.list(&path), Err(StoreError::Forbidden));
+        // Deeper segments under the namespace are equally refused.
+        let deeper = sp(&[litter, "nested.txt"]);
+        assert_eq!(store.kind(&deeper), None);
+        assert_eq!(store.read(&deeper), Err(StoreError::Forbidden));
+        assert_eq!(store.delete(&deeper), Err(StoreError::Forbidden));
+        // The litter file survives (nothing was published over it).
+        assert!(tmp.path().join(litter).exists());
     }
 
     #[test]
