@@ -75,6 +75,6 @@ cargo test --manifest-path crates/vb-share/Cargo.toml
 cargo clippy --manifest-path crates/vb-share/Cargo.toml --all-targets
 ```
 
-(From `engine-rs/`. The crate is currently a standalone workspace root — see
-the integration note in `Cargo.toml` for flipping it to workspace inheritance
-when the root members list is updated.)
+(From `engine-rs/`. The crate is a normal workspace member (listed in the
+root `members` list; no standalone `[workspace]` table), so these commands are
+equivalent to `cargo test -p vb-share`.)

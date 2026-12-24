@@ -2,8 +2,8 @@
 
 Deterministic evidence model for the skip-aware required-gate
 specification in `docs/rewrite/PLAN.md` §4, consumed by the M6
-complete-core adoption gates. Standalone crate (own empty `[workspace]`
-table; `engine-rs/Cargo.toml` is not modified). Zero third-party
+complete-core adoption gates. Workspace member of `engine-rs` (listed in
+the root `members` list; no standalone `[workspace]` table). Zero third-party
 dependencies — std only.
 
 ## What it contains

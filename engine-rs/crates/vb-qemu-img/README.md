@@ -35,7 +35,9 @@ also covers unopenable files; exit 3 leaks) — both fail closed.
 
 ## Dependencies
 
-Standalone crate (empty `[workspace]`; engine-rs/Cargo.toml untouched).
+Workspace member of `engine-rs` (listed in the root `members` list; no
+standalone `[workspace]` table). Third-party surface (RS-11): `tokio =
+"=1.55.0"`.
 `tokio = "=1.55.0"` pinned exactly (spike §3.1 ADOPT, §8.1 `tokio::process`
 ADOPT, §9 advisory pins), features `rt, process, io-util, time, macros`.
 `vb-model` (path) for the JSON value parser.

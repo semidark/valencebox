@@ -63,9 +63,9 @@ Free defaults are also exposed directly:
 
 ## Dependencies
 
-None. `std` only (OS-native path types, ARCHITECTURE.md §7). Standalone
-package: its own (empty) `[workspace]` table means this crate never joins or
-touches `engine-rs/Cargo.toml` / its lockfile. RS-07: `unsafe_code` forbidden.
+None. `std` only (OS-native path types, ARCHITECTURE.md §7). Workspace member
+of `engine-rs` (listed in the root `members` list; no standalone `[workspace]`
+table). RS-07: `unsafe_code` forbidden.
 
 ## Residual gaps
 

@@ -6,8 +6,9 @@ combined output into an evidence dir **before any cleanup**, builds one
 `vb_accept::RunReport` per gate, and delegates every disposition to
 `vb_accept::decide()` — the runner never re-invents disposition rules.
 
-Standalone package (like `vb-mux-svc`): the `engine-rs` workspace manifest is
-not modified; the empty `[workspace]` table detaches this directory.
+Workspace member of `engine-rs` (listed in the root `members` list; no
+standalone `[workspace]` table). Third-party surface (RS-11): `tokio =
+"=1.55.0"`.
 
 ## Flow per gate
 

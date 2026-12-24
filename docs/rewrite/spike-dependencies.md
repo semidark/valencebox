@@ -16,8 +16,10 @@
 
 Current workspace state (verified):
 
-- `engine-rs/` workspace: 22 members, edition 2021, `rust-version = "1.93.1"`, workspace-level `[lints.rust] unsafe_code = "forbid"` (RS-07 enforcement), `license = "UNLICENSED"` placeholder.
-- **Exactly one third-party dependency exists today:** `sha2 = "0.10"` in `crates/vb-hash`, which is deliberately detached from the workspace (empty `[workspace]`) so its build cannot touch the workspace manifest or lockfile (RS-11 boundary).
+- `engine-rs/` workspace: 22 members at spike date, edition 2021, `rust-version = "1.93.1"`, workspace-level `[lints.rust] unsafe_code = "forbid"` (RS-07 enforcement), `license = "UNLICENSED"` placeholder.
+- **One third-party dependency existed at spike date:** `sha2 = "0.10"` in `crates/vb-hash`, then deliberately detached from the workspace (empty `[workspace]`) so its build could not touch the workspace manifest or lockfile (RS-11 boundary).
+
+**Status update (2026-12-24, post-M6):** the workspace now has 40 members, and the adopted third-party surface is `tokio = "=1.55.0"` (feature-minimal) in 13 I/O adapter crates plus `sha2 = "0.10"` in `vb-hash`; `vb-hash` is a normal workspace member (no standalone `[workspace]` table). The §11 recommendations below remain the adopted decisions; the rustls/rcgen TLS stack (§6, §11) is **not yet locked into any manifest** — it is the authorized path for the MITM/secret-injection port.
 - Pure crates (`vb-model`, `vb-transform`, `vb-egress`, `vb-share`, `vb-webdav`, `vb-sharefs`, `vb-proxy`, `vb-mux`, `vb-qemu`, `vb-config`, …) are transport-independent state machines with injected seams; any runtime/TLS/IO dependency introduced below lands **only** in worker-services/entry layers (`vb-worker`, `vb-cli`, IO adapters) — RS-11 justification is per-dependency and must respect this split.
 - Standard constraints that shape every choice: RS-04 (explicit cancellation/deadlines), RS-05 (bounded queues), RS-07 (host crates forbid unsafe; dependency-level unsafe/C is inventory, not prohibition), RS-08 (policy-before-dial stays in the pure layer; no TLS secrets in Debug output), RS-11 (lockfile + per-dependency justification).
 - One worker per VM (single owner of each QEMU child); control sockets are lock-or-claim resources; the guest is frozen Ubuntu 24.04 with `davfs2` (HTTP/1.1 WebDAV) and its own OpenSSL for trust verification.
@@ -134,7 +136,7 @@ Current workspace state (verified):
 
 ## 7. Family 5 — Hashing (settled in-repo; re-audited)
 
-- **Decision recorded:** `vb-hash` with `sha2 = "0.10"` — the workspace's only third-party dependency, in a deliberately detached standalone package (empty `[workspace]`; RS-11 justification documented in its manifest header). SHA-256 is the hash primitive both TS oracles use (`crypto.createHash("sha256")`); API (`Sha256::new/update/finalize` over `Digest`) verified via docs.rs during M1. Hex encoding, JSON parsing, key ordering, number formatting, escaping are hand-rolled (see §4).
+- **Decision recorded:** `vb-hash` with `sha2 = "0.10"` — the workspace's only third-party dependency at spike date, then in a deliberately detached standalone package (empty `[workspace]`; RS-11 justification documented in its manifest header; since adopted as a normal workspace member). SHA-256 is the hash primitive both TS oracles use (`crypto.createHash("sha256")`); API (`Sha256::new/update/finalize` over `Digest`) verified via docs.rs during M1. Hex encoding, JSON parsing, key ordering, number formatting, escaping are hand-rolled (see §4).
 - **Advisory re-audit (new this pass):** sha2 has exactly one advisory-db entry — RUSTSEC-2021-0100 (AVX2 backend miscomputed long-message digests; affects **0.9.7 only**, patched ≥0.9.8). The 0.10 pin is **unaffected**. No advisories found for `digest`/`crypto-common`/`subtle`/`block-buffer` in the database at spike date (`subtle` appears only as a rustls transitive, zero entries).
 - **Upgrade candidate:** sha2 0.11.3 exists (MIT OR Apache-2.0, MSRV 1.88) — API churn with no compatibility gain for byte-exact oracle work; the existing fixture suite pins behavior. **Defer** any 0.10→0.11 move; it is not a spike blocker.
 - **Unsafe / reproducibility / release:** sha2 is pure Rust (no C); zero unsafe; trivially reproducible. No release impact.
@@ -225,7 +227,7 @@ This report is desk verification. Each spike below gets an owner at implementati
 | HTTP | Keep hand-rolled on tokio | (none new; tokio-util optional hold) | hyper hold; tiny-http/axum rejected |
 | WebDAV/XML | Keep hand-rolled vb-webdav | (none new) | quick-xml/roxmltree hold (pins noted); serde-xml-rs rejected |
 | TLS/X.509 | Adopt rustls stack | rustls 0.23.49, tokio-rustls 0.26.6, rcgen 0.14.12, rustls-pemfile 2.2.0 | openssl rejected; 0.24 hold; aws-lc/ring alignment = spike build matrix |
-| Hashing | Keep in-repo vb-hash | sha2 0.10 (only current dep) | settled; only advisory affects 0.9.7; 0.11 upgrade deferred |
+| Hashing | Keep in-repo vb-hash | sha2 0.10 (only dep at spike date) | settled; only advisory affects 0.9.7; 0.11 upgrade deferred |
 | Process/pipes | Adopt tokio process/unix/named-pipe | tokio (same pin) | third-party pipe crates rejected; std unix-socket + windows-sys hold |
 
 No dependency is added to any manifest by this report. Locking happens in the first implementation PR per RS-11, with the §9 pins and the §10 spike gates respected.

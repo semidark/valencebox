@@ -15,9 +15,10 @@ Scope and layering (`hash-boundary.md` §6): every function in this crate is
 **pure / in-memory**. Reading file bytes (including multi-GB qcow2 streaming),
 manifest loading and path resolution belong to the engine/worker I/O layer,
 which feeds these functions. The crate owns **nothing outside
-`engine-rs/crates/vb-hash/`** and is a standalone package (its own
-`Cargo.toml` declares an empty `[workspace]`), so it does not touch the
-`engine-rs` workspace manifest or its lockfile.
+`engine-rs/crates/vb-hash/`**; it is a normal `engine-rs` workspace member
+(listed in the root `members` list; no standalone `[workspace]` table) and its
+only third-party dependency is `sha2 = "0.10"` (RS-11 justification in its
+manifest header).
 
 ## API
 

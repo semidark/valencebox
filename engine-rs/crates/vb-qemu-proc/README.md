@@ -6,8 +6,9 @@ Adapter that runs the **staged QEMU binary as a managed child process**
 `docs/rewrite/worker-entry-design.md` §3 "QEMU child" row: spawn,
 kill-group on stop, exit-watch → stopped/failed).
 
-Standalone crate (empty `[workspace]`): building/testing here never
-touches `engine-rs/Cargo.toml` or its lockfile.
+Workspace member of `engine-rs` (listed in the root `members` list; no
+standalone `[workspace]` table). Third-party surface (RS-11): `tokio =
+"=1.55.0"`.
 
 ## What it does
 
