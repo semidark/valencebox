@@ -30,7 +30,14 @@
 #     timeouts, peek deadline, shutdown grace), `macros` (`select!`).
 #   - vb-egress / vb-proxy / vb-model — the pure policy decisions, the
 #     session/service state machine and the domain enums this crate adapts.
-#     No other third-party crates.
+#   - The four workspace-pinned TLS/X.509 crates (rustls, tokio-rustls,
+#     rcgen, rustls-pemfile) — the MITM interception + upstream
+#     re-encryption codec. They are used ONLY in this I/O crate's
+#     `certs`/`mitm` modules; the pure crates stay dependency-free (RS-11).
+#     See the `[workspace.dependencies]` comment in engine-rs/Cargo.toml for
+#     the per-crate rationale and exact pins.
+#   - vb-hash — `sha256_hex` for the leaf-cert cache key (TS
+#     `crypto.createHash("sha256").update(normalizedHost)`).
 [package]
 name = "vb-egress-io"
 version.workspace = true
@@ -44,6 +51,11 @@ tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "io-util", 
 vb-model = { path = "../vb-model" }
 vb-egress = { path = "../vb-egress" }
 vb-proxy = { path = "../vb-proxy" }
+vb-hash = { path = "../vb-hash" }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 [lints]
 workspace = true

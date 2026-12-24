@@ -2,6 +2,12 @@
 //! (guest-role frames via `vb-mux`'s codec, mirroring what `vb-client`'s
 //! wire expectations encode: `vm.hello` handshake, one NDJSON line per
 //! `rpc` stream, `attach`/`fwd:<port>` OPEN targets).
+//!
+//! The suite drives the POSIX `worker.sock` shape (AF_UNIX listeners); the
+//! win32 pipe transport is exercised by the win32 integration gates, not
+//! here, so the whole module is unix-only (mirrors the `server`/`pipe` cfg
+//! split in `lib.rs`).
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;

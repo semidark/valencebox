@@ -28,6 +28,15 @@
 #   - vb-qmp (path) — the QMP session state machine the self-tests drive
 #     against the fake's QMP surface (and which the vb-workerd integration
 #     tests will reuse the same way).
+#   - vb-rpc (path) — the fake control-plane worker's wire contract
+#     (`ServerConfig`, the `vm.hello` params/result codec, `ATTACH_TARGET`,
+#     the `RpcSession` method-handler type): the fake serves the real RPC
+#     codec, it does not re-implement it.
+#   - vb-rpc-io (path) — the real `ControlServer`/`ControlServerOptions`
+#     (host-role mux channel + `RpcServer` session per connection) the fake
+#     worker runs on `worker.sock`, so tests exercise the production
+#     transport (same server the native workerd and the vb-bin CLI tests
+#     use).
 [package]
 name = "vb-workerd-testkit"
 version.workspace = true
@@ -40,6 +49,8 @@ description = "Fake QEMU + fake guest (QMP server, guest-role mux channel, seria
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 vb-mux = { path = "../vb-mux" }
 vb-qmp = { path = "../vb-qmp" }
+vb-rpc = { path = "../vb-rpc" }
+vb-rpc-io = { path = "../vb-rpc-io" }
 
 [lints]
 workspace = true

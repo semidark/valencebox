@@ -39,11 +39,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fake_worker;
 mod json;
 mod mux;
 mod qmp;
 mod serial;
 mod supervisor;
+
+pub use fake_worker::{FakeWorker, BUSY_MESSAGE, FAKE_PID, NONCE};
 
 use std::io;
 use std::path::PathBuf;

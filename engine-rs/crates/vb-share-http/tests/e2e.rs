@@ -499,6 +499,94 @@ async fn options_is_200_without_auth() {
     assert_eq!(resp.status, 200);
 }
 
+// ---- OPTIONS: the davfs2 mount gate (oracle parity) ----
+//
+// The header set below is the deployed oracle's exact OPTIONS answer, cited
+// from `nephele/dist/Methods/OPTIONS.js` (status 200 + `response.set` of
+// Cache-Control / Date / Allow / DAV / Content-Length) with the
+// `sandbox/src/core/http-share.ts` adapter config: `locks: "disallow"` makes
+// `@nephele/adapter-file-system/dist/Adapter.js` `getComplianceClasses`
+// return `[]`, so `DAV` is `1, 3` (NOT `1, 3, 2`) and `Allow` carries no
+// LOCK/UNLOCK (OPTIONS.js adds them only with class 2). Verified live by
+// probing that exact config; the missing headers were the blocker found in
+// `engine-rs/review/EVIDENCE-2026-12-24-h2.md` §2 — davfs2 1.7.0 aborts the
+// mount ("the server does not support WebDAV") unless the DAV header
+// advertises class 1.
+
+/// The oracle's OPTIONS `Allow` list (locks-disallow variant).
+const ORACLE_OPTIONS_ALLOW: &str =
+    "OPTIONS, GET, HEAD, POST, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH";
+
+/// Assert the wire response carries the oracle's OPTIONS 200 header set.
+fn assert_oracle_options_headers(resp: &ParsedResponse, context: &str) {
+    assert_eq!(resp.status, 200, "OPTIONS {context}");
+    assert_eq!(resp.header("DAV"), Some("1, 3"), "{context}");
+    assert_eq!(resp.header("Allow"), Some(ORACLE_OPTIONS_ALLOW), "{context}");
+    assert_eq!(resp.header("Cache-Control"), Some("max-age=604800"), "{context}");
+    assert_eq!(resp.header("Content-Length"), Some("0"), "{context}");
+    assert!(resp.body.is_empty(), "{context}: OPTIONS body is empty");
+    // Date: the oracle's `new Date().toUTCString()` IMF-fixdate shape.
+    let date = resp.header("Date").expect("the oracle sends Date");
+    assert_eq!(date.len(), "Sun, 06 Nov 1994 08:49:37 GMT".len(), "{date}");
+    assert!(date.ends_with(" GMT"), "{date}");
+}
+
+#[tokio::test]
+async fn options_advertises_dav_class_1_for_davfs2() {
+    let (addr, _server) = spawn_server().await;
+    // Unauthenticated: davfs2 probes before it has credentials (exempt).
+    let resp = one_shot(addr, &raw("OPTIONS", "/", None, &[])).await;
+    assert_oracle_options_headers(&resp, "/");
+    // davfs2's actual check (neon `dav_get_class`): parse the DAV header
+    // into a class bitmask and require class 1 — without it, mount.davfs
+    // refuses to mount at all.
+    let classes: Vec<u8> = resp
+        .header("DAV")
+        .expect("DAV")
+        .split(',')
+        .filter_map(|token| token.trim().parse::<u8>().ok())
+        .collect();
+    assert!(classes.contains(&1), "davfs2 requires DAV class 1, got {:?}", resp.header("DAV"));
+    // davfs2 also reads Allow for write capability (neon `dav_allows`).
+    let methods: Vec<&str> = resp.header("Allow").expect("Allow").split(',').map(str::trim).collect();
+    for required in ["OPTIONS", "GET", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "PROPFIND", "PROPPATCH"] {
+        assert!(methods.contains(&required), "Allow must advertise {required}");
+    }
+    // LOCK/UNLOCK are NOT advertised (the oracle's adapter has locks
+    // disallowed — advertising class 2 without lock support would be a lie).
+    assert!(!methods.contains(&"LOCK") && !methods.contains(&"UNLOCK"), "locks disallowed");
+}
+
+#[tokio::test]
+async fn options_on_any_path_advertises_the_same_headers() {
+    // The oracle's OPTIONS never touches the resource: root, collection,
+    // file and missing targets all answer the identical 200 set (probed
+    // against the deployed config).
+    let (addr, _server) = spawn_server().await;
+    assert_eq!(one_shot(addr, &authed("MKCOL", "/dir", &[])).await.status, 201);
+    assert_eq!(one_shot(addr, &authed("PUT", "/dir/f.txt", b"x")).await.status, 201);
+    for target in ["/", "/dir", "/dir/", "/dir/f.txt", "/missing"] {
+        let resp = one_shot(addr, &raw("OPTIONS", target, None, &[])).await;
+        assert_oracle_options_headers(&resp, target);
+    }
+}
+
+#[tokio::test]
+async fn options_star_advertises_nothing_and_stays_auth_exempt() {
+    // The oracle's express never routes `OPTIONS *` (every nephele route is
+    // `/{*splat}`, requiring a leading `/`), so it answers a plain 404
+    // ("Cannot OPTIONS *") with NO DAV/Allow headers — probed. The native
+    // server keeps its documented fail-closed 400 for non-origin-form
+    // targets (`vb-share::path::PathError::NotAbsolutePath`); the parity
+    // property is that `*` gets no compliance advertisement, and the OPTIONS
+    // auth exemption still applies (400, never 401).
+    let (addr, _server) = spawn_server().await;
+    let resp = one_shot(addr, &raw("OPTIONS", "*", None, &[])).await;
+    assert_eq!(resp.status, 400, "fail-closed non-origin-form (oracle: express 404)");
+    assert_eq!(resp.header("DAV"), None, "`*` must not advertise DAV");
+    assert_eq!(resp.header("Allow"), None, "`*` must not advertise Allow");
+}
+
 // ---- codec / connection behavior ----
 
 #[tokio::test]

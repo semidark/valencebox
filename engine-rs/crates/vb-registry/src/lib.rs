@@ -32,9 +32,10 @@
 //   - Create artifact building (qemu-img overlay/workspace, cloud-init seed,
 //     atomic directory publish) stays with the adapter; `Registry::create`
 //     owns validation + the `VmMeta` decision only.
-//   - `rebuild` (base upgrade adoption, generation bump, file-by-file
-//     replace) is not ported here; it is mostly adapter file choreography
-//     over the same decisions.
+//   - `rebuild`'s meta decision (`Registry::rebuild_meta`: generation bump
+//     + adopted base hash) lives here; the file choreography (base
+//     re-import, qemu-img overlay/workspace, seed regen, atomic replace)
+//     stays with the CLI adapter over the same decisions.
 //   - QEMU process discovery itself (the `QemuProcess` producer) is a gap:
 //     reconcile classifies whatever the store reports.
 #![no_std]
@@ -49,8 +50,8 @@ pub mod store;
 
 pub use meta::{GuestArch, MetaError, VmMeta, META_SCHEMA_VERSION};
 pub use registry::{
-    unclean_start_block, Registry, RegistryEntry, RegistryError, ReconcileClassification,
-    BOOT_NEVER, DEFAULT_WORKSPACE_MB,
+    unclean_start_block, rebuild_meta, Registry, RegistryEntry, RegistryError,
+    ReconcileClassification, BOOT_NEVER, DEFAULT_WORKSPACE_MB,
 };
 pub use state::{
     derive_state, format_last_exit, is_terminal_state, is_worker_state, parse_last_exit,

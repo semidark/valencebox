@@ -36,6 +36,7 @@ fn base_cfg() -> ProxyConfig {
         rate_limit_per_min: 0,
         dial_timeout: Duration::from_secs(5),
         copy_chunk: 64 * 1024,
+        ..Default::default()
     }
 }
 

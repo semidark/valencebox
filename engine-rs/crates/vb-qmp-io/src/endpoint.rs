@@ -10,6 +10,7 @@
 //! `cfg(unix)`-gated).
 
 use std::fmt;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 /// Where the QMP control socket lives.

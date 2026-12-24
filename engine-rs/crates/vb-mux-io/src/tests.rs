@@ -2,18 +2,25 @@
 //! in-process Unix and TCP listeners, driven through the public
 //! [`Transport`] API.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
-use vb_mux::{Event as MuxEvent, Frame, MuxChannel, Role};
+#[cfg(unix)]
+use vb_mux::Frame;
+use vb_mux::{Event as MuxEvent, MuxChannel, Role};
 
 use crate::address::{Address, Socket};
+#[cfg(unix)]
 use crate::error::Error;
 use crate::transport::{Retry, SessionEnd, Transport, TransportEvent, TransportOptions};
 
@@ -34,8 +41,10 @@ fn accept_all() -> impl FnMut(&str) -> Option<String> + Send + 'static {
     |_| None
 }
 
+#[cfg(unix)]
 static SOCK_SEQ: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(unix)]
 fn temp_sock_path() -> PathBuf {
     let n = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("vbmxio-{}", std::process::id()));
@@ -48,10 +57,12 @@ fn temp_sock_path() -> PathBuf {
 // -- fake guest peer -------------------------------------------------------
 
 enum GuestCmd {
+    #[cfg(unix)]
     Open {
         target: String,
         reply: oneshot::Sender<Option<u32>>,
     },
+    #[cfg(unix)]
     Write {
         id: u32,
         data: Vec<u8>,
@@ -62,6 +73,7 @@ enum GuestCmd {
         max: usize,
         reply: oneshot::Sender<Vec<u8>>,
     },
+    #[cfg(unix)]
     Fin {
         id: u32,
     },
@@ -91,6 +103,7 @@ impl FakeGuest {
         rx.await.expect("guest read reply")
     }
 
+    #[cfg(unix)]
     async fn write(&mut self, id: u32, data: &[u8]) -> usize {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -104,6 +117,7 @@ impl FakeGuest {
         rx.await.expect("guest write reply")
     }
 
+    #[cfg(unix)]
     async fn open(&mut self, target: &str) -> u32 {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -116,6 +130,7 @@ impl FakeGuest {
         rx.await.expect("guest open reply").expect("guest ready")
     }
 
+    #[cfg(unix)]
     async fn fin(&mut self, id: u32) {
         self.cmd_tx
             .send(GuestCmd::Fin { id })
@@ -213,15 +228,18 @@ async fn guest_pump(
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
+                    #[cfg(unix)]
                     GuestCmd::Open { target, reply } => {
                         let _ = reply.send(ch.open_stream(&target));
                     }
+                    #[cfg(unix)]
                     GuestCmd::Write { id, data, reply } => {
                         let _ = reply.send(ch.stream_write(id, &data));
                     }
                     GuestCmd::Read { id, max, reply } => {
                         let _ = reply.send(ch.stream_read(id, max));
                     }
+                    #[cfg(unix)]
                     GuestCmd::Fin { id } => ch.stream_fin(id),
                 }
                 if !guest_flush(&mut ch, &out_tx, &ev_tx).await {
@@ -235,6 +253,7 @@ async fn guest_pump(
 /// Unix listener that spawns a fake guest per accepted connection; each
 /// connection's handle is delivered on the returned receiver (reconnect
 /// tests consume one handle per connection).
+#[cfg(unix)]
 async fn fake_guest_unix(path: &Path) -> mpsc::Receiver<FakeGuest> {
     let listener = UnixListener::bind(path).expect("bind unix listener");
     let (tx, rx) = mpsc::channel(8);
@@ -264,6 +283,7 @@ async fn fake_guest_tcp() -> (std::net::SocketAddr, mpsc::Receiver<FakeGuest>) {
 
 /// Unix listener whose guest sends HELLO then discards everything (never
 /// answers PING): drives the host liveness timeout.
+#[cfg(unix)]
 async fn silent_guest_unix(path: &Path) {
     let listener = UnixListener::bind(path).expect("bind unix listener");
     tokio::spawn(async move {
@@ -311,6 +331,7 @@ async fn wait_event(t: &mut Transport, want: impl Fn(&TransportEvent) -> bool) -
 }
 
 /// Drain `want` bytes from a host stream, polling until complete.
+#[cfg(unix)]
 async fn read_exact(t: &mut Transport, id: u32, want: usize) -> Vec<u8> {
     let mut got = Vec::new();
     while got.len() < want {
@@ -339,6 +360,7 @@ async fn guest_read_exact(g: &mut FakeGuest, id: u32, want: usize) -> Vec<u8> {
 
 // -- tests -----------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unix_roundtrip_fifo_fin_and_shutdown() {
     let path = temp_sock_path();
@@ -419,6 +441,7 @@ async fn tcp_roundtrip_matches_unix_shape() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn incoming_open_accept_and_refuse() {
     let path = temp_sock_path();
@@ -447,6 +470,7 @@ async fn incoming_open_accept_and_refuse() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reconnects_after_peer_drop() {
     let path = temp_sock_path();
@@ -478,6 +502,7 @@ async fn reconnects_after_peer_drop() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn liveness_ticks_drive_ping_and_timeout() {
     let path = temp_sock_path();
@@ -500,6 +525,7 @@ async fn liveness_ticks_drive_ping_and_timeout() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn connect_budget_and_not_ready_commands() {
     let path = temp_sock_path();
@@ -534,6 +560,7 @@ async fn connect_budget_and_not_ready_commands() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn frame_codec_is_the_only_framer() {
     // The adapter never invents framing: a raw HELLO written by a plain

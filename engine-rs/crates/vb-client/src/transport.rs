@@ -12,6 +12,7 @@
 //! `Display` reproduces `client.ts:202,208` verbatim.
 
 use std::fmt;
+use std::time::Duration;
 
 /// What the caller wants before a connect attempt can be made.
 ///
@@ -86,6 +87,14 @@ pub trait ByteStream {
     /// Read into `buf`; `Ok(0)` means end-of-stream (the oracle's `end`
     /// event → "rpc stream closed without response").
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError>;
+
+    /// Override this stream's read budget after opening. `None` (the
+    /// default for long-lived bridges) blocks until data, EOF or
+    /// connection death; `Some(d)` makes `read` give up after `d` with
+    /// `NoResponse` so the caller can interleave other work (e.g. the
+    /// attach pump polling stdin) and safely retry. Implementations
+    /// without a pollable read may ignore this.
+    fn set_read_deadline(&mut self, _deadline: Option<Duration>) {}
 
     /// Destroy the stream (the oracle's `finally { stream.destroy() }`).
     fn close(&mut self);

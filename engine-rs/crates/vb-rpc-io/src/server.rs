@@ -12,21 +12,32 @@
 //! watch/oneshot sends, `std::sync::mpsc` completion channels) so no thread
 //! ever blocks on another runtime's context.
 //!
-//! win32 gap: the TS oracle serves the identical protocol over named pipes
-//! on Windows (`worker.sock` maps to `\\.\pipe\...`); named-pipe support is
-//! not implemented here — this crate is Unix-socket only.
+//! win32: the TS oracle serves the identical protocol over named pipes on
+//! Windows (`worker.sock` maps to `\\.\pipe\valencebox-<scope16>-<name>`).
+//! [`PipeServerThread`](crate::PipeServerThread) (cfg `windows`, `pipe.rs`)
+//! is the win32 twin of this accept path: same [`ControlServerOptions`] and
+//! the same [`ControlServerHandle`] shutdown/drain contract, hosted on a
+//! dedicated pipe thread (a named-pipe handle is bound to one runtime's I/O
+//! driver for life, so win32 connections share the accept thread's runtime
+//! instead of getting per-connection threads). Everything below is the
+//! POSIX (`UnixListener`) path.
 
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::net::UnixListener;
 use tokio::sync::watch;
+
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 
 use vb_mux::PING_INTERVAL_MS;
 use vb_rpc::ServerConfig;
 
+#[cfg(unix)]
 use crate::connection::{self, ConnSettings, OnRequestFn, StreamHandlerFn};
+#[cfg(not(unix))]
+use crate::connection::{ConnSettings, OnRequestFn, StreamHandlerFn};
 use crate::error::Error;
 use crate::methods::MethodRegistry;
 
@@ -69,11 +80,31 @@ impl ControlServerOptions {
             cmd_timeout: Duration::from_secs(30),
         }
     }
+
+    /// Fold into the per-server settings shared by every connection. Used
+    /// by the POSIX path ([`ControlServer::spawn`]) and the win32 path
+    /// ([`crate::PipeServerThread::serve`]) alike, so both transports serve
+    /// byte-identical sessions.
+    pub(crate) fn into_conn_settings(self) -> ConnSettings {
+        ConnSettings {
+            config: self.config,
+            methods: self.methods,
+            on_stream: self.on_stream,
+            stream_gate: self.stream_gate,
+            on_request: self.on_request,
+            tick_interval: self.tick_interval,
+            cmd_timeout: self.cmd_timeout,
+        }
+    }
 }
 
-/// The control-plane RPC server over `worker.sock`.
+/// The control-plane RPC server over `worker.sock` (POSIX only; win32 is
+/// served by [`crate::PipeServerThread`] with the same options/handle
+/// contract).
+#[cfg(unix)]
 pub struct ControlServer;
 
+#[cfg(unix)]
 impl ControlServer {
     /// Start serving `listener`. Returns immediately; the accept loop runs
     /// on its own thread. Dropping the returned handle (or
@@ -83,15 +114,7 @@ impl ControlServer {
     ///
     /// [`Error::Io`] when the accept thread cannot be spawned.
     pub fn spawn(listener: UnixListener, opts: ControlServerOptions) -> Result<ControlServerHandle, Error> {
-        let settings = Arc::new(ConnSettings {
-            config: opts.config,
-            methods: opts.methods,
-            on_stream: opts.on_stream,
-            stream_gate: opts.stream_gate,
-            on_request: opts.on_request,
-            tick_interval: opts.tick_interval,
-            cmd_timeout: opts.cmd_timeout,
-        });
+        let settings = Arc::new(opts.into_conn_settings());
         // tokio IO objects are bound to the runtime that created them;
         // hand the bound listener over as std and re-register it on the
         // accept thread's own runtime.
@@ -128,11 +151,11 @@ impl ControlServer {
                 }
             })
             .map_err(|err| Error::Io(format!("{describe}: {err}")))?;
-        Ok(ControlServerHandle {
+        Ok(ControlServerHandle::new(
             shutdown_tx,
             accept_done_rx,
             connections,
-        })
+        ))
     }
 }
 
@@ -152,6 +175,21 @@ impl std::fmt::Debug for ControlServerHandle {
 }
 
 impl ControlServerHandle {
+    /// Running-server handle used by both transports: the POSIX accept
+    /// thread constructs it here, the win32 pipe thread ([`pipe.rs`])
+    /// constructs the same shape over its `LocalSet` connections.
+    pub(crate) fn new(
+        shutdown_tx: watch::Sender<bool>,
+        accept_done_rx: Receiver<()>,
+        connections: Arc<Mutex<Vec<Receiver<()>>>>,
+    ) -> Self {
+        Self {
+            shutdown_tx,
+            accept_done_rx,
+            connections,
+        }
+    }
+
     /// Stop accepting, drain live connections within `drain`, and finish.
     ///
     /// # Errors
@@ -201,6 +239,7 @@ impl Drop for ControlServerHandle {
 /// The accept loop: one connection thread per accepted socket, until
 /// shutdown or a listener error (the oracle logs and stops too — a broken
 /// listener cannot be retried without rebinding).
+#[cfg(unix)]
 async fn accept_loop(
     std_listener: std::os::unix::net::UnixListener,
     settings: Arc<ConnSettings>,
@@ -255,11 +294,11 @@ async fn accept_loop(
                                 {
                                     // from_std binds to the current
                                     // runtime: convert inside block_on.
-                                    runtime.block_on(connection::run(
-                                        std_socket,
-                                        settings,
-                                        conn_shutdown,
-                                    ));
+                                    runtime.block_on(async move {
+                                        if let Ok(socket) = UnixStream::from_std(std_socket) {
+                                            connection::run(socket, settings, conn_shutdown).await;
+                                        }
+                                    });
                                 }
                             }));
                             let _ = done_tx.send(());

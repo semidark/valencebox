@@ -10,7 +10,7 @@ uncovered guarantees discussed below. Paths are relative to `sandbox/`. Unless a
 bullet says otherwise, every claim here is about this TypeScript implementation;
 the native Rust rewrite in `../engine-rs/` is a separate implementation, and
 where a capability is TypeScript-only that is called out explicitly (see
-“MITM and credentials”).
+"MITM and credentials", which now covers both implementations).
 
 ## Filesystem boundary and renderer
 
@@ -132,72 +132,96 @@ where a capability is TypeScript-only that is called out explicitly (see
 
 ## MITM and credentials
 
-**Scope of this section: everything below describes the TypeScript implementation
-in `sandbox/` (the behavioral oracle). The native Rust runtime (`engine-rs/`)
-does NOT implement MITM TLS interception or secret injection.** There is no CA or
-leaf-certificate generation crate in `engine-rs`; the pure proxy layer exposes
-the MITM seam (`engine-rs/crates/vb-proxy/src/mitm.rs`), but the only production
-leaf provider is `NoMitm`, which refuses (`vb-egress-io/src/server.rs`), and the
-worker's HTTPS path answers 501 (`vb-egress-io/src/session.rs`). The worker also
-builds its proxy with `enable_mitm: false` and an empty secret list
-(`vb-egress-io/src/server.rs`, `vb-workerd/src/main.rs` `proxy_secrets: None`),
-so `enableMitm: true` and nonempty `secrets` in `sandbox.config.json` never
-intercepted anything on a native-runtime VM. Per the 2026-12-24 review
-resolution (`engine-rs/review/REVIEW-2026-12-24.md`, H1/R3), the native
-runtime rejects `enableMitm: true` and nonempty `secrets` at config load
-(fail-closed) instead of accepting a silently inert knob — implemented in
-`engine-rs/crates/vb-egress/src/config.rs`
-(`egress.enableMitm is not implemented in the native runtime: TLS interception
-is not wired, so the knob would be silently inert. Remove "egress.enableMitm"
-from sandbox.config.json.` and the equivalent `egress.secrets` message). The
-bullets below are statements about the TypeScript code in `sandbox/`, not
-about `engine-rs`.
+**Scope of this section: the TypeScript implementation in `sandbox/` is the
+behavioral oracle; since the 2026-12 MITM port, every capability below is also
+implemented in the native Rust runtime (`engine-rs/`), without a security
+audit.** The native implementation lives in
+`engine-rs/crates/vb-egress-io/src/certs.rs` (CA + leaf issuance, persistence)
+and `engine-rs/crates/vb-egress-io/src/mitm.rs` (TLS termination, rewriting,
+re-encryption, response sanitization), driven by `vb-workerd/src/main.rs` and
+`src/assembly.rs` (config + secret resolution, kernel cmdline placeholders,
+CA fw_cfg delivery). The earlier fail-closed rejection of `enableMitm: true`
+and nonempty `secrets` at config load (2026-12-24 review H1/R3) was superseded
+by this work: `vb-egress/src/config.rs` now accepts both knobs and the worker
+plumbs them through (see `accepts_enable_mitm` / `accepts_nonempty_secrets`
+in `vb-egress/tests/config.rs`). Bullets below hold in both implementations
+unless marked TS-only or native-only. These are implementation observations,
+not an audit and not a guest-trust proof.
 
 - **Optional CONNECT interception uses a persistent CA.** With
   `enableMitm: true`, CONNECT to a declared secret host is TLS-terminated;
-  other CONNECT traffic is an opaque TCP tunnel. MITM defaults off.
-  `ensureMitmCa()` generates/reuses cert and key under application
-  `userData/mitm-ca/`, not an ephemeral per-session CA. New cert/key files use
-  modes 0644/0600; existence of both files selects reuse. Leaf certificates
-  are cached under `mitm-ca/certs/` by normalized-host hash. Runtime generation
-  uses `selfsigned` / `@peculiar/x509`, not a host `openssl` subprocess.
-  Integration assertions cover leaf SANs, signature verification, and leaf
-  cache path reuse; the fixture helper still invokes `openssl` for its upstream.
-- **Guest CA delivery and trust are setup behavior, not a tested guest guarantee.**
-  QEMU entry `opt/org.valencebox.mitm-ca` is read at
-  `/sys/firmware/qemu_fw_cfg/by_name/opt/org.valencebox.mitm-ca/raw`.
+  other CONNECT traffic is an opaque TCP tunnel. MITM defaults off. Both
+  implementations keep a persistent CA: TS under application
+  `userData/mitm-ca/`, native under `<state-dir>/mitm-ca` (overridable via
+  `hostCfg.mitmCaDir`) — not an ephemeral per-session CA. New cert/key files
+  use modes 0644/0600, directory 0755; existence of both files selects reuse,
+  and the native test asserts the reloaded cert and key are byte-identical
+  across restarts. Leaves are cached under `mitm-ca/certs/` by normalized-host
+  hash (native: `sha256(normalizedHost)`, `<hash>.pem` + `.key`).
+  TS runtime generation uses `selfsigned` / `@peculiar/x509`; the native
+  runtime uses rcgen + rustls (pinned `rcgen 0.14.12`, `rustls 0.23.49`,
+  `tokio-rustls 0.26.6`, `rustls-pemfile 2.2.0`), never a host `openssl`
+  subprocess. Integration assertions cover issuance, leaf SAN shape (IP
+  literal ⇒ IP SAN, else DNS — TS `isIpAddress`), and `openssl verify` of an
+  issued leaf, which skips itself when `openssl` is absent; the fixture
+  helper still invokes `openssl` for its upstream. These are not evidence of
+  audit-grade crypto.
+- **Guest CA delivery and trust are setup behavior, not a tested guest
+  guarantee (no parity claim).** QEMU entry `opt/org.valencebox.mitm-ca` is
+  read at `/sys/firmware/qemu_fw_cfg/by_name/opt/org.valencebox.mitm-ca/raw`.
   `mount-share.sh` installs it as
   `/usr/local/share/ca-certificates/valencebox-mitm.crt`, attempts
   `update-ca-certificates` (failure is tolerated), and configures
-  `NODE_EXTRA_CA_CERTS`. Host-side integration tests disable verification on
-  their client-to-proxy TLS sockets; they do not verify actual guest CA trust.
-- **Secret placeholder replacement is header-only and host-scoped.** `resolveSecrets()`
+  `NODE_EXTRA_CA_CERTS`. Native fw_cfg precedence matches the TS oracle:
+  `egress.guestCaFile` wins; otherwise the proxy's own MITM CA cert is
+  delivered as `<runtimeDir>/mitm-ca.pem` (0600). No real guest has been
+  booted against the native leaf/CA to verify trust-store acceptance; that
+  proof belongs to a future guest-trust spike.
+- **Secret placeholder replacement is header- and body-scoped.** `resolveSecrets()`
   validates env names and resolves `value` > `fromFile` > `fromEnv`; guest boot
-  receives placeholders, not those resolved values. `rewriteHeaders()` checks
-  each encountered placeholder against that secret's declared hosts and throws
-  `PlaceholderViolation` on mismatch. Secret injection is performed exclusively
-  on HTTP request headers; request bodies are streamed directly without buffering,
-  size limits, or body inspection. Both MITM and plain-HTTP
-  forwarding call `rewriteHeaders()`. Opaque tunnels and CONNECT bypasses do
-  not provide global placeholder scanning. Do not infer that every unauthorized
-  placeholder use returns 403, or that real credentials can never reach a guest.
+  receives placeholders, not those resolved values (native:
+  `secret_placeholders_arg` renders `ENV=placeholder,ENV=placeholder` on the
+  kernel cmdline; an empty secret list emits no `valencebox.secrets=` at all).
+  `rewriteHeaders()` checks each encountered placeholder against that secret's
+  declared hosts and fails with `PlaceholderViolation` on mismatch (native:
+  403 fail-closed before any upstream byte, including a body violation that
+  aborts the upstream connection mid-body). The TS oracle injects exclusively
+  into request headers; the native driver additionally rewrites placeholders
+  in **streamed request bodies** with a chunk-boundary-split-aware rewriter
+  (native-only extension — framing consequences below). Both MITM and
+  plain-HTTP forwarding call `rewriteHeaders()`. Opaque tunnels and CONNECT
+  bypasses do not provide global placeholder scanning. Do not infer that
+  every unauthorized placeholder use returns 403, or that real credentials
+  can never reach a guest.
+- **Native request-body framing rules (native-only).** Only
+  Content-Length-framed guest bodies are relayed; guest
+  `transfer-encoding: chunked` request bodies fail closed with 501
+  (the TS oracle pipes chunked bodies through). Because the rewritten body
+  length can differ, the guest's Content-Length is stripped and bodies are
+  re-framed upstream as `transfer-encoding: chunked` with a terminating
+  `0\r\n\r\n` and `connection: close`. One request per TLS connection; no
+  keep-alive reuse upstream or back to the guest. The response body is
+  relayed raw (no response-body rewriting in either implementation).
 - **Plain HTTP requests inspect headers and inject real secrets, even with MITM disabled.**
   `forwardRequest()` runs `forwardRequestWithSecrets()` for plain HTTP requests;
   that path validates placeholders and forwards
   rewritten credentials via `http.request`, in plaintext to the upstream.
   Request bodies are streamed via `req.pipe()` without buffering; chunked transfer
   encoding is supported on both HTTP and HTTPS MITM paths. These are implementation observations, not exploit tests.
-- **Upstream TLS verification depends on the host environment.** MITM sets
-  `rejectUnauthorized` to `process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0"`.
-  Ordinary HTTPS forwarding uses Node's default behavior. A configured
-  `caCertFile` is read by `main.ts` and appended to `tls.rootCertificates`
-  for TLS forwarding/MITM, but does not override an environment disabling
-  verification. `testCustomUpstreamCa` removes that environment variable for
-  its strict-upstream success assertion; `testMitmSecretInjection` uses a
-  self-signed upstream without a configured upstream CA. That fixture is not
-  evidence of strict TLS verification in the default environment.
+- **Upstream TLS verification: strict in the native runtime, env-dependent in TS (native-only divergence).**
+  Native re-encryption uses rustls with the system trust bundle plus the
+  mandatory-read `egress.caCertFile` (a read failure is a hard error,
+  fail-closed — like the TS `readFileSync`); verification stays ON, there is
+  no `NODE_TLS_REJECT_UNAUTHORIZED` equivalent, and an empty root set means
+  every upstream validation fails. TS instead honors
+  `process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0"` and appends `caCertFile`
+  to `tls.rootCertificates`; `testCustomUpstreamCa` removes that variable for
+  its strict-upstream assertion, and `testMitmSecretInjection` uses a
+  self-signed upstream without a configured upstream CA — not evidence of
+  strict verification in the default environment.
 - **Response header sanitization has a defined scope.** HSTS, HPKP (including
-  report-only), and Expect-CT are removed from forwarded HTTP/MITM responses.
+  report-only), and Expect-CT are removed from forwarded HTTP/MITM responses
+  (native: `sanitize_response_headers` on the decrypted response head).
   Unit assertions cover stripping and nonmutation. Opaque CONNECT tunnels
   cannot sanitize encrypted headers. This is not general content filtering.
 

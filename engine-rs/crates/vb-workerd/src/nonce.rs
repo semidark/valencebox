@@ -21,3 +21,13 @@ pub fn new_nonce() -> std::io::Result<String> {
     }
     Ok(out)
 }
+
+/// Draw 12 CSPRNG bytes for MITM secret placeholders (the oracle's
+/// `generatePlaceholder` uses `crypto.randomBytes(12)`; same `/dev/urandom`
+/// entropy source and win32 caveat as [`new_nonce`]).
+pub fn new_seed() -> std::io::Result<[u8; 12]> {
+    let mut bytes = [0u8; 12];
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut bytes)?;
+    Ok(bytes)
+}

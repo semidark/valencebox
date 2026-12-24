@@ -5,9 +5,8 @@
 //!
 //! Every refusal is produced by the pinned `vb-cli` message builders, so the
 //! exit-code contract is enforced by construction. Verbs whose effects need
-//! tooling this crate must not assume (overlay rebuild, the interactive
-//! console) fail closed with an explicit gap message instead of half-doing
-//! the work.
+//! tooling this crate must not assume fail closed with an explicit message
+//! instead of half-doing the work.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +22,7 @@ use vb_cli::ssh::{build_ssh_proxy_command, QuoteStyle};
 use vb_arbitrate::{HostProbe, MemSpec};
 use vb_client::client::read_worker_nonce;
 use vb_client::spawn::{spawn_and_connect, Spawn, SpawnAndConnectOptions, WorkerArgs};
-use vb_client::transport::{Clock, ConnectRequest, Connector};
+use vb_client::transport::{Clock, ConnectRequest, Connector, TransportError};
 use vb_client::{ClientError, ConnectOptions, VmClient};
 use vb_model::domain::{EgressPolicy, VmId, VmState};
 use vb_model::json::{json_number, Value};
@@ -157,6 +156,25 @@ impl<'a> Cli<'a> {
         } else {
             Err(CliError::generic("aborted"))
         }
+    }
+
+    /// The oracle's `askYesNo` (`vb.ts:209-214`): the create workspace gate's
+    /// interactive leg — prompt `<question> [y/N] ` on stdout, read one line;
+    /// only `y`/`yes` affirms. EOF reads as a decline (fail-closed; the
+    /// oracle's readline promise would hang instead). Only reached when stdin
+    /// is a TTY — [`gate_workspace_dir`](vb_arbitrate::gate_workspace_dir)
+    /// fails closed on non-TTY before calling this.
+    fn ask_yes_no(&self, question: &str) -> bool {
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(format!("{question} [y/N] ").as_bytes());
+        let _ = out.flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+            return false;
+        }
+        let answer = answer.trim().to_lowercase();
+        answer == "y" || answer == "yes"
     }
 
     /// Live status refinement: registry-derived state, upgraded by the
@@ -481,10 +499,6 @@ impl VmCommand for Cli<'_> {
             .as_deref()
             .map(expand_home)
             .unwrap_or_else(|| self.paths.state_dir().join("workspaces").join(id).display().to_string());
-        self.confirm(
-            &format!("create vm '{id}' with workspace '{workspace}'?"),
-            cmd.globals.yes,
-        )?;
         // Workspace arbitration (exit 4) runs before the base import so a
         // refused create never touches the base store. (The TS oracle
         // imports the base first and arbitrates after — the arbitration
@@ -511,6 +525,25 @@ impl VmCommand for Cli<'_> {
                 ));
             }
         }
+        // Workspace confirmation gate (oracle `gateWorkspaceDir` via
+        // `runArbitration`, `arbitration.ts:173-191` + `:226`): confirmation
+        // is required ONLY when the workspace falls outside the default
+        // allowlist `<state-dir>/workspaces` — the per-VM default nests
+        // inside it and passes silently, so scripted creates without
+        // `--yes` proceed. The gate policy lives in `vb-arbitrate`; the CLI
+        // wires the interactive leg ([`Cli::ask_yes_no`], the oracle's
+        // `askYesNo`). `--yes` bypasses; without it a non-TTY fails closed
+        // (exit 1, oracle message). Ordering matches `runArbitration`:
+        // uniqueness (4) → gate (1) → disk (3) → memory warning.
+        vb_arbitrate::gate_workspace_dir(vb_arbitrate::GateInput {
+            workspace_dir: Path::new(&workspace),
+            allowlist: vb_arbitrate::default_allowlist(&self.paths),
+            stdin_is_tty: self.stdin_tty,
+            yes: cmd.globals.yes,
+            confirm: Some(&|question| self.ask_yes_no(question)),
+            platform: self.paths.platform(),
+        })
+        .map_err(arbitrate_err)?;
         // M4: free-disk floor (oracle `checkFreeDisk` → exit 3) on the state
         // dir — the filesystem the overlay grows on. At create there is no
         // overlay yet, so the growth reserve is 0 (the oracle passes
@@ -818,10 +851,84 @@ impl VmCommand for Cli<'_> {
     }
 
     fn attach(&mut self, cmd: &AttachCommand) -> Result<CommandOutcome, CliError> {
-        let _ = cmd;
-        Err(CliError::generic(
-            "attach: the interactive serial console is not implemented in the Rust CLI yet (gap)",
-        ))
+        use std::io::{Read as _, Write as _};
+
+        let id = cmd.id.as_str();
+        // Oracle `verbAttach`: `connectVm` (default 5 s budget) then the
+        // `attach` stream. Not running → the transport's "no worker … (not
+        // running)" refusal (exit 1); a busy console propagates the worker's
+        // OPEN_FAIL text ("already attached …") verbatim (exit 1).
+        let mut client = self.connect_vm(id, 5_000).map_err(client_err)?;
+        let mut stream = match client.attach() {
+            Ok(stream) => stream,
+            Err(err) => {
+                client.close();
+                return Err(client_err(err));
+            }
+        };
+        // Raw mode only when stdin is a TTY (the oracle's `setRawMode`
+        // gate); the guard restores the saved terminal on every exit path.
+        let _raw = RawTerminal::enable(self.stdin_tty);
+        // The oracle pipes stdin and the stream concurrently; the
+        // `ByteStream` is `!Send`, so instead the read polls with a short
+        // budget: a timeout just re-drains queued stdin and re-issues the
+        // read (the transport cancels the abandoned read, so a retry can
+        // never starve or swallow a chunk). Without this, input typed on a
+        // silent console would sit in the queue until the console next
+        // speaks.
+        stream.set_read_deadline(Some(std::time::Duration::from_millis(100)));
+        // stdin → stream rides a helper thread (its reads block until input
+        // arrives); the `ByteStream` is `!Send`, so the stream itself stays
+        // on this thread and queued input is interleaved between stream
+        // reads. When the bridge ends the thread may stay parked on stdin —
+        // the process exits right after, so nothing outlives the session.
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        // stream → stdout until the bridge closes (the oracle resolves on
+        // the stream's close/error event and returns EXIT.OK).
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let mut buf = [0u8; 32 * 1024];
+        'pump: loop {
+            while let Ok(bytes) = rx.try_recv() {
+                if stream.write_all(&bytes).is_err() {
+                    break 'pump;
+                }
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
+                        break;
+                    }
+                }
+                // A poll-budget expiry is not an error: loop, drain queued
+                // stdin, re-issue the read (see the `set_read_deadline`
+                // call above). Any other read failure ends the session with
+                // exit 0 (the oracle's stream-error path): peer FIN is
+                // `Ok(0)` above, and connection death fails the parked
+                // read.
+                Err(TransportError::NoResponse { .. }) => continue,
+                Err(_) => break,
+            }
+        }
+        stream.close();
+        client.close();
+        Ok(CommandOutcome::Ok)
     }
 
     fn ssh(&mut self, cmd: &SshCommand) -> Result<CommandOutcome, CliError> {
@@ -840,9 +947,8 @@ impl VmCommand for Cli<'_> {
                 key_path.display()
             )));
         }
-        // The oracle spawns `ssh` with this ProxyCommand; the Rust adapter
-        // prints it (spawning ssh is a documented gap), so the bridge wiring
-        // is asserted end-to-end without a child process.
+        // The oracle spawns `ssh` with this ProxyCommand (the bridge process
+        // re-resolves the same dirs through the forwarded global flags).
         let exe = self.env.exec_path();
         let state_dir = self.state_dir_str();
         let runtime_dir = self.paths.runtime_root().display().to_string();
@@ -854,19 +960,61 @@ impl VmCommand for Cli<'_> {
             &["--state-dir", &state_dir, "--runtime-dir", &runtime_dir],
             if cfg!(windows) { QuoteStyle::Win32 } else { QuoteStyle::Posix },
         );
-        Ok(CommandOutcome::message(format!(
-            "ProxyCommand={proxy}\nssh -o ProxyCommand='{proxy}' -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={} -i {} -o IdentitiesOnly=yes root@{id}",
-            self.paths.state_dir().join("known_hosts").display(),
-            key_path.display(),
-        )))
+        // Oracle `verbSsh` arg vector, in order; `--` passthrough last.
+        let known_hosts = self.paths.state_dir().join("known_hosts");
+        let mut ssh_args: Vec<String> = vec![
+            "-o".to_string(),
+            format!("ProxyCommand={proxy}"),
+            "-o".to_string(),
+            "StrictHostKeyChecking=accept-new".to_string(),
+            "-o".to_string(),
+            format!("UserKnownHostsFile={}", known_hosts.display()),
+            "-i".to_string(),
+            key_path.display().to_string(),
+            "-o".to_string(),
+            "IdentitiesOnly=yes".to_string(),
+            format!("root@{id}"),
+        ];
+        ssh_args.extend(cmd.passthrough.iter().cloned());
+        let mut child = std::process::Command::new("ssh");
+        child
+            .args(&ssh_args)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        if let Some(path) = self.env.var("PATH") {
+            // Resolve `ssh` through the CLI's env view (identical to the
+            // default in production; tests inject a fake-ssh PATH).
+            child.env("PATH", path);
+        }
+        match child.status() {
+            // The child's raw status is the CLI's exit code (the oracle's
+            // `resolve(code ?? EXIT.GENERIC)`); stdio was inherited, so
+            // there is nothing else to print.
+            Ok(status) => Ok(CommandOutcome::Exit(
+                status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1),
+            )),
+            // Oracle `child.on("error")`: `error: ssh: <message>`, exit 1.
+            Err(err) => Err(CliError::generic(format!("ssh: {err}"))),
+        }
     }
 
     fn ssh_bridge(&mut self, cmd: &SshBridgeCommand) -> Result<CommandOutcome, CliError> {
-        let sock = self
-            .paths
-            .vm_runtime_dir(cmd.id.as_str())
-            .join(format!("{}.sock", cmd.forward.as_str()));
-        crate::transport::bridge_socket_to_stdio(&sock)
+        let runtime_dir = self.paths.vm_runtime_dir(cmd.id.as_str());
+        // POSIX: the worker's forward socket file `<runtimeDir>/<name>.sock`.
+        // win32: the worker serves each forward as the scoped named pipe
+        // `\\.\pipe\valencebox-<scope16>-<name>`; the scope is the lowercased
+        // runtime-dir digest the worker's forward arm derives (mirrored in
+        // `transport::forward_scope_hex16`, vectors pinned cross-crate).
+        let address = if cfg!(unix) {
+            runtime_dir.join(format!("{}.sock", cmd.forward.as_str()))
+        } else {
+            std::path::PathBuf::from(crate::transport::forward_pipe_address(
+                &runtime_dir,
+                cmd.forward.as_str(),
+            ))
+        };
+        crate::transport::bridge_socket_to_stdio(&address)
             .map_err(|e| messages::bridge_error(&e))?;
         Ok(CommandOutcome::Ok)
     }
@@ -900,28 +1048,65 @@ impl VmCommand for Cli<'_> {
             format!("{which}.log")
         };
         let file = logs_dir.join(name);
-        let contents = std::fs::read_to_string(&file)
-            .map_err(|_| CliError::generic(format!("log not found: {}", file.display())))?;
-        // `-f` (follow) prints the current contents and returns; the
-        // poll-until-SIGINT loop is a documented gap.
-        Ok(CommandOutcome::message(contents))
+        // Oracle order: existence gate first (`log not found`), then the
+        // byte-exact `drain()` (raw bytes, truncation rewinds the position).
+        if !file.exists() {
+            return Err(CliError::generic(format!("log not found: {}", file.display())));
+        }
+        if !cmd.follow {
+            let mut contents: Vec<u8> = Vec::new();
+            let mut pos = 0u64;
+            drain_log(&file, &mut pos, &mut contents).map_err(|e| {
+                CliError::generic(format!("{}: {e}", file.display()))
+            })?;
+            return Ok(CommandOutcome::message(
+                String::from_utf8_lossy(&contents).into_owned(),
+            ));
+        }
+        // `-f`: the oracle polls every 500 ms until SIGINT. No signal-handling
+        // crate is permitted here, so the DEFAULT SIGINT disposition
+        // (terminate; shell exit code 130) is the accepted exit path — a
+        // deliberate deviation from the oracle's clean `return EXIT.OK`.
+        // Output streams straight to stdout: the captured `CommandOutcome`
+        // channel cannot carry an unbounded stream.
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        use std::io::Write as _;
+        let mut pos = 0u64;
+        loop {
+            drain_log(&file, &mut pos, &mut out)
+                .map_err(|e| CliError::generic(format!("{}: {e}", file.display())))?;
+            out.flush()
+                .map_err(|e| CliError::generic(format!("stdout: {e}")))?;
+            self.effects.clock.sleep_ms(500);
+        }
     }
 
     fn rebuild(&mut self, cmd: &RebuildCommand) -> Result<CommandOutcome, CliError> {
         let id = cmd.id.as_str();
         let entry = self.status_entry(id)?;
-        if entry.meta.is_none() {
+        let Some(old_meta) = entry.meta.as_ref() else {
             return Err(CliError::generic(format!(
                 "cannot rebuild '{id}': {}",
                 entry.meta_error.as_deref().unwrap_or("no meta")
             )));
-        }
+        };
         let running = matches!(
             entry.status.state,
             VmState::Running | VmState::Starting | VmState::Stopping
         );
         if running && !cmd.force {
             return Err(messages::refuse_rebuild_running(id, entry.status.state.as_str()));
+        }
+        // M6-R1: a VM that is not running may still carry unconfirmed sync
+        // from its last run (crash, reap, failed exit, earlier bad stop) —
+        // the workspace disk is discarded, so the same gate as `rm` applies.
+        if !running {
+            if let Some(detail) = self.sync_uncertainty(id) {
+                if !cmd.force_after_uncertain_sync {
+                    return Err(messages::refuse_uncertain_sync(id, &detail));
+                }
+            }
         }
         self.confirm(
             &format!(
@@ -930,13 +1115,48 @@ impl VmCommand for Cli<'_> {
             ),
             cmd.yes,
         )?;
-        // Gap (documented): re-materialization is not implemented yet, so
-        // nothing is destroyed here and the M6-R1 sync gate is not reached.
-        // When rebuild lands, it MUST apply the same `sync_uncertainty` /
-        // `stop_and_verify` refusal as `rm` (the workspace disk is discarded).
-        Err(CliError::generic(
-            "rebuild: overlay/workspace re-materialization (qemu-img) is not implemented in the Rust CLI yet — use the TypeScript CLI",
-        ))
+        if running {
+            // M6-R1: the forced stop must be VERIFIED (guest flush proven)
+            // before the workspace disk is discarded; an uncertain stop is
+            // recorded and refuses unless the separate override was given.
+            if let Err(detail) = self.stop_and_verify(id) {
+                self.record_uncertain(id, &detail);
+                if !cmd.force_after_uncertain_sync {
+                    return Err(messages::refuse_uncertain_sync(id, &detail));
+                }
+            }
+        }
+        let qemu_img = self
+            .paths
+            .qemu_img_path()
+            .map_err(|e| CliError::generic(e.to_string()))?;
+        // The file choreography lives in `rebuild.rs`; the pure meta
+        // decision in `vb-registry`. The meta update (meta.json rename) is
+        // the last committed step, so a crash mid-rebuild leaves a
+        // rebuildable state.
+        let meta = crate::rebuild::rebuild_vm(
+            &crate::rebuild::RebuildSpec {
+                id,
+                vms_dir: &self.paths.vms_dir(),
+                vm_dir: &self.paths.vm_dir(id),
+                bases_dir: &self.paths.bases_dir(),
+                images_dir: self.paths.images_dir(),
+                runtime_dir: &self.paths.vm_runtime_dir(id),
+                qemu_img: &qemu_img,
+                meta: old_meta,
+            },
+            &self.store,
+        )
+        .map_err(CliError::generic)?;
+        Ok(CommandOutcome::message(format!(
+            "rebuilt vm '{id}' (generation {}{})",
+            meta.generation,
+            if meta.base_hash != old_meta.base_hash {
+                format!(", base {} → {}", &old_meta.base_hash[..12], &meta.base_hash[..12])
+            } else {
+                String::new()
+            }
+        )))
     }
 
     fn remove(&mut self, cmd: &RmCommand) -> Result<CommandOutcome, CliError> {
@@ -1042,6 +1262,74 @@ impl VmCommand for Cli<'_> {
         }
         Ok(CommandOutcome::message(lines.join("\n")))
     }
+}
+
+/// The oracle's `verbLogs` `drain()`: emit everything appended to `file`
+/// since `*pos` into `out`, then advance `*pos` to the file's current size.
+/// A shrink (truncation/rotation) emits nothing and rewinds `*pos` — the
+/// oracle's `else { pos = stat.size }` branch, byte for byte.
+pub fn drain_log(file: &Path, pos: &mut u64, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let size = std::fs::metadata(file)?.len();
+    if size > *pos {
+        let mut handle = std::fs::File::open(file)?;
+        handle.seek(SeekFrom::Start(*pos))?;
+        let mut buf = Vec::new();
+        handle.take(size - *pos).read_to_end(&mut buf)?;
+        *pos = size;
+        out.write_all(&buf)?;
+    } else {
+        *pos = size;
+    }
+    Ok(())
+}
+
+/// Raw-mode capture for `attach` (the oracle's `process.stdin.setRawMode`).
+/// No libc and no unsafe: the terminal is reconfigured through `stty`
+/// subprocesses — the saved state (`stty -g`) is applied as `raw -echo` and
+/// restored on drop. Non-unix platforms and non-TTY stdin keep cooked mode
+/// (the oracle requests raw mode only when stdin `isTTY`; the pipe stays
+/// byte-transparent either way).
+pub struct RawTerminal {
+    saved: Option<String>,
+}
+
+impl RawTerminal {
+    pub fn enable(stdin_tty: bool) -> RawTerminal {
+        #[cfg(unix)]
+        if stdin_tty {
+            // A failed save or apply leaves the terminal untouched (cooked),
+            // exactly the oracle's non-TTY behavior — never a half-raw tty.
+            if let Some(saved) = stty_run(&["-g"]).ok().filter(|o| o.status.success()) {
+                let saved = String::from_utf8_lossy(&saved.stdout).trim_end().to_string();
+                if !saved.is_empty() && stty_run(&["raw", "-echo"]).is_ok() {
+                    return RawTerminal { saved: Some(saved) };
+                }
+            }
+            return RawTerminal { saved: None };
+        }
+        let _ = stdin_tty;
+        RawTerminal { saved: None }
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = &self.saved {
+            let _ = stty_run(&[saved.as_str()]);
+        }
+    }
+}
+
+/// One `stty` invocation. `stty` configures the terminal on its own stdin,
+/// so stdin must be inherited (not nulled) for this to touch the console.
+#[cfg(unix)]
+fn stty_run(args: &[&str]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("stty")
+        .args(args)
+        .stdin(std::process::Stdio::inherit())
+        .output()
 }
 
 /// `expandHome` (oracle): a leading `~` or `~/` maps to the home dir.

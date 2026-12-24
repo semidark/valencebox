@@ -15,7 +15,9 @@
 //! Threading: `vb_mux::MuxChannel` is `!Send` (its open handler is a plain
 //! `dyn FnMut`), so — exactly like `vb-mux-io` — the pump runs on a
 //! dedicated OS thread hosting a current-thread tokio runtime (see
-//! `server.rs`). The reader/writer socket tasks are spawned on that
+//! `server.rs`; on win32 the pipe transport forces every connection onto
+//! the accept thread's own runtime, see `pipe.rs`). The reader/writer
+//! socket tasks are spawned on that
 //! runtime; all queues are bounded (RS-05) and every command reply rides a
 //! deadline (RS-04).
 
@@ -25,8 +27,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
@@ -149,21 +150,24 @@ fn decide(gate: &Gate, target: &str) -> Option<String> {
 
 /// Serve one accepted connection to completion. Runs on the connection's
 /// dedicated thread inside a current-thread runtime (`MuxChannel` is
-/// `!Send`).
-pub(crate) async fn run(
-    std_socket: std::os::unix::net::UnixStream,
+/// `!Send`). `S` is the duplex transport: a registered `tokio::net::UnixStream`
+/// (POSIX) or a driver-bound `NamedPipeServer` (win32 — see `pipe.rs` for
+/// why the pipe must never leave the runtime that created it). The tokio
+/// wrapper must already be created on the runtime polling it; the unix call
+/// sites convert via `UnixStream::from_std` inside the target thread, the
+/// win32 call site passes the pipe object directly (its registration happens
+/// at `ServerOptions::create` and stays put).
+pub(crate) async fn run<S>(
+    socket: S,
     settings: Arc<ConnSettings>,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
-    // The tokio wrapper must be created on this runtime (it is the one
-    // polling the socket).
-    let Ok(socket) = UnixStream::from_std(std_socket) else {
-        return;
-    };
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(socket);
     if *shutdown_rx.borrow_and_update() {
         return;
     }
-    let (mut rd, mut wr) = socket.into_split();
     let (in_tx, mut in_rx) = mpsc::channel::<Inbound>(IN_QUEUE);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(OUT_QUEUE);
 

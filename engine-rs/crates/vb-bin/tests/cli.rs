@@ -785,6 +785,20 @@ fn clean_stop_clears_uncertainty_marker() {
     );
 }
 
+// ---- attach ----
+
+#[test]
+fn attach_refuses_when_not_running() {
+    // Oracle `verbAttach`: `connectVm` fails on a dead worker socket →
+    // the transport's "no worker … (not running)" message, exit 1.
+    let fx = Fix::new("attach-gate");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["attach", "demo"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("not running"), "stderr: {out:?}");
+}
+
 // ---- ssh ----
 
 #[test]
@@ -811,19 +825,99 @@ fn ssh_requires_debug_key() {
 }
 
 #[test]
-fn ssh_prints_proxy_command() {
-    let fx = Fix::new("ssh");
+fn ssh_spawns_ssh_with_oracle_args_and_propagates_child_code() {
+    // Oracle `verbSsh`: spawn system `ssh` (stdio inherited) with the
+    // ProxyCommand/known-hosts/key args and `--` passthrough last, then
+    // exit with the child's raw code (`resolve(code ?? EXIT.GENERIC)`).
+    // The fake `ssh` records its argv and exits 255 (ssh's own-error code).
+    let fx = Fix::new("ssh-spawn");
     let ws = fx.root.join("ws").display().to_string();
     fx.vm("demo", &ws, "null");
     fx.mark_running("demo");
     std::fs::write(fx.images_dir().join("vm-debug"), "fake-key").unwrap();
+    let bin = fx.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.root.join("ssh-argv.log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 255\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        bin.join("ssh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut env = fx.env();
+    env.vars
+        .push(("PATH".to_string(), bin.display().to_string()));
     let spawn = FakeSpawn::new("running");
-    let out = run_with(&fx.env(), &spawn, &["ssh", "demo"]);
+    let out = run_with(&env, &spawn, &["ssh", "demo", "--", "-t"]);
+    assert_eq!(out.code, 255, "child code must propagate: {out:?}");
+    let logged = std::fs::read_to_string(&log).expect("fake ssh ran");
+    let args: Vec<&str> = logged.lines().collect();
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-o" && w[1].starts_with("ProxyCommand=")
+                && w[1].contains("__sshbridge demo ssh")),
+        "ProxyCommand arg missing: {logged:?}"
+    );
+    assert!(args.contains(&"StrictHostKeyChecking=accept-new"));
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-o" && w[1].starts_with("UserKnownHostsFile=")),
+        "known-hosts arg missing: {logged:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w[0] == "-i" && w[1].ends_with("vm-debug")),
+        "debug key arg missing: {logged:?}"
+    );
+    assert!(args.contains(&"IdentitiesOnly=yes"));
+    assert!(args.contains(&"root@demo"));
+    assert_eq!(args.last().copied(), Some("-t"), "passthrough goes last");
+}
+
+#[test]
+fn ssh_spawn_success_exits_zero() {
+    let fx = Fix::new("ssh-ok");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.mark_running("demo");
+    std::fs::write(fx.images_dir().join("vm-debug"), "fake-key").unwrap();
+    let bin = fx.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("ssh"), "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        bin.join("ssh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut env = fx.env();
+    env.vars
+        .push(("PATH".to_string(), bin.display().to_string()));
+    let out = run_with(&env, &FakeSpawn::new("running"), &["ssh", "demo"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert!(out.stdout.contains("ProxyCommand="), "stdout: {out:?}");
-    assert!(out.stdout.contains("__sshbridge demo ssh"), "stdout: {out:?}");
-    assert!(out.stdout.contains("root@demo"));
-    assert!(out.stdout.contains("vm-debug"));
+}
+
+#[test]
+fn ssh_spawn_failure_is_generic() {
+    // No `ssh` on the injected PATH: the oracle's `child.on("error")` path
+    // — `error: ssh: <message>` on stderr, exit 1.
+    let fx = Fix::new("ssh-nossh");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.mark_running("demo");
+    std::fs::write(fx.images_dir().join("vm-debug"), "fake-key").unwrap();
+    let empty = fx.root.join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut env = fx.env();
+    env.vars
+        .push(("PATH".to_string(), empty.display().to_string()));
+    let out = run_with(&env, &FakeSpawn::new("running"), &["ssh", "demo"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.starts_with("error: ssh: "), "stderr: {out:?}");
 }
 
 #[test]
@@ -1183,6 +1277,53 @@ fn logs_lists_and_reads_files() {
     assert_eq!(out.stdout, "boot.log\n");
     let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo", "boot"]);
     assert_eq!(out.stdout, "hello boot\n");
+}
+
+#[test]
+fn logs_follow_drain_tracks_appends_and_truncation() {
+    // The `-f` poll loop re-invokes `drain_log` every 500 ms (until the
+    // default SIGINT disposition ends it); the position-tracking contract
+    // is tested directly against the oracle's `drain()` semantics.
+    let fx = Fix::new("logs-drain");
+    let file = fx.write("state/vms/demo/logs/boot.log", "alpha\n");
+    let mut pos = 0u64;
+    let mut out: Vec<u8> = Vec::new();
+    vb_bin::cli::drain_log(&file, &mut pos, &mut out).unwrap();
+    assert_eq!(out, b"alpha\n");
+    assert_eq!(pos, 6);
+    // Append: only the new bytes come out.
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(b"beta\n"))
+        .unwrap();
+    vb_bin::cli::drain_log(&file, &mut pos, &mut out).unwrap();
+    assert_eq!(out, b"alpha\nbeta\n");
+    assert_eq!(pos, 11);
+    // No growth: nothing emitted, position stable.
+    vb_bin::cli::drain_log(&file, &mut pos, &mut out).unwrap();
+    assert_eq!(out, b"alpha\nbeta\n");
+    assert_eq!(pos, 11);
+    // Truncation (rotation): the oracle rewinds `pos` to the new size and
+    // emits nothing on the shrink itself.
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .and_then(|f| f.set_len(3))
+        .unwrap();
+    vb_bin::cli::drain_log(&file, &mut pos, &mut out).unwrap();
+    assert_eq!(out, b"alpha\nbeta\n");
+    assert_eq!(pos, 3);
+    // Growth after rotation resumes from the rewound position.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(b"ter"))
+        .unwrap();
+    vb_bin::cli::drain_log(&file, &mut pos, &mut out).unwrap();
+    assert_eq!(out, b"alpha\nbeta\nter");
+    assert_eq!(pos, 6);
 }
 
 #[test]

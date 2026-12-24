@@ -4,9 +4,11 @@
 //! their pure `vb-egress` shapes; the worker/config layer resolves them
 //! (fail-closed) and hands them over ready-made.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use vb_egress::policy::EgressPolicyConfig;
+use vb_egress::secrets::ResolvedSecret;
 use vb_egress::upstream::UpstreamProxy;
 
 /// One knob bag per running proxy (`EgressProxy` constructor inputs).
@@ -31,6 +33,19 @@ pub struct ProxyConfig {
     pub dial_timeout: Duration,
     /// Relay chunk size (TS `COPY_CHUNK_SIZE`).
     pub copy_chunk: usize,
+    /// `egress.enableMitm` — TLS interception for secret hosts. Requires
+    /// [`Self::mitm_ca_dir`] (fail-closed at `ProxyServer::start`).
+    pub enable_mitm: bool,
+    /// Resolved secrets (values + generated placeholders): the machine's
+    /// secret-host gate and the rewrite/body-injection material.
+    pub secrets: Vec<ResolvedSecret>,
+    /// Directory holding the MITM CA (`mitm-ca-cert.pem` / `mitm-ca-key.pem`
+    /// and the per-host leaf cache under `certs/`). Required when
+    /// `enable_mitm`; the CA is generated once and reused across restarts.
+    pub mitm_ca_dir: Option<PathBuf>,
+    /// Extra PEM trust anchors for upstream TLS re-encryption
+    /// (`egress.caCertFile`), added on top of the system trust bundle.
+    pub upstream_ca_file: Option<PathBuf>,
 }
 
 impl Default for ProxyConfig {
@@ -44,6 +59,10 @@ impl Default for ProxyConfig {
             rate_limit_per_min: 0,
             dial_timeout: Duration::from_secs(10),
             copy_chunk: 64 * 1024,
+            enable_mitm: false,
+            secrets: Vec::new(),
+            mitm_ca_dir: None,
+            upstream_ca_file: None,
         }
     }
 }

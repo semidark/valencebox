@@ -18,16 +18,27 @@
 //! - **HEAD `Content-Length`**: node answers HEAD with the file's real
 //!   `Content-Length`; this server sends `Content-Length: 0` (valid HTTP/1.1;
 //!   davfs2 does not rely on it). TODO(oracle parity).
-//! - **OPTIONS `Allow`**: the oracle's 200 carries an `Allow` list; the pure
-//!   crates leave `Allow` construction to the wire layer but pin no list.
-//!   Minimal response omits it (davfs2 probes capabilities via the status
-//!   line). TODO(oracle parity) once the routed-method set is frozen.
+//! - **OPTIONS**: oracle parity, probed live against the deployed
+//!   `http-share.ts` config: 200 + `Cache-Control: max-age=604800`, `Date`,
+//!   `Allow`, `DAV: 1, 3`, `Content-Length: 0` on every path, auth-exempt.
+//!   The earlier note here ("davfs2 probes capabilities via the status line")
+//!   was empirically false — davfs2 1.7.0 gates the mount on the `DAV`
+//!   header containing class 1 (`engine-rs/review/EVIDENCE-2026-12-24-h2.md`
+//!   §2). Class 2 is absent because `http-share.ts` sets `locks: "disallow"`
+//!   (`@nephele/adapter-file-system` `getComplianceClasses` → `[]`), so
+//!   nephele advertises `1, 3` and omits LOCK/UNLOCK from `Allow`
+//!   (`nephele/dist/Methods/OPTIONS.js` adds them only with class 2). The
+//!   oracle's `Server`/`X-Powered-By` are server identification, not
+//!   compliance headers, and are not replicated. `OPTIONS *` stays the
+//!   policy's fail-closed 400 (the oracle's express 404s it — no route
+//!   matches `*` — and advertises nothing there; davfs2 only sends
+//!   origin-form).
 use vb_share::error::ShareError;
 use vb_share::request::RequestParseError;
 use vb_sharefs::model::{BodyClass, Outcome};
 use vb_sharefs::store::StoreError;
 
-use crate::multistatus::render_multistatus;
+use crate::multistatus::{http_date, render_multistatus};
 
 /// Keep-alive decision for one response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +154,34 @@ fn text_body(status: u16) -> Vec<u8> {
 
 fn base(status: u16, mode: ConnMode) -> Response {
     Response { status, headers: vec![], body: vec![], stream: None, mode }
+}
+
+/// The oracle's OPTIONS compliance classes (`DAV` header): `1, 3`. Class 2
+/// is absent because `http-share.ts` configures the adapter with
+/// `locks: "disallow"` (`@nephele/adapter-file-system/dist/Adapter.js`
+/// `getComplianceClasses` returns `[]`), and `nephele/dist/Methods/OPTIONS.js`
+/// prepends only `'1', '3'`. davfs2 refuses to mount unless class 1 is
+/// advertised here (the header, not the status line — see module docs).
+pub const OPTIONS_DAV: &str = "1, 3";
+
+/// The oracle's OPTIONS `Allow` list: `nephele/dist/Methods/OPTIONS.js`
+/// `allowedMethods` with the locks-disallow adapter (LOCK/UNLOCK are added
+/// only when class 2 is advertised; the adapter's `getAllowedMethods`
+/// contributes nothing).
+pub const OPTIONS_ALLOW: &str = "OPTIONS, GET, HEAD, POST, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH";
+
+/// The adapter's fixed OPTIONS `Cache-Control`
+/// (`@nephele/adapter-file-system/dist/Adapter.js`
+/// `getOptionsResponseCacheControl`).
+pub const OPTIONS_CACHE_CONTROL: &str = "max-age=604800";
+
+/// Whole seconds since the Unix epoch, for the OPTIONS `Date` header (the
+/// oracle sends `new Date().toUTCString()`). A clock before the epoch
+/// (impossible on any real host) clamps to the epoch.
+fn now_epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// Map a [`ShareError`] (policy refusal) to its wire response. 401s carry
@@ -265,7 +304,18 @@ pub fn from_outcome(outcome: &Outcome, mode: ConnMode) -> Response {
             resp.body = xml.into_bytes();
             set_content_length(&mut resp);
         }
-        BodyClass::Options => set_content_length(&mut resp),
+        BodyClass::Options => {
+            // davfs2's mount gate: the oracle answers OPTIONS on every path
+            // (root, collection, file, missing) with this exact set,
+            // authenticated or not — header order matches the oracle's
+            // `response.set` block (Cache-Control, Date, Allow, DAV,
+            // Content-Length). See the module docs for the live probe.
+            resp.headers.push(("Cache-Control", OPTIONS_CACHE_CONTROL.to_string()));
+            resp.headers.push(("Date", http_date(now_epoch_seconds())));
+            resp.headers.push(("Allow", OPTIONS_ALLOW.to_string()));
+            resp.headers.push(("DAV", OPTIONS_DAV.to_string()));
+            set_content_length(&mut resp);
+        }
         BodyClass::BadRequest
         | BodyClass::Forbidden
         | BodyClass::NotFound
@@ -366,5 +416,37 @@ mod tests {
         assert_eq!(resp.body, b"hello");
         let text = String::from_utf8(resp.serialize()).expect("ascii");
         assert!(text.contains("Content-Length: 5\r\n"));
+    }
+
+    /// The oracle's OPTIONS 200 (probed live against the deployed
+    /// `http-share.ts` config; `nephele/dist/Methods/OPTIONS.js`
+    /// `response.set` block): `Cache-Control: max-age=604800`, `Date`,
+    /// `Allow: OPTIONS, GET, HEAD, POST, PUT, DELETE, COPY, MOVE, MKCOL,
+    /// PROPFIND, PROPPATCH`, `DAV: 1, 3`, `Content-Length: 0` — in that
+    /// order, empty body.
+    #[test]
+    fn options_outcome_carries_the_oracle_headers() {
+        let resp = from_outcome(&Outcome::options(), ConnMode::KeepAlive);
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.is_empty());
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.contains("Cache-Control: max-age=604800\r\n"), "{text}");
+        assert!(
+            text.contains("Allow: OPTIONS, GET, HEAD, POST, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("DAV: 1, 3\r\n"), "{text}");
+        assert!(text.contains("Content-Length: 0\r\n"), "{text}");
+        // Date is the IMF-fixdate the oracle's `new Date().toUTCString()`
+        // produces ("Wdy, DD Mon YYYY HH:MM:SS GMT").
+        let date = text.lines().find(|line| line.starts_with("Date: ")).expect("Date header");
+        assert_eq!(date.len(), "Date: Sun, 06 Nov 1994 08:49:37 GMT".len(), "{date}");
+        assert!(date.ends_with(" GMT"), "{date}");
+        // The oracle's `response.set` insertion order is preserved.
+        let at = |needle: &str| text.find(needle).expect("header present");
+        assert!(at("Cache-Control:") < at("Date:"));
+        assert!(at("Date:") < at("Allow:"));
+        assert!(at("Allow:") < at("DAV:"));
+        assert!(at("DAV:") < at("Content-Length:"));
     }
 }

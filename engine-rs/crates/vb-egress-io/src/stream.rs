@@ -13,8 +13,9 @@
 //! bytes (the TS oracle relies on socket-level backpressure instead; see the
 //! crate report).
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::{mpsc, oneshot};
 use vb_proxy::DuplexStream;
 
 /// Queue command for a write pump.
@@ -22,6 +23,11 @@ pub(crate) enum StreamCmd {
     Data(Vec<u8>),
     End,
     Destroy,
+    /// Flush everything queued so far, then hand the owned write half back
+    /// (MITM socket takeover: the TLS driver needs the raw socket to wrap it
+    /// with `TlsAcceptor` after the machine's `200 Connection Established`
+    /// left the queue).
+    FlushTake(oneshot::Sender<OwnedWriteHalf>),
 }
 
 /// Events from an upstream read pump: payload or terminal close.
@@ -32,11 +38,10 @@ pub(crate) enum UpEvent {
 
 /// Spawn the write pump owning the socket's write half. Exits (dropping the
 /// half) when the queue closes; `End`/`Destroy` shut the write side down so
-/// the peer observes EOF.
-pub(crate) fn spawn_write_pump<W>(mut w: W, mut rx: mpsc::Receiver<StreamCmd>)
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+/// the peer observes EOF; `FlushTake` drains queued commands (channel order
+/// guarantees the machine's 200 is written first), flushes, and ships the
+/// half back to the MITM driver, after which the pump is done.
+pub(crate) fn spawn_write_pump(mut w: OwnedWriteHalf, mut rx: mpsc::Receiver<StreamCmd>) {
     tokio::task::spawn_local(async move {
         while let Some(cmd) = rx.recv().await {
             match cmd {
@@ -47,6 +52,11 @@ where
                 }
                 StreamCmd::End | StreamCmd::Destroy => {
                     let _ = w.shutdown().await;
+                    return;
+                }
+                StreamCmd::FlushTake(tx) => {
+                    let _ = w.flush().await;
+                    let _ = tx.send(w);
                     return;
                 }
             }

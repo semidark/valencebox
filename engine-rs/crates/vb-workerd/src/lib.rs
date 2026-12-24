@@ -18,6 +18,8 @@ pub mod conditions;
 pub mod gates;
 pub mod lifecycle;
 pub mod lock;
+#[cfg(windows)]
+pub mod lock_win32;
 pub mod nonce;
 pub mod rpc;
 

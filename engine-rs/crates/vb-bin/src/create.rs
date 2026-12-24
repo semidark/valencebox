@@ -270,7 +270,8 @@ fn resolve_lexical(p: &Path) -> PathBuf {
 
 /// `path.relative(from, to)` + the oracle's `split(path.sep).join("/")`:
 /// a forward-slash relative path from `from` to `to`, computed lexically.
-fn relative_posix(from: &Path, to: &Path) -> String {
+/// `pub(crate)`: the rebuild materializer computes the same backing path.
+pub(crate) fn relative_posix(from: &Path, to: &Path) -> String {
     let f = resolve_lexical(from);
     let t = resolve_lexical(to);
     let fs: Vec<Component> = f.components().skip(1).collect(); // skip RootDir
@@ -290,13 +291,13 @@ fn relative_posix(from: &Path, to: &Path) -> String {
 }
 
 /// The 4-byte FAT volume serial (oracle: `crypto.randomBytes(4)`).
-fn random_serial() -> [u8; 4] {
+pub(crate) fn random_serial() -> [u8; 4] {
     let r = random_bytes(4);
     [r[0], r[1], r[2], r[3]]
 }
 
 /// `fs.openSync(seed.img, "w", 0o600)` + sparse write + close.
-fn write_seed_0600(path: &Path, seed: &crate::seed::SeedImage) -> Result<(), String> {
+pub(crate) fn write_seed_0600(path: &Path, seed: &crate::seed::SeedImage) -> Result<(), String> {
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -315,7 +316,7 @@ fn write_seed_0600(path: &Path, seed: &crate::seed::SeedImage) -> Result<(), Str
 
 /// `fs.mkdirSync(dir, { mode: 0o700 })` (non-recursive, like the oracle's
 /// `logs`/`state` dirs).
-fn mkdir_0700_plain(path: &Path) -> Result<(), String> {
+pub(crate) fn mkdir_0700_plain(path: &Path) -> Result<(), String> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -328,7 +329,7 @@ fn mkdir_0700_plain(path: &Path) -> Result<(), String> {
 }
 
 /// `fs.rmSync(path, { recursive: true, force: true })`.
-fn remove_dir_all_force(path: &Path) {
+pub(crate) fn remove_dir_all_force(path: &Path) {
     match std::fs::remove_dir_all(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

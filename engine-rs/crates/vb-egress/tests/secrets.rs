@@ -134,3 +134,123 @@ fn sanitize_response_headers_strips_pinning() {
     assert_eq!(names, vec!["Content-Type", "Server"]);
     assert_eq!(STRIPPED_RESPONSE_HEADERS.len(), 4);
 }
+
+// ---- StreamingBodyRewriter (native-runtime body rewrite, see secrets.rs) --
+
+use vb_egress::secrets::StreamingBodyRewriter;
+
+/// Run the rewriter over `chunks`, then `finish`; returns the rewritten body.
+fn rewrite_body(secrets: &[ResolvedSecret], host: &str, chunks: &[&[u8]]) -> Vec<u8> {
+    let mut rw = StreamingBodyRewriter::new(secrets, host);
+    let mut out = Vec::new();
+    for c in chunks {
+        rw.push(c, &mut out).expect("no violation in authorized rewrite");
+    }
+    rw.finish(&mut out);
+    out
+}
+
+const PH: &str = "psbx-sec-0123456789abcdef01234567"; // 33 chars
+const VAL: &str = "sk-live-secret";
+
+#[test]
+fn body_rewriter_replaces_placeholder_in_one_chunk() {
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    let body = format!("grant_type=client_credentials&key={PH}&scope=read").into_bytes();
+    let out = rewrite_body(&secrets, "api.openai.com", &[&body]);
+    let expected = format!("grant_type=client_credentials&key={VAL}&scope=read");
+    assert_eq!(String::from_utf8(out).unwrap(), expected);
+}
+
+#[test]
+fn body_rewriter_is_chunk_boundary_safe_at_every_split() {
+    // A placeholder split across any chunk boundary must still be rewritten
+    // exactly once (bounded carry, no partial emission).
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    let body = format!("a={PH}&b={PH}&c=plain&d={PH}").into_bytes();
+    let mut rewritten: Option<Vec<u8>> = None;
+    for split in 0..=body.len() {
+        let (l, r) = body.split_at(split);
+        let out = rewrite_body(&secrets, "api.openai.com", &[l, r]);
+        if let Some(prev) = &rewritten {
+            assert_eq!(&out, prev, "split at {split} differs");
+        }
+        rewritten = Some(out);
+    }
+    let all_ph = rewritten.unwrap();
+    let text = String::from_utf8(all_ph).unwrap();
+    assert_eq!(text.matches(VAL).count(), 3);
+    assert!(!text.contains(PH));
+}
+
+#[test]
+fn body_rewriter_handles_finer_grained_chunking() {
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    let body = format!("prefix[{PH}]suffix").into_bytes();
+    // Feed one byte at a time — the hardest segmentation.
+    let mut rw = StreamingBodyRewriter::new(&secrets, "api.openai.com");
+    let mut out = Vec::new();
+    for b in &body {
+        rw.push(std::slice::from_ref(b), &mut out).unwrap();
+    }
+    rw.finish(&mut out);
+    assert_eq!(String::from_utf8(out).unwrap(), "prefix[sk-live-secret]suffix");
+}
+
+#[test]
+fn body_rewriter_rejects_unauthorized_host() {
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    let body = format!("key={PH}").into_bytes();
+    let mut rw = StreamingBodyRewriter::new(&secrets, "evil.example");
+    let mut out = Vec::new();
+    let err = rw.push(&body, &mut out).unwrap_err();
+    assert_eq!(err, PlaceholderViolation { env_names: vec!["OPENAI_KEY".to_string()] });
+    // Only the placeholder-free prefix was emitted; the violating
+    // placeholder itself (and no secret value) ever left the rewriter.
+    let emitted = String::from_utf8_lossy(&out).to_string();
+    assert_eq!(emitted, "key=");
+    assert!(!emitted.contains(PH));
+    assert!(!emitted.contains(VAL));
+}
+
+#[test]
+fn body_rewriter_violation_in_later_chunk_still_fails() {
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    let secret_split: &[&[u8]] = &[&PH.as_bytes()[..PH.len() - 4], &PH.as_bytes()[PH.len() - 4..]];
+    let mut rw = StreamingBodyRewriter::new(&secrets, "bad.host");
+    let mut out = Vec::new();
+    assert!(rw.push(secret_split[0], &mut out).is_ok());
+    // The carried prefix can still complete into a violation.
+    let err = rw.push(secret_split[1], &mut out).unwrap_err();
+    assert_eq!(err.env_names, vec!["OPENAI_KEY".to_string()]);
+}
+
+#[test]
+fn body_rewriter_emits_carry_literally_at_eof() {
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    // Body ends mid-placeholder: EOF means it can never complete.
+    let truncated = &PH.as_bytes()[..PH.len() - 6];
+    let mut rw = StreamingBodyRewriter::new(&secrets, "api.openai.com");
+    let mut out = Vec::new();
+    rw.push(b"begin:", &mut out).unwrap();
+    rw.push(truncated, &mut out).unwrap();
+    rw.finish(&mut out);
+    let emitted = String::from_utf8(out).unwrap();
+    assert_eq!(emitted, format!("begin:{}", String::from_utf8_lossy(truncated)));
+}
+
+#[test]
+fn body_rewriter_passthrough_without_secrets_or_placeholders() {
+    let empty: Vec<ResolvedSecret> = vec![];
+    assert_eq!(rewrite_body(&empty, "x.example", &[b"no secrets"]), b"no secrets");
+    let secrets = vec![secret("OPENAI_KEY", VAL, PH, &["api.openai.com"])];
+    let plain = b"plain text without any placeholder".to_vec();
+    assert_eq!(rewrite_body(&secrets, "api.openai.com", &[&plain]), plain);
+    // Multiple secrets in one body, both rewritten.
+    let s2 = vec![
+        secret("A_KEY", "val-a", "psbx-sec-aaa", &["h.example"]),
+        secret("B_KEY", "val-b", "psbx-sec-bbb", &["h.example"]),
+    ];
+    let out = rewrite_body(&s2, "h.example", &[b"a=psbx-sec-aaa b=psbx-sec-bbb"]);
+    assert_eq!(String::from_utf8(out).unwrap(), "a=val-a b=val-b");
+}

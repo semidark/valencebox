@@ -20,12 +20,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
+// AF_UNIX exists only on POSIX hosts; the win32 mux chardev is loopback TCP
+// (docs/mux-protocol.md, RESULTS-windows.md), so the unix-only import is
+// cfg-gated and the windows target dials the TCP chardev alone (mirrors
+// `vb-mux-io/src/address.rs`).
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(not(unix))]
+use tokio::net::TcpStream;
+// win32 forward sockets are named pipes (sock.ts: libuv has no AF_UNIX on
+// Windows; `\\.\pipe\valencebox-<scope16>-<name>`, first-instance-free so
+// multiple server instances may wait for clients like libuv's `net.Server`).
+#[cfg(not(unix))]
+use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use vb_egress::config::EgressConfigInput;
+use vb_egress::secrets::{is_valid_env_name, placeholder_from_seed, ResolvedSecret};
 use vb_egress_io::{ProxyConfig, ProxyServer};
 use vb_forwards::name::{forward_socket_path, fwd_target};
+#[cfg(not(unix))]
+use vb_forwards::name::forward_named_pipe_name;
 use vb_forwards::registry::{ForwardPolicy, ForwardRegistry, MUX_OPEN_FAILED};
 use vb_forwards::ForwardConfig;
 use vb_model::domain::{FailureKind, StopReason};
@@ -42,7 +57,7 @@ use vb_share_http::{ShareHttp, ShareHttpServer};
 use crate::child::{ChildExit, ChildHandle, QemuProcess};
 use crate::conditions::ConditionSink;
 use crate::gates::write_last_exit;
-use crate::nonce::new_nonce;
+use crate::nonce::{new_nonce, new_seed};
 
 /// Guest-side mux relay port for the proxy (fixed by `spec.ts`; the guest
 /// reaches the proxy at this loopback port, bridged over the tunnel).
@@ -55,6 +70,97 @@ pub const GUEST_SHARE_RELAY_PORT: u16 = 8081;
 #[must_use]
 pub fn is_login_line(line: &[u8]) -> bool {
     line.windows(b"login:".len()).any(|w| w == b"login:")
+}
+
+/// Resolve configured secrets to concrete values with generated placeholders
+/// (`egress-proxy.ts` `resolveSecrets`; runs at pre-spawn so a bad source
+/// fails the boot before QEMU starts). Priority: `value` > `fromFile`
+/// (trimEnd) > `fromEnv`. Messages mirror the TS throws verbatim.
+fn resolve_secrets(cfg: &EgressConfigInput) -> Result<Vec<ResolvedSecret>, String> {
+    let mut out = Vec::with_capacity(cfg.secrets.len());
+    for spec in &cfg.secrets {
+        // The TS re-validates the env name here too (config already checked
+        // it, but a regression must not ship a malformed cmdline pair).
+        if !is_valid_env_name(&spec.env) {
+            return Err(format!(
+                "egress secret: invalid environment variable name '{}'",
+                spec.env
+            ));
+        }
+        let value = if let Some(v) = &spec.value {
+            v.clone()
+        } else if let Some(file) = &spec.from_file {
+            let file_path = expand_home(file);
+            let raw = std::fs::read_to_string(&file_path).map_err(|e| {
+                format!(
+                    "egress secret '{}': failed to read file '{}': {e}",
+                    spec.env,
+                    file_path.display()
+                )
+            })?;
+            let trimmed = raw.trim_end().to_string();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "egress secret '{}': file '{}' is empty",
+                    spec.env,
+                    file_path.display()
+                ));
+            }
+            trimmed
+        } else if let Some(env) = &spec.from_env {
+            match std::env::var(env) {
+                Ok(v) if !v.is_empty() => v,
+                _ => {
+                    return Err(format!(
+                        "egress secret '{}': host environment variable '{env}' is not set or empty",
+                        spec.env
+                    ))
+                }
+            }
+        } else {
+            return Err(format!(
+                "egress secret '{}': must specify 'value', 'fromFile', or 'fromEnv'",
+                spec.env
+            ));
+        };
+        out.push(ResolvedSecret {
+            env: spec.env.clone(),
+            value,
+            placeholder: placeholder_from_seed(&new_seed().map_err(|e| {
+                format!("egress secret '{}': placeholder entropy: {e}", spec.env)
+            })?),
+            hosts: spec.hosts.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// `valencebox.secrets=` cmdline value: `"ENV=ph,ENV2=ph"` — placeholders
+/// only, never values (`spec.ts` `secretPlaceholdersArg`). `None` renders no
+/// cmdline entry (equivalent to the oracle's empty string being falsy).
+fn secret_placeholders_arg(secrets: &[ResolvedSecret]) -> Option<String> {
+    if secrets.is_empty() {
+        return None;
+    }
+    Some(
+        secrets
+            .iter()
+            .map(|s| format!("{}={}", s.env, s.placeholder))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// Tilde expansion for secret `fromFile` paths (oracle `resolvePath`).
+fn expand_home(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix('~') {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        return home.join(rest.trim_start_matches('/'));
+    }
+    PathBuf::from(raw)
 }
 
 /// Everything the assembly needs, resolved by the caller (gates + config).
@@ -71,6 +177,15 @@ pub struct WorkerPlan {
     pub egress: EgressConfigInput,
     /// `egress.guestCaFile` (already tilde-expanded): copied to fw_cfg PEM.
     pub guest_ca_file: Option<PathBuf>,
+    /// MITM CA store dir (state-wide default `<state-dir>/mitm-ca`, or
+    /// `mitmCaDir` from host config; the proxy generates/persists
+    /// `mitm-ca-cert.pem`/`mitm-ca-key.pem` + the `certs/` leaf cache here
+    /// when `egress.enableMitm`).
+    pub mitm_ca_dir: Option<PathBuf>,
+    /// `egress.caCertFile` (already tilde-expanded): extra upstream-TLS
+    /// trust anchors for the MITM re-encryption (in addition to the system
+    /// bundle; verification stays on).
+    pub upstream_ca_file: Option<PathBuf>,
     /// Resolved port forwards (socket inversion: `<name>.sock` ↔ `fwd:<port>`).
     pub forwards: Vec<ForwardConfig>,
     /// Shared boot deadline (oracle `bootTimeoutMs`).
@@ -79,9 +194,43 @@ pub struct WorkerPlan {
     pub stop_grace: Duration,
     pub qmp_path: PathBuf,
     pub mux_path: PathBuf,
+    /// win32: loopback TCP address of the mux chardev. QEMU owns the
+    /// listener (`server,nowait`) and the worker dials it — the win32 shape
+    /// of the TS oracle's `allocMuxTransport` + `net.createConnection(port,
+    /// "127.0.0.1")` (docs/mux-protocol.md, RESULTS-windows.md). Populated
+    /// by the win32 branch of `main.rs::prepare` (port allocated there, in
+    /// the oracle's order); `mux_path` is unused on win32.
+    #[cfg(not(unix))]
+    pub mux_tcp_addr: SocketAddr,
+    /// win32: loopback TCP port of the QMP chardev (TS `allocQmpTransport`;
+    /// QEMU binds `-qmp tcp:127.0.0.1:<port>,server,nowait`, the worker
+    /// dials [`vb_qmp_io::QmpEndpoint::Tcp`]). `qmp_path` is unused on win32.
+    #[cfg(not(unix))]
+    pub qmp_tcp_port: u16,
+    /// win32: loopback TCP port of the serial chardev (TS
+    /// `allocSerialTransport`; QEMU binds
+    /// `-serial tcp:127.0.0.1:<port>,server,nowait`, the worker dials via
+    /// [`vb_serial_io::Address::tcp`]). `serial_path` is unused on win32.
+    #[cfg(not(unix))]
+    pub serial_tcp_port: u16,
     pub serial_path: PathBuf,
     /// Balloon floor applied best-effort after QMP is up.
     pub balloon_floor_mb: Option<u64>,
+}
+
+impl WorkerPlan {
+    /// The mux chardev endpoint [`dial_chardev`] connects to: the AF_UNIX
+    /// path on POSIX, the loopback TCP address on win32.
+    fn mux_endpoint(&self) -> ChardevEndpoint {
+        #[cfg(unix)]
+        {
+            ChardevEndpoint::Unix(self.mux_path.clone())
+        }
+        #[cfg(not(unix))]
+        {
+            ChardevEndpoint::Tcp(self.mux_tcp_addr)
+        }
+    }
 }
 
 /// Why a boot failed, already classified exactly like the oracle's `fail()`.
@@ -129,6 +278,9 @@ pub struct LaunchFacts {
     pub share_config_file: PathBuf,
     /// `runtimeDir/mitm-ca.pem` when a guest CA was delivered.
     pub mitm_ca_file: Option<PathBuf>,
+    /// Rendered `valencebox.secrets=ENV=ph,ENV2=ph` cmdline value from the
+    /// resolved secrets (None when no secrets are configured).
+    pub proxy_secrets: Option<String>,
     /// Fixed guest relay ports (the cmdline carries these, not the
     /// host-side ephemeral ports).
     pub guest_proxy_relay_port: u16,
@@ -219,6 +371,8 @@ pub struct VmAssembly {
     proxy: Option<Arc<ProxyServer>>,
     /// The generated proxy auth token (also in `proxy.token`).
     proxy_token: String,
+    /// Rendered `valencebox.secrets` cmdline value (None = no secrets).
+    proxy_secrets: Option<String>,
     mitm_ca_file: Option<PathBuf>,
     qmp: Option<QmpIo>,
     bridge: Option<MuxBridge>,
@@ -263,6 +417,7 @@ impl VmAssembly {
             share: None,
             proxy: None,
             proxy_token: String::new(),
+            proxy_secrets: None,
             mitm_ca_file: None,
             qmp: None,
             bridge: None,
@@ -429,6 +584,7 @@ impl VmAssembly {
             proxy_token: self.proxy_token.clone(),
             share_config_file: self.plan.runtime_dir.join("share-config.json"),
             mitm_ca_file: self.mitm_ca_file.clone(),
+            proxy_secrets: self.proxy_secrets.clone(),
             guest_proxy_relay_port: GUEST_PROXY_RELAY_PORT,
             guest_share_relay_port: GUEST_SHARE_RELAY_PORT,
             qmp_path: self.plan.qmp_path.clone(),
@@ -657,10 +813,14 @@ impl VmAssembly {
         // (mount loss must not read as "host workspace is empty").
         std::fs::write(plan.workspace_dir.join(".valence-sync-marker"), "")?;
 
-        // Per-VM egress proxy: loopback bind, per-VM token.
+        // Per-VM egress proxy: loopback bind, per-VM token, MITM secrets.
         let mut policy = plan.egress.to_policy_config();
         let proxy_token = new_nonce()?;
         policy.auth_token = proxy_token.clone();
+        // Resolve secret values + placeholders (TS `resolveSecrets`:
+        // value > fromFile(trimEnd) > fromEnv; placeholder from /dev/urandom).
+        let secrets = resolve_secrets(&plan.egress).map_err(StartError)?;
+        self.proxy_secrets = secret_placeholders_arg(&secrets);
         let proxy_cfg = ProxyConfig {
             listen_port: 0,
             policy,
@@ -671,6 +831,10 @@ impl VmAssembly {
             // service re-parses it with the always-loopback set appended,
             // exactly like the TS `EgressProxy` constructor.
             no_proxy_entries: plan.egress.upstream_no_proxy_entries(),
+            enable_mitm: plan.egress.enable_mitm,
+            secrets,
+            mitm_ca_dir: plan.mitm_ca_dir.clone(),
+            upstream_ca_file: plan.upstream_ca_file.clone(),
             ..Default::default()
         };
         let proxy = ProxyServer::start(proxy_cfg).map_err(StartError)?;
@@ -700,15 +864,21 @@ impl VmAssembly {
             &plan.runtime_dir.join("share-config.json"),
             share_payload.as_bytes(),
         )?;
+        // fw_cfg guest CA: `guestCaFile` wins; otherwise the proxy's own
+        // MITM CA certificate (only present when `enableMitm`), mirroring
+        // the oracle (`vm-instance.ts:290`).
         let mut mitm_ca = None;
-        if let Some(ca) = &plan.guest_ca_file {
+        let ca_src = match (&plan.guest_ca_file, self.proxy.as_ref().and_then(|p| p.mitm_ca_cert_path())) {
+            (Some(guest), _) => Some(guest.clone()),
+            (None, Some(proxy_ca)) => Some(proxy_ca.to_path_buf()),
+            (None, None) => None,
+        };
+        if let Some(ca) = ca_src {
             let dest = plan.runtime_dir.join("mitm-ca.pem");
-            std::fs::copy(ca, &dest)?;
+            std::fs::copy(&ca, &dest)?;
             chmod(&dest, 0o600)?;
             mitm_ca = Some(dest);
         }
-        // Gap: the proxy's own MITM CA is not exposed by vb-egress-io (no CA
-        // accessor); `guestCaFile` is the delivered-CA path today.
         self.mitm_ca_file = mitm_ca;
         Ok(())
     }
@@ -718,9 +888,18 @@ impl VmAssembly {
             connect_timeout_ms: u64::try_from(remaining.as_millis().max(1)).unwrap_or(u64::MAX),
             ..Default::default()
         };
-        let (qmp, mut events) =
-            QmpIo::spawn(QmpEndpoint::Unix(self.plan.qmp_path.clone()), cfg)
-                .map_err(|e| format!("qmp: {e}"))?;
+        // Chardev endpoint: POSIX unix socket (`qmp.sock`), win32 loopback
+        // TCP (`qmp.ts` `connect(port, "127.0.0.1")`; QEMU owns the
+        // `-qmp tcp:127.0.0.1:<port>,server,nowait` listener).
+        #[cfg(unix)]
+        let endpoint = QmpEndpoint::Unix(self.plan.qmp_path.clone());
+        #[cfg(not(unix))]
+        let endpoint = QmpEndpoint::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: self.plan.qmp_tcp_port,
+        };
+        let (qmp, mut events) = QmpIo::spawn(endpoint, cfg)
+            .map_err(|e| format!("qmp: {e}"))?;
         loop {
             match events.next_async().await {
                 Some(IoEvent::Greeting) => break,
@@ -790,7 +969,7 @@ impl VmAssembly {
         let ready_tx = self.mux_ready_tx.clone();
         let thread_ready_tx = self.mux_ready_tx.clone();
         let stop = Arc::clone(&self.mux_stop);
-        let mux_path = self.plan.mux_path.clone();
+        let mux_endpoint = self.plan.mux_endpoint();
         let mut builder = MuxBridge::builder().on_ready(move || {
             ready_tx.send_replace(true);
         });
@@ -816,7 +995,7 @@ impl VmAssembly {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Some(stream) = dial_chardev(&mux_path, &stop).await {
+                    if let Some(stream) = dial_chardev(&mux_endpoint, &stop).await {
                         // A dead channel is replaced per reconnect (a guest
                         // daemon restart is a repeated HELLO).
                         let _ = bridge.serve(MuxChannel::new(Role::Host), stream).await;
@@ -849,6 +1028,9 @@ impl VmAssembly {
 
         let mut tasks = Vec::new();
         let mut paths = Vec::new();
+        // POSIX: one `<runtimeDir>/<name>.sock` UnixListener per forward
+        // (socket inversion; stale files unlinked before bind).
+        #[cfg(unix)]
         for fwd in &self.plan.forwards {
             let path = forward_socket_path(&self.plan.runtime_dir, fwd);
             let _ = std::fs::remove_file(&path);
@@ -865,55 +1047,92 @@ impl VmAssembly {
                     let Ok((client, _)) = listener.accept().await else {
                         break;
                     };
-                    let bridge = accept_bridge.clone();
+                    let accept_bridge = accept_bridge.clone();
                     let target = target.clone();
-                    let mut ready = ready.clone();
+                    let ready = ready.clone();
                     let label = label.clone();
                     let conditions = Arc::clone(&conditions);
                     let streams = Arc::clone(&streams);
                     tokio::spawn(async move {
-                        // W2-F6 (review W2-F6): the whole open — tunnel wait
-                        // plus OPEN confirmation — is bounded by one ~30 s
-                        // deadline, mirroring the oracle's
-                        // `openStream(target, 30_000)`: a client accepted
-                        // before the guest HELLO must not hang forever. On
-                        // timeout or refusal the client is dropped and the
-                        // oracle's `MUX_OPEN_FAILED` condition recorded.
-                        let opened = tokio::time::timeout(FORWARD_OPEN_DEADLINE, async {
-                            let _ = ready.wait_for(|r| *r).await;
-                            bridge.open(&target).await
-                        })
-                        .await;
-                        match opened {
-                            Ok(Ok(mut stream)) => {
-                                // M7: a successfully opened worker-side
-                                // stream counts on `selfStats.muxStreams`
-                                // for its whole lifetime (guard dropped with
-                                // the stream).
-                                let _guard = StreamCountGuard::acquire(&streams);
-                                let mut client = client;
-                                let _ =
-                                    tokio::io::copy_bidirectional(&mut client, &mut stream).await;
-                            }
-                            Ok(Err(e)) => {
-                                conditions.record(
-                                    "port-forward",
-                                    MUX_OPEN_FAILED,
-                                    format!("{label}: stream open failed: {e}"),
-                                );
-                            }
-                            Err(_) => {
-                                conditions.record(
-                                    "port-forward",
-                                    MUX_OPEN_FAILED,
-                                    format!("{label}: stream open failed: open deadline exceeded"),
-                                );
-                            }
-                        }
+                        bridge_forward_client(
+                            client,
+                            accept_bridge,
+                            target,
+                            ready,
+                            label,
+                            conditions,
+                            streams,
+                        )
+                        .await
                     });
                 }
             }));
             paths.push(path);
+        }
+        // win32: one scoped named pipe per forward (`\\.\pipe\valencebox-
+        // <scope16>-<name>`, `sock.ts`). No stale-file case (pipes vanish
+        // with the worker process) and no chmod (the pipe's default DACL +
+        // the mux-RPC auth token are the boundary, like `worker.sock`).
+        // ServerOptions default allows multiple instances of one name
+        // (`first_pipe_instance(false)`), so the accept loop keeps exactly
+        // one instance waiting while the accepted one is bridged — libuv's
+        // `net.Server.listen(pipe)` instance churn in miniature. The TS
+        // oracle's `close()` unlinks are no-ops on win32; dropping the
+        // instance handles here closes the pipes.
+        #[cfg(not(unix))]
+        for fwd in &self.plan.forwards {
+            let scope = forward_scope_hex16(&self.plan.runtime_dir);
+            let name = forward_named_pipe_name(&scope, fwd);
+            let target = fwd_target(fwd.guest_port);
+            let ready = self.mux_ready.clone();
+            let accept_bridge = bridge.clone();
+            let label = fwd.label_or_default();
+            let conditions = Arc::clone(&self.conditions);
+            let streams = Arc::clone(&self.mux_streams);
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    // Keep one waiting instance per forward; a create error
+                    // here is transient (ERROR_PIPE_BUSY while a client is
+                    // mid-connect) — retry, don't record (the name is only
+                    // ever served by this worker, which holds the lock).
+                    let client = match ServerOptions::new().create(&name) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    match client.connect().await {
+                        Ok(()) => {
+                            let accept_bridge = accept_bridge.clone();
+                            let target = target.clone();
+                            let ready = ready.clone();
+                            let label = label.clone();
+                            let conditions = Arc::clone(&conditions);
+                            let streams = Arc::clone(&streams);
+                            tokio::spawn(async move {
+                                bridge_forward_client(
+                                    client,
+                                    accept_bridge,
+                                    target,
+                                    ready,
+                                    label,
+                                    conditions,
+                                    streams,
+                                )
+                                .await
+                            });
+                            // loop: create the next waiting instance while
+                            // the accepted one is bridged.
+                        }
+                        Err(_) => {
+                            // Client dropped before the session pumped; the
+                            // instance is discarded with this task.
+                        }
+                    }
+                }
+            }));
+            // No file to clean up on stop (pipes die with the worker).
         }
         Ok(ForwardBridges { tasks, paths })
     }
@@ -924,7 +1143,14 @@ impl VmAssembly {
             retry: Retry::new(attempts, Duration::from_millis(200)),
             ..Default::default()
         };
-        let console = Console::connect(SerialAddress::Unix(self.plan.serial_path.clone()), options)
+        // Chardev address: POSIX unix socket (`serial.sock`), win32 loopback
+        // TCP (`serial-io` dials `tcp:127.0.0.1:<port>`, QEMU's
+        // `server,nowait` listener).
+        #[cfg(unix)]
+        let address = SerialAddress::unix(self.plan.serial_path.clone());
+        #[cfg(not(unix))]
+        let address = SerialAddress::tcp(self.plan.serial_tcp_port);
+        let console = Console::connect(address, options)
             .await
             .map_err(|e| format!("serial: {e:?}"))?;
         // Serial hub (oracle `serial:data` broadcast + `sendInput`): owns
@@ -1016,16 +1242,93 @@ impl VmAssembly {
     }
 }
 
-/// Dial a chardev socket (QEMU binds `server,nowait`) until it answers or
-/// the stop flag trips.
-async fn dial_chardev(path: &Path, stop: &AtomicBool) -> Option<UnixStream> {
+/// The mux chardev endpoint the worker dials. Only the platform-relevant
+/// shape exists per target (mirrors `vb-mux-io::Address`): an AF_UNIX path
+/// on POSIX, a loopback TCP address on win32 (QEMU binds `server,nowait`
+/// either way; the host connects).
+#[derive(Debug, Clone)]
+enum ChardevEndpoint {
+    #[cfg(unix)]
+    Unix(PathBuf),
+    #[cfg(not(unix))]
+    Tcp(SocketAddr),
+}
+
+/// The connected mux chardev stream (POSIX: AF_UNIX; win32: loopback TCP).
+#[cfg(unix)]
+type ChardevStream = UnixStream;
+#[cfg(not(unix))]
+type ChardevStream = TcpStream;
+
+/// Dial the mux chardev (QEMU binds `server,nowait`) until it answers or
+/// the stop flag trips. POSIX: the AF_UNIX socket path. win32: loopback TCP
+/// — QEMU owns the listener and the host connects (`docs/mux-protocol.md`,
+/// `docs/spike-strict-portability/RESULTS-windows.md`; the TS oracle dials
+/// the win32 chardev with `net.createConnection(port, "127.0.0.1")`).
+async fn dial_chardev(endpoint: &ChardevEndpoint, stop: &AtomicBool) -> Option<ChardevStream> {
     loop {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
-        match UnixStream::connect(path).await {
+        let dialed = match endpoint {
+            #[cfg(unix)]
+            ChardevEndpoint::Unix(path) => UnixStream::connect(path).await,
+            #[cfg(not(unix))]
+            ChardevEndpoint::Tcp(addr) => TcpStream::connect(addr).await,
+        };
+        match dialed {
             Ok(stream) => return Some(stream),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// One accepted forward client, bridged to its `fwd:<guestPort>` mux
+/// stream. Shared by the POSIX (UnixListener accept) and win32 (named-pipe
+/// connect) accept loops. The body is the oracle's connection handler
+/// (`port-forwards.ts:88-105`):
+///
+/// W2-F6 (review W2-F6): the whole open — tunnel wait plus OPEN
+/// confirmation — is bounded by one ~30 s deadline, mirroring the oracle's
+/// `openStream(target, 30_000)`: a client accepted before the guest HELLO
+/// must not hang forever. On timeout or refusal the client is dropped and
+/// the oracle's `MUX_OPEN_FAILED` condition recorded. A successfully opened
+/// worker-side stream counts on `selfStats.muxStreams` for its whole
+/// lifetime (M7; guard dropped with the stream).
+async fn bridge_forward_client<C>(
+    mut client: C,
+    bridge: MuxBridge,
+    target: String,
+    mut ready: watch::Receiver<bool>,
+    label: String,
+    conditions: Arc<ConditionSink>,
+    streams: Arc<AtomicUsize>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let opened = tokio::time::timeout(FORWARD_OPEN_DEADLINE, async {
+        let _ = ready.wait_for(|r| *r).await;
+        bridge.open(&target).await
+    })
+    .await;
+    match opened {
+        Ok(Ok(mut stream)) => {
+            let _guard = StreamCountGuard::acquire(&streams);
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await;
+        }
+        Ok(Err(e)) => {
+            conditions.record(
+                "port-forward",
+                MUX_OPEN_FAILED,
+                format!("{label}: stream open failed: {e}"),
+            );
+        }
+        Err(_) => {
+            conditions.record(
+                "port-forward",
+                MUX_OPEN_FAILED,
+                format!("{label}: stream open failed: open deadline exceeded"),
+            );
         }
     }
 }
@@ -1038,6 +1341,17 @@ fn chmod(path: &Path, mode: u32) -> io::Result<()> {
     }
     let _ = (path, mode);
     Ok(())
+}
+
+/// win32 forward-pipe scope (`sock.ts:23-24`, ADDR-01): the first 16 hex
+/// chars of SHA-256 of the **lowercased** runtime dir — the same digest the
+/// `worker` lock pipe uses (`lock.rs::pipe_scope_hex16`, pinned vectors
+/// there). Kept here because the lock module is not shared surface; the
+/// pure derivation stays byte-identical with the lock's copy.
+#[cfg(not(unix))]
+fn forward_scope_hex16(runtime_dir: &Path) -> String {
+    let digest = vb_hash::sha256_hex(runtime_dir.display().to_string().to_lowercase().as_bytes());
+    digest[..16].to_string()
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1120,5 +1434,101 @@ mod tests {
         assert_eq!((y, m, d), (2024, 2, 29));
         let ts = now_iso();
         assert!(ts.ends_with('Z') && ts.contains('T'), "got {ts}");
+    }
+
+    // ---- secret resolution + placeholder arg (MITM wiring) ----
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vb-workerd-secrets-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn secret_spec(env: &str, from_file: Option<&str>) -> vb_egress::config::SecretSpec {
+        vb_egress::config::SecretSpec {
+            env: env.to_string(),
+            value: None,
+            from_file: from_file.map(str::to_string),
+            from_env: None,
+            hosts: vec!["example.com".to_string()],
+        }
+    }
+
+    fn cfg_with(specs: Vec<vb_egress::config::SecretSpec>) -> EgressConfigInput {
+        EgressConfigInput {
+            policy: vb_model::domain::EgressPolicy::None,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+            allow_ports: vec![80, 443],
+            allow_all: false,
+            enable_mitm: true,
+            secrets: specs,
+            upstream_proxy: None,
+            upstream_no_proxy: None,
+        }
+    }
+
+    #[test]
+    fn secret_arg_renders_env_placeholder_pairs() {
+        let a = ResolvedSecret {
+            env: "API_TOKEN".into(),
+            value: "real".into(),
+            placeholder: "psbx-sec-aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            hosts: vec![],
+        };
+        let b = ResolvedSecret {
+            env: "DB_PW".into(),
+            value: "real2".into(),
+            placeholder: "psbx-sec-bbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            hosts: vec![],
+        };
+        assert_eq!(
+            secret_placeholders_arg(&[a, b]).as_deref(),
+            Some("API_TOKEN=psbx-sec-aaaaaaaaaaaaaaaaaaaaaaaa,DB_PW=psbx-sec-bbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        // Empty secret list renders no cmdline entry (oracle: "" is falsy).
+        assert_eq!(secret_placeholders_arg(&[]), None);
+    }
+
+    #[test]
+    fn resolve_secrets_value_beats_from_file() {
+        let dir = scratch_dir("value");
+        let file = dir.join("secret.txt");
+        std::fs::write(&file, b"from-file").unwrap();
+        let mut spec = secret_spec("A", Some(file.to_str().unwrap()));
+        spec.value = Some("inline".to_string());
+        let out = resolve_secrets(&cfg_with(vec![spec])).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].value, "inline");
+        assert!(out[0].placeholder.starts_with("psbx-sec-"));
+        assert_eq!(out[0].placeholder.len(), "psbx-sec-".len() + 24);
+    }
+
+    #[test]
+    fn resolve_secrets_trims_from_file_trailing_newlines() {
+        let dir = scratch_dir("trim");
+        let file = dir.join("secret.txt");
+        std::fs::write(&file, b"tok\n\n").unwrap();
+        let out =
+            resolve_secrets(&cfg_with(vec![secret_spec("A", Some(file.to_str().unwrap()))])).unwrap();
+        assert_eq!(out[0].value, "tok");
+    }
+
+    #[test]
+    fn resolve_secrets_from_env_missing_is_error() {
+        let env = format!("VB_RS_TEST_UNSET_{}", std::process::id());
+        let mut spec = secret_spec("A", None);
+        spec.from_env = Some(env.clone());
+        let err = resolve_secrets(&cfg_with(vec![spec])).unwrap_err();
+        assert!(
+            err.contains(&format!("host environment variable '{env}' is not set or empty")),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_secrets_requires_a_source() {
+        let err = resolve_secrets(&cfg_with(vec![secret_spec("A", None)])).unwrap_err();
+        assert!(err.contains("must specify 'value', 'fromFile', or 'fromEnv'"), "got: {err}");
     }
 }

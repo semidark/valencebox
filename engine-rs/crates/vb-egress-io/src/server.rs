@@ -8,6 +8,7 @@
 //! force-stop in-flight sessions, drain).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self as std_mpsc};
 use std::rc::Rc;
@@ -17,10 +18,12 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as tokio_mpsc, Mutex, Notify};
 use vb_egress::decision::parse_transparent_target;
-use vb_proxy::{EgressProxyService, FixedWindowRateLimiter, LeafStatus, MitmLeafProvider, ServiceConfig};
+use vb_proxy::{EgressProxyService, FixedWindowRateLimiter, MitmLeafProvider, ServiceConfig};
 
+use crate::certs::ensure_ca;
 use crate::config::ProxyConfig;
 use crate::dial::{ConnectSlot, TokioConnect};
+use crate::mitm::{build_client_config, MitmUnavailable, RealMitmLeafProvider, LeafSlot};
 use crate::session::{run_explicit, run_transparent, Shared};
 
 /// Grace period for in-flight sessions to join after `stop()` (the TS
@@ -56,21 +59,54 @@ impl std::fmt::Display for InjectError {
 
 impl std::error::Error for InjectError {}
 
-/// MITM is out of scope for this transport crate: the leaf provider always
-/// fails, so the machine's secret-host gate answers 502 (see crate report).
-/// H1: `egress.enableMitm` / nonempty `egress.secrets` are rejected at
-/// config load, so this provider is never reached with a real knob set.
-struct NoMitm;
+/// MITM leaf provider when `egress.enableMitm` is false — defense in depth
+/// only (the machine never asks for a leaf on a non-secret host).
+///
+/// When MITM is enabled the real [`RealMitmLeafProvider`] takes over; leaf
+/// generation spills to a `std::thread` so key-pair issuance never blocks
+/// the accept/relay loop.
+/// Preflight result of the MITM setup (`mitm_preflight`).
+enum MitmSetup {
+    Disabled,
+    Enabled {
+        slot: LeafSlot,
+        provider: RealMitmLeafProvider,
+        client_tls: Arc<rustls::ClientConfig>,
+        cert_path: PathBuf,
+    },
+}
 
-impl MitmLeafProvider for NoMitm {
-    fn leaf(&mut self, host: &str, port: u16) -> LeafStatus {
-        let _ = (host, port);
-        LeafStatus::Failed(
-            "MITM TLS interception is not implemented in the native runtime \
-             (egress.enableMitm/egress.secrets are rejected at config load)"
-                .to_string(),
-        )
+/// Synchronous MITM preflight, before the listener binds: when
+/// `enable_mitm`, require `mitm_ca_dir`, load-or-generate the CA
+/// (fail-closed on load errors), and build the upstream-re-encryption
+/// trust config (system bundle + `egress.caCertFile`; a read failure of
+/// `caCertFile` is a hard error).
+fn mitm_preflight(cfg: &ProxyConfig) -> Result<MitmSetup, String> {
+    if !cfg.enable_mitm {
+        return Ok(MitmSetup::Disabled);
     }
+    let ca_dir = cfg
+        .mitm_ca_dir
+        .as_ref()
+        .ok_or_else(|| "egress.enableMitm requires egress.mitmCaDir (the host-side CA store)".to_string())?;
+    let ca = ensure_ca(ca_dir).map_err(|e| format!("MITM CA setup failed: {e}"))?;
+    let client_tls = build_client_config(cfg.upstream_ca_file.as_deref())?;
+    let slot: LeafSlot = Arc::new(StdMutex::new(None));
+    let provider = RealMitmLeafProvider::new(Arc::clone(&slot), ca_dir.join("certs"), ca);
+    Ok(MitmSetup::Enabled {
+        slot,
+        provider,
+        client_tls,
+        cert_path: ca_dir.join("mitm-ca-cert.pem"),
+    })
+}
+
+/// Startup outcome reported back from the proxy thread.
+struct StartInfo {
+    local_addr: SocketAddr,
+    /// MITM CA certificate path when `egress.enableMitm` is on (the fw_cfg
+    /// CA source; workerd prefers `egress.guestCaFile` over this).
+    mitm_ca_cert_path: Option<PathBuf>,
 }
 
 /// Cross-thread control messages into the proxy thread.
@@ -91,15 +127,20 @@ pub struct ProxyServer {
     stopping: Arc<AtomicBool>,
     /// Live session-task counter (the machine's `activeConnections`).
     active: Arc<AtomicUsize>,
+    /// MITM CA certificate path (`mitm-ca-cert.pem` under `mitm_ca_dir`),
+    /// when `egress.enableMitm` — the fw_cfg CA source for the guest trust
+    /// store (the worker prefers `egress.guestCaFile` over this).
+    mitm_ca_cert_path: Option<PathBuf>,
     thread: StdMutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ProxyServer {
     /// Start the proxy thread and bind `127.0.0.1:cfg.listen_port`
     /// (0 = ephemeral). Returns once the listener is up; config errors
-    /// (malformed `no_proxy`, bind failure) surface here.
+    /// (malformed `no_proxy`, bind failure, MITM CA/upstream trust setup)
+    /// surface here.
     pub fn start(cfg: ProxyConfig) -> Result<ProxyServer, String> {
-        let (addr_tx, addr_rx) = std_mpsc::channel::<Result<SocketAddr, String>>();
+        let (addr_tx, addr_rx) = std_mpsc::channel::<Result<StartInfo, String>>();
         let (control_tx, control_rx) = tokio_mpsc::unbounded_channel::<Control>();
         let stopping = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -120,11 +161,12 @@ impl ProxyServer {
             })
             .map_err(|e| format!("spawn proxy thread: {e}"))?;
         match addr_rx.recv() {
-            Ok(Ok(local_addr)) => Ok(ProxyServer {
-                local_addr,
+            Ok(Ok(info)) => Ok(ProxyServer {
+                local_addr: info.local_addr,
                 control: control_tx,
                 stopping,
                 active,
+                mitm_ca_cert_path: info.mitm_ca_cert_path,
                 thread: StdMutex::new(Some(thread)),
             }),
             Ok(Err(e)) => Err(e),
@@ -136,6 +178,12 @@ impl ProxyServer {
     /// port; production uses the fixed 3128/3129 loopback relays).
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Path of the persisted MITM CA certificate, when MITM is enabled.
+    #[must_use]
+    pub fn mitm_ca_cert_path(&self) -> Option<&std::path::Path> {
+        self.mitm_ca_cert_path.as_deref()
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -190,20 +238,36 @@ impl Drop for ProxyServer {
     }
 }
 
-/// The proxy thread body: build the machine, bind, run accept/control/
+/// The proxy thread body: build the machine (MITM preflight first, so CA /
+/// trust mistakes fail before the listener binds), bind, run accept/control/
 /// housekeeping tasks in a `LocalSet`, and drain on shutdown.
 async fn run_server(
     cfg: ProxyConfig,
     mut control_rx: tokio_mpsc::UnboundedReceiver<Control>,
     stopping: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
-    addr_tx: std_mpsc::Sender<Result<SocketAddr, String>>,
+    addr_tx: std_mpsc::Sender<Result<StartInfo, String>>,
 ) {
+    let (leaf_slot, leaf, client_tls, mitm_ca_cert_path) = match mitm_preflight(&cfg) {
+        Ok(MitmSetup::Disabled) => (
+            Arc::new(StdMutex::new(None)),
+            Box::new(MitmUnavailable) as Box<dyn MitmLeafProvider>,
+            None,
+            None,
+        ),
+        Ok(MitmSetup::Enabled { slot, provider, client_tls, cert_path }) => {
+            (slot, Box::new(provider) as Box<dyn MitmLeafProvider>, Some(client_tls), Some(cert_path))
+        }
+        Err(msg) => {
+            let _ = addr_tx.send(Err(msg));
+            return;
+        }
+    };
     let connect_slot: ConnectSlot = Arc::new(StdMutex::new(None));
     let service_config = ServiceConfig {
         policy: cfg.policy.clone(),
-        secrets: Vec::new(),
-        enable_mitm: false,
+        secrets: cfg.secrets.clone(),
+        enable_mitm: cfg.enable_mitm,
         max_connections: cfg.max_connections,
         upstream: cfg.upstream.clone(),
         no_proxy_entries: cfg.no_proxy_entries.clone(),
@@ -211,7 +275,7 @@ async fn run_server(
             slot: Arc::clone(&connect_slot),
             timeout: cfg.dial_timeout,
         }),
-        leaf: Box::new(NoMitm),
+        leaf,
         limiter: Box::new(FixedWindowRateLimiter::new(cfg.rate_limit_per_min, 60_000)),
     };
     let service = match EgressProxyService::new(service_config) {
@@ -238,13 +302,18 @@ async fn run_server(
     let shared = Rc::new(Shared {
         service: Rc::new(Mutex::new(service)),
         connect_slot,
+        leaf_slot,
+        client_tls,
         cfg,
         epoch: Instant::now(),
         active,
         stopping: Arc::clone(&stopping),
         drained: Notify::new(),
     });
-    let _ = addr_tx.send(Ok(local_addr));
+    let _ = addr_tx.send(Ok(StartInfo {
+        local_addr,
+        mitm_ca_cert_path,
+    }));
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 

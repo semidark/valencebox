@@ -17,12 +17,19 @@
 //! actors over tokio:
 //!
 //! - [`stream`] — `DuplexStream` over `TcpStream` (bounded queue + write
-//!   pump; `end` = FIN, `destroy` = teardown).
+//!   pump; `end` = FIN, `destroy` = teardown; `FlushTake` hands the write
+//!   half back for the MITM socket takeover).
 //! - [`dial`] — `Connect` spawning real async dials (direct or chained via
 //!   the upstream proxy's `CONNECT`), answering `Pending` and delivering
 //!   `dial_outcome` through the owning session task.
 //! - [`forward`] — the driver side of `Action::Forward` (plain-HTTP
 //!   exchange, header rewrite gate, raw response relay).
+//! - [`certs`] — MITM CA + leaf certificate generation and on-disk
+//!   persistence (`mitmCertsDir` layout, SHA-256-named leaf cache).
+//! - [`mitm`] — the MITM TLS driver: leaf provider, guest TLS termination
+//!   (rustls), header + streamed-body placeholder rewriting, upstream
+//!   re-encryption (system trust + `caCertFile`, verification ON), response
+//!   head sanitization.
 //! - [`session`] — per-connection driver tasks (explicit + transparent
 //!   pipelines, bounded 64 KiB chunk relay through the machine).
 //! - [`server`] — [`ProxyServer`]: loopback listener, `inject_transparent`
@@ -32,19 +39,20 @@
 //! - No mux relay wiring: `inject_transparent` takes an already-accepted
 //!   stream; the worker's mux channel feeds it (same shape as TS
 //!   `injectConnection`/`injectTransparentConnection`).
-//! - No MITM TLS: the leaf provider always fails (secret-host CONNECTs get
-//!   the machine's 502); `https://` absolute-form forwarding answers 501.
-//! - No upstream TLS (`https://` origins), no HTTP keep-alive reuse on the
-//!   forward path (`Connection: close` injected), and full-close semantics
-//!   on `destroy` rely on the session task dropping the read half.
+//! - MITM relays `Content-Length`-framed request bodies only: guest-chunked
+//!   request bodies fail closed with 501, and one decrypted request is
+//!   served per upstream TLS connection (`Connection: close`).
+//! - No upstream TLS for absolute-form `https://` forwarding (501).
 //! - Rate-limit/peek timing uses the machine clock advanced by a 250 ms
 //!   housekeeping tick rather than per-event wall clock.
 
 #![forbid(unsafe_code)]
 
+mod certs;
 mod config;
 mod dial;
 mod forward;
+mod mitm;
 mod server;
 mod session;
 mod stream;

@@ -76,9 +76,9 @@ pub mod pathutil;
 pub mod probe;
 
 pub use checks::{
-    check_free_disk, check_memory_commitment, check_workspace_uniqueness, gate_workspace_dir,
-    overlay_actual_bytes, run_arbitration, ArbitrationInput, ArbitrationResult, DiskCheckInput,
-    GateInput, MemSpec,
+    check_free_disk, check_memory_commitment, check_workspace_uniqueness, default_allowlist,
+    gate_workspace_dir, overlay_actual_bytes, run_arbitration, ArbitrationInput,
+    ArbitrationResult, DiskCheckInput, GateInput, MemSpec,
 };
 pub use error::ArbitrationError;
 pub use pathutil::{canonical_workspace, default_workspace_dir, workspace_conflict, ConflictKind};

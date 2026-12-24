@@ -150,6 +150,8 @@ fn plan(dirs: &Dirs, boot: Duration, grace: Duration) -> WorkerPlan {
             upstream_no_proxy: None,
         },
         guest_ca_file: None,
+        mitm_ca_dir: None,
+        upstream_ca_file: None,
         forwards: vec![],
         boot_timeout: boot,
         stop_grace: grace,

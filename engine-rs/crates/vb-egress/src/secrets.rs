@@ -12,6 +12,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use core::fmt;
@@ -146,6 +147,123 @@ pub fn is_secret_host(host: &str, secrets: &[ResolvedSecret]) -> bool {
             .iter()
             .any(|pattern| host_matches_pattern(&normalized, pattern))
     })
+}
+
+/// Streaming request-body placeholder rewriter.
+///
+/// The TS oracle rewrites **headers** only and pipes request bodies raw
+/// (`req.pipe`); this native-runtime addition (task-mandated override, see
+/// `sandbox/HARDENING.md`) rewrites placeholders in streamed bodies with the
+/// same host-scoped semantics as [`rewrite_headers`]:
+///
+///   - every occurrence of a secret's placeholder is replaced with the real
+///     value when the request host is authorized for that secret (allowlist
+///     over `secret.hosts`, no deny entries);
+///   - a placeholder on an unauthorized host is a `PlaceholderViolation`
+///     (fail-closed 403 before forwarding the placeholder — and because
+///     matching is streaming, bytes already emitted before the violation are
+///     placeholder-free, so no secret material nor placeholder ever reaches
+///     the upstream);
+///   - the scanner is chunk-boundary safe: a placeholder split across TCP
+///     segments is carried over (bounded carry of at most
+///     `max_placeholder_len - 1` bytes), nothing is fully buffered;
+///   - `finish` emits a trailing partial placeholder prefix literally (EOF
+///     ends the stream; nothing more can complete the match).
+pub struct StreamingBodyRewriter<'a> {
+    secrets: &'a [ResolvedSecret],
+    host: &'a str,
+    carry: Vec<u8>,
+}
+
+impl<'a> StreamingBodyRewriter<'a> {
+    /// New rewriter for `host` relative to `secrets`. Zero secrets ⇒
+    /// identity passthrough with no scanning.
+    pub fn new(secrets: &'a [ResolvedSecret], host: &'a str) -> Self {
+        StreamingBodyRewriter {
+            secrets,
+            host,
+            carry: Vec::new(),
+        }
+    }
+
+    /// Longest placeholder byte length across the configured secrets (the
+    /// carry bound: a carried tail is always shorter than this).
+    #[must_use]
+    pub fn max_placeholder_len(&self) -> usize {
+        self.secrets
+            .iter()
+            .map(|s| s.placeholder.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Feed one chunk; rewritten bytes are appended to `out`. `Err` on a
+    /// placeholder used for an unauthorized host (the violating placeholder
+    /// itself is never appended; the caller must abort the request).
+    pub fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), PlaceholderViolation> {
+        // Rebuild the scan window: previously carried tail + this chunk.
+        let mut buf: Vec<u8> = core::mem::take(&mut self.carry);
+        buf.extend_from_slice(chunk);
+        if self.secrets.is_empty() {
+            out.extend_from_slice(&buf);
+            return Ok(());
+        }
+        // Scan with a SINGLE flush point: plain bytes accumulate between the
+        // `start` watermark and the scan head, and are emitted exactly once —
+        // on a placeholder hit (rewritten), on a carried tail, on a
+        // violation, or when the window is exhausted. (Flushing from both a
+        // per-byte path and a bulk path doubled the emitted prefix.)
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < buf.len() {
+            let remaining = &buf[i..];
+            // 1. Full placeholder match (config order; the first matching
+            // secret wins, as in the header rewriter).
+            if let Some(secret) = self
+                .secrets
+                .iter()
+                .find(|s| remaining.starts_with(s.placeholder.as_bytes()))
+            {
+                if !host_allowed(self.host, EgressPolicy::Allowlist, &secret.hosts, &[]) {
+                    // Fail closed: flush only the placeholder-free prefix —
+                    // the violating placeholder must never leave this
+                    // rewriter (and no secret value is ever emitted here).
+                    out.extend_from_slice(&buf[start..i]);
+                    return Err(PlaceholderViolation {
+                        env_names: vec![secret.env.clone()],
+                    });
+                }
+                out.extend_from_slice(&buf[start..i]);
+                out.extend_from_slice(secret.value.as_bytes());
+                i += secret.placeholder.len();
+                start = i;
+                continue;
+            }
+            // 2. Window tail is a strict prefix of some placeholder: carry
+            // the tail over (bounded by max_placeholder_len - 1) and wait
+            // for the next chunk. `remaining` spans to the window end, so a
+            // strict-prefix candidate is by construction a buffer tail.
+            let pending = self.secrets.iter().any(|s| {
+                remaining.len() < s.placeholder.len()
+                    && s.placeholder.as_bytes().starts_with(remaining)
+            });
+            if pending {
+                out.extend_from_slice(&buf[start..i]);
+                self.carry.extend_from_slice(remaining);
+                return Ok(());
+            }
+            // 3. Ordinary byte.
+            i += 1;
+        }
+        out.extend_from_slice(&buf[start..]);
+        Ok(())
+    }
+
+    /// End of body: a carried partial prefix can never complete, emit it
+    /// literally (no violation — EOF ends the stream).
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.carry);
+    }
 }
 
 /// Validate the pure shape of a secret spec before I/O resolution happens

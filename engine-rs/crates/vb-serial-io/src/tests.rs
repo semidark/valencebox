@@ -6,19 +6,29 @@
 //! bind a `UnixListener`/`TcpListener`, let [`Console::connect`] dial it, and
 //! script the guest-output / host-input byte flow on the accepted socket.
 
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+// The fake chardev for the POSIX tests is an AF_UNIX listener; the win32
+// target runs only the TCP-shaped tests (mirrors `address.rs` gating).
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::time::timeout;
 
-use vb_serial::{SerialChannelConfig, SerialEvent};
+use vb_serial::SerialEvent;
+#[cfg(unix)]
+use vb_serial::SerialChannelConfig;
 
 use crate::address::Address;
 use crate::error::Error;
-use crate::transport::{Console, ConsoleEvent, ConsoleOptions, Retry, SessionEnd};
+use crate::transport::{Console, ConsoleEvent, ConsoleOptions, Retry};
+#[cfg(unix)]
+use crate::transport::SessionEnd;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -33,8 +43,10 @@ fn fast_options() -> ConsoleOptions {
     }
 }
 
+#[cfg(unix)]
 static SOCK_SEQ: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(unix)]
 fn temp_sock_path() -> PathBuf {
     let n = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("vbserialio-{}", std::process::id()));
@@ -52,6 +64,7 @@ async fn recv_event(console: &mut Console) -> ConsoleEvent {
 }
 
 /// Await the next `Reconnected` lifecycle event.
+#[cfg(unix)]
 async fn await_reconnected(console: &mut Console) {
     match recv_event(console).await {
         ConsoleEvent::Reconnected => {}
@@ -78,6 +91,7 @@ async fn next_line(console: &mut Console) -> (SerialEvent, Vec<SerialEvent>) {
 }
 
 /// The content bytes of a `Line` event.
+#[cfg(unix)]
 fn line_bytes(ev: &SerialEvent) -> &[u8] {
     match ev {
         SerialEvent::Line { bytes, .. } => bytes,
@@ -86,6 +100,7 @@ fn line_bytes(ev: &SerialEvent) -> &[u8] {
 }
 
 /// Await `Lost { reason }`.
+#[cfg(unix)]
 async fn await_lost(console: &mut Console, expected: SessionEnd) {
     match recv_event(console).await {
         ConsoleEvent::Lost { reason } => {
@@ -197,6 +212,7 @@ async fn tcp_chardev_shape_pumps_bidirectionally() {
     console.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn line_discipline_emits_framed_lines_with_seq_attribution() {
     let path = temp_sock_path();
@@ -241,6 +257,7 @@ async fn line_discipline_emits_framed_lines_with_seq_attribution() {
     console.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn redaction_masks_secrets_in_data_and_line_events() {
     let path = temp_sock_path();
@@ -341,6 +358,8 @@ async fn reconnects_after_chardev_drop_and_keeps_seq_attribution() {
     console.shutdown().await;
 }
 
+// The dead-chardev budget check dials an AF_UNIX path (POSIX chardev shape).
+#[cfg(unix)]
 #[tokio::test]
 async fn connect_fails_typed_after_retry_budget() {
     let path = temp_sock_path(); // never bound

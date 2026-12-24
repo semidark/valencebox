@@ -2,11 +2,11 @@
 #
 # This is a deliberate, minimal dependency scaffold. Selection was made by the
 # separately authorized, official-doc-verified spike (ARCHITECTURE.md §8,
-# docs/rewrite/spike-dependencies.md), and the third-party surface is exactly
-# two pinned choices: `tokio = "=1.55.0"` (feature-minimal) in the 13 I/O
-# adapter crates, and `sha2 = "0.10"` in vb-hash for the SHA-256 digest both
-# TS oracles use. No other member pulls a third-party crate; the pure crates
-# are std or no_std + alloc.
+# docs/rewrite/spike-dependencies.md), and the third-party surface stays
+# small: `tokio = "=1.55.0"` (feature-minimal) in the I/O adapter crates,
+# `sha2 = "0.10"` in vb-hash for the SHA-256 digest both TS oracles use, and
+# the four pinned TLS/X.509 crates below, used ONLY by vb-egress-io's MITM
+# layer (RS-11: pure crates remain dependency-free).
 #
 # Static configuration is deliberately small per PLAN.md M1 ("actual compiler
 # and lint configuration" that can actually be run and proven):
@@ -79,3 +79,23 @@ license = "UNLICENSED"
 # canonical RS-07 host-crate gate.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# TLS + X.509 dependency pins (RS-11 justification, spike-dependencies.md
+# §6/§9/§11). Exactly these four, used ONLY in the I/O layer
+# (vb-egress-io/src/certs.rs + src/mitm.rs); pure crates stay
+# dependency-free:
+#   - rustls "=0.23.49" (default features: aws_lc_rs crypto + std) and
+#     tokio-rustls "=0.26.6": the TLS 1.2/1.3 server/client codecs for MITM
+#     interception (client→proxy) and upstream re-encryption (proxy→origin).
+#   - rcgen "=0.14.12" with `pem` + `aws_lc_rs` only: X.509 CA + leaf
+#     generation parity with the pure-Node oracle (crypto/selfsigned path).
+#     The aws-lc-rs backend is REQUIRED: the ring backend cannot generate
+#     RSA keys at all (`KeyPairAlgorithmUnavailable`/`KeyGenerationUnavailable`
+#     verified in the 0.14.12 sources), and the oracle's CA/leafs are RSA-2048.
+#   - rustls-pemfile "=2.2.0": PEM block parsing for the persisted CA/leaf
+#     files and the system trust bundle.
+[workspace.dependencies]
+rustls = "=0.23.49"
+tokio-rustls = "=0.26.6"
+rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
+rustls-pemfile = "=2.2.0"

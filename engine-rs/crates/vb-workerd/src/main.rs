@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use vb_arbitrate::{run_arbitration, ArbitrationInput};
@@ -34,7 +35,9 @@ use vb_registry::meta::GuestArch as MetaArch;
 use vb_registry::Registry;
 use vb_registry_fs::FsRegistryStore;
 use vb_rpc::ServerConfig;
-use vb_rpc_io::{ControlServer, ControlServerOptions, MethodRegistry};
+#[cfg(unix)]
+use vb_rpc_io::ControlServer;
+use vb_rpc_io::{ControlServerOptions, MethodRegistry};
 use vb_workerd::args::{parse_worker_argv, WorkerArgs};
 use vb_workerd::assembly::{now_iso, ChildLauncher, LaunchFacts, VmAssembly, WorkerPlan};
 use vb_workerd::child::ProcChild;
@@ -149,17 +152,39 @@ async fn run(args: WorkerArgs) -> ! {
     opts.on_request = Some(std::sync::Arc::new(|method: &str, op: Option<&str>| {
         log_line(&format!("rpc{} {method}", op.map_or_else(String::new, |o| format!(" op={o}"))));
     }));
+    // The bound control address IS the lock (OWN-02): POSIX hands the
+    // `worker.sock` listener to `ControlServer::spawn`; win32 hands the
+    // bound FIRST pipe instance to `PipeServerThread::serve` — the accept
+    // loop and every connection pump then run on the pipe thread's runtime
+    // (`vb-rpc-io/src/pipe.rs`), serving byte-identical sessions.
+    #[cfg(unix)]
     let LockedWorker { listener, pidfile_path, sock_path, .. } = lock;
+    #[cfg(windows)]
+    let LockedWorker { pipe, pidfile_path, sock_path, .. } = lock;
     // The handle MUST stay alive for the worker's whole lifetime: dropping
     // it signals the accept loop to shut down and closes `worker.sock`
     // (the socket file would linger with nobody listening → ECONNREFUSED).
     // `begin_exit` exits via `process::exit`, so it is never dropped early.
+    #[cfg(unix)]
     let _control = match ControlServer::spawn(listener, opts) {
         Ok(handle) => handle,
         Err(e) => {
             log_line(&format!("control server: {e:?}"));
             let _ = std::fs::remove_file(&pidfile_path);
             let _ = std::fs::remove_file(&sock_path);
+            std::process::exit(1);
+        }
+    };
+    // win32: `serve` consumes the pipe thread (the bound instance stays on
+    // that thread until the process exits — the pipe name vanishes with it,
+    // there is no stale-file case to retract). A serve failure means the
+    // thread is gone or was never bound; the pidfile is the only artifact.
+    #[cfg(windows)]
+    let _control = match pipe.serve(opts).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            log_line(&format!("control server: {e:?}"));
+            let _ = std::fs::remove_file(&pidfile_path);
             std::process::exit(1);
         }
     };
@@ -182,13 +207,26 @@ async fn run(args: WorkerArgs) -> ! {
     {
         let stop = std::sync::Arc::clone(&stop);
         tokio::spawn(async move {
-            let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-            let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
-            loop {
-                tokio::select! {
-                    cmd = cmd_rx.recv() => if cmd.is_some() { stop.request(); return; },
-                    _ = sigterm.recv() => { log_line("SIGTERM: graceful stop"); stop.request(); return; }
-                    _ = sigint.recv() => { log_line("SIGINT: graceful stop"); stop.request(); return; }
+            // POSIX: SIGTERM/SIGINT fold into the same stop seam as `vm.stop`.
+            #[cfg(unix)]
+            {
+                let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+                let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
+                loop {
+                    tokio::select! {
+                        cmd = cmd_rx.recv() => if cmd.is_some() { stop.request(); return; },
+                        _ = sigterm.recv() => { log_line("SIGTERM: graceful stop"); stop.request(); return; }
+                        _ = sigint.recv() => { log_line("SIGINT: graceful stop"); stop.request(); return; }
+                    }
+                }
+            }
+            // win32: std delivers no SIGTERM/SIGINT to a detached worker
+            // (the oracle's process signal handlers never fire there
+            // either); `vm.stop` over the control pipe is the stop path.
+            #[cfg(not(unix))]
+            {
+                if cmd_rx.recv().await.is_some() {
+                    stop.request();
                 }
             }
         });
@@ -264,7 +302,13 @@ async fn graceful_stop(assembly: &mut VmAssembly, core: &WorkerCore) -> i32 {
 async fn begin_exit(pidfile_path: &Path, sock_path: &Path, code: i32) -> ! {
     tokio::time::sleep(EXIT_FLUSH).await;
     let _ = std::fs::remove_file(pidfile_path);
+    // POSIX: unlink the socket file. win32 has no file to unlink — the pipe
+    // name vanishes when the process exits and the instance handle closes
+    // (the same "no stale artifact" property as the lock's win32 branch).
+    #[cfg(unix)]
     let _ = std::fs::remove_file(sock_path);
+    #[cfg(not(unix))]
+    let _ = sock_path;
     let _ = std::io::stdout().flush();
     std::process::exit(code);
 }
@@ -323,6 +367,16 @@ struct LauncherSetup {
     smp: u32,
     base_image: String,
     seed_image: Option<String>,
+    /// win32: loopback TCP ports of the qmp/serial/mux chardevs, allocated
+    /// in `prepare()` (TS `allocQmpTransport`/`allocSerialTransport`/
+    /// `allocMuxTransport`; QEMU binds `server,nowait` and the worker
+    /// dials). The same ports flow into `WorkerPlan` for the dial backends.
+    #[cfg(not(unix))]
+    qmp_port: u16,
+    #[cfg(not(unix))]
+    mux_port: u16,
+    #[cfg(not(unix))]
+    serial_port: u16,
 }
 
 struct Prepared {
@@ -518,6 +572,29 @@ async fn prepare(
         .and_then(Value::as_str)
         .map(expand_home);
 
+    // MITM CA store: `mitmCaDir` host-config override, else the state-wide
+    // default `<state-dir>/mitm-ca` (oracle `vm-instance.ts:270`; state-wide
+    // so the CA and its leaf cache survive VM re-creation). Only resolved
+    // when `enableMitm` — like the oracle, the CA is never touched otherwise.
+    let mitm_ca_dir = if egress.enable_mitm {
+        Some(
+            host_cfg
+                .get("mitmCaDir")
+                .and_then(Value::as_str)
+                .map(expand_home)
+                .unwrap_or_else(|| PathBuf::from(&args.state_dir).join("mitm-ca")),
+        )
+    } else {
+        None
+    };
+    // `egress.caCertFile` (tilde-expanded): extra upstream-TLS trust anchors
+    // for the MITM re-encryption, beyond the system bundle (verification
+    // stays on; read errors fail at proxy start, like `buildProxyConfig`).
+    let upstream_ca_file = egress_json
+        .get("caCertFile")
+        .and_then(Value::as_str)
+        .map(expand_home);
+
     // Port forwards (socket inversion): `spec.portForwards` is
     // authoritative (oracle `vm-instance.ts:334` — `startForwardSockets(…,
     // spec.portForwards, …)`; resolveVmSpec bakes the default ssh forward at
@@ -552,6 +629,20 @@ async fn prepare(
         .map(|v| v as u64)
         .or_else(|| resolve_stop_grace_ms(&host_cfg).ok())
         .unwrap_or(120_000);
+
+    // win32 chardev transports: allocate the loopback TCP ports BEFORE the
+    // plan/launcher are built, in the oracle's allocation order (serial,
+    // qmp, mux — `transports.ts` `allocSerialTransport`/`allocQmpTransport`/
+    // `allocMuxTransport`). QEMU binds each port with `server,nowait`; the
+    // worker dials it after spawn. The ephemeral-bind-then-drop allocation
+    // carries the oracle's inherent "port may be retaken before QEMU binds"
+    // race (documented in `transports.ts:80-88`; no rebind protection).
+    #[cfg(not(unix))]
+    let (serial_port, qmp_port, mux_port) = (
+        alloc_loopback_port("serial")?,
+        alloc_loopback_port("qmp")?,
+        alloc_loopback_port("mux")?,
+    );
 
     // Guest profile + argv inputs (oracle worker-main §3 tail).
     let (guest_arch, qemu_arch) = match meta.guest {
@@ -592,12 +683,23 @@ async fn prepare(
             workspace_dir: PathBuf::from(&meta.workspace_dir),
             egress: egress.clone(),
             guest_ca_file,
+            mitm_ca_dir,
+            upstream_ca_file,
             forwards,
             boot_timeout: BOOT_TIMEOUT,
             stop_grace: Duration::from_millis(stop_grace_ms),
             qmp_path: runtime_dir.join("qmp.sock"),
             mux_path: runtime_dir.join("mux.sock"),
             serial_path: runtime_dir.join("serial.sock"),
+            // win32: the chardev endpoints are loopback TCP — QEMU binds
+            // `server,nowait`, the worker dials. `mux_path`/`qmp_path`/
+            // `serial_path` are unused on win32 (kept for the unix shape).
+            #[cfg(not(unix))]
+            mux_tcp_addr: std::net::SocketAddr::from(([127, 0, 0, 1], mux_port)),
+            #[cfg(not(unix))]
+            qmp_tcp_port: qmp_port,
+            #[cfg(not(unix))]
+            serial_tcp_port: serial_port,
             balloon_floor_mb: spec.get("balloonFloorMb").and_then(Value::as_f64).map(|v| v as u64),
         },
         launcher: LauncherSetup {
@@ -610,6 +712,12 @@ async fn prepare(
             smp: spec_i64(&spec, "smp").max(1) as u32,
             base_image,
             seed_image,
+            #[cfg(not(unix))]
+            qmp_port,
+            #[cfg(not(unix))]
+            mux_port,
+            #[cfg(not(unix))]
+            serial_port,
         },
         egress: EgressSummary::from_input(&egress),
         gate_warnings,
@@ -618,14 +726,48 @@ async fn prepare(
 
 // ---- §3 child launcher -------------------------------------------------------
 
+/// win32: TS `getRandomFreePort()` (`transports.ts:80-88`) — bind an
+/// ephemeral loopback port, read the number, drop the listener. QEMU binds
+/// the chardev with `server,nowait` afterwards; there is an inherent
+/// "another process retakes the port before QEMU binds" race that the
+/// oracle accepts (no rebind protection, no reservation).
+#[cfg(not(unix))]
+fn alloc_loopback_port(what: &str) -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("alloc {what} loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("alloc {what} loopback port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
 /// The QEMU spawn closure the assembly runs inside `start()`, after the
 /// share/proxy/fw_cfg setup produced the [`LaunchFacts`] embedded here
 /// (oracle ordering: tokens and fw_cfg files exist before boot).
 fn build_launcher(setup: LauncherSetup) -> ChildLauncher {
     Box::new(move |facts: &LaunchFacts| {
+        // Chardev transports: POSIX unix-socket paths under the runtime dir;
+        // win32 loopback TCP ports allocated in `prepare()` (QEMU binds
+        // `server,nowait`/`server=on,wait=off` and the worker dials —
+        // `transports.ts`, `docs/mux-protocol.md`). `Transport::Tcp`
+        // renders the exact oracle win32 arg shapes (`qemu.ts`: `-qmp
+        // tcp:127.0.0.1:<port>,server,nowait`, `-serial
+        // tcp:127.0.0.1:<port>,server,nowait`, mux `-chardev socket,id=mux,
+        // host=127.0.0.1,port=<port>,server=on,wait=off`).
+        #[cfg(unix)]
         let qmp = Transport::Unix { path: facts.qmp_path.display().to_string() };
+        #[cfg(not(unix))]
+        let qmp = Transport::Tcp { port: setup.qmp_port.to_string() };
+        #[cfg(unix)]
         let serial = Transport::Unix { path: facts.serial_path.display().to_string() };
+        #[cfg(not(unix))]
+        let serial = Transport::Tcp { port: setup.serial_port.to_string() };
+        #[cfg(unix)]
         let mux = Transport::Unix { path: facts.mux_path.display().to_string() };
+        #[cfg(not(unix))]
+        let mux = Transport::Tcp { port: setup.mux_port.to_string() };
         let env = ProcessEnv {
             freeze: false,
             accels: setup.accels.clone(),
@@ -647,11 +789,10 @@ fn build_launcher(setup: LauncherSetup) -> ChildLauncher {
             share_port: Some(u32::from(facts.guest_share_relay_port)),
             proxy_port: Some(u32::from(facts.guest_proxy_relay_port)),
             proxy_token: Some(facts.proxy_token.clone()),
-            // Gap: proxy-side secret injection is not wired yet (the
-            // assembly's ProxyConfig carries no secrets), so the cmdline
-            // omits `valencebox.secrets` exactly like the oracle does for
-            // an empty secret list.
-            proxy_secrets: None,
+            // `valencebox.secrets=ENV=ph,ENV2=ph` (placeholders only — the
+            // real values never leave the host; None renders no entry, same
+            // as the oracle's empty-string check).
+            proxy_secrets: facts.proxy_secrets.clone(),
             share_config_file: Some(facts.share_config_file.display().to_string()),
             mitm_ca_file: facts.mitm_ca_file.as_ref().map(|p| p.display().to_string()),
             tunnel_loss: None,

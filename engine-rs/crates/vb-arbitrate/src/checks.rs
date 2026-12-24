@@ -158,6 +158,20 @@ pub fn check_memory_commitment(committed_specs: &[MemSpec], probe: &dyn HostProb
 
 // ---- 4. workspaceDir confirmation gate --------------------------------------
 
+/// The default allowlist (TS `runArbitration`'s `allowlist ??` fallback,
+/// `arbitration.ts:226`): `[<state-dir>/workspaces]` — the parent of the
+/// per-VM default workspace root. A workspace nested inside it never needs
+/// confirmation; callers that only want the gate (the CLI's create, where
+/// uniqueness/disk/memory run separately) use this so the safe-root policy
+/// stays here, not in the caller.
+pub fn default_allowlist(paths: &Paths<'_>) -> Vec<String> {
+    vec![paths
+        .state_dir()
+        .join("workspaces")
+        .to_string_lossy()
+        .into_owned()]
+}
+
 /// Inputs to [`gate_workspace_dir`] (TS `WorkspaceGateInput`, lines 161-170).
 pub struct GateInput<'c> {
     /// The workspace dir being created/started.
@@ -262,9 +276,10 @@ pub fn run_arbitration<S: RegistryStore>(
     check_workspace_uniqueness(input.registry, input.vm_id, input.workspace_dir, platform)?;
 
     if !input.skip_gate {
-        let allowlist = input.allowlist.clone().unwrap_or_else(|| {
-            vec![paths.state_dir().join("workspaces").to_string_lossy().into_owned()]
-        });
+        let allowlist = input
+            .allowlist
+            .clone()
+            .unwrap_or_else(|| default_allowlist(paths));
         gate_workspace_dir(GateInput {
             workspace_dir: input.workspace_dir,
             allowlist,

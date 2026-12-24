@@ -1,0 +1,1009 @@
+//! The MITM TLS driver — real TLS interception for secret hosts, the
+//! transport side of the `vb-proxy` machine's `LeafStatus` / `leaf_outcome`
+//! / `MitmConnect` contract (oracle: `egress-proxy.ts` `handleMitmConnect` /
+//! `handleMitmRequest`, `ensureLeafCertificate`, and the MITM plan in
+//! `sandbox/docs/mitm-plan.md`).
+//!
+//! Flow (per session, after the machine parked it in `MitmPreparing`):
+//! 1. [`RealMitmLeafProvider::leaf`] answers `Pending` and generates the
+//!    leaf on a `std::thread` (`crate::certs::generate_leaf`, CA-cached);
+//!    the session driver delivers the outcome via `leaf_outcome` and hands
+//!    this module the socket halves + replay head.
+//! 2. [`run_mitm`] takes the write half back from the write pump (the
+//!    machine's `200 Connection Established` was queued before), re-forms
+//!    the `TcpStream`, and terminates the guest TLS with the generated
+//!    leaf, replaying the already-consumed head ([`Unshift`]).
+//! 3. The decrypted request is parsed, header placeholders are rewritten
+//!    through the machine-blessed gate (`rewrite_headers`, 403 on
+//!    violation), body placeholders are rewritten streaming
+//!    ([`StreamingBodyRewriter`]) — re-framed as chunked upstream because
+//!    rewriting changes the length the guest's `Content-Length` declared —
+//!    and the request is re-encrypted to the routed upstream (verification
+//!    ON: system trust bundle + `egress.caCertFile`). Chunked guest bodies
+//!    are de-framed incrementally ([`ChunkedBodyParser`], bounded windows,
+//!    trailers dropped) and ride the same re-framing; unparseable framing
+//!    fails closed (501/502, see step 10).
+//! 4. The response head is sanitized (`sanitize_response_headers` strips
+//!    HSTS/HPKP/Expect-CT that could pin the guest against the MITM leaf)
+//!    and the body is relayed raw until upstream EOF.
+//!
+//! Deliberate gaps (see the crate report / sandbox/HARDENING.md):
+//! - one decrypted request per upstream TLS connection (`Connection: close`),
+//! - upstream trust is fail-closed: empty roots means every upstream
+//!   validation fails (Windows has no system bundle; `caCertFile` is the
+//!   anchor there),
+//! - MITM response bodies are relayed byte-for-byte (no secret rewriting of
+//!   responses, matching the oracle).
+
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use std::path::Path;
+use std::path::PathBuf;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::ReadBuf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use vb_egress::host::normalize_host;
+use vb_egress::secrets::{sanitize_response_headers, PlaceholderViolation, StreamingBodyRewriter};
+use vb_proxy::{CloseCause, ForwardSpec, LeafStatus, MitmLeafProvider, MitmRoute, SessionId};
+
+use crate::certs::generate_leaf;
+use crate::certs::LeafMaterial;
+use crate::certs::MitmCa;
+use crate::dial::dial_target;
+use crate::session::{content_len, find_header_end, parse_head, request_path, HEADER_LIMIT, Shared};
+use crate::stream::StreamCmd;
+
+/// TLS handshake / socket-takeover bound (TS relies on socket timeouts).
+const TLS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on reading a decrypted request head / upstream response head
+/// (fail-closed; slow peers never hold a session past this).
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Leaf generation outcome (delivered through the one-shot slot).
+pub(crate) type LeafResult = Result<LeafMaterial, String>;
+
+/// One-shot leaf-outcome handoff, same session-attribution pattern as
+/// `dial::PendingDial`: set under the service-lock hold before the
+/// `leaf()`-calling transition, consumed by the provider inside it.
+pub(crate) struct PendingLeaf {
+    pub(crate) outcome_tx: oneshot::Sender<LeafResult>,
+}
+
+pub(crate) type LeafSlot = Arc<StdMutex<Option<PendingLeaf>>>;
+
+/// The injected leaf actor: answers `Pending` and generates the host leaf
+/// on a `std::thread` (key generation is blocking crypto; keeping
+/// it off the proxy thread keeps accept/relay latency flat). The CA and the
+/// per-host leaf cache hold the actual material; only the DER forms travel
+/// back over the oneshot.
+pub(crate) struct RealMitmLeafProvider {
+    slot: LeafSlot,
+    cache_dir: PathBuf,
+    ca: MitmCa,
+}
+
+impl RealMitmLeafProvider {
+    pub(crate) fn new(slot: LeafSlot, cache_dir: PathBuf, ca: MitmCa) -> Self {
+        RealMitmLeafProvider { slot, cache_dir, ca }
+    }
+}
+
+impl MitmLeafProvider for RealMitmLeafProvider {
+    fn leaf(&mut self, host: &str, _port: u16) -> LeafStatus {
+        let Some(pending) = self.slot.lock().expect("leaf slot").take() else {
+            return LeafStatus::Failed("leaf requested without session context".to_string());
+        };
+        let host = host.to_string();
+        let cache_dir = self.cache_dir.clone();
+        let ca = self.ca.clone();
+        std::thread::spawn(move || {
+            let result = generate_leaf(&host, &ca, &cache_dir)
+                .map_err(|e| format!("leaf generation failed: {e}"));
+            let _ = pending.outcome_tx.send(result);
+        });
+        LeafStatus::Pending
+    }
+}
+
+/// MITM is disabled: the machine never calls the leaf provider for a
+/// non-secret host, so this is only a defense-in-depth placeholder.
+pub(crate) struct MitmUnavailable;
+
+impl MitmLeafProvider for MitmUnavailable {
+    fn leaf(&mut self, _host: &str, _port: u16) -> LeafStatus {
+        LeafStatus::Failed("MITM TLS interception is disabled (egress.enableMitm is false)".to_string())
+    }
+}
+
+/// Everything the session driver hands the MITM driver (kept in one struct
+/// so `run_mitm` stays under clippy's argument budget).
+pub(crate) struct MitmHandoff {
+    pub(crate) rr: OwnedReadHalf,
+    pub(crate) tx: mpsc::Sender<StreamCmd>,
+    /// Normalized intercepted host (machine's `SessionKind::Mitm` target).
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) material: LeafMaterial,
+    /// Client bytes already consumed by the machine (explicit CONNECT head
+    /// rest, or the peeked tproxy TLS ClientHello) to replay into the TLS
+    /// handshake.
+    pub(crate) head: Vec<u8>,
+}
+
+/// Replay buffered prefix bytes before the inner stream reads them —
+/// the `socket.unshift(head)` port for both the guest TLS accept (peeked
+/// ClientHello / CONNECT rest) and the upstream TLS connect (prefill
+/// shipped after the upstream proxy's CONNECT response).
+pub(crate) struct Unshift<S> {
+    head: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> Unshift<S> {
+    pub(crate) fn new(head: Vec<u8>, inner: S) -> Self {
+        Unshift { head, pos: 0, inner }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Unshift<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.head.len() {
+            let n = std::cmp::min(self.head.len() - self.pos, buf.remaining());
+            buf.put_slice(&self.head[self.pos..self.pos + n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Unshift<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Upstream-re-encryption trust: best-effort system bundle + mandatory-read
+/// `egress.caCertFile` (a read failure is a hard error — fail-closed, like
+/// the TS `readFileSync`). Verification stays ON; empty roots simply mean
+/// every upstream validation fails.
+pub(crate) fn build_client_config(upstream_ca_file: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for path in system_bundle_paths() {
+        if let Ok(pem) = std::fs::read(path) {
+            load_roots(&mut roots, &pem);
+        }
+    }
+    if let Some(path) = upstream_ca_file {
+        let pem =
+            std::fs::read(path).map_err(|e| format!("egress.caCertFile read failed ({}): {e}", path.display()))?;
+        load_roots(&mut roots, &pem);
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("client TLS protocol versions: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Server-side TLS config for the generated leaf.
+pub(crate) fn build_server_config(leaf: &LeafMaterial) -> Result<Arc<rustls::ServerConfig>, String> {
+    let certs = vec![rustls::pki_types::CertificateDer::from(leaf.cert_der.clone())];
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.key_der.clone()),
+    );
+    rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("server TLS protocol versions: {e}"))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map(Arc::new)
+    .map_err(|e| format!("server TLS config: {e}"))
+}
+
+fn system_bundle_paths() -> Vec<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        vec!["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec!["/etc/ssl/cert.pem"]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+fn load_roots(roots: &mut rustls::RootCertStore, pem: &[u8]) {
+    let mut cursor = std::io::Cursor::new(pem);
+    for cert in rustls_pemfile::certs(&mut cursor).flatten() {
+        let _ = roots.add(cert);
+    }
+}
+
+/// Strip IPv6 brackets for `ServerName` (DNS/IP form).
+fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    rustls::pki_types::ServerName::try_from(bare.to_string())
+        .map_err(|_| format!("invalid upstream server name: {host}"))
+}
+
+/// `Host` header authority → bare host (port + IPv6 brackets removed).
+fn authority_to_host(authority: &str) -> String {
+    let a = authority.trim();
+    if let Some(rest) = a.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return format!("[{}]", &rest[..end]);
+        }
+    }
+    match a.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h.to_string(),
+        _ => a.to_string(),
+    }
+}
+
+/// Read a bounded HTTP/1.x head (raw bytes including `\r\n\r\n`) from
+/// `r`. `Err` on EOF-overflow or exceeding [`HEADER_LIMIT`].
+pub(crate) async fn read_head_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        if find_header_end(&buf).is_some() {
+            return Ok(buf);
+        }
+        if buf.len() >= HEADER_LIMIT {
+            return Err("head exceeds the 64 KiB limit".to_string());
+        }
+        let n = r
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("head read failed: {e}"))?;
+        if n == 0 {
+            return Err("connection closed before the head completed".to_string());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Minimal response-head parse: the full first line (status line preserved
+/// verbatim for re-serialization) + lowercased header pairs.
+struct ResponseHead {
+    status_line: String,
+    headers: Vec<(String, String)>,
+}
+
+fn parse_response_head(bytes: &[u8]) -> Option<ResponseHead> {
+    let end = find_header_end(bytes)?;
+    let head = &bytes[..end.saturating_sub(4)];
+    let mut lines = head
+        .split(|b| *b == b'\n')
+        .map(|line| if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line });
+    let status_line = String::from_utf8_lossy(lines.next()?).trim_end().to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let colon = line.iter().position(|b| *b == b':')?;
+        let name = String::from_utf8_lossy(&line[..colon]).trim().to_ascii_lowercase();
+        let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_string();
+        headers.push((name, value));
+    }
+    Some(ResponseHead { status_line, headers })
+}
+
+/// Close both machine sides (join the session slot).
+async fn end_session(shared: &Rc<Shared>, id: SessionId) {
+    let mut svc = shared.service.lock().await;
+    svc.client_closed(id, CloseCause::End);
+    svc.upstream_closed(id, CloseCause::End);
+}
+
+/// Fail-closed error response over the (established) guest TLS connection:
+/// plain HTTP error + close_notify + session join.
+async fn mitm_abort<W: AsyncWrite + Unpin>(
+    tls: &mut W,
+    shared: &Rc<Shared>,
+    id: SessionId,
+    status: u16,
+    reason: &str,
+    body: &str,
+) {
+    write_https_error(tls, status, reason, body).await;
+    let _ = tls.shutdown().await;
+    end_session(shared, id).await;
+}
+
+/// `Connection: close`-framed error page with an explicit Content-Length so
+/// the guest's HTTP parser can delimit the body without keep-alive.
+pub(crate) async fn write_https_error<W: AsyncWrite + Unpin>(w: &mut W, status: u16, reason: &str, body: &str) {
+    let msg = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = w.write_all(msg.as_bytes()).await;
+}
+
+/// Ask the write pump to flush everything queued (the machine's `200
+/// Connection Established`) and hand the owned write half back for the TLS
+/// takeover.
+async fn take_write_half(tx: &mpsc::Sender<StreamCmd>) -> Option<OwnedWriteHalf> {
+    let (half_tx, half_rx) = oneshot::channel();
+    if tx.send(StreamCmd::FlushTake(half_tx)).await.is_err() {
+        return None;
+    }
+    match tokio::time::timeout(TLS_TIMEOUT, half_rx).await {
+        Ok(Ok(w)) => Some(w),
+        _ => None,
+    }
+}
+
+/// One HTTP/1.1 chunk frame (`<hex>\r\n<bytes>\r\n`).
+fn chunk_frame(bytes: &[u8]) -> Vec<u8> {
+    let mut frame: Vec<u8> = format!("{:x}\r\n", bytes.len()).into_bytes();
+    frame.extend_from_slice(bytes);
+    frame.extend_from_slice(b"\r\n");
+    frame
+}
+
+/// Chunk-size/trailer line bound (a real size line is a handful of bytes;
+/// this only bounds hostile framing before the fail-closed refusal).
+const MAX_CHUNK_LINE: usize = 8192;
+
+/// Fail-closed outcome of the guest chunked-body parse; the driver maps
+/// these to the same refusal class as the pre-support driver (501 for
+/// unparseable framing, 502 when the client ended mid-body).
+enum ChunkedError {
+    Malformed(String),
+    Eof,
+}
+
+/// Incremental HTTP/1.1 chunked-body de-framer: parse the guest's chunk
+/// framing and expose the payload as bounded windows (never buffers the
+/// whole body — `carry` only holds framing-line bytes and one read's
+/// over-read). Chunk extensions are tolerated; trailer sections are
+/// consumed and dropped (the TS oracle pipes the decoded body upstream,
+/// which drops trailers with it). CRLF terminators are required.
+struct ChunkedBodyParser {
+    /// Bytes consumed from the stream but not yet classified.
+    carry: Vec<u8>,
+    /// Declared bytes of the current chunk still to be emitted.
+    remaining: u64,
+    /// The chunk's data was fully emitted; the `\r\n` after it is next.
+    terminator_pending: bool,
+    /// The final `0` chunk arrived; skip trailer lines until the empty one.
+    trailers: bool,
+    done: bool,
+}
+
+impl ChunkedBodyParser {
+    fn new(prefix: Vec<u8>) -> Self {
+        ChunkedBodyParser {
+            carry: prefix,
+            remaining: 0,
+            terminator_pending: false,
+            trailers: false,
+            done: false,
+        }
+    }
+
+    /// Read more bytes into `carry` (bounded: one 4 KiB read per call, and
+    /// a framing line may never exceed [`MAX_CHUNK_LINE`]).
+    async fn read_more<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> Result<(), ChunkedError> {
+        if self.carry.len() >= MAX_CHUNK_LINE {
+            return Err(ChunkedError::Malformed("chunk framing line exceeds the limit".to_string()));
+        }
+        let mut tmp = [0u8; 4096];
+        let n = r.read(&mut tmp).await.map_err(|_| ChunkedError::Eof)?;
+        if n == 0 {
+            return Err(ChunkedError::Eof);
+        }
+        self.carry.extend_from_slice(&tmp[..n]);
+        Ok(())
+    }
+
+    /// Index of the next `\r\n` in `carry`.
+    fn line_end(&self) -> Option<usize> {
+        self.carry.windows(2).position(|w| w == b"\r\n")
+    }
+
+    /// Consume one size or trailer line ending at `pos`.
+    fn consume_line(&mut self, pos: usize) -> Result<(), ChunkedError> {
+        if self.trailers {
+            // RFC 7230 §4.1.2: trailer field-lines must carry a ':' after
+            // a nonempty name (a following empty line ends the section and
+            // is handled by the caller). The header itself is dropped,
+            // like the oracle's `req.pipe`.
+            let colon = self.carry[..pos].iter().position(|b| *b == b':');
+            if !matches!(colon, Some(idx) if idx > 0) {
+                return Err(ChunkedError::Malformed("malformed trailer line".to_string()));
+            }
+            self.carry.drain(..pos + 2);
+            return Ok(());
+        }
+        if pos == 0 {
+            return Err(ChunkedError::Malformed("empty chunk size line".to_string()));
+        }
+        let line = &self.carry[..pos];
+        let mut hex = 0usize;
+        while hex < line.len() && line[hex].is_ascii_hexdigit() {
+            hex += 1;
+        }
+        if hex == 0 {
+            return Err(ChunkedError::Malformed("chunk size is not hexadecimal".to_string()));
+        }
+        // RFC 7230 §4.1.1: optional `;ext=...` after the size.
+        if hex < line.len() && line[hex] != b';' {
+            return Err(ChunkedError::Malformed("invalid chunk size line".to_string()));
+        }
+        let size = std::str::from_utf8(&line[..hex])
+            .ok()
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .ok_or_else(|| ChunkedError::Malformed("chunk size out of range".to_string()))?;
+        self.carry.drain(..pos + 2);
+        if size == 0 {
+            self.trailers = true;
+        } else {
+            self.remaining = size;
+        }
+        Ok(())
+    }
+
+    /// Next payload window (≤ `max` bytes), or `None` once the whole body
+    /// (including any trailer section) has been consumed. Every read from
+    /// `r` is capped at the window gap, so `carry` never grows beyond the
+    /// framing-line bound.
+    async fn next_payload<R: AsyncRead + Unpin>(
+        &mut self,
+        r: &mut R,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, ChunkedError> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            if self.remaining > 0 {
+                let want = std::cmp::min(self.remaining, max as u64) as usize;
+                let from_carry = std::cmp::min(self.carry.len(), want);
+                let mut out = Vec::with_capacity(want);
+                out.extend_from_slice(&self.carry[..from_carry]);
+                self.carry.drain(..from_carry);
+                let mut filled = from_carry;
+                while filled < want {
+                    let take = std::cmp::min(want - filled, tmp.len());
+                    let n = r
+                        .read(&mut tmp[..take])
+                        .await
+                        .map_err(|_| ChunkedError::Eof)?;
+                    if n == 0 {
+                        return Err(ChunkedError::Eof);
+                    }
+                    out.extend_from_slice(&tmp[..n]);
+                    filled += n;
+                }
+                self.remaining -= want as u64;
+                if self.remaining == 0 {
+                    self.terminator_pending = true;
+                }
+                return Ok(Some(out));
+            }
+            // Framing: next line may be a chunk size, the chunk-data
+            // terminator, or a trailer line (until the empty line).
+            let Some(pos) = self.line_end() else {
+                self.read_more(r).await?;
+                continue;
+            };
+            if self.terminator_pending {
+                if pos != 0 {
+                    return Err(ChunkedError::Malformed("chunk data not followed by CRLF".to_string()));
+                }
+                self.carry.drain(..2);
+                self.terminator_pending = false;
+                continue;
+            }
+            if self.trailers && pos == 0 {
+                self.done = true;
+                continue;
+            }
+            self.consume_line(pos)?;
+        }
+    }
+}
+
+/// The full MITM exchange for one session (`handleMitmConnect` +
+/// `handleMitmRequest`): TLS-terminate the guest, rewrite + re-encrypt one
+/// request upstream, sanitize + relay the response, join the session.
+pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHandoff) {
+    let MitmHandoff { rr, tx, host, port, material, head } = handoff;
+
+    // 1. Socket takeover: the pump already flushed the machine's 200.
+    let take = match take_write_half(&tx).await {
+        Some(w) => w,
+        None => return end_session(shared, id).await,
+    };
+    let socket = match rr.reunite(take) {
+        Ok(s) => s,
+        Err(_) => return end_session(shared, id).await,
+    };
+
+    // 2. Guest TLS termination (replaying the already-read bytes).
+    let acceptor = TlsAcceptor::from(match build_server_config(&material) {
+        Ok(cfg) => cfg,
+        Err(_) => return end_session(shared, id).await,
+    });
+    let mut tls = match tokio::time::timeout(TLS_TIMEOUT, acceptor.accept(Unshift::new(head, socket))).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(_)) | Err(_) => return end_session(shared, id).await, // guest never completed TLS
+    };
+
+    // 3. Decrypted request head (bounded; a silent guest can only hold the
+    //    session for HEAD_READ_TIMEOUT).
+    let head_bytes = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head_bytes(&mut tls)).await {
+        Ok(Ok(b)) => b,
+        _ => {
+            // Nothing to answer over (half-)completed handshakes reliably;
+            // just close.
+            return end_session(shared, id).await;
+        }
+    };
+    let Some((req, _)) = parse_head(&head_bytes) else {
+        return mitm_abort(&mut tls, shared, id, 400, "Bad Request", "malformed request head\n").await;
+    };
+
+    // 4. Framing: Content-Length-framed and chunked guest bodies are both
+    //    relayed (the oracle pipes both — Node's parser de-chunks the
+    //    guest framing before `req.pipe`). Declaring both framings at once
+    //    is unparseable (Node's parser reports the same conflict): fail
+    //    closed with the pre-support refusal class.
+    let chunked = req
+        .headers
+        .iter()
+        .any(|(n, v)| n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    if chunked && req.headers.iter().any(|(n, _)| n == "content-length") {
+        return mitm_abort(
+            &mut tls,
+            shared,
+            id,
+            501,
+            "Not Implemented",
+            "request declares both content-length and transfer-encoding: chunked\n",
+        )
+        .await;
+    }
+    let body_len = content_len(&req).unwrap_or(0);
+    let has_body = chunked || body_len > 0;
+
+    // 5. Route + rewrite host: the Host header wins (TS resolves the
+    //    request origin from it), else the intercepted target.
+    let host_header = req
+        .headers
+        .iter()
+        .find(|(n, _)| n == "host")
+        .map(|(_, v)| v.clone());
+    let route_host = normalize_host(
+        &host_header.as_deref().map(authority_to_host).unwrap_or_else(|| host.clone()),
+    );
+
+    // 6. Machine-blessed header rewrite (secret placeholders; 403 on a
+    //    violation before any upstream bytes).
+    let rewritten = {
+        let svc = shared.service.lock().await;
+        svc.rewrite_headers(&req.headers, &route_host)
+    };
+    let mut out_headers = match rewritten {
+        Ok(headers) => headers,
+        Err(violation) => {
+            return mitm_abort(&mut tls, shared, id, 403, "Forbidden", &format!("Forbidden: {violation}\n"))
+                .await;
+        }
+    };
+    out_headers.retain(|(n, _)| n != "connection" && n != "transfer-encoding");
+
+    // 7. Route the decrypted request through the machine (host/port policy
+    //    applies; the route accounts for upstream chaining + no_proxy).
+    let route = {
+        let mut svc = shared.service.lock().await;
+        svc.submit_mitm_request(id, &ForwardSpec { host: route_host.clone(), port, label: "mitm".to_string() })
+    };
+    let target = match route {
+        MitmRoute::Allowed { target } => target,
+        MitmRoute::Ignored => return end_session(shared, id).await,
+    };
+
+    // 8. Upstream dial + TLS re-encryption (verification ON).
+    let upstream = match dial_target(&target, shared.cfg.dial_timeout).await {
+        Ok((stream, prefill)) => (stream, prefill),
+        Err(msg) => {
+            return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", &format!("Bad Gateway: {msg}\n")).await;
+        }
+    };
+    let name = match server_name(&route_host) {
+        Ok(name) => name,
+        Err(msg) => {
+            return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", &format!("Bad Gateway: {msg}\n")).await;
+        }
+    };
+    let connector = TlsConnector::from(
+        shared
+            .client_tls
+            .clone()
+            .expect("MITM sessions require the upstream client TLS config"),
+    );
+    let mut up_tls = match tokio::time::timeout(
+        TLS_TIMEOUT,
+        connector.connect(name, Unshift::new(upstream.1, upstream.0)),
+    )
+    .await
+    {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(_)) | Err(_) => {
+            return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream TLS failed\n").await;
+        }
+    };
+
+    // 9. Forward the request head (one request per TLS connection; the body
+    //    is re-framed as chunked below when rewriting may change its length,
+    //    so the guest Content-Length is stripped in that case).
+    let path = request_path(&req.target);
+    if has_body {
+        out_headers.retain(|(n, _)| n != "content-length");
+    }
+    let mut wire: Vec<u8> = format!("{} {} HTTP/1.1\r\n", req.method, path).into_bytes();
+    for (name, value) in &out_headers {
+        wire.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    if !out_headers.iter().any(|(n, _)| n == "host") {
+        wire.extend_from_slice(format!("host: {route_host}:{port}\r\n").as_bytes());
+    }
+    if has_body {
+        wire.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    wire.extend_from_slice(b"connection: close\r\n\r\n");
+    if up_tls.write_all(&wire).await.is_err() {
+        return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream write failed\n").await;
+    }
+
+    // 10. Stream the guest body through the placeholder rewriter. The
+    //     guest's declared Content-Length describes the placeholder form,
+    //     so the rewritten body cannot reuse it: chunked framing upstream.
+    let mut rewriter = StreamingBodyRewriter::new(&shared.cfg.secrets, &route_host);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; shared.cfg.copy_chunk];
+    let mut violation: Option<PlaceholderViolation> = None;
+    if chunked {
+        // De-chunk the guest framing incrementally (bounded windows) and
+        // rewrite the payload — the oracle pipes the decoded body, so the
+        // guest chunk boundaries are not preserved upstream.
+        let mut parser = ChunkedBodyParser::new(req.rest.clone());
+        loop {
+            let window = match parser.next_payload(&mut tls, buf.len()).await {
+                Ok(Some(w)) => w,
+                Ok(None) => break,
+                Err(ChunkedError::Malformed(msg)) => {
+                    return mitm_abort(
+                        &mut tls,
+                        shared,
+                        id,
+                        501,
+                        "Not Implemented",
+                        &format!("malformed chunked request body: {msg}\n"),
+                    )
+                    .await;
+                }
+                Err(ChunkedError::Eof) => {
+                    // Client ended before the terminating 0-chunk: abort
+                    // upstream (mirrors the Content-Length close case).
+                    return mitm_abort(
+                        &mut tls,
+                        shared,
+                        id,
+                        502,
+                        "Bad Gateway",
+                        "Bad Gateway: client closed before the request body completed\n",
+                    )
+                    .await;
+                }
+            };
+            {
+                let mut svc = shared.service.lock().await;
+                svc.push_client_bytes(id, &window);
+            }
+            match rewriter.push(&window, &mut pending) {
+                Ok(()) => {}
+                Err(v) => {
+                    violation = Some(v);
+                    break;
+                }
+            }
+            if !pending.is_empty() {
+                if up_tls.write_all(&chunk_frame(&pending)).await.is_err() {
+                    return mitm_abort(
+                        &mut tls,
+                        shared,
+                        id,
+                        502,
+                        "Bad Gateway",
+                        "Bad Gateway: upstream closed during the request body\n",
+                    )
+                    .await;
+                }
+                pending.clear();
+            }
+        }
+    } else {
+        let mut remaining = body_len;
+        let mut prefix_used = 0usize;
+        while remaining > 0 {
+            let want = std::cmp::min(remaining, buf.len() as u64) as usize;
+            let n = if prefix_used < req.rest.len() {
+                // Bytes that arrived with the head (same connection, already
+                // decrypted).
+                let take = std::cmp::min(req.rest.len() - prefix_used, want);
+                buf[..take].copy_from_slice(&req.rest[prefix_used..prefix_used + take]);
+                prefix_used += take;
+                take
+            } else {
+                match tls.read(&mut buf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                }
+            };
+            remaining -= n as u64;
+            {
+                let mut svc = shared.service.lock().await;
+                svc.push_client_bytes(id, &buf[..n]);
+            }
+            match rewriter.push(&buf[..n], &mut pending) {
+                Ok(()) => {}
+                Err(v) => {
+                    violation = Some(v);
+                    break;
+                }
+            }
+            if !pending.is_empty() {
+                if up_tls.write_all(&chunk_frame(&pending)).await.is_err() {
+                    return mitm_abort(
+                        &mut tls,
+                        shared,
+                        id,
+                        502,
+                        "Bad Gateway",
+                        "Bad Gateway: upstream closed during the request body\n",
+                    )
+                    .await;
+                }
+                pending.clear();
+            }
+        }
+        if remaining > 0 {
+            // Client ended before the declared body completed: abort upstream.
+            return mitm_abort(
+                &mut tls,
+                shared,
+                id,
+                502,
+                "Bad Gateway",
+                "Bad Gateway: client closed before the request body completed\n",
+            )
+            .await;
+        }
+    }
+    if let Some(violation) = violation {
+        // The upstream connection is dropped without its terminating
+        // chunk (abort), so no partial body is trusted by the origin.
+        return mitm_abort(&mut tls, shared, id, 403, "Forbidden", &format!("Forbidden: {violation}\n")).await;
+    }
+    if has_body {
+        rewriter.finish(&mut pending);
+        if !pending.is_empty() {
+            if up_tls.write_all(&chunk_frame(&pending)).await.is_err() {
+                return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream write failed\n")
+                    .await;
+            }
+            pending.clear();
+        }
+        if up_tls.write_all(b"0\r\n\r\n").await.is_err() {
+            return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream write failed\n").await;
+        }
+    }
+    let _ = up_tls.shutdown().await; // close_notify: the request is complete
+
+    // 11. Response head: sanitize (strip HSTS/HPKP/Expect-CT) and relay;
+    //     body relayed raw until upstream EOF.
+    let rhead = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head_bytes(&mut up_tls)).await {
+        Ok(Ok(b)) => b,
+        _ => {
+            return mitm_abort(
+                &mut tls,
+                shared,
+                id,
+                502,
+                "Bad Gateway",
+                "Bad Gateway: upstream sent no valid response head\n",
+            )
+            .await;
+        }
+    };
+    let Some(rh) = parse_response_head(&rhead) else {
+        return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: malformed upstream response\n")
+            .await;
+    };
+    // The head read may have consumed body bytes past `\r\n\r\n` in the same
+    // segment (`read_head_bytes` returns the whole buffer); relay that
+    // over-read body prefix to the guest before the streaming loop.
+    let body_offset = find_header_end(&rhead).unwrap_or(rhead.len());
+    let clean = sanitize_response_headers(&rh.headers);
+    let mut wire_resp: Vec<u8> = Vec::with_capacity(rhead.len() + 64);
+    wire_resp.extend_from_slice(rh.status_line.as_bytes());
+    wire_resp.extend_from_slice(b"\r\n");
+    for (name, value) in &clean {
+        wire_resp.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    wire_resp.extend_from_slice(b"\r\n");
+    {
+        let mut svc = shared.service.lock().await;
+        svc.push_upstream_bytes(id, &rhead);
+    }
+    if tls.write_all(&wire_resp).await.is_err() {
+        return end_session(shared, id).await;
+    }
+    if body_offset < rhead.len() && tls.write_all(&rhead[body_offset..]).await.is_err() {
+        return end_session(shared, id).await;
+    }
+
+    loop {
+        match up_tls.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                {
+                    let mut svc = shared.service.lock().await;
+                    svc.push_upstream_bytes(id, &buf[..n]);
+                }
+                if shared.stopping.load(Ordering::SeqCst) || tls.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = tls.shutdown().await; // close_notify to the guest
+    end_session(shared, id).await;
+}
+#[cfg(test)]
+mod chunked_tests {
+    use super::*;
+    use tokio::io::AsyncRead;
+
+    /// Test reader: hands out the remaining bytes in one-shot chunks of at
+    /// most `slice` bytes (exercises inter-read framing splits).
+    struct Seeded(Vec<u8>, usize, usize);
+    impl AsyncRead for Seeded {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.0.is_empty() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let n = std::cmp::min(buf.remaining(), self.1.min(self.0.len()));
+            buf.put_slice(&self.0[..n]);
+            self.2 += n;
+            self.0.drain(..n);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn chunk(data: &str, ext: Option<&str>) -> String {
+        let mut f = format!("{:x}", data.len());
+        if let Some(e) = ext {
+            f.push(';');
+            f.push_str(e);
+        }
+        f.push_str("\r\n");
+        f.push_str(data);
+        f.push_str("\r\n");
+        f
+    }
+
+    async fn parse_all(prefix: &[u8], wire: &[u8], max: usize, slice: usize) -> Result<Vec<u8>, String> {
+        let mut p = ChunkedBodyParser::new(prefix.to_vec());
+        let mut src = Seeded(wire.to_vec(), slice, 0);
+        let mut out = Vec::new();
+        loop {
+            match p.next_payload(&mut src, max).await {
+                Ok(Some(w)) => {
+                    assert!(!w.is_empty(), "payload windows must be nonempty");
+                    out.extend_from_slice(&w);
+                }
+                Ok(None) => return Ok(out),
+                Err(ChunkedError::Malformed(m)) => return Err(m),
+                Err(ChunkedError::Eof) => return Err("eof".to_string()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dechunks_extensions_trailers_and_splits() {
+        // The e2e scenario: placeholder split across chunk boundaries, a
+        // chunk extension, a dropped trailer, and the prefix (bytes that
+        // arrived with the request head) carrying the first size line.
+        let body = format!(
+            "{}{}{}0\r\nX-Dropped-Trailer: gone\r\n\r\n",
+            chunk("grant_type=client_credentials&key=psbx-sec-a", None),
+            chunk("aaaaaaaaaaa", Some("ext=\"a\"")),
+            chunk("aaaaaaaaaaaa&scope=read", None),
+        );
+        let prefix = &body.as_bytes()[..4]; // "2c\r\n" arrives with the head
+        let payload = parse_all(prefix, &body.as_bytes()[4..], 64 * 1024, 4096)
+            .await
+            .unwrap_or_else(|m| panic!("parse failed: {m}"));
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            "grant_type=client_credentials&key=psbx-sec-aaaaaaaaaaaaaaaaaaaaaaaa&scope=read"
+        );
+
+        // Bounded windows: a 3 KiB chunk must come out in several windows,
+        // never buffered whole.
+        let big = "x".repeat(3 * 1024);
+        let wire = format!("{}0\r\n\r\n", chunk(&big, None));
+        let parts = parse_all(&[], wire.as_bytes(), 1024, 4096).await.unwrap();
+        assert_eq!(parts.len(), 3 * 1024);
+        assert_eq!(parts, big.into_bytes());
+    }
+
+    #[tokio::test]
+    async fn malformed_framing_is_refused() {
+        let cases: [(String, &str); 5] = [
+            ("zz\r\nhello\r\n0\r\n\r\n".to_string(), "chunk size is not hexadecimal"),
+            ("5\r\nhelloWORLD\r\n0\r\n\r\n".to_string(), "chunk data not followed by CRLF"),
+            ("\r\nhello\r\n0\r\n\r\n".to_string(), "empty chunk size line"),
+            (format!("2c\r\n{}\r\n", "x".repeat(8 * 1024)), "chunk data not followed by CRLF"),
+            ("fffffffffffffffff\r\nok\r\n0\r\n\r\n".to_string(), "chunk size out of range"),
+        ];
+        for (wire, want) in cases {
+            let err = parse_all(&[], wire.as_bytes(), 64 * 1024, 4096).await.unwrap_err();
+            assert_eq!(err, want, "for wire: {wire:?}");
+        }
+    }
+}
+

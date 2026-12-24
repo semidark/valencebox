@@ -8,10 +8,7 @@
 //! captured [`RunOutput`] so the integration tests drive the whole CLI
 //! in-process (argv in, stdout/stderr/exit-code out) with fake effects.
 //!
-//! Scope and gaps are documented in the crate README: overlay
-//! re-materialization (`rebuild`), the interactive console (`attach`), and
-//! mux-framed stream targets fail closed with explicit messages; `vb ssh`
-//! prints the ProxyCommand instead of exec'ing `ssh`. `vb create` is fully
+//! Scope and gaps are documented in the crate README. `vb create` is fully
 //! implemented: base import (content hashing), overlay/workspace disks via
 //! the staged `qemu-img`, and the byte-exact `meta.json`/`seed.img` writers.
 
@@ -22,6 +19,7 @@ pub mod envio;
 pub mod jsonfmt;
 pub mod mux_transport;
 pub mod paths;
+pub mod rebuild;
 pub mod seed;
 pub mod spawn;
 pub mod spec;
@@ -107,9 +105,19 @@ pub fn run(argv: &[String], env: &dyn Env, effects: &Effects<'_>) -> RunOutput {
     };
     match dispatch(&mut app, &cmd) {
         Ok(outcome) => {
+            if let vb_cli::dispatch::CommandOutcome::Exit(code) = outcome {
+                // Child-process delegation (`vb ssh`): the raw child status
+                // is the CLI's exit code; nothing else is printed.
+                return RunOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    code,
+                };
+            }
             let mut stdout = match outcome {
                 vb_cli::dispatch::CommandOutcome::Ok => String::new(),
                 vb_cli::dispatch::CommandOutcome::Message(m) => m,
+                vb_cli::dispatch::CommandOutcome::Exit(_) => String::new(),
             };
             if !stdout.is_empty() && !stdout.ends_with('\n') {
                 stdout.push('\n');

@@ -1,5 +1,8 @@
 //! The mux-framed `worker.sock` connector: the client side of the control
-//! channel — a guest-role [`MuxChannel`] over AF_UNIX implementing the
+//! channel — a guest-role [`MuxChannel`] over the platform control endpoint
+//! (POSIX: the AF_UNIX socket `<runtime dir>/worker.sock`; win32: the named
+//! pipe `\\.\pipe\valencebox-<scope16>-worker`, `sock.ts:21-25`, scope
+//! derivation mirrored in [`crate::transport`]) implementing the
 //! `vb-client` transport traits with the real wire protocol
 //! (`sandbox/docs/mux-protocol.md`), the same channel the TypeScript
 //! `client.ts` drives with `new MuxChannel("guest")`.
@@ -11,26 +14,59 @@
 //! reply channels; the pump is the only code that touches the channel.
 //!
 //! Failure mapping keeps the oracle's messages: ENOENT/ECONNREFUSED on the
-//! socket → `NotRunning` ("no worker on … (not running)"), a deadline with
-//! no answer → `NoResponse`, an OPEN_FAIL refusal carries the worker's own
-//! message (e.g. the single-attach busy text) through `Other`.
+//! socket → `NotRunning` ("no worker on … (not running)"), an open or RPC
+//! read deadline with no answer → `NoResponse`, an OPEN_FAIL refusal
+//! carries the worker's own message (e.g. the single-attach busy text)
+//! through `Other`. Long-lived `attach`/`fwd:` reads never surface
+//! `NoResponse` on idle (see below).
+//!
+//! Read deadlines are per-target and enforced host-side only (the mux wire
+//! protocol has no per-stream call timer — the guest daemon only tracks
+//! channel-level PING/PONG liveness, and this connection is the guest role,
+//! so it has none): `rpc` streams ride the oracle's `oneCall` budget
+//! ([`CALL_TIMEOUT`]), while `attach` and `fwd:` streams are long-lived
+//! bridges whose reads park until data, peer FIN (EOF) or connection death
+//! — an idle console stays open indefinitely, exactly like the oracle. A
+//! read whose budget expired sends `Cmd::CancelRead` so the pump drops the
+//! parked waiter; an abandoned read must never swallow the next output
+//! chunk of a retried read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream as TokioUnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions as TokioPipeClientOptions;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use vb_client::transport::{ByteStream, ConnectRequest, Connector, ControlConn, TransportError};
 use vb_mux::{Event, FrameDecoder, MuxChannel, Role};
+use vb_rpc::codec::RPC_TARGET;
+
+/// The platform socket carrying the mux frames: the worker's AF_UNIX socket
+/// on POSIX, its named pipe on win32. Both are tokio handles bound to the
+/// runtime that created them (the pump thread's own), and the pump below
+/// only needs `AsyncRead + AsyncWrite`. Other platforms define no stream
+/// type: the connector is fail-closed there exactly as before (the crate
+/// does not build).
+#[cfg(unix)]
+type ConnStream = TokioUnixStream;
+/// win32 twin: the client end of `\\.\pipe\valencebox-<scope16>-worker`.
+#[cfg(windows)]
+type ConnStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// The oracle's `openStream` default deadline (client.ts uses 30 s for
 /// `attach`/`fwd`; RPC opens ride the same budget).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// The oracle's default RPC call budget (`mux-rpc.ts` `oneCall` timeout).
+/// The **read** budget for `rpc` streams only ([`read_deadline_for`]);
+/// long-lived `attach`/`fwd:` streams carry no read deadline.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pump tick: drives the channel's `tick` (pending-open expiry).
 const TICK: Duration = Duration::from_millis(500);
@@ -54,8 +90,15 @@ enum Cmd {
     Read {
         id: u32,
         max: usize,
+        /// Monotonic per-stream read id; `CancelRead` targets exactly one
+        /// parked read.
+        tag: u64,
         reply: Sender<Result<Vec<u8>, String>>,
     },
+    /// Drop the parked read with this tag: its deadline expired client-side
+    /// and the caller gave up without an answer. The next read on the
+    /// stream must not have its chunk consumed by the abandoned waiter.
+    CancelRead { id: u32, tag: u64 },
     Reset {
         id: u32,
     },
@@ -73,8 +116,10 @@ fn closed_err() -> TransportError {
     TransportError::Other("worker connection closed".to_string())
 }
 
-/// Reads parked on a stream: `(max bytes, reply)` waiters per stream id.
-type PendingReads = HashMap<u32, Vec<(usize, Sender<Result<Vec<u8>, String>>)>>;
+/// Reads parked on a stream: `(tag, max bytes, reply)` waiters per stream
+/// id (tag = the `Cmd::Read` id, so `Cmd::CancelRead` drops exactly one
+/// waiter without touching buffered bytes).
+type PendingReads = HashMap<u32, Vec<(u64, usize, Sender<Result<Vec<u8>, String>>)>>;
 
 /// The pump-thread session: sole owner of the channel and the socket.
 ///
@@ -84,7 +129,7 @@ type PendingReads = HashMap<u32, Vec<(usize, Sender<Result<Vec<u8>, String>>)>>;
 /// nothing can be lost to a late `Read`.
 struct Session {
     ch: MuxChannel,
-    sock: TokioUnixStream,
+    sock: ConnStream,
     /// OPENs awaiting OPEN_OK / OPEN_FAIL.
     opens: HashMap<u32, Sender<Result<u32, String>>>,
     /// Reads parked on a stream (max bytes, reply).
@@ -102,7 +147,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(sock: TokioUnixStream) -> Session {
+    fn new(sock: ConnStream) -> Session {
         Session {
             ch: MuxChannel::new(Role::Guest),
             sock,
@@ -204,8 +249,9 @@ impl Session {
     }
 
     /// Answer parked reads: buffered bytes first, EOF (`Ok(empty)`) once the
-    /// peer FINned or the stream is gone (the oracle's `end` → "rpc stream
-    /// closed without response").
+    /// peer ended the stream's write side — FIN with the buffer drained
+    /// (oracle: `handleFin` → `push(null)`, reads end immediately) or the
+    /// stream is gone (release / reset / refusal).
     fn resolve_reads(&mut self) {
         let ids: Vec<u32> = self.reads.keys().copied().collect();
         for id in ids {
@@ -220,16 +266,27 @@ impl Session {
                 if pending.is_empty() {
                     break;
                 }
-                let (max, reply) = pending.remove(0);
+                let (_, max, reply) = pending.remove(0);
                 // `have` above guarantees the buffer exists and is non-empty.
                 let buf = self.recv.get_mut(&id).expect("recv buffer present");
                 let n = max.min(buf.len());
                 let data: Vec<u8> = buf.drain(..n).collect();
                 let _ = reply.send(Ok(data));
             }
-            if self.eof.contains(&id) {
+            // Peer ended this stream's write side: any buffered bytes were
+            // drained above, so remaining parkers get EOF. Covers released /
+            // refused / reset streams (`eof`) and the half-close-without-
+            // release case (FIN received, stream still in the registry — the
+            // oracle ends reads there too).
+            let peer_ended = self.eof.contains(&id)
+                || self
+                    .ch
+                    .registry()
+                    .get(id)
+                    .is_some_and(|s| s.fin_received() || s.is_reset());
+            if peer_ended {
                 if let Some(pending) = self.reads.get_mut(&id) {
-                    for (_, reply) in pending.drain(..) {
+                    for (_, _, reply) in pending.drain(..) {
                         let _ = reply.send(Ok(Vec::new()));
                     }
                 }
@@ -271,7 +328,7 @@ impl Session {
                     self.fin_pending.insert(id);
                 }
             }
-            Cmd::Read { id, max, reply } => {
+            Cmd::Read { id, max, tag, reply } => {
                 // A read on a stream that never opened (or already left the
                 // registry before the first drain) is EOF, not a hang.
                 if !self.ch.registry().contains(id)
@@ -280,8 +337,19 @@ impl Session {
                 {
                     self.eof.insert(id);
                 }
-                self.reads.entry(id).or_default().push((max, reply));
+                self.reads.entry(id).or_default().push((tag, max, reply));
                 self.resolve_reads();
+            }
+            Cmd::CancelRead { id, tag } => {
+                // The caller gave up on this read (its budget expired):
+                // drop the waiter without consuming buffered bytes, so the
+                // next read on the stream still receives the data.
+                if let Some(pending) = self.reads.get_mut(&id) {
+                    pending.retain(|(t, _, _)| *t != tag);
+                    if pending.is_empty() {
+                        self.reads.remove(&id);
+                    }
+                }
             }
             Cmd::Reset { id } => {
                 self.writes.remove(&id);
@@ -298,7 +366,7 @@ impl Session {
             let _ = reply.send(Err(msg.to_string()));
         }
         for (_, pending) in self.reads.drain() {
-            for (_, reply) in pending {
+            for (_, _, reply) in pending {
                 let _ = reply.send(Err(msg.to_string()));
             }
         }
@@ -347,43 +415,117 @@ async fn pump(mut session: Session, mut cmds: UnboundedReceiver<Cmd>) {
 }
 
 /// The production connector: mux-framed RPC + `attach`/`fwd:` streams over
-/// `<runtime dir>/worker.sock`.
+/// the platform control endpoint — POSIX `<runtime dir>/worker.sock`, win32
+/// `\\.\pipe\valencebox-<scope16>-worker`.
 pub struct MuxConnector;
 
 impl Connector for MuxConnector {
     fn connect(&self, req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportError> {
-        let address = PathBuf::from(&req.runtime_dir).join("worker.sock");
-        // F4: `connect_timeout_ms` bounds the connect (the oracle's
-        // per-attempt budget); expiry → NoResponse.
-        let std_sock = connect_std(&address, req.connect_timeout_ms)?;
-        std_sock
-            .set_nonblocking(true)
-            .map_err(|e| TransportError::Other(format!("{}: {e}", address.display())))?;
-        let (tx, rx) = unbounded_channel::<Cmd>();
-        thread::Builder::new()
-            .name("vb-mux-conn".to_string())
-            .spawn(move || {
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    // `from_std` registers with the *current* runtime, so
-                    // the conversion must happen inside `block_on`.
-                    runtime.block_on(async move {
-                        if let Ok(sock) = TokioUnixStream::from_std(std_sock) {
+        #[cfg(unix)]
+        return connect_unix(req);
+        #[cfg(windows)]
+        return connect_win32(req);
+    }
+}
+
+/// POSIX connect: bounded blocking connect to `<runtime dir>/worker.sock`,
+/// then the pump thread re-registers the socket on its own runtime.
+#[cfg(unix)]
+fn connect_unix(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportError> {
+    let address = PathBuf::from(&req.runtime_dir).join("worker.sock");
+    // F4: `connect_timeout_ms` bounds the connect (the oracle's
+    // per-attempt budget); expiry → NoResponse.
+    let std_sock = connect_std(&address, req.connect_timeout_ms)?;
+    std_sock
+        .set_nonblocking(true)
+        .map_err(|e| TransportError::Other(format!("{}: {e}", address.display())))?;
+    let (tx, rx) = unbounded_channel::<Cmd>();
+    thread::Builder::new()
+        .name("vb-mux-conn".to_string())
+        .spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                // `from_std` registers with the *current* runtime, so
+                // the conversion must happen inside `block_on`.
+                runtime.block_on(async move {
+                    if let Ok(sock) = TokioUnixStream::from_std(std_sock) {
+                        pump(Session::new(sock), rx).await;
+                    }
+                });
+            }
+            // If the pump never ran, dropping `rx` here makes every
+            // caller-side send fail with `closed_err()` instead of
+            // waiting out its deadline.
+        })
+        .map_err(|e| TransportError::Other(format!("pump thread: {e}")))?;
+    Ok(Box::new(MuxConn {
+        cmd: tx,
+        address: address.display().to_string(),
+        call_timeout: CALL_TIMEOUT,
+    }))
+}
+
+/// win32 connect: open the worker's control pipe
+/// `\\.\pipe\valencebox-<scope16>-worker` (`sock.ts:21-25`; the scope is the
+/// same `forward_scope_hex16` derivation the worker's lock uses, mirrored in
+/// [`crate::transport::forward_pipe_address`]).
+///
+/// F4 twin of [`connect_std`]: the caller bounds the open by
+/// `connect_timeout_ms`; expiry → `NoResponse`. tokio binds a pipe handle to
+/// the IOCP completion port of the runtime that creates it (see the
+/// `vb-rpc-io` pipe-thread docs), so — unlike the unix path, whose blocking
+/// connect runs on a throwaway helper thread — the open happens on the pump
+/// thread's own runtime and the caller waits on an outcome channel. A hung
+/// `CreateFileW` pins the helper pump thread until the OS answers, exactly
+/// like the abandoned unix connect thread. `ERROR_FILE_NOT_FOUND` (the pipe
+/// name is gone → no worker) maps to `NotRunning` through the same
+/// [`map_connect_error`] table (win32 error code 2 is the ENOENT twin).
+#[cfg(windows)]
+fn connect_win32(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportError> {
+    let address = crate::transport::forward_pipe_address(Path::new(&req.runtime_dir), "worker");
+    let (tx, rx) = unbounded_channel::<Cmd>();
+    let (up_tx, up_rx) = channel::<Result<(), std::io::Error>>();
+    let open_address = address.clone();
+    thread::Builder::new()
+        .name("vb-mux-conn".to_string())
+        .spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                // `open` registers the handle with the *current* runtime's
+                // IO driver, so it must run inside `block_on`: the pipe and
+                // the pump share one runtime for their whole lifetime.
+                runtime.block_on(async move {
+                    match TokioPipeClientOptions::new().open(&open_address) {
+                        Ok(sock) => {
+                            let _ = up_tx.send(Ok(()));
                             pump(Session::new(sock), rx).await;
                         }
-                    });
-                }
-                // If the pump never ran, dropping `rx` here makes every
-                // caller-side send fail with `closed_err()` instead of
-                // waiting out its deadline.
-            })
-            .map_err(|e| TransportError::Other(format!("pump thread: {e}")))?;
-        Ok(Box::new(MuxConn {
+                        Err(e) => {
+                            let _ = up_tx.send(Err(e));
+                        }
+                    }
+                });
+            }
+            // If the pump never ran, dropping `rx`/`up_tx` here makes the
+            // open outcome read as closed and every caller-side send fail
+            // with `closed_err()` instead of waiting out its deadline.
+        })
+        .map_err(|e| TransportError::Other(format!("pump thread: {e}")))?;
+    match up_rx.recv_timeout(Duration::from_millis(req.connect_timeout_ms)) {
+        Ok(Ok(())) => Ok(Box::new(MuxConn {
             cmd: tx,
-            address: address.display().to_string(),
-        }))
+            address,
+            call_timeout: CALL_TIMEOUT,
+        })),
+        Ok(Err(err)) => Err(map_connect_error(err, Path::new(&address))),
+        Err(RecvTimeoutError::Timeout) => Err(TransportError::NoResponse { address }),
+        Err(RecvTimeoutError::Disconnected) => Err(TransportError::Other(format!(
+            "{address}: pump thread exited before the pipe opened"
+        ))),
     }
 }
 
@@ -407,6 +549,7 @@ fn map_connect_error(err: std::io::Error, address: &Path) -> TransportError {
 /// the attempt is abandoned and [`TransportError::NoResponse`] returned.
 /// The helper thread stays pinned until the OS answers (it cannot be
 /// cancelled); that mirrors the oracle abandoning the attempt.
+#[cfg(unix)]
 fn connect_std_with(
     address: &Path,
     connect_timeout_ms: u64,
@@ -431,6 +574,7 @@ fn connect_std_with(
 
 /// ENOENT / ECONNREFUSED → `NotRunning`; the connect is bounded by
 /// `connect_timeout_ms`, expiry → `NoResponse` (F4).
+#[cfg(unix)]
 fn connect_std(
     address: &Path,
     connect_timeout_ms: u64,
@@ -445,6 +589,9 @@ fn connect_std(
 struct MuxConn {
     cmd: UnboundedSender<Cmd>,
     address: String,
+    /// Per-`rpc`-stream read budget (`CALL_TIMEOUT` in production; tests
+    /// inject a short value). Long-lived targets carry no read deadline.
+    call_timeout: Duration,
 }
 
 impl ControlConn for MuxConn {
@@ -460,6 +607,10 @@ impl ControlConn for MuxConn {
             Ok(Ok(id)) => Ok(Box::new(MuxStream {
                 cmd: self.cmd.clone(),
                 id,
+                // A call budget only bounds `rpc` exchanges; `attach`/`fwd:`
+                // streams are long-lived bridges (`read_deadline_for`).
+                read_deadline: read_deadline_for(target, self.call_timeout),
+                next_read_tag: 1,
             })),
             Ok(Err(reason)) => Err(TransportError::Other(reason)),
             Err(_) => Err(TransportError::NoResponse {
@@ -473,11 +624,33 @@ impl ControlConn for MuxConn {
     }
 }
 
+/// The read budget for an opened stream's `read` calls. Only the `rpc`
+/// target is deadline-bound (the oracle `mux-rpc.ts` `oneCall` timeout);
+/// every other target — `attach`, `fwd:<port>`, and any future bridge — is
+/// a long-lived stream whose reads park until data, peer FIN (EOF) or
+/// connection death. The open/handshake budget ([`OPEN_TIMEOUT`]) applies
+/// to every target regardless.
+fn read_deadline_for(target: &str, call_timeout: Duration) -> Option<Duration> {
+    if target == RPC_TARGET {
+        Some(call_timeout)
+    } else {
+        None
+    }
+}
+
 /// One opened stream: writes/FIN/reads ride the pump; `Ok(0)` from `read`
 /// is the oracle's end-of-stream.
 struct MuxStream {
     cmd: UnboundedSender<Cmd>,
     id: u32,
+    /// Read budget for this stream: `Some` only on `rpc` streams (the call
+    /// deadline); `None` (`attach`/`fwd:`) blocks until data, EOF or
+    /// connection death. `attach` callers may lower it post-open via
+    /// [`ByteStream::set_read_deadline`] to poll other inputs between reads.
+    read_deadline: Option<Duration>,
+    /// Next `Cmd::Read` tag (per-stream monotonic; a cancel targets exactly
+    /// one read).
+    next_read_tag: u64,
 }
 
 impl ByteStream for MuxStream {
@@ -505,25 +678,49 @@ impl ByteStream for MuxStream {
             .map_err(|_| closed_err())
     }
 
+    fn set_read_deadline(&mut self, deadline: Option<Duration>) {
+        self.read_deadline = deadline;
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        let tag = self.next_read_tag;
+        self.next_read_tag += 1;
         let (reply_tx, reply_rx) = channel();
         self.cmd
             .send(Cmd::Read {
                 id: self.id,
                 max: buf.len(),
+                tag,
                 reply: reply_tx,
             })
             .map_err(|_| closed_err())?;
-        match reply_rx.recv_timeout(CALL_TIMEOUT) {
-            Ok(Ok(data)) => {
+        // Long-lived streams (`attach`, `fwd:`): park until data, peer FIN
+        // (EOF) or connection death — the oracle keeps an idle console open
+        // indefinitely. `rpc` streams keep the call budget.
+        let reply = match self.read_deadline {
+            Some(budget) => match reply_rx.recv_timeout(budget) {
+                Ok(reply) => reply,
+                Err(RecvTimeoutError::Timeout) => {
+                    // Give up on the parked read: cancel it in the pump so a
+                    // retried read cannot have its chunk consumed by the
+                    // abandoned waiter. `CancelRead` rides the FIFO command
+                    // channel, so it is processed before any retry's read.
+                    let _ = self.cmd.send(Cmd::CancelRead { id: self.id, tag });
+                    return Err(TransportError::NoResponse {
+                        address: "worker.sock".to_string(),
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(closed_err()),
+            },
+            None => reply_rx.recv().map_err(|_| closed_err())?,
+        };
+        match reply {
+            Ok(data) => {
                 let n = data.len().min(buf.len());
                 buf[..n].copy_from_slice(&data[..n]);
                 Ok(n)
             }
-            Ok(Err(msg)) => Err(TransportError::Other(msg)),
-            Err(_) => Err(TransportError::NoResponse {
-                address: "worker.sock".to_string(),
-            }),
+            Err(msg) => Err(TransportError::Other(msg)),
         }
     }
 
@@ -535,8 +732,14 @@ impl ByteStream for MuxStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The connect helpers and the socket-pair fake worker are POSIX-only;
+    // the win32 pipe path is exercised on Windows runners, not here.
+    #[cfg(unix)]
     use std::sync::{Arc, Condvar, Mutex};
+    #[cfg(unix)]
+    use vb_mux::{Frame, FrameType};
 
+    #[cfg(unix)]
     #[test]
     fn connect_expiry_maps_to_no_response_without_waiting() {
         // W3-F4: a hung connect (the fake closure parks on a gate) must
@@ -567,6 +770,7 @@ mod tests {
         cv.notify_all();
     }
 
+    #[cfg(unix)]
     #[test]
     fn connect_success_returns_the_socket() {
         // Real listen socket: the bounded connect succeeds within the budget.
@@ -587,6 +791,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn connect_missing_socket_maps_to_not_running() {
         // ENOENT → NotRunning (oracle `client.ts` mapping), not a hang.
@@ -595,5 +800,266 @@ mod tests {
             out,
             Err(TransportError::NotRunning { .. })
         ));
+    }
+
+    // ---- long-lived stream read deadlines (attach/fwd vs rpc) ----
+
+    /// A canned in-process worker: the peer end of a real socket pair
+    /// speaking the mux wire protocol from the test (host-role responses:
+    /// OPEN_OK, DATA, FIN, socket shutdown).
+    #[cfg(unix)]
+    struct FakeWorker {
+        peer: std::os::unix::net::UnixStream,
+        decoder: FrameDecoder,
+    }
+
+    #[cfg(unix)]
+    impl FakeWorker {
+        fn send(&mut self, frame: &Frame) {
+            use std::io::Write as _;
+            self.peer
+                .write_all(&frame.to_bytes())
+                .expect("write frame to the client socket");
+        }
+
+        /// Block until an OPEN frame arrives (skipping the client's startup
+        /// HELLO and any other control traffic); returns (id, target).
+        fn await_open(&mut self) -> (u32, String) {
+            use std::io::Read as _;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = self.peer.read(&mut buf).expect("read client frames");
+                assert!(n > 0, "client socket closed before OPEN");
+                let frames = self.decoder.push(&buf[..n]).expect("decode client frames");
+                for f in frames {
+                    if f.frame_type == FrameType::Open.value() {
+                        return (f.stream_id, String::from_utf8(f.payload).unwrap_or_default());
+                    }
+                }
+            }
+        }
+
+        /// Shut the socket down so the pump sees EOF and fails parked reads.
+        fn disconnect(&mut self) {
+            let _ = self.peer.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// A live [`MuxConn`] + [`FakeWorker`] over a real socket pair — pump
+    /// thread and nonblocking client socket exactly as `MuxConnector` runs
+    /// them. `call_timeout` is the injected `rpc` read budget (stands in for
+    /// the production 30 s `CALL_TIMEOUT`).
+    #[cfg(unix)]
+    fn spawn_conn(call_timeout: Duration) -> (MuxConn, FakeWorker) {
+        let (client, peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        client.set_nonblocking(true).expect("nonblocking client");
+        let (tx, rx) = unbounded_channel::<Cmd>();
+        thread::Builder::new()
+            .name("vb-mux-conn-test".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                runtime.block_on(async move {
+                    if let Ok(sock) = TokioUnixStream::from_std(client) {
+                        pump(Session::new(sock), rx).await;
+                    }
+                });
+            })
+            .expect("pump thread");
+        (
+            MuxConn {
+                cmd: tx,
+                address: "test-worker.sock".to_string(),
+                call_timeout,
+            },
+            FakeWorker {
+                peer,
+                decoder: FrameDecoder::new(),
+            },
+        )
+    }
+
+    /// Drive the open handshake exactly like `MuxConn::open_stream` and
+    /// return the concrete stream — the tests that park reads on helper
+    /// threads need the concrete type (the `dyn ByteStream` object is
+    /// `!Send`).
+    #[cfg(unix)]
+    fn open_concrete(conn: &MuxConn, target: &str, worker: &mut FakeWorker) -> MuxStream {
+        let (reply_tx, reply_rx) = channel();
+        conn.cmd
+            .send(Cmd::Open {
+                target: target.to_string(),
+                reply: reply_tx,
+            })
+            .expect("pump alive");
+        let (id, seen) = worker.await_open();
+        assert_eq!(seen, target, "the worker must see the requested target");
+        worker.send(&Frame::control(FrameType::OpenOk.value(), id));
+        let id = reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open acknowledged")
+            .expect("open refused");
+        MuxStream {
+            cmd: conn.cmd.clone(),
+            id,
+            read_deadline: read_deadline_for(target, conn.call_timeout),
+            next_read_tag: 1,
+        }
+    }
+
+    #[test]
+    fn read_deadline_mapping_only_rpc_is_bounded() {
+        let budget = Duration::from_secs(30);
+        assert_eq!(read_deadline_for("rpc", budget), Some(budget));
+        // Long-lived bridge targets carry no read deadline.
+        assert_eq!(read_deadline_for("attach", budget), None);
+        assert_eq!(read_deadline_for("fwd:22", budget), None);
+        assert_eq!(read_deadline_for("fwd:443", budget), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_read_survives_idle_beyond_call_timeout() {
+        // W3 parity: an idle console must stay open indefinitely. The
+        // injected 80 ms budget stands in for the production 30 s
+        // CALL_TIMEOUT; the read idles well past it (twice) and every chunk
+        // still arrives intact — never NoResponse, never a session end.
+        let (conn, mut worker) = spawn_conn(Duration::from_millis(80));
+        let mut stream = open_concrete(&conn, "attach", &mut worker);
+        let sid = stream.id;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (txr, rxr) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            let mut b1 = [0u8; 64];
+            let r1 = stream.read(&mut b1).map(|n| b1[..n].to_vec());
+            let mut b2 = [0u8; 64];
+            let r2 = stream.read(&mut b2).map(|n| b2[..n].to_vec());
+            let _ = txr.send((r1, r2));
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first read parked");
+        // Idle past the injected call budget: the parked read must not
+        // time out (the old deadline ended the session here).
+        std::thread::sleep(Duration::from_millis(250));
+        worker.send(&Frame::new(FrameType::Data.value(), sid, b"one".to_vec()));
+        // Arbitrary idle *between* chunks is equally fine.
+        std::thread::sleep(Duration::from_millis(250));
+        worker.send(&Frame::new(FrameType::Data.value(), sid, b"two".to_vec()));
+        let (r1, r2) = rxr
+            .recv_timeout(Duration::from_secs(5))
+            .expect("both chunks delivered");
+        assert_eq!(r1, Ok(b"one".to_vec()), "first chunk intact");
+        assert_eq!(r2, Ok(b"two".to_vec()), "second chunk intact");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_read_deadline_is_unchanged() {
+        // The call budget still bounds `rpc` reads: an unanswered read
+        // surfaces NoResponse after the injected 80 ms (production 30 s).
+        let (conn, mut worker) = spawn_conn(Duration::from_millis(80));
+        let mut stream = open_concrete(&conn, "rpc", &mut worker);
+        let mut buf = [0u8; 64];
+        let start = std::time::Instant::now();
+        let out = stream.read(&mut buf);
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(out, Err(TransportError::NoResponse { .. })),
+            "an unanswered rpc read must expire: {out:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_secs(3),
+            "the rpc read budget must bound the wait (took {elapsed:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_parked_read_does_not_swallow_the_next_chunk() {
+        // W3: an abandoned read (deadline expired, no answer) must not stay
+        // parked and eat the chunk a retried read asks for. The client
+        // sends `CancelRead` on expiry; it rides the FIFO command channel
+        // ahead of the retry, so the pump drops the stale waiter before the
+        // fresh read parks.
+        let (conn, mut worker) = spawn_conn(Duration::from_millis(80));
+        let mut stream = open_concrete(&conn, "rpc", &mut worker);
+        let mut buf = [0u8; 64];
+        assert!(matches!(
+            stream.read(&mut buf),
+            Err(TransportError::NoResponse { .. })
+        ));
+        // Retry (as the RPC layer would after a deadline): the cancelled
+        // parked read must not consume the next chunk.
+        let sid = stream.id;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (txr, rxr) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            let mut b = [0u8; 64];
+            let _ = txr.send(stream.read(&mut b).map(|n| b[..n].to_vec()));
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("retry read started");
+        // Settle: the pump has processed CancelRead and parked the retry
+        // before the chunk arrives.
+        std::thread::sleep(Duration::from_millis(50));
+        worker.send(&Frame::new(FrameType::Data.value(), sid, b"payload".to_vec()));
+        assert_eq!(
+            rxr.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(b"payload".to_vec())),
+            "the retried read must get the chunk intact, not the abandoned read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_fin_ends_an_idle_attach_read_with_eof() {
+        // The no-deadline exemption must not hang: a peer FIN resolves the
+        // parked read with EOF (oracle `handleFin` → `push(null)`), so a
+        // closed console ends the session promptly.
+        let (conn, mut worker) = spawn_conn(Duration::from_millis(80));
+        let mut stream = open_concrete(&conn, "attach", &mut worker);
+        let sid = stream.id;
+        let (txr, rxr) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            let _ = txr.send(stream.read(&mut b));
+        });
+        worker.send(&Frame::control(FrameType::Fin.value(), sid));
+        assert_eq!(
+            rxr.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(0)),
+            "peer FIN must resolve the parked read as EOF"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connection_death_fails_a_parked_read() {
+        // The no-deadline exemption must not hang: when the worker socket
+        // dies, parked reads fail promptly with the connection-closed error
+        // instead of waiting forever.
+        let (conn, mut worker) = spawn_conn(Duration::from_millis(80));
+        let mut stream = open_concrete(&conn, "attach", &mut worker);
+        let (txr, rxr) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            let _ = txr.send(stream.read(&mut b));
+        });
+        // Client-side teardown plus the socket shutdown: either path must
+        // fail the parked read with the connection-closed error.
+        drop(conn);
+        worker.disconnect();
+        match rxr.recv_timeout(Duration::from_secs(5)) {
+            Ok(Err(TransportError::Other(msg))) => {
+                assert!(msg.contains("worker connection closed"), "unexpected error: {msg}");
+            }
+            other => panic!("parked read must fail on connection death, got {other:?}"),
+        }
     }
 }

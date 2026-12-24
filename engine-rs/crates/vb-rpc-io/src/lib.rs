@@ -48,22 +48,32 @@
 //! abandoned (safe Rust cannot kill a thread; they end when their peer
 //! goes away or mux liveness drops them).
 //!
-//! win32 gap: the TS oracle serves this protocol over named pipes on
-//! Windows; named-pipe support is **not implemented** here — Unix sockets
-//! only.
+//! win32: the TS oracle serves this protocol over named pipes on Windows
+//! (`worker.sock` maps to `\\.\pipe\valencebox-<scope16>-<name>`).
+//! [`PipeServerThread`] (cfg `windows`, `pipe.rs`) is the win32 transport:
+//! the first pipe instance is the per-VM lock, every connection shares the
+//! pipe thread's current-thread runtime (a named-pipe handle binds one I/O
+//! driver for life — see the module docs for why), and shutdown keeps the
+//! exact [`ControlServerHandle`] contract of the POSIX path.
 
 #![forbid(unsafe_code)]
 
 mod connection;
 mod error;
 mod methods;
+#[cfg(windows)]
+mod pipe;
 mod server;
 mod stream;
 
 pub use connection::{OnRequestFn, StreamFuture, StreamGateFn, StreamHandlerFn};
 pub use error::{Error, StreamError};
 pub use methods::{FnRegistry, MethodRegistry};
-pub use server::{ControlServer, ControlServerHandle, ControlServerOptions};
+#[cfg(windows)]
+pub use pipe::PipeServerThread;
+#[cfg(unix)]
+pub use server::ControlServer;
+pub use server::{ControlServerHandle, ControlServerOptions};
 pub use stream::{StreamHandle, StreamReceiver, StreamSender};
 
 #[cfg(test)]

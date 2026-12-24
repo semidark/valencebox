@@ -295,6 +295,8 @@ impl<S: RegistryStore> Registry<S> {
         })
     }
 
+    // ---- rebuild ----
+
     // ---- destroy ----
 
     /// Refuse-or-destroy decision (TS `Registry.destroy`,
@@ -743,6 +745,37 @@ pub fn unclean_start_block(reason: Option<StopReason>, overlay: &OverlayVerdict)
     ))
 }
 
+// ---- rebuild meta decision ----
+
+/// The meta update a `rebuild` commits LAST (oracle `registry.ts:735`,
+/// `const next: VmMeta = { ...meta, generation, baseHash: targetBaseHash }`):
+/// the current meta with a NEW boot generation (the cloud-init instance-id
+/// reseed — `meta.rs` `generation`) and the adopted base hash. The file
+/// choreography around this decision (current-base re-import with fallback,
+/// `verifyBaseImage`, qemu-img overlay/workspace re-materialization, seed
+/// regen, file-by-file atomic replace) stays with the CLI adapter, as
+/// documented in the crate docs.
+pub fn rebuild_meta(meta: &VmMeta, base_hash: &str, generation: &str) -> Result<VmMeta, RegistryError> {
+    // The same hash-shape gate create applies (the adopted base comes from
+    // the re-import, but a corrupt/foreign meta must not leak a non-hex hash
+    // into the next meta).
+    if !is_sha256_hex(base_hash) {
+        return Err(RegistryError::Refused(format!(
+            "cannot rebuild: base hash '{base_hash}' is not sha256 hex"
+        )));
+    }
+    if generation.is_empty() {
+        return Err(RegistryError::Refused(
+            "cannot rebuild: empty generation".to_string(),
+        ));
+    }
+    Ok(VmMeta {
+        base_hash: base_hash.to_string(),
+        generation: generation.to_string(),
+        ..meta.clone()
+    })
+}
+
 // ---- pure path/string helpers (no fs) ----------------------------------------
 
 /// `path.isAbsolute` approximation for the create gate: POSIX leading `/`,
@@ -1066,6 +1099,63 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "vm 'taken' already exists (/memstate/vms/taken)");
+    }
+
+    // ---- rebuild ----
+
+    #[test]
+    fn rebuild_meta_spreads_and_replaces_generation_and_base() {
+        let meta = VmMeta {
+            schema_version: 1.0,
+            id: "r1".to_string(),
+            name: "r1".to_string(),
+            created: "2026-12-16T00:00:00Z".to_string(),
+            base_hash: "a".repeat(64),
+            guest: GuestArch::X86_64,
+            spec: Value::Null,
+            workspace_dir: "/ws".to_string(),
+            generation: "gen-old".to_string(),
+            workspace_mb: 2048.0,
+        };
+        let next =
+            rebuild_meta(&meta, &"b".repeat(64), "gen-new").unwrap();
+        // Everything else is carried over untouched (oracle spread).
+        assert_eq!(next.id, "r1");
+        assert_eq!(next.name, "r1");
+        assert_eq!(next.created, "2026-12-16T00:00:00Z");
+        assert_eq!(next.guest, GuestArch::X86_64);
+        assert_eq!(next.workspace_dir, "/ws");
+        assert_eq!(next.workspace_mb, 2048.0);
+        assert_eq!(next.schema_version, 1.0);
+        // The two replaced fields.
+        assert_eq!(next.base_hash, "b".repeat(64));
+        assert_eq!(next.generation, "gen-new");
+    }
+
+    #[test]
+    fn rebuild_meta_rejects_bad_base_and_empty_generation() {
+        let meta = VmMeta {
+            schema_version: 1.0,
+            id: "r2".to_string(),
+            name: "r2".to_string(),
+            created: "c".to_string(),
+            base_hash: "a".repeat(64),
+            guest: GuestArch::X86_64,
+            spec: Value::Null,
+            workspace_dir: "/ws".to_string(),
+            generation: "gen-x".to_string(),
+            workspace_mb: 1024.0,
+        };
+        assert!(rebuild_meta(&meta, "not-hex", "gen-y")
+            .unwrap_err()
+            .to_string()
+            .contains("is not sha256 hex"));
+        assert!(
+            rebuild_meta(&meta, &"b".repeat(64), "")
+                .unwrap_err()
+                .to_string()
+                .contains("empty generation")
+        );
     }
 
     // ---- destroy ----

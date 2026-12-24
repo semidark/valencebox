@@ -51,34 +51,36 @@ fn full_block_round_trips() {
 }
 
 #[test]
-fn rejects_enable_mitm_true_fail_closed() {
-    // H1: the MITM path has no implementation; the knob must not be inert.
-    let err = egress_config_from_json(&parse(r#"{ "enableMitm": true }"#)).unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("enableMitm"), "{msg}");
-    assert!(msg.contains("not implemented"), "{msg}");
-    assert!(msg.contains("Remove \"egress.enableMitm\""), "{msg}");
+fn accepts_enable_mitm() {
+    // MITM is implemented in the native runtime: the knob must parse. The
+    // fail-closed I/O checks stay where they can fail a boot: proxy start
+    // requires `mitm_ca_dir`, and the upstream-TLS trust setup is validated
+    // there too.
+    let cfg = egress_config_from_json(&parse(r#"{ "enableMitm": true }"#)).unwrap();
+    assert!(cfg.enable_mitm);
     // false (or absent) stays accepted.
     assert!(egress_config_from_json(&parse(r#"{ "enableMitm": false }"#)).is_ok());
     assert!(egress_config_from_json(&parse(r#"{}"#)).is_ok());
-    // Non-boolean is still a shape error, not the rejection.
+    // Non-boolean is still a shape error, not a silent default.
     let err = egress_config_from_json(&parse(r#"{ "enableMitm": "yes" }"#)).unwrap_err();
     assert!(err.to_string().contains("must be a boolean"), "{err}");
 }
 
 #[test]
-fn rejects_nonempty_secrets_fail_closed() {
-    // H1: a well-formed nonempty secret list cannot be honored either.
+fn accepts_nonempty_secrets() {
+    // A well-formed secret list parses into specs; value resolution (value >
+    // fromFile > fromEnv) runs in the worker at pre-spawn, not at config
+    // load (it touches the filesystem/environment).
     let v = parse(
         r#"{ "secrets": [
             { "env": "OPENAI_KEY", "fromEnv": "OPENAI_API_KEY", "hosts": ["api.openai.com"] }
         ] }"#,
     );
-    let err = egress_config_from_json(&v).unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("secrets"), "{msg}");
-    assert!(msg.contains("not implemented"), "{msg}");
-    assert!(msg.contains("Remove \"egress.secrets\""), "{msg}");
+    let cfg = egress_config_from_json(&v).unwrap();
+    assert_eq!(cfg.secrets.len(), 1);
+    assert_eq!(cfg.secrets[0].env, "OPENAI_KEY");
+    assert_eq!(cfg.secrets[0].from_env.as_deref(), Some("OPENAI_API_KEY"));
+    assert_eq!(cfg.secrets[0].hosts, vec!["api.openai.com".to_string()]);
     // An empty array stays accepted.
     let cfg = egress_config_from_json(&parse(r#"{ "secrets": [] }"#)).unwrap();
     assert!(cfg.secrets.is_empty());

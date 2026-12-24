@@ -20,29 +20,40 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use vb_egress::decision::{parse_connect_target, ProxyRequest};
 use vb_egress::host::normalize_host;
 use vb_proxy::{
-    Acceptance, Action, CloseCause, EgressProxyService, SessionId, SubmitOutcome, Transport,
+    Acceptance, Action, CloseCause, EgressProxyService, LeafHandle, SessionId, SessionPhase,
+    SubmitOutcome, Transport,
 };
 
 use crate::config::ProxyConfig;
 use crate::dial::{ConnectSlot, DialResult, PendingDial};
 use crate::forward::{forward_plain, ForwardReq};
+use crate::mitm::{run_mitm, LeafResult, LeafSlot, MitmHandoff, PendingLeaf};
 use crate::stream::{spawn_upstream_read_pump, spawn_write_pump, StreamCmd, TokioDuplex, UpEvent};
 
 /// Request-head size cap (fail-closed; TS relies on the HTTP parser limits).
-const HEADER_LIMIT: usize = 64 * 1024;
+pub(crate) const HEADER_LIMIT: usize = 64 * 1024;
 /// Transparent peek window (`egress-proxy.ts` `peekTimer`).
 const PEEK_WINDOW: Duration = Duration::from_millis(150);
 /// Stream queue depth per direction (bounded copies; see `stream.rs`).
 const STREAM_QUEUE: usize = 64;
+/// How long a session waits for the injected leaf actor before
+/// failing (the CA/leaf generation runs on a spawned std::thread).
+const LEAF_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Shared server state owned by every session task.
 pub(crate) struct Shared {
     pub(crate) service: Rc<Mutex<EgressProxyService>>,
     pub(crate) connect_slot: ConnectSlot,
+    /// One-shot leaf-outcome handoff for the MITM leaf actor (same
+    /// session-attribution pattern as `connect_slot`; see `mitm.rs`).
+    pub(crate) leaf_slot: LeafSlot,
+    /// Upstream-re-encryption TLS config (system trust + `caCertFile`),
+    /// built at server start when MITM is enabled.
+    pub(crate) client_tls: Option<Arc<rustls::ClientConfig>>,
     pub(crate) cfg: ProxyConfig,
     pub(crate) epoch: Instant,
     /// Live session-task counter, shared with the server handle so the
@@ -77,12 +88,12 @@ pub(crate) struct ReqHead {
     pub(crate) rest: Vec<u8>,
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
 /// Parse a complete request head from `buf`; `None` until `\r\n\r\n` arrives.
-fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
+pub(crate) fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
     let end = find_header_end(buf)?;
     let head = &buf[..end - 4];
     let mut lines = head
@@ -131,7 +142,7 @@ fn header<'a>(head: &'a ReqHead, name: &str) -> Option<&'a str> {
     head.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
 }
 
-fn content_len(head: &ReqHead) -> Option<u64> {
+pub(crate) fn content_len(head: &ReqHead) -> Option<u64> {
     header(head, "content-length").and_then(|v| v.trim().parse().ok())
 }
 
@@ -168,7 +179,7 @@ fn split_abs_url(rest: &str) -> (String, String) {
 }
 
 /// Origin-form/absolute-form request target → origin-form path for forwarding.
-fn request_path(target: &str) -> String {
+pub(crate) fn request_path(target: &str) -> String {
     if target.starts_with('/') || target.starts_with('*') {
         return target.to_string();
     }
@@ -236,7 +247,7 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
     spawn_write_pump(wh, rx);
 
-    let (req, forward_path) = match classify_explicit(&head) {
+    let (req, forward_path, mitm_host, mitm_port) = match classify_explicit(&head) {
         Classified::Bad { status, body } => {
             let reason = match status {
                 403 => "Forbidden",
@@ -247,12 +258,20 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
             let _ = tx.send(StreamCmd::End).await;
             return;
         }
-        Classified::Connect { host, port } => (ProxyRequest::Connect { host, port }, String::new()),
-        Classified::Forward { host, port, path } => (ProxyRequest::ForwardHttp { host, port }, path),
+        Classified::Connect { host, port } => {
+            // Keep a copy for the MITM leaf handoff (the request owns the
+            // original).
+            let target = (host.clone(), port);
+            (ProxyRequest::Connect { host, port }, String::new(), target.0, target.1)
+        }
+        Classified::Forward { host, port, path } => {
+            (ProxyRequest::ForwardHttp { host, port }, path, String::new(), 0)
+        }
     };
     let auth = header(&head, "proxy-authorization").map(str::to_string);
 
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
+    let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
     let duplex = TokioDuplex::new(tx.clone());
     let id: SessionId = {
@@ -264,10 +283,14 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     };
     let outcome = {
         let mut svc = shared.service.lock().await;
+        // Both one-shot slots are primed: exactly one of dial/leaf fires
+        // inside the transition, the other is cleared below (sessions cannot
+        // interleave because the whole call happens under one lock hold).
         *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx });
+        *shared.leaf_slot.lock().expect("leaf slot") = Some(PendingLeaf { outcome_tx: leaf_tx });
         let outcome = svc.submit_request(id, &req, auth.as_deref());
-        // Clear an unconsumed slot (forward/deny paths never dial).
         let _ = shared.connect_slot.lock().expect("connect slot").take();
+        let _ = shared.leaf_slot.lock().expect("leaf slot").take();
         outcome
     };
     match outcome {
@@ -300,19 +323,40 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                 svc.upstream_closed(id, CloseCause::End);
             }
             Action::MitmConnect { .. } => {
-                // MITM is disabled in this driver (the leaf provider always
-                // fails); unreachable. Tear down defensively.
+                // The leaf actor answers `Pending` and delivers through
+                // `leaf_outcome`, so a Ready handoff from submit is
+                // unreachable with this driver's provider. Tear down
+                // defensively.
                 let mut svc = shared.service.lock().await;
                 svc.client_closed(id, CloseCause::Error);
+                svc.upstream_closed(id, CloseCause::Error);
             }
             Action::None | Action::Dial { .. } => {
-                // CONNECT with a dial in flight: buffer the head bytes now so
-                // the machine flushes them in order on attach, then relay.
-                if !head.rest.is_empty() {
-                    let mut svc = shared.service.lock().await;
-                    svc.push_client_bytes(id, &head.rest);
+                let mitm_pending = {
+                    let svc = shared.service.lock().await;
+                    svc.session_view(id)
+                        .map(|v| v.phase == SessionPhase::MitmPreparing)
+                        .unwrap_or(false)
+                };
+                if mitm_pending {
+                    // Buffer early TLS bytes (the CONNECT head's rest) into
+                    // the machine BEFORE leaf_outcome snapshots pending_head;
+                    // they are replayed into the TLS handshake.
+                    if !head.rest.is_empty() {
+                        let mut svc = shared.service.lock().await;
+                        svc.push_client_bytes(id, &head.rest);
+                    }
+                    await_leaf_and_run(&shared, id, leaf_rx, rr, tx, &mitm_host, mitm_port).await;
+                } else {
+                    // CONNECT with a dial in flight: buffer the head bytes now
+                    // so the machine flushes them in order on attach, then
+                    // relay.
+                    if !head.rest.is_empty() {
+                        let mut svc = shared.service.lock().await;
+                        svc.push_client_bytes(id, &head.rest);
+                    }
+                    tunnel_relay(&shared, id, rr, outcome_rx, up_rx, up_tx).await;
                 }
-                tunnel_relay(&shared, id, rr, outcome_rx, up_rx, up_tx).await;
             }
         },
         _ => {
@@ -320,6 +364,60 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
             // (or destroyed the stream); join the session slot.
             let mut svc = shared.service.lock().await;
             svc.client_closed(id, CloseCause::End);
+        }
+    }
+}
+
+/// Secret-host MITM flow after the machine reported `Action::None` with the
+/// session parked in `MitmPreparing`: wait for the leaf actor's material,
+/// deliver `leaf_outcome` to the machine (which writes the explicit 200 and
+/// hands back the TLS-able `head`), then hand the socket to [`run_mitm`].
+async fn await_leaf_and_run(
+    shared: &Rc<Shared>,
+    id: SessionId,
+    leaf_rx: oneshot::Receiver<LeafResult>,
+    rr: OwnedReadHalf,
+    tx: mpsc::Sender<StreamCmd>,
+    host: &str,
+    port: u16,
+) {
+    let material = match tokio::time::timeout(LEAF_TIMEOUT, leaf_rx).await {
+        Ok(Ok(Ok(material))) => material,
+        Ok(Ok(Err(msg))) => {
+            // Fail-closed: the machine writes 502 (explicit) or destroys
+            // (transparent); join both sides.
+            let mut svc = shared.service.lock().await;
+            svc.leaf_outcome(id, Err(msg));
+            svc.client_closed(id, CloseCause::End);
+            svc.upstream_closed(id, CloseCause::End);
+            return;
+        }
+        Ok(Err(_)) | Err(_) => {
+            let mut svc = shared.service.lock().await;
+            svc.leaf_outcome(id, Err("leaf generation timed out".to_string()));
+            svc.client_closed(id, CloseCause::End);
+            svc.upstream_closed(id, CloseCause::End);
+            return;
+        }
+    };
+    let action = {
+        let mut svc = shared.service.lock().await;
+        svc.leaf_outcome(id, Ok(LeafHandle { host: host.to_string(), port }))
+    };
+    match action {
+        Action::MitmConnect { host, port, head, .. } => {
+            run_mitm(
+                shared,
+                id,
+                MitmHandoff { rr, tx, host, port, material, head },
+            )
+            .await
+        }
+        _ => {
+            // Session died while the leaf was cooking.
+            let mut svc = shared.service.lock().await;
+            svc.client_closed(id, CloseCause::Error);
+            svc.upstream_closed(id, CloseCause::Error);
         }
     }
 }
@@ -346,7 +444,9 @@ async fn tunnel_relay(
                 outcome_pending = false;
                 match outcome {
                     Some(Ok((stream, prefill))) => {
-                        let (ur, uw) = tokio::io::split(stream);
+                        // Owned halves: the write pump takes `OwnedWriteHalf`
+                        // (concrete now that FlushTake hands it back).
+                        let (ur, uw) = stream.into_split();
                         let (utx, urx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
                         spawn_write_pump(uw, urx);
                         spawn_upstream_read_pump(ur, up_tx.clone(), shared.cfg.copy_chunk);
@@ -405,6 +505,7 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
     spawn_write_pump(wh, rx);
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
+    let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
     let duplex = TokioDuplex::new(tx.clone());
     let id: SessionId = {
@@ -437,14 +538,19 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let action = match &first {
         Some(bytes) => {
             let mut svc = shared.service.lock().await;
-            *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx });
+            // Both one-shot slots are primed: the peek dispatch may dial
+            // (raw tunnel / forward route) or request a MITM leaf
+            // (TLS + secret host); the other slot is cleared below.
+            *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
+            *shared.leaf_slot.lock().expect("leaf slot") = Some(PendingLeaf { outcome_tx: leaf_tx });
             let action = svc.push_client_bytes(id, bytes);
             let _ = shared.connect_slot.lock().expect("connect slot").take();
+            let _ = shared.leaf_slot.lock().expect("leaf slot").take();
             action
         }
         None => {
             let mut svc = shared.service.lock().await;
-            *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx });
+            *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
             svc.tick(shared.now_ms());
             let _ = shared.connect_slot.lock().expect("connect slot").take();
             Action::None
@@ -501,9 +607,22 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
             svc.upstream_closed(id, CloseCause::End);
         }
         _ => {
-            // Raw tunnel (or dial pending): the peeked head is already
-            // buffered by the machine's peek dispatch.
-            tunnel_relay(&shared, id, rr, outcome_rx, up_rx, up_tx).await;
+            let mitm_pending = {
+                let svc = shared.service.lock().await;
+                svc.session_view(id)
+                    .map(|v| v.phase == SessionPhase::MitmPreparing)
+                    .unwrap_or(false)
+            };
+            if mitm_pending {
+                // TLS + secret host under MITM: the peeked ClientHello is
+                // already buffered in the machine's pending_head
+                // (`start_mitm_with_head`) — do NOT push extra bytes here.
+                await_leaf_and_run(&shared, id, leaf_rx, rr, tx, &host, port).await;
+            } else {
+                // Raw tunnel (or dial pending): the peeked head is already
+                // buffered by the machine's peek dispatch.
+                tunnel_relay(&shared, id, rr, outcome_rx, up_rx, up_tx).await;
+            }
         }
     }
 }

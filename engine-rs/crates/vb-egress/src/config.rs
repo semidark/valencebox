@@ -15,7 +15,9 @@
 //!     fails at config load, not on first request;
 //!   - secrets validate env-name charset, hosts, and the
 //!     value/fromFile/fromEnv source shape (value resolution is I/O, out of
-//!     scope here).
+//!     scope here; the native runtime has implemented MITM TLS interception +
+//!     secret injection in vb-egress-io, so `enableMitm` and nonempty
+//!     `secrets` are honored on the proxy path).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -156,16 +158,6 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
 
     let allow_all = bool_field(value, "allowAll")?;
     let enable_mitm = bool_field(value, "enableMitm")?;
-    // H1: the MITM TLS interception path has no implementation in the
-    // native runtime (the pure machine only ships `NoMitm`, which refuses).
-    // The knob must never be a silent no-op: fail closed at load.
-    if enable_mitm {
-        return Err(ConfigError::new(
-            "egress.enableMitm is not implemented in the native runtime: TLS interception is \
-             not wired, so the knob would be silently inert. Remove \"egress.enableMitm\" from \
-             sandbox.config.json.",
-        ));
-    }
 
     // secrets
     let mut secrets = Vec::new();
@@ -174,16 +166,6 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
         for (i, item) in arr.iter().enumerate() {
             secrets.push(secret_spec(item, i)?);
         }
-    }
-    // H1 (same rule as enableMitm): nonempty `secrets` cannot be honored —
-    // shape-validated above so a mangled entry still reports its own error,
-    // then rejected wholesale.
-    if !secrets.is_empty() {
-        return Err(ConfigError::new(
-            "egress.secrets is not implemented in the native runtime: secret placeholder \
-             injection is not wired, so the entries would be silently ignored. Remove \
-             \"egress.secrets\" from sandbox.config.json.",
-        ));
     }
 
     // upstreamProxy: parsed eagerly (validateNetworkConfig behavior).

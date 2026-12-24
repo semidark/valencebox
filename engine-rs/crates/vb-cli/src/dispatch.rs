@@ -25,6 +25,11 @@ pub enum CommandOutcome {
     Ok,
     /// Success with one line to print (exit 0).
     Message(String),
+    /// The verb delegated to a child process and must terminate with its raw
+    /// exit code (the oracle's `vb ssh`: `resolve(code ?? EXIT.GENERIC)`).
+    /// Deliberately outside the 0..=6 refusal-code contract: this is the
+    /// child's status, not a `vb` decision.
+    Exit(u8),
 }
 
 impl CommandOutcome {

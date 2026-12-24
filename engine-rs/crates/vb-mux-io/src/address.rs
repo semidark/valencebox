@@ -7,12 +7,18 @@
 
 use std::io;
 use std::net::SocketAddr as TcpSocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+// AF_UNIX exists only on POSIX hosts; the win32 chardev is loopback TCP
+// (docs/mux-protocol.md), so the `Unix` variants and this import are both
+// cfg-gated and the windows target compiles the TCP path alone.
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 /// The QEMU chardev `SocketAddress` the host role connects to.
 #[derive(Debug, Clone, PartialEq, Eq)]
