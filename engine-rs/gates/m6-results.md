@@ -43,3 +43,28 @@ Live-gate highlights (native binaries only — no Node worker path):
 
 Manifest fix in this run: the two live scripts contained `do;` (empty
 statement), rejected by dash; removed in `9253545`.
+
+## M6-R1 re-run — 2026-12-24
+
+Engine under test: branch `plan/rust-rewrite` at `d4a4af1`
+(`c7ef234` M6-R1 gate + `d4a4af1` help/no-op hardening; `vb-bin`/`vb-workerd`
+release binaries rebuilt at `d4a4af1`). Same manifest and host.
+Summary: `/tmp/opencode/vb-accept-m6/summary-m6r1-final.json`.
+
+**Result: 17/17 PASS.** The M6-R1 changes (stop grace from persisted spec,
+verified forced stops, uncertainty refusal on `rm`) do not regress any gate:
+the live gates stop cleanly (`stopped(user-stop)` ⇒ certain), so their
+`rm --yes` proceeds unchanged.
+
+M6-R1 behavior additionally verified live against the disposable smoke VM
+(`tssmoke` in the scratch state dir, never the live registry):
+
+- marker present → `vb rm --yes` exits 1 with the refusal and the VM dir is
+  preserved;
+- `vb rm --yes --force-after-uncertain-sync` deletes the VM and leaves the
+  host workspace untouched;
+- covered by unit + CLI integration tests (marker round-trip, fail-closed
+  unreadable marker, failed / worker-crash last-exit derivation, stop-timeout
+  marker recording with a sticky fake worker and fast clock, clean-stop
+  clearing).
+
