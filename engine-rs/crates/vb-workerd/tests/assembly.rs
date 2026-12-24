@@ -9,7 +9,7 @@
 //! bridging through the tunnel, and share reachability on loopback.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,15 +18,18 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use vb_egress::config::EgressConfigInput;
 use vb_egress::no_proxy::UpstreamNoProxySet;
+use vb_egress::upstream::parse_upstream_proxy;
 use vb_forwards::registry::MUX_OPEN_FAILED;
 use vb_forwards::{ForwardConfig, Protocol};
 use vb_model::domain::{EgressPolicy, FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
-use vb_model::json::Value;
 use vb_workerd::assembly::{ChildLauncher, VmAssembly, WorkerPlan};
 use vb_workerd::child::{ChildExit, QemuProcess};
 use vb_workerd::lifecycle::{race_start_with_stop, StartRace, StopSignal};
 use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore};
+// `vm.get` values are the RPC wire JSON (`vb_rpc::json::Value`), not the
+// vb-model DTO parser's type.
+use vb_rpc::json::Value;
 use vb_workerd_testkit::{ExitReason, FakeExit, FakeQemu, FakeQemuBuilder, FakeQemuHandle, FakeQemuProbe};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -471,13 +474,10 @@ async fn duplicate_forward_socket_names_fail_boot_like_oracle() {
         "message must carry the registry duplicate error: {}",
         err.message
     );
-    match err.record {
-        LastExit::Failed {
-            failure: FailureKind::ConfigError,
-            ..
-        } => {}
-        other => panic!("expected config-error record, got {other:?}"),
-    }
+    // Classification follows the oracle here: the QEMU process is alive
+    // and the boot could not complete, so `fail_boot` records a failed
+    // last-exit (BootTimeout when no child exit was observed).
+    assert!(matches!(err.record, LastExit::Failed { .. }), "{:?}", err.record);
 }
 
 #[tokio::test]
@@ -488,7 +488,7 @@ async fn boot_with_upstream_no_proxy_wires_the_entries() {
     // pinned by vb-egress-io's `no_proxy_entry_bypasses_upstream_chain`).
     let dirs = Dirs::new("m1wire");
     let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
-    p.egress.upstream_proxy = Some("http://127.0.0.1:9".to_string());
+    p.egress.upstream_proxy = Some(parse_upstream_proxy("http://127.0.0.1:9").expect("upstream"));
     p.egress.upstream_no_proxy = Some(UpstreamNoProxySet {
         wildcard: false,
         domains: vec!["corp.example".to_string()],
@@ -538,7 +538,10 @@ async fn stop_during_boot_breaks_the_wait_and_stops_cleanly() {
     )
     .await
     .expect("race resolves far below the boot timeout");
-    assert_eq!(raced, StartRace::StopRequested);
+    assert!(
+        matches!(raced, StartRace::StopRequested),
+        "stop must break the boot wait promptly: {raced:?}"
+    );
 
     // Same ladder the worker's main task runs after the race:
     let reason = tokio::time::timeout(TEST_TIMEOUT, asm.stop())
@@ -551,10 +554,12 @@ async fn stop_during_boot_breaks_the_wait_and_stops_cleanly() {
 }
 
 #[tokio::test]
-async fn refused_forward_open_records_mux_open_failed_condition() {
-    // M7: an open that fails after the tunnel died (or times out) records
-    // the oracle's `MUX_OPEN_FAILED` condition (name "port-forward") and
-    // the client is dropped, instead of hanging for the full deadline.
+async fn timed_out_forward_open_records_mux_open_failed_condition() {
+    // M7 + W2-F6: an open accepted while no tunnel is up is bounded by the
+    // forward-open deadline (~30 s, oracle `openStream(target, 30_000)`)
+    // instead of hanging forever, and the timeout records the oracle's
+    // `MUX_OPEN_FAILED` condition (name "port-forward"); the client is
+    // dropped after.
     let dirs = Dirs::new("m7fail");
     let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
     p.forwards = vec![ForwardConfig {
@@ -574,32 +579,50 @@ async fn refused_forward_open_records_mux_open_failed_condition() {
     let sink = asm.condition_sink();
     assert!(sink.is_empty(), "no conditions before the open failure");
 
-    // Kill the tunnel: the bridge's pump is gone, so the next OPEN fails
-    // fast (`NotConnected`), not after the 30 s deadline.
+    // Kill the tunnel: the fake's mux listener is gone, so the host mux
+    // thread stops re-dialing and `ready` never flips again. A client
+    // accepted now blocks on the tunnel gate — bounded by the deadline.
     probe.kill();
-    let mut client = tokio::net::UnixStream::connect(dirs.runtime().join("ssh.sock"))
+    // Wait for the fake's teardown (socket removal happens after the fake's
+    // session closes, i.e. after the host pump already saw EOF) so the
+    // connect below cannot beat the ready-watch flip.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !dirs.runtime().join("mux.sock").exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fake removes the mux socket on kill");
+    let _client = tokio::net::UnixStream::connect(dirs.runtime().join("ssh.sock"))
         .await
         .expect("forward socket accepts after tunnel death");
 
-    let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+    let recorded = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let conds = sink.snapshot();
             if conds.iter().any(|c| c.code == MUX_OPEN_FAILED) {
                 return conds;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("MUX_OPEN_FAILED recorded in the sink");
+    .expect("MUX_OPEN_FAILED within the bounded open deadline");
+    let condition = recorded
+        .iter()
+        .find(|c| c.code == MUX_OPEN_FAILED)
+        .expect("condition present");
+    assert_eq!(condition.name, "port-forward");
     assert!(
-        recorded
-            .iter()
-            .any(|c| c.name == "port-forward" && c.code == MUX_OPEN_FAILED),
-        "condition must be a port-forward MUX_OPEN_FAILED: {recorded:?}"
+        condition
+            .message
+            .contains("ssh→guest:22: stream open failed: open deadline exceeded"),
+        "message must name the forward (label) and the deadline: {}",
+        condition.message
     );
-    let _ = client.shutdown().await;
-    asm.stop().await;
 }
 
 #[tokio::test]
@@ -625,7 +648,7 @@ async fn mux_stream_counter_tracks_live_worker_streams() {
     let streams = asm.mux_streams();
     assert_eq!(streams.load(Ordering::SeqCst), 0, "no streams yet");
 
-    let mut client = tokio::net::UnixStream::connect(dirs.runtime().join("ssh.sock"))
+    let client = tokio::net::UnixStream::connect(dirs.runtime().join("ssh.sock"))
         .await
         .expect("forward socket exists");
     // The open completes and the counter increments while the stream lives.

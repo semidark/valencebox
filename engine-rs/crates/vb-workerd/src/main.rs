@@ -285,7 +285,7 @@ async fn stats_task(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map_or(0, ProxyServer::active_connections);
+            .map_or(0, |p| p.active_connections());
         log_line(&format!(
             "stats rss={}MiB fds={} muxStreams={streams} proxyConns={conns}",
             rss.map_or_else(|| "n/a".to_string(), |v| v.to_string()),
@@ -661,4 +661,51 @@ fn build_launcher(setup: LauncherSetup) -> ChildLauncher {
         let child = vb_qemu_proc::QemuChild::spawn(spec).map_err(|e| e.to_string())?;
         Ok(Box::new(ProcChild(child)) as Box<dyn vb_workerd::child::QemuProcess>)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{forward_protocol, validate_forward};
+    use vb_forwards::ForwardCandidate;
+    use vb_model::json::Value;
+
+    #[test]
+    fn m3_rejects_every_protocol_except_exact_tcp() {
+        // Missing/null protocol → None → TCP by validation default.
+        assert_eq!(forward_protocol(None), None);
+        assert_eq!(forward_protocol(Some(&Value::Null)), None);
+        assert_eq!(
+            forward_protocol(Some(&Value::Str("tcp".to_string()))),
+            Some(vb_forwards::Protocol::Tcp)
+        );
+        // Everything else maps to UDP so validation rejects it with the
+        // oracle's exact message instead of coercing to TCP (M3/F4).
+        for bad in ["udp", "sctp", "TCP", "Tcp", "tcp ", "1", ""] {
+            assert_eq!(
+                forward_protocol(Some(&Value::Str(bad.to_string()))),
+                Some(vb_forwards::Protocol::Udp),
+                "{bad:?} must map to UDP so validation rejects it"
+            );
+        }
+        assert_eq!(
+            forward_protocol(Some(&Value::Number(1.0))),
+            Some(vb_forwards::Protocol::Udp)
+        );
+
+        // And the rejection text is the oracle's, guestPort included.
+        let err = validate_forward(&ForwardCandidate {
+            name: Some("x".to_string()),
+            guest_port: 22,
+            host_port: None,
+            protocol: Some(vb_forwards::Protocol::Udp),
+            host_ip: None,
+            label: None,
+        })
+        .expect_err("Udp must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "protocol: \"udp\" port forwards are not supported: strict network \
+             containment has no UDP path (guestPort 22). Remove the rule."
+        );
+    }
 }

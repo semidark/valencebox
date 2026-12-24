@@ -41,7 +41,7 @@ impl StopSignal {
 }
 
 /// The outcome of racing the boot future against the stop latch.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum StartRace {
     /// The boot future resolved first.
     Finished(Result<(), crate::assembly::BootFailure>),
@@ -58,10 +58,8 @@ pub async fn race_start_with_stop(
     stop: &StopSignal,
 ) -> StartRace {
     tokio::pin!(start);
-    loop {
-        tokio::select! {
-            res = &mut start => return StartRace::Finished(res),
-            _ = stop.wait() => return StartRace::StopRequested,
-        }
+    tokio::select! {
+        res = &mut start => StartRace::Finished(res),
+        _ = stop.wait() => StartRace::StopRequested,
     }
 }

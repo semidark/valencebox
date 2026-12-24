@@ -257,7 +257,7 @@ impl WorkerCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let proxy_connections = proxy.as_ref().map_or(0, ProxyServer::active_connections);
+        let proxy_connections = proxy.as_ref().map_or(0, |p| p.active_connections());
         // M7 `conditions`: the bounded structured-condition list (oracle
         // `recordCondition` sink, cap 32; `vb ls` renders `name/code:
         // message`). `at` is epoch ms like `Date.now()`.
