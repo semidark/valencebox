@@ -142,11 +142,16 @@ worker's HTTPS path answers 501 (`vb-egress-io/src/session.rs`). The worker also
 builds its proxy with `enable_mitm: false` and an empty secret list
 (`vb-egress-io/src/server.rs`, `vb-workerd/src/main.rs` `proxy_secrets: None`),
 so `enableMitm: true` and nonempty `secrets` in `sandbox.config.json` never
-intercepted anything on a native-runtime VM. Per the 2026-12-24 review resolution
-(`engine-rs/review/REVIEW-2026-12-24.md`, H1/R3), the native runtime rejects
-`enableMitm: true` and nonempty `secrets` at config load (fail-closed) instead of
-accepting a silently inert knob. The bullets below are statements about the
-TypeScript code in `sandbox/`, not about `engine-rs`.
+intercepted anything on a native-runtime VM. Per the 2026-12-24 review
+resolution (`engine-rs/review/REVIEW-2026-12-24.md`, H1/R3), the native
+runtime rejects `enableMitm: true` and nonempty `secrets` at config load
+(fail-closed) instead of accepting a silently inert knob — implemented in
+`engine-rs/crates/vb-egress/src/config.rs`
+(`egress.enableMitm is not implemented in the native runtime: TLS interception
+is not wired, so the knob would be silently inert. Remove "egress.enableMitm"
+from sandbox.config.json.` and the equivalent `egress.secrets` message). The
+bullets below are statements about the TypeScript code in `sandbox/`, not
+about `engine-rs`.
 
 - **Optional CONNECT interception uses a persistent CA.** With
   `enableMitm: true`, CONNECT to a declared secret host is TLS-terminated;
