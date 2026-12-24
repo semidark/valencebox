@@ -222,11 +222,15 @@ dependencies = [
 name = "vb-bin"
 version = "0.0.0"
 dependencies = [
+ "tokio",
  "vb-cli",
  "vb-client",
  "vb-config",
+ "vb-hash",
  "vb-model",
+ "vb-mux",
  "vb-paths",
+ "vb-qemu-img",
  "vb-registry",
  "vb-registry-fs",
  "vb-rpc",

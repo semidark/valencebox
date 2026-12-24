@@ -135,12 +135,19 @@ async fn run(args: WorkerArgs) -> ! {
         log_line(&format!("rpc{} {method}", op.map_or_else(String::new, |o| format!(" op={o}"))));
     }));
     let LockedWorker { listener, pidfile_path, sock_path, .. } = lock;
-    if let Err(e) = ControlServer::spawn(listener, opts) {
-        log_line(&format!("control server: {e:?}"));
-        let _ = std::fs::remove_file(&pidfile_path);
-        let _ = std::fs::remove_file(&sock_path);
-        std::process::exit(1);
-    }
+    // The handle MUST stay alive for the worker's whole lifetime: dropping
+    // it signals the accept loop to shut down and closes `worker.sock`
+    // (the socket file would linger with nobody listening → ECONNREFUSED).
+    // `begin_exit` exits via `process::exit`, so it is never dropped early.
+    let _control = match ControlServer::spawn(listener, opts) {
+        Ok(handle) => handle,
+        Err(e) => {
+            log_line(&format!("control server: {e:?}"));
+            let _ = std::fs::remove_file(&pidfile_path);
+            let _ = std::fs::remove_file(&sock_path);
+            std::process::exit(1);
+        }
+    };
 
     // ---- §5 boot + lifecycle ----
     log_line(&format!(
@@ -479,10 +486,16 @@ async fn prepare(
         .and_then(Value::as_str)
         .map(expand_home);
 
-    // Port forwards (socket inversion): hostCfg.portForwards, validated
-    // fail-closed (UDP refuses).
+    // Port forwards (socket inversion): `spec.portForwards` is
+    // authoritative (oracle `vm-instance.ts:334` — `startForwardSockets(…,
+    // spec.portForwards, …)`; resolveVmSpec bakes the default ssh forward at
+    // create), hostCfg is the defensive fallback. Validated fail-closed
+    // (UDP refuses).
     let mut forwards = Vec::new();
-    if let Some(Value::Arr(items)) = host_cfg.get("portForwards") {
+    let forwards_src = spec
+        .get("portForwards")
+        .or_else(|| host_cfg.get("portForwards"));
+    if let Some(Value::Arr(items)) = forwards_src {
         for item in items {
             let candidate = ForwardCandidate {
                 name: item.get("name").and_then(Value::as_str).map(str::to_string),

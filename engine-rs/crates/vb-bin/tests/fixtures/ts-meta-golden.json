@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "goldenvm",
+  "name": "goldenvm",
+  "created": "2026-12-24T00:26:27.315Z",
+  "baseHash": "4ca4c155f1f22679b94c794048463b100d93977e3ff550c67a32126008f8a769",
+  "guest": "x86_64",
+  "spec": {
+    "schemaVersion": 1,
+    "memMb": 4096,
+    "smp": 2,
+    "egress": {},
+    "portForwards": [
+      {
+        "hostPort": 2222,
+        "guestPort": 22,
+        "name": "ssh",
+        "label": "SSH debug access"
+      }
+    ],
+    "stopGraceMs": 120000,
+    "balloonFloorMb": 512,
+    "configGeneration": "31067de4e9f8"
+  },
+  "workspaceDir": "/tmp/opencode/vb-ts-golden.A0WWn9/workspaces/goldenvm",
+  "generation": "gen-my0tmws3-f654cd",
+  "workspaceMb": 10240
+}

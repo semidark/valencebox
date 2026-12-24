@@ -15,10 +15,13 @@
 # here cannot touch engine-rs/Cargo.toml or its lockfile. RS-07 is
 # re-declared locally.
 #
-# Zero third-party dependencies in the shipped tree: std only (Unix sockets,
-# process spawn, threads). tokio is deliberately NOT pulled in — vb-client's
-# Connector/Spawn/Clock traits are synchronous, and a blocking std adapter
-# matches them exactly. The single dev-dependency (vb-workerd) exists only so
+# Third-party surface (RS-11): tokio `=1.55.0` (pinned exactly, same pin as
+# vb-qemu-img) — `vb create` drives the async vb-qemu-img adapter through a
+# short-lived current-thread runtime (`rt`/`time`), and the mux-framed
+# worker.sock connector runs its per-connection pump on one (`net`/`io-util`/
+# `sync`). Everything else is std (Unix sockets, process spawn, threads);
+# vb-client's Connector/Spawn/Clock traits stay synchronous.
+# The single dev-dependency (vb-workerd) exists only so
 # the test suite can cross-check the built worker argv against the workerd's
 # own argv parser; vb-workerd does not depend on vb-bin, so this is no cycle.
 [package]
@@ -30,8 +33,12 @@ license.workspace = true
 description = "ValenceBox `vb` CLI executable: real registry/worker-socket/worker-spawn adapter implementing the vb-cli VmCommand intent model."
 
 [dependencies]
+tokio = { version = "=1.55.0", features = ["rt", "time", "net", "io-util", "sync"] }
 vb-cli = { path = "../vb-cli" }
 vb-client = { path = "../vb-client" }
+vb-hash = { path = "../vb-hash" }
+vb-mux = { path = "../vb-mux" }
+vb-qemu-img = { path = "../vb-qemu-img" }
 vb-registry = { path = "../vb-registry" }
 vb-registry-fs = { path = "../vb-registry-fs" }
 vb-paths = { path = "../vb-paths" }

@@ -5,9 +5,9 @@
 //!
 //! Every refusal is produced by the pinned `vb-cli` message builders, so the
 //! exit-code contract is enforced by construction. Verbs whose effects need
-//! tooling this crate must not assume (base-image hashing, overlay rebuild,
-//! the interactive console) fail closed with an explicit gap message instead
-//! of half-doing the work.
+//! tooling this crate must not assume (overlay rebuild, the interactive
+//! console) fail closed with an explicit gap message instead of half-doing
+//! the work.
 
 use std::path::Path;
 
@@ -214,6 +214,50 @@ impl<'a> Cli<'a> {
             client.close();
         }
     }
+
+    /// `verbCreate`'s arch resolution: `--guest` wins, then `cfg.guest`,
+    /// then `selectGuest` — Apple Silicon auto-selects aarch64 when both the
+    /// staged binary and the arm64 root image exist; otherwise x86-64.
+    fn resolve_guest_arch(&self, flag: Option<vb_cli::command::GuestArch>) -> vb_registry::GuestArch {
+        use vb_registry::GuestArch;
+        if let Some(g) = flag {
+            return match g {
+                vb_cli::command::GuestArch::X86_64 => GuestArch::X86_64,
+                vb_cli::command::GuestArch::Aarch64 => GuestArch::Aarch64,
+            };
+        }
+        if let Some(g) = self
+            .cfg
+            .get("guest")
+            .and_then(Value::as_str)
+            .and_then(GuestArch::parse)
+        {
+            return g;
+        }
+        // The host-arch test is compile-time: this binary is built per
+        // platform, so `cfg!` matches the oracle's `process.arch` exactly.
+        if cfg!(target_os = "macos")
+            && cfg!(target_arch = "aarch64")
+            && self
+                .paths
+                .qemu_binary_exists(Some(vb_paths::GuestArch::Aarch64))
+            && self
+                .paths
+                .root_qcow2_path(Some(vb_paths::GuestArch::Aarch64))
+                .exists()
+        {
+            return GuestArch::Aarch64;
+        }
+        GuestArch::X86_64
+    }
+}
+
+/// `vb_registry::GuestArch` → the `vb-hash` base-domain arch.
+fn hash_arch(arch: vb_registry::GuestArch) -> vb_hash::Arch {
+    match arch {
+        vb_registry::GuestArch::X86_64 => vb_hash::Arch::X86_64,
+        vb_registry::GuestArch::Aarch64 => vb_hash::Arch::Aarch64,
+    }
 }
 
 /// Serialize a `vb-model` JSON value back to text (the `host-config.json`
@@ -346,8 +390,16 @@ impl VmCommand for Cli<'_> {
             cmd.globals.yes,
         )?;
         // Workspace arbitration (exit 4) runs before the base import so a
-        // refused create never touches the base store.
+        // refused create never touches the base store. (The TS oracle
+        // imports the base first and arbitrates after — the arbitration
+        // outcome and messages are identical; documented deviation.) The VM
+        // being created is excluded from the check (oracle `runArbitration`
+        // passes `vmId`), so a duplicate id falls through to the registry's
+        // `already exists` refusal instead of a self-conflict.
         for entry in self.registry().list().map_err(registry_err)? {
+            if entry.id == id {
+                continue;
+            }
             let Some(other) = entry.meta.as_ref().map(|m| m.workspace_dir.clone()) else {
                 continue;
             };
@@ -363,9 +415,89 @@ impl VmCommand for Cli<'_> {
                 ));
             }
         }
-        Err(CliError::generic(
-            "create: base-image import (content hash of root.qcow2) is not implemented in the Rust CLI yet — create VMs with the TypeScript CLI",
-        ))
+        // Guest arch (oracle: --guest > cfg.guest > selectGuest asset probe).
+        let arch = self.resolve_guest_arch(cmd.guest);
+        // resolveVmSpec + the flag overrides (`--mem`/`--cpus`/`--egress`).
+        let spec = crate::spec::resolve_vm_spec(
+            &self.cfg,
+            &crate::spec::SpecOverrides {
+                mem_mb: cmd.mem_mb.map(|m| m as f64),
+                cpus: cmd.cpus.map(|c| c as f64),
+                egress: cmd.egress.as_ref().map(crate::spec::egress_flag_value),
+            },
+        )
+        .map_err(CliError::generic)?;
+        // Base import: content-addressed copy into bases/<hash>, idempotent.
+        let bases_dir = self.paths.bases_dir();
+        let images_dir = self.paths.images_dir().to_path_buf();
+        let imp = crate::base::import_base(
+            &bases_dir,
+            &images_dir,
+            hash_arch(arch),
+            "0.0.0",
+        )
+        .map_err(CliError::generic)?;
+        // Only after arbitration: a refused create must not leave a directory
+        // behind (it may sit inside another VM's workspace and get synced there).
+        std::fs::create_dir_all(&workspace)
+            .map_err(|e| CliError::generic(format!("{workspace}: {e}")))?;
+        let user_data = match cmd.user_data.as_deref() {
+            Some(p) => {
+                let path = expand_home(p);
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| CliError::generic(format!("{path}: {e}")))?;
+                // Node readFileSync(…, "utf8") replaces invalid sequences.
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            None => None,
+        };
+        let workspace_mb = match cmd.workspace_mb {
+            Some(mb) => Some(i64::try_from(mb).map_err(|_| {
+                CliError::generic(format!(
+                    "workspaceMb must be an integer in 512..1048576 MiB, got {mb}"
+                ))
+            })?),
+            None => None,
+        };
+        // The oracle's create gate: full base verification (manifest
+        // self-attestation), then validation + the atomic publish.
+        crate::base::verify_base_image(&bases_dir, &imp.hash)
+            .map_err(|reason| CliError::generic(format!("cannot create VM: {reason}")))?;
+        let created = crate::create::now_iso8601();
+        let generation = crate::create::new_generation();
+        let meta = self
+            .registry()
+            .create(vb_registry::registry::CreateInput {
+                id,
+                name: None,
+                guest: arch,
+                base_hash: &imp.hash,
+                workspace_dir: &workspace,
+                spec,
+                workspace_mb,
+                generation: &generation,
+                created: &created,
+            })
+            .map_err(registry_err)?;
+        let qemu_img = self
+            .paths
+            .qemu_img_path()
+            .map_err(|e| CliError::generic(e.to_string()))?;
+        crate::create::materialize(&crate::create::Materialize {
+            vms_dir: &self.paths.vms_dir(),
+            final_dir: &self.paths.vm_dir(id),
+            base_root: &bases_dir.join(&imp.hash).join("root.qcow2"),
+            qemu_img: &qemu_img,
+            meta: &meta,
+            user_data: user_data.as_deref(),
+        })
+        .map_err(CliError::generic)?;
+        Ok(CommandOutcome::message(format!(
+            "created vm '{id}' (base {}{}, workspace {})",
+            &imp.hash[..12],
+            if imp.already { ", existing" } else { "" },
+            meta.workspace_dir,
+        )))
     }
 
     fn start(&mut self, cmd: &StartCommand) -> Result<CommandOutcome, CliError> {

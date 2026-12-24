@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "cfgvm",
+  "name": "cfgvm",
+  "created": "2026-12-24T00:27:16.113Z",
+  "baseHash": "4ca4c155f1f22679b94c794048463b100d93977e3ff550c67a32126008f8a769",
+  "guest": "x86_64",
+  "spec": {
+    "schemaVersion": 1,
+    "memMb": 1024,
+    "smp": 4,
+    "egress": {
+      "policy": "allowlist",
+      "allowHosts": [
+        "a.com",
+        "b.com"
+      ]
+    },
+    "portForwards": [
+      {
+        "hostPort": 2222,
+        "guestPort": 22,
+        "name": "ssh",
+        "label": "SSH debug access"
+      }
+    ],
+    "stopGraceMs": 30000,
+    "balloonFloorMb": 768,
+    "configGeneration": "0285c2d4854d"
+  },
+  "workspaceDir": "/tmp/opencode/vb-ts-golden2.v4lcsD/ws",
+  "generation": "gen-my0tnyfl-fb577f",
+  "workspaceMb": 10240
+}

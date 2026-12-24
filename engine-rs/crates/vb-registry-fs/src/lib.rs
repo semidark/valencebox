@@ -7,10 +7,10 @@
 //!   - `<runtime>/<id>/worker.pid` (JSON `{pid, nonce}`), `worker.sock`
 //!   - `<state>/bases/<hash>/root.qcow2` (content-addressed bases)
 //!
-//! Deliberate adapter limits (README "Gaps"): QEMU process enumeration
-//! returns empty (no `/proc` walker yet), and pid liveness uses `/proc` on
-//! Linux; elsewhere the `worker.sock` probe carries liveness (the derivation
-//! ORs the two).
+//! Deliberate adapter limits (README "Gaps"): QEMU process enumeration is
+//! the Linux `/proc` walker only (macOS `ps` / Windows enumeration remain
+//! gaps), and pid liveness uses `/proc` on Linux; elsewhere the
+//! `worker.sock` probe carries liveness (the derivation ORs the two).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,85 @@ fn socket_connects(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// Mirror of the TS `QEMU_ARG_RE` = `/(^|[\\/])qemu-system-[a-z0-9_]+(\.exe)?$/`.
+/// The match must end at the string's end (optionally after `.exe`), so the
+/// last `qemu-system-` occurrence is the only candidate (an earlier one's
+/// tail would contain the later one's `-`, which is not in the class).
+fn is_qemu_arg(arg: &str) -> bool {
+    let s = arg.strip_suffix(".exe").unwrap_or(arg);
+    let Some(idx) = s.rfind("qemu-system-") else {
+        return false;
+    };
+    if idx != 0 {
+        let prev = s.as_bytes()[idx - 1];
+        if prev != b'/' && prev != b'\\' {
+            return false;
+        }
+    }
+    let rest = &s[idx + "qemu-system-".len()..];
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Oracle `enumerateQemuLinux`: one `/proc/<pid>` pass — numeric dirs,
+/// NUL-split cmdline, staged-or-not qemu-system argv, owner uid from the
+/// proc dir's stat. A process that vanishes mid-walk is skipped (the TS
+/// `catch` does the same).
+#[cfg(target_os = "linux")]
+fn enumerate_qemu() -> Vec<QemuProcess> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<i64>() else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read(format!("/proc/{name}/cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if !args.iter().any(|a| is_qemu_arg(a)) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(format!("/proc/{name}")) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            meta.uid()
+        };
+        #[cfg(not(unix))]
+        let uid = 0u32;
+        out.push(QemuProcess {
+            pid,
+            uid: Some(uid),
+            cmdline: args.join(" "),
+            args,
+        });
+    }
+    out
+}
+
+/// darwin/win32: the `ps`/Toolhelp enumeration is not ported (gap).
+#[cfg(not(target_os = "linux"))]
+fn enumerate_qemu() -> Vec<QemuProcess> {
+    Vec::new()
 }
 
 /// Home directory (HOME on unix, USERPROFILE on Windows; `/` fallback so
@@ -200,10 +279,11 @@ impl RegistryStore for FsRegistryStore {
         self.worker_sock(id).exists()
     }
 
-    /// Gap: QEMU process enumeration (`/proc` walker) is not implemented;
-    /// reconcile classifies whatever this reports (nothing).
+    /// Linux: the `/proc` walker (oracle `enumerateQemuLinux`). macOS
+    /// (`ps -axo`) and Windows enumeration remain documented gaps —
+    /// reconcile then classifies liveness from the `worker.sock` probe only.
     fn qemu_processes(&self) -> Result<Vec<QemuProcess>, StoreError> {
-        Ok(Vec::new())
+        Ok(enumerate_qemu())
     }
 
     fn staged_qemu_dir(&self) -> Option<String> {
@@ -316,5 +396,52 @@ impl RegistryStore for FsRegistryStore {
             TmpRoot::Bases => self.state_dir.join("bases"),
         };
         Self::remove_path(&dir.join(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qemu_arg_matches_the_ts_regex() {
+        // Golden cases for /(^|[\\/])qemu-system-[a-z0-9_]+(\.exe)?$/.
+        assert!(is_qemu_arg("qemu-system-x86_64"));
+        assert!(is_qemu_arg("/usr/bin/qemu-system-x86_64"));
+        assert!(is_qemu_arg("/opt/vb/resources/qemu/linux/qemu-system-aarch64"));
+        assert!(is_qemu_arg("C:\\tools\\qemu-system-x86_64.exe"));
+        assert!(is_qemu_arg("qemu-system-x86_64.exe"));
+        assert!(!is_qemu_arg("xqemu-system-x86_64"));
+        assert!(!is_qemu_arg("qemu-img"));
+        assert!(!is_qemu_arg("qemu-system-"));
+        assert!(!is_qemu_arg("qemu-system-X86"));
+        assert!(!is_qemu_arg("qemu-system-x86_64 --foo"));
+        assert!(!is_qemu_arg("/bin/qemu-system-x86_64.log"));
+        assert!(!is_qemu_arg("node"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walker_finds_a_live_qemu_named_process() {
+        // A copy of /bin/sleep named like QEMU: the walker keys on argv,
+        // exactly like the oracle.
+        let dir = std::env::temp_dir().join(format!("vb-proc-walk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("qemu-system-fake");
+        std::fs::copy("/bin/sleep", &fake).unwrap();
+        let mut child = std::process::Command::new(&fake)
+            .arg("30")
+            .spawn()
+            .expect("spawn fake qemu");
+        let procs = enumerate_qemu();
+        let found = procs.iter().find(|p| p.pid == i64::from(child.id()));
+        assert!(found.is_some(), "walker missed pid {}", child.id());
+        let p = found.unwrap();
+        assert_eq!(p.args[0], fake.display().to_string());
+        assert!(p.cmdline.contains("qemu-system-fake"));
+        assert!(p.uid.is_some());
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

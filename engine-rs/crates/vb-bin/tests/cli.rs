@@ -641,13 +641,22 @@ fn create_requires_confirmation_off_tty() {
 }
 
 #[test]
-fn create_base_import_is_a_declared_gap() {
+fn create_fails_closed_when_base_sources_are_missing() {
+    // The base import is real now: with an empty images dir the create fails
+    // with the oracle's `base source missing` message (no gap stub).
     let fx = Fix::new("create-gap");
     let ws = fx.root.join("ws").display().to_string();
     let spawn = FakeSpawn::new("running");
     let out = run_with(&fx.env(), &spawn, &["create", "fresh", "--workspace", &ws, "--yes"]);
     assert_eq!(out.code, 1);
-    assert!(out.stderr.contains("not implemented"), "stderr: {out:?}");
+    assert!(
+        out.stderr.contains(&format!(
+            "base source missing: {}/root.qcow2",
+            fx.images_dir().display()
+        )),
+        "stderr: {out:?}"
+    );
+    assert!(!fx.vm_dir("fresh").exists());
 }
 
 #[test]

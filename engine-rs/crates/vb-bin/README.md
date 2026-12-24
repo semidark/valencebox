@@ -15,12 +15,20 @@ crate (own empty `[workspace]` table; building it never touches
 | `spawn.rs` | `NodeWorkerSpawn` — detached Node worker launch behind `vb-client::Spawn` |
 | `envio.rs` | real env/fs/clock/executability effects (+ `MapEnv` test double) |
 | `paths.rs` | flag > env > default path resolution (`vb-paths`) + config source precedence (`vb-config`) |
+| `base.rs` | base-image import: `computeBaseHash`/`verifyBaseImage`/`importBase` over the fs (digest cores in `vb-hash`) |
+| `seed.rs` | byte-exact NoCloud `seed.img` FAT16 writer (port of `core/seed.ts`) |
+| `spec.rs` | `resolveVmSpec` + `configGeneration` assembly (delegates to `vb-hash`) |
+| `create.rs` | atomic VM materialization (tmp dir → meta.json/overlay/workspace/seed → rename) |
+| `jsonfmt.rs` | `JSON.stringify(v, null, 2)` writer for `meta.json`/`base-manifest.json` |
 | `lib.rs` | `run(argv, env, effects) -> RunOutput` — the whole CLI, testable in-process |
 | `main.rs` | argv → `run` → print → exit code |
 
 Tests (`tests/cli.rs`) drive the full pipeline against temp-dir registry
 fixtures and a fake worker that serves the frozen `vm.hello/get/start/stop`
 RPC contract over a real Unix socket. No QEMU, no Node, no guest.
+`tests/create.rs` adds the TS-captured byte goldens (`tests/fixtures/`) and
+end-to-end `vb create` runs against a synthetic base image and the staged
+`qemu-img` (self-skipping when the staged build is absent).
 
 ## Gaps (fail closed, by design)
 
@@ -28,8 +36,6 @@ RPC contract over a real Unix socket. No QEMU, no Node, no guest.
   codec); the shipped TypeScript worker speaks mux framing on `worker.sock`
   (`sandbox/docs/mux-protocol.md`). Mux framing is a separate adapter item;
   non-`rpc` stream targets (`attach:`, `fwd:`) refuse explicitly.
-- **`create`:** base-image import (content-hash of `root.qcow2`) is not
-  implemented; the workspace-conflict gate (exit 4) still runs first.
 - **`rebuild`:** overlay/workspace re-materialization (`qemu-img`) not
   implemented; running/confirmation gates still apply.
 - **`attach`:** interactive serial console not implemented.

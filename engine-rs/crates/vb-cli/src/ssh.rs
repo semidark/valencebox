@@ -80,6 +80,11 @@ pub fn build_ssh_proxy_command(
     // The oracle template: `q(exec) + " " + q(vbPath) + flags + " __sshbridge id forward"`
     // — id and forward are deliberately NOT shell-quoted (they are validated
     // [a-z0-9._-] / [a-z0-9-] tokens by the command layer), exactly as in TS.
+    // Native case: when the binary IS its own entry (no interpreter + script
+    // pair), the second token would be a duplicated argv[0] — emit one token.
+    if vb_path == exec_path {
+        return format!("{}{} __sshbridge {} {}", q(exec_path), flags, id, forward);
+    }
     format!("{} {}{} __sshbridge {} {}", q(exec_path), q(vb_path), flags, id, forward)
 }
 
@@ -97,6 +102,22 @@ mod tests {
         assert!(pc.contains("/opt/vb/dist/cli/vb.js"), "{pc}");
         assert!(pc.contains("/usr/bin/node"), "{pc}");
         assert!(pc.starts_with("/usr/bin/node /opt/vb/dist/cli/vb.js __sshbridge t9 ssh"), "{pc}");
+    }
+
+    #[test]
+    fn native_binary_emits_one_token_when_binary_is_its_own_entry() {
+        // The native `vb` has no interpreter+script pair: duplicating the
+        // binary would make ssh exec `vb vb …` (argv[1] = the path → unknown
+        // verb). One token only.
+        let pc = build_ssh_proxy_command(
+            "t9",
+            "ssh",
+            "/opt/vb/vb-bin",
+            "/opt/vb/vb-bin",
+            &["--state-dir", "/tmp/my run"],
+            QuoteStyle::Posix,
+        );
+        assert_eq!(pc, "/opt/vb/vb-bin --state-dir '/tmp/my run' __sshbridge t9 ssh");
     }
 
     #[test]

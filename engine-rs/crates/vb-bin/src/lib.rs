@@ -8,16 +8,23 @@
 //! captured [`RunOutput`] so the integration tests drive the whole CLI
 //! in-process (argv in, stdout/stderr/exit-code out) with fake effects.
 //!
-//! Scope and gaps are documented in the crate README: base-image import
-//! (`create`), overlay re-materialization (`rebuild`), the interactive
-//! console (`attach`), and mux-framed stream targets fail closed with
-//! explicit messages; `vb ssh` prints the ProxyCommand instead of exec'ing
-//! `ssh`.
+//! Scope and gaps are documented in the crate README: overlay
+//! re-materialization (`rebuild`), the interactive console (`attach`), and
+//! mux-framed stream targets fail closed with explicit messages; `vb ssh`
+//! prints the ProxyCommand instead of exec'ing `ssh`. `vb create` is fully
+//! implemented: base import (content hashing), overlay/workspace disks via
+//! the staged `qemu-img`, and the byte-exact `meta.json`/`seed.img` writers.
 
+pub mod base;
 pub mod cli;
+pub mod create;
 pub mod envio;
+pub mod jsonfmt;
+pub mod mux_transport;
 pub mod paths;
+pub mod seed;
 pub mod spawn;
+pub mod spec;
 pub mod store;
 pub mod transport;
 
@@ -58,7 +65,7 @@ impl RunOutput {
 /// The real-process effects the shipped binary runs on (statics so the
 /// `Effects` borrows are `'static`).
 pub fn real_effects() -> Effects<'static> {
-    static CONNECTOR: transport::UnixConnector = transport::UnixConnector;
+    static CONNECTOR: mux_transport::MuxConnector = mux_transport::MuxConnector;
     static SPAWN: spawn::NativeWorkerSpawn = spawn::NativeWorkerSpawn;
     static CLOCK: envio::SystemClock = envio::SystemClock;
     Effects {

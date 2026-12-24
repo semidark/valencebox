@@ -188,6 +188,38 @@ impl QemuImg {
         Ok(())
     }
 
+    /// `qemu-img create -f qcow2 <path> <size_mb>M` — a fresh workspace disk
+    /// (port of `Registry.createWorkspaceDisk`, `registry.ts:270-276`; the
+    /// oracle passes the size with an explicit `M` suffix).
+    pub async fn create_workspace(
+        &self,
+        path: impl AsRef<Path>,
+        size_mb: u64,
+    ) -> Result<(), QemuImgError> {
+        let path = path.as_ref().as_os_str();
+        let size = format!("{size_mb}M");
+        let out = self
+            .run(
+                "create",
+                &[
+                    OsStr::new("create"),
+                    OsStr::new("-f"),
+                    OsStr::new("qcow2"),
+                    path,
+                    OsStr::new(&size),
+                ],
+            )
+            .await?;
+        if !out.status.success() {
+            return Err(QemuImgError::Failed {
+                action: "create",
+                code: out.status.code(),
+                stderr: out.stderr,
+            });
+        }
+        Ok(())
+    }
+
     /// `qemu-img check <path>` — the dirty-overlay gate decision
     /// (NET-R1). Exit codes map onto [`CheckOutcome`] (0 → `Clean`,
     /// 1 → `Unclean`, 2 → `Unfixable`, other → `Error`); only `Clean`
