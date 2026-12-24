@@ -14,10 +14,11 @@
 # machine runs over injected byte streams and is exercised in-process in
 # tests. Contracts RPC-01..RPC-06 and CD-01 apply (docs/rewrite/contracts.md).
 #
-# Standalone crate by design: this manifest declares its own (empty)
-# [workspace] table so building/testing here cannot touch engine-rs/Cargo.toml
-# or its lockfile. The RS-07 `unsafe_code = "forbid"` lint is re-declared
-# locally (a standalone workspace cannot inherit the engine-rs lint table).
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile. The RS-07 `unsafe_code = "forbid"` lint is
+# also re-declared at crate level in lib.rs.
 #
 # Zero third-party dependencies; path deps on vb-model (domain enums), vb-rpc
 # (RPC codec/line/session types) and vb-transform (VmStatus decode) only.

@@ -30,9 +30,9 @@
 # malformed input (400 policy mapping lives in vb-share).
 #
 # One first-party dependency: vb-sharefs (typed depth + entry conventions).
-# No third-party crates. This crate builds standalone (own empty [workspace])
-# and deliberately does NOT join the engine-rs workspace (PLAN M1
-# organization), exactly like vb-sharefs.
+# No third-party crates. Workspace member: listed in engine-rs/Cargo.toml
+# `members`, declares NO standalone [workspace] table, and shares the root
+# lockfile, exactly like vb-sharefs.
 [package]
 name = "vb-webdav"
 version.workspace = true

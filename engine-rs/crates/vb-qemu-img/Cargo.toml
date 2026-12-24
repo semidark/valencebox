@@ -20,10 +20,10 @@
 #   - Every call is deadline-bounded (per-call timeout, child killed on
 #     expiry; RS-04 explicit deadlines).
 #
-# Standalone crate by design (same pattern as vb-hash): this manifest declares
-# its own (empty) `[workspace]` table so building/testing here cannot touch
-# engine-rs/Cargo.toml or its lockfile. The RS-07 `unsafe_code = "forbid"`
-# lint is re-declared locally.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` (the RS-07
+# `unsafe_code = "forbid"` lint) from the root manifest and shares its lockfile.
 #
 # Dependencies (RS-11 justification; docs/rewrite/spike-dependencies.md):
 #   - tokio `=1.55.0` — pinned exactly (spike §3.1 ADOPT; advisory pins §9).

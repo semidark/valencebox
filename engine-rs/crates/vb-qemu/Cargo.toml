@@ -10,11 +10,11 @@
 # only `#![no_std]` + alloc, which makes std::fs/std::process unreachable at
 # compile time (same hard boundary as vb-model/vb-worker).
 #
-# Standalone crate: declares its own (empty) `[workspace]` so engine-rs
-# Cargo.toml and its lockfile are never touched (same pattern as vb-worker/
-# vb-registry/vb-rpc). No third-party crates; vb-model is deliberately not
-# pulled in — the argument builder only needs its own Arch/Accel enums and
-# basic value types.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so building/testing here
+# resolves the engine-rs workspace and shares its lockfile. No third-party
+# crates; vb-model is deliberately not pulled in — the argument builder only
+# needs its own Arch/Accel enums and basic value types.
 [package]
 name = "vb-qemu"
 version.workspace = true

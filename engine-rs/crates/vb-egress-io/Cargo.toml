@@ -17,10 +17,10 @@
 # `injectTransparentConnection` with the `tproxy:<host>:<port>` target
 # convention, `sandbox/docs/NET-CONTAINMENT.md`).
 #
-# Standalone package by design: the engine-rs workspace manifest is NOT
-# modified for this crate. `[workspace]` (empty) detaches this directory from
-# the parent workspace so building/testing here cannot touch engine-rs
-# Cargo.toml or its lockfile (same pattern as vb-qmp-io).
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so `cargo build`/`cargo test`
+# here resolve the engine-rs workspace and share its lockfile (same pattern as
+# vb-qmp-io).
 #
 # Dependencies are deliberately minimal and justified (RUST-STANDARDS.md
 # RS-11); tokio pinned `=1.55.0` per the spike floor (same as vb-qmp-io):

@@ -1,9 +1,11 @@
 # vb-hash — M1 hash-compatibility library (config generation + base digest).
 #
-# Standalone package by design: the engine-rs workspace manifest is NOT
-# modified for this crate (PLAN.md M1 hash work item; docs/rewrite/hash-boundary.md).
-# `[workspace]` (empty) detaches this directory from the parent workspace so
-# building/testing here cannot touch engine-rs/Cargo.toml or its lockfile.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so building/testing here
+# resolves the engine-rs workspace and shares its lockfile (PLAN.md M1 hash
+# work item; docs/rewrite/hash-boundary.md). It pins its own version/MSRV and
+# declares the RS-07 forbid locally instead of inheriting workspace.package /
+# workspace.lints.
 #
 # Dependencies are deliberately minimal and justified (RUST-STANDARDS.md RS-11):
 #   - sha2  — the only third-party dependency; SHA-256 is the hash primitive

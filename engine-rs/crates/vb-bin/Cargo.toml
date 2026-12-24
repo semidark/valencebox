@@ -10,10 +10,10 @@
 # the `vb-client` `Spawn` trait so tests inject a fake (no QEMU, no workerd
 # spawn in tests).
 #
-# Standalone crate by design (same pattern as vb-qmp-io/vb-webdav): this
-# manifest declares its own (empty) [workspace] table so building/testing
-# here cannot touch engine-rs/Cargo.toml or its lockfile. RS-07 is
-# re-declared locally.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` (RS-07) from the
+# root manifest and shares its lockfile.
 #
 # Third-party surface (RS-11): tokio `=1.55.0` (pinned exactly, same pin as
 # vb-qemu-img) — `vb create` drives the async vb-qemu-img adapter through a

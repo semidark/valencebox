@@ -26,8 +26,10 @@
 # and `sandbox/test/shutdown.test.ts` (persistent vs legacy workspace
 # retention).
 #
-# One self-contained empty [workspace] table: this crate builds standalone and
-# deliberately does NOT join the engine-rs workspace (PLAN M1 organization).
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile.
 #
 # One direct dependency: vb-model (path) — the VmId newtype used to keep the
 # per-VM workspace path component traversal-safe. Zero third-party crates.

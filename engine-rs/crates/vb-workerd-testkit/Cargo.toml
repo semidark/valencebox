@@ -7,10 +7,10 @@
 # trail ending in the login prompt the `LOGIN_DETECTOR` oracle matches
 # (`/login:/`, sandbox/src/core/vm-instance.ts).
 #
-# Standalone package by design: the engine-rs workspace manifest is NOT
-# modified for this crate. The empty `[workspace]` table (below) detaches this
-# directory from engine-rs so building/testing here cannot touch
-# engine-rs/Cargo.toml or its lockfile (same pattern as vb-mux-svc/vb-hash).
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so building/testing here
+# resolves the engine-rs workspace and shares its lockfile (same pattern as
+# vb-mux-svc/vb-hash).
 #
 # Dependencies (justified per RUST-STANDARDS.md RS-11):
 #   - tokio = "=1.55.0" (the workspace spike pin, same as vb-mux-io):

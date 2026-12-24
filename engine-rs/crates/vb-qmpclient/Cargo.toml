@@ -10,9 +10,10 @@
 # lifecycle, retry orchestration and the injected `Transport` trait (no real
 # sockets — the chardev/QMP-socket adapter is a separate layer).
 #
-# Standalone crate by design: this manifest declares its own (empty)
-# `[workspace]` table so building/testing here cannot touch engine-rs
-# Cargo.toml or its lockfile (same pattern as vb-paths/vb-sharefs).
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile (same pattern as vb-paths/vb-sharefs).
 #
 # Zero third-party dependencies. `#![no_std]` + alloc-only (the transport and
 # the clock are injected); path deps on vb-model (JSON values) and vb-qmp

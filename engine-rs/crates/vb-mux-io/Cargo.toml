@@ -1,11 +1,9 @@
 # vb-mux-io — tokio socket transport adapter for the mux channel (host role).
 #
-# Standalone package by design (spike-dependencies.md §3.1/§8.1, RS-11): the
-# engine-rs workspace manifest is NOT modified for this crate. An empty
-# `[workspace]` table (below) detaches this directory from engine-rs so
-# building/testing here cannot touch engine-rs/Cargo.toml or its lockfile.
-# vb-mux is consumed by path; it remains a member of the engine-rs workspace
-# and builds standalone as a path dependency (verified during this task).
+# Workspace member (spike-dependencies.md §3.1/§8.1, RS-11): this directory is
+# listed in engine-rs/Cargo.toml `members` and declares NO standalone
+# `[workspace]` table, so building/testing here resolves the engine-rs
+# workspace and shares its lockfile. vb-mux is consumed by path.
 #
 # Dependencies (justified per RUST-STANDARDS.md RS-11; versions and APIs
 # verified against official sources — docs.rs/tokio via Context7 and the

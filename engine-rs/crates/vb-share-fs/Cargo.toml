@@ -20,12 +20,12 @@
 #     with `StoreError::Symlink`. This is the deliberate deviation from the
 #     source adapter's `followLinks: true` default documented in vb-sharefs.
 #
-# Standalone crate by design (same pattern as vb-bin/vb-webdav/vb-mux-io):
-# the empty `[workspace]` table below detaches this directory from
-# engine-rs, so building/testing here cannot touch engine-rs/Cargo.toml or
-# its lockfile. Path deps: vb-sharefs (the trait + error taxonomy + StorePath,
-# an engine-rs member that builds standalone as a path dependency) and
-# vb-share (dev only: end-to-end status-code tests through `ShareFs`).
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so building/testing here
+# resolves the engine-rs workspace and shares its lockfile. Path deps:
+# vb-sharefs (the trait + error taxonomy + StorePath, an engine-rs member
+# consumed by path) and vb-share (dev only: end-to-end status-code tests
+# through `ShareFs`).
 
 [package]
 name = "vb-share-fs"

@@ -26,13 +26,14 @@
 #                  else $TMPDIR/valencebox
 #           win    %LOCALAPPDATA%\valencebox\run
 #
-# Standalone crate by design (same pattern as vb-hash/vb-cli): this manifest
-# declares its own (empty) [workspace] table so building/testing here cannot
-# touch engine-rs/Cargo.toml or its lockfile.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile.
 #
 # Zero third-party dependencies. std only (OS-native path types,
-# ARCHITECTURE.md §7). RS-07: unsafe forbidden (local lint mirrors the
-# workspace posture since this crate is detached).
+# ARCHITECTURE.md §7). RS-07: unsafe forbidden (crate-level attribute on top
+# of the workspace [lints] table).
 [package]
 name = "vb-paths"
 version.workspace = true

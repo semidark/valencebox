@@ -14,10 +14,11 @@
 # TTY gates) lives behind the `VmCommand` trait, implemented by a real client
 # in a later work item; this crate only DECIDES parse/dispatch/refusal.
 #
-# Standalone crate by design (same pattern as vb-registry/vb-worker): this
-# manifest declares its own (empty) [workspace] table so building/testing
-# here cannot touch engine-rs/Cargo.toml or its lockfile. The RS-07
-# `unsafe_code = "forbid"` lint is re-declared locally.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile. The RS-07 `unsafe_code = "forbid"` lint is
+# also re-declared at crate level in lib.rs.
 #
 # One direct dependency: vb-model (path) for the VM id newtype / domain enums.
 # Zero third-party crates.

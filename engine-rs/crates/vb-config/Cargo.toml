@@ -1,10 +1,10 @@
 # vb-config — M1 config parsing/validation slice (PLAN.md M1).
 #
-# Standalone crate: engine-rs workspace membership is another work item's
-# scope, so this manifest declares its own (empty) [workspace] table and
-# does NOT inherit workspace.package/workspace.lints. The RS-07
-# `unsafe_code = "forbid"` lint is re-declared locally to match the workspace
-# convention.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` (the RS-07
+# `unsafe_code = "forbid"` lint) from the root manifest and shares its
+# lockfile.
 #
 # Mirror of the TS oracle `sandbox/src/config.ts` (config LOADING +
 # VALIDATION) plus the host-config default RESOLUTION from

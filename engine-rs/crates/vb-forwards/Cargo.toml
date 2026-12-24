@@ -1,10 +1,10 @@
 # vb-forwards — transport-independent TCP port-forward (socket inversion) model.
 #
-# Standalone crate: engine-rs workspace membership is another work item's
-# scope, so this manifest declares its own (empty) [workspace] table and
-# does NOT inherit workspace.package/workspace.lints. The RS-07
-# `unsafe_code = "forbid"` lint is re-declared locally to match the workspace
-# convention.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile. The RS-07 `unsafe_code = "forbid"` lint is
+# also re-declared at crate level in lib.rs.
 #
 # Pure layer per ARCHITECTURE.md §3: no sockets, no process spawning, no async
 # runtime. Network I/O is expressed through the injected-`DuplexStream` trait

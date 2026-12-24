@@ -9,9 +9,9 @@
 # `docs/rewrite/ARCHITECTURE.md` §3 (codec/protocol) + §5 (bounded log/serial
 # storage: explicit size/admission limits, redaction, attribution).
 #
-# Standalone crate on purpose: the empty `[workspace]` table below keeps this
-# crate OUT of the engine-rs workspace (engine-rs/Cargo.toml is deliberately
-# not edited by this task). Run it directly:
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so building/testing here
+# resolves the engine-rs workspace and shares its lockfile. Run it directly:
 #   cargo test -q --manifest-path engine-rs/crates/vb-serial/Cargo.toml
 #
 # Zero third-party dependencies; no sockets, no TTY, no filesystem, no clock:

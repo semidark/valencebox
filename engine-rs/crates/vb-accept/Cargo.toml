@@ -1,9 +1,9 @@
 # vb-accept — M6 acceptance-evidence and RUN-REPORT model (PLAN.md §4).
 #
-# Standalone crate by design (same pattern as vb-hash/vb-paths): this
-# manifest declares its own (empty) [workspace] table so building/testing
-# here cannot touch engine-rs/Cargo.toml or its lockfile. engine-rs/Cargo.toml
-# is NOT modified for this crate.
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone [workspace] table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` from the root
+# manifest and shares its lockfile.
 #
 # Zero third-party dependencies — std only. This is a deterministic evidence
 # MODEL, not a live gate runner: it defines the report shape, the
@@ -14,8 +14,8 @@
 # Oracle: docs/rewrite/PLAN.md §4 "Skip-aware required-gate specification"
 # (report fields, disposition definitions, skip phrases, fixture list) and
 # docs/rewrite/contracts.md §7 ("A skipped prerequisite is not a passing
-# required gate"). RS-07: unsafe forbidden (local lint mirrors the workspace
-# posture since this crate is detached).
+# required gate"). RS-07: unsafe forbidden (crate-level attribute on top of
+# the workspace [lints] table).
 [package]
 name = "vb-accept"
 version.workspace = true
