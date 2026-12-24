@@ -16,12 +16,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use vb_egress::config::EgressConfigInput;
 use vb_egress_io::{ProxyConfig, ProxyServer};
@@ -38,7 +38,7 @@ use vb_share::config::{ShareConfig, ShareToken};
 use vb_share_fs::DiskStore;
 use vb_share_http::{ShareHttp, ShareHttpServer};
 
-use crate::child::ChildHandle;
+use crate::child::{ChildExit, ChildHandle, QemuProcess};
 use crate::gates::write_last_exit;
 use crate::nonce::new_nonce;
 
@@ -102,14 +102,45 @@ enum Phase {
 }
 
 /// Boot milestone timestamps (oracle `BootMilestones`: spawn, qmp,
-/// muxHello, login).
-#[derive(Default, Debug)]
+/// muxHello, login). Epoch milliseconds, like the oracle's `Date.now()`
+/// (the `vm.get` status surface reports these verbatim).
+#[derive(Clone, Copy, Default, Debug)]
 pub struct Milestones {
-    pub spawn: Option<Instant>,
-    pub qmp: Option<Instant>,
-    pub mux_hello: Option<Instant>,
-    pub login: Option<Instant>,
+    pub spawn: Option<u64>,
+    pub qmp: Option<u64>,
+    pub mux_hello: Option<u64>,
+    pub login: Option<u64>,
 }
+
+/// What a [`ChildLauncher`] needs to build the QEMU argv: everything
+/// pre-spawn setup produced (tokens, fw_cfg payload paths) plus the chardev
+/// endpoints. The oracle spawns QEMU inside `start()` precisely because the
+/// fw_cfg payloads and the proxy token must exist before boot.
+#[derive(Debug)]
+pub struct LaunchFacts {
+    pub vm_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub workspace_dir: PathBuf,
+    /// Per-VM proxy auth token (also in `proxy.token`; kernel cmdline).
+    pub proxy_token: String,
+    /// `runtimeDir/share-config.json` (fw_cfg `valencebox.share_config`).
+    pub share_config_file: PathBuf,
+    /// `runtimeDir/mitm-ca.pem` when a guest CA was delivered.
+    pub mitm_ca_file: Option<PathBuf>,
+    /// Fixed guest relay ports (the cmdline carries these, not the
+    /// host-side ephemeral ports).
+    pub guest_proxy_relay_port: u16,
+    pub guest_share_relay_port: u16,
+    pub qmp_path: PathBuf,
+    pub mux_path: PathBuf,
+    pub serial_path: PathBuf,
+}
+
+/// Spawns the QEMU child after pre-spawn setup completed. Returns the
+/// process implementation (real `vb-qemu-proc` child in production, the
+/// testkit fake in tests); the assembly wraps it in a [`ChildHandle`].
+pub type ChildLauncher =
+    Box<dyn FnOnce(&LaunchFacts) -> Result<Box<dyn QemuProcess>, String> + Send>;
 
 /// Host-side forward bridges: `<name>.sock` listeners whose accepted
 /// connections are bridged to `fwd:<guestPort>` mux streams (30 s open
@@ -134,45 +165,125 @@ impl ForwardBridges {
 /// then `stop` mirror the oracle's `VmInstance.start()` / `doStop()`.
 pub struct VmAssembly {
     plan: WorkerPlan,
-    child: ChildHandle,
+    launcher: Option<ChildLauncher>,
+    child: Option<ChildHandle>,
+    /// Shared views for the RPC surface (`vm.get` facts, `fwd` opens): the
+    /// child appears when the launcher runs, the bridge when the mux
+    /// thread starts.
+    child_slot: Arc<Mutex<Option<ChildHandle>>>,
+    bridge_slot: Arc<Mutex<Option<MuxBridge>>>,
     phase: Phase,
     milestones: Milestones,
     share: Option<ShareHttpServer>,
     proxy: Option<Arc<ProxyServer>>,
     /// The generated proxy auth token (also in `proxy.token`).
     proxy_token: String,
+    mitm_ca_file: Option<PathBuf>,
     qmp: Option<QmpIo>,
     bridge: Option<MuxBridge>,
     mux_ready: watch::Receiver<bool>,
     mux_ready_tx: watch::Sender<bool>,
     mux_stop: Arc<AtomicBool>,
     forwards: Option<ForwardBridges>,
-    console: Option<Console>,
+    /// Serial hub: output bytes fan out on `serial_tx` (login detection and
+    /// `attach` are subscribers); input arrives on `serial_in_tx` and the
+    /// hub task forwards it to the console (oracle `serial:data` /
+    /// `manager.sendInput`).
+    serial_tx: broadcast::Sender<Vec<u8>>,
+    serial_in_tx: mpsc::Sender<Vec<u8>>,
+    serial_in_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    serial_stop: Arc<AtomicBool>,
     last_reason: Option<StopReason>,
 }
 
+/// Serial hub fan-out capacity (console lines) and host-input queue.
+const SERIAL_HUB_CAPACITY: usize = 1024;
+const SERIAL_INPUT_QUEUE: usize = 64;
+
 impl VmAssembly {
-    /// New assembly over an already-spawned child (the caller spawned QEMU
-    /// or, in tests, the fake).
+    /// New assembly over a [`ChildLauncher`]: QEMU is spawned inside
+    /// `start()` (after pre-spawn setup), mirroring the oracle's ordering.
     #[must_use]
-    pub fn new(plan: WorkerPlan, child: ChildHandle) -> Self {
+    pub fn new(plan: WorkerPlan, launcher: ChildLauncher) -> Self {
         let (mux_ready_tx, mux_ready) = watch::channel(false);
+        let (serial_tx, _) = broadcast::channel(SERIAL_HUB_CAPACITY);
+        let (serial_in_tx, serial_in_rx) = mpsc::channel(SERIAL_INPUT_QUEUE);
         VmAssembly {
             plan,
-            child,
+            launcher: Some(launcher),
+            child: None,
+            child_slot: Arc::new(Mutex::new(None)),
+            bridge_slot: Arc::new(Mutex::new(None)),
             phase: Phase::New,
             milestones: Milestones::default(),
             share: None,
             proxy: None,
             proxy_token: String::new(),
+            mitm_ca_file: None,
             qmp: None,
             bridge: None,
             mux_ready,
             mux_ready_tx,
             mux_stop: Arc::new(AtomicBool::new(false)),
             forwards: None,
-            console: None,
+            serial_tx,
+            serial_in_tx,
+            serial_in_rx: Some(serial_in_rx),
+            serial_stop: Arc::new(AtomicBool::new(false)),
             last_reason: None,
+        }
+    }
+
+    /// Shared child-handle slot (populated once QEMU is spawned): the RPC
+    /// surface reads `qemuRunning` through it.
+    #[must_use]
+    pub fn child_slot(&self) -> Arc<Mutex<Option<ChildHandle>>> {
+        Arc::clone(&self.child_slot)
+    }
+
+    /// Shared mux-bridge slot (populated once the tunnel thread starts):
+    /// `fwd:<port>` opens go through it.
+    #[must_use]
+    pub fn bridge_slot(&self) -> Arc<Mutex<Option<MuxBridge>>> {
+        Arc::clone(&self.bridge_slot)
+    }
+
+    /// Subscribe to guest serial output (login detection, `attach`).
+    #[must_use]
+    pub fn serial_events(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.serial_tx.subscribe()
+    }
+
+    /// The serial output fan-out sender (the RPC surface subscribes the
+    /// `attach` bridges through this; login detection uses [`Self::
+    /// serial_events`] receivers).
+    #[must_use]
+    pub fn serial_fanout(&self) -> broadcast::Sender<Vec<u8>> {
+        self.serial_tx.clone()
+    }
+
+    /// Host→guest serial input queue (`attach` writes go here).
+    #[must_use]
+    pub fn serial_input(&self) -> mpsc::Sender<Vec<u8>> {
+        self.serial_in_tx.clone()
+    }
+
+    /// The guest-tunnel readiness watch (HELLO observed).
+    #[must_use]
+    pub fn mux_ready_rx(&self) -> watch::Receiver<bool> {
+        self.mux_ready.clone()
+    }
+
+    /// Current lifecycle phase as the oracle's `phaseName` string.
+    #[must_use]
+    pub fn phase_name(&self) -> &'static str {
+        match self.phase {
+            Phase::New => "new",
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Stopping => "stopping",
+            Phase::Stopped => "stopped",
+            Phase::Failed => "failed",
         }
     }
 
@@ -236,12 +347,47 @@ impl VmAssembly {
             });
         }
 
-        // §3 step 7: the child is injected already spawned → mark `spawn`.
-        self.milestones.spawn = Some(Instant::now());
+        // §3 step 7: spawn QEMU now — the fw_cfg payloads and the proxy
+        // token it embeds have existed since pre_spawn (oracle ordering:
+        // share/proxy first, tokens, fw_cfg files, then spawn).
+        let launcher = self.launcher.take().ok_or_else(|| BootFailure {
+            record: LastExit::Failed {
+                failure: FailureKind::ConfigError,
+                exit_code: None,
+                at: now_iso(),
+            },
+            message: "child launcher already consumed".into(),
+        })?;
+        let facts = LaunchFacts {
+            vm_dir: self.plan.vm_dir.clone(),
+            runtime_dir: self.plan.runtime_dir.clone(),
+            workspace_dir: self.plan.workspace_dir.clone(),
+            proxy_token: self.proxy_token.clone(),
+            share_config_file: self.plan.runtime_dir.join("share-config.json"),
+            mitm_ca_file: self.mitm_ca_file.clone(),
+            guest_proxy_relay_port: GUEST_PROXY_RELAY_PORT,
+            guest_share_relay_port: GUEST_SHARE_RELAY_PORT,
+            qmp_path: self.plan.qmp_path.clone(),
+            mux_path: self.plan.mux_path.clone(),
+            serial_path: self.plan.serial_path.clone(),
+        };
+        let process = launcher(&facts).map_err(|message| BootFailure {
+            record: LastExit::Failed {
+                failure: FailureKind::ConfigError,
+                exit_code: None,
+                at: now_iso(),
+            },
+            message,
+        })?;
+        let handle = ChildHandle::spawn(process);
+        *self.child_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(handle.clone());
+        self.child = Some(handle);
+        self.milestones.spawn = Some(epoch_ms());
 
         // QMP: connect-retry to the chardev; greeting marks `qmp`.
         match self.connect_qmp(remaining()).await {
-            Ok(()) => self.milestones.qmp = Some(Instant::now()),
+            Ok(()) => self.milestones.qmp = Some(epoch_ms()),
             Err(message) => return self.fail_boot(message).await,
         }
 
@@ -256,18 +402,16 @@ impl VmAssembly {
             Err(e) => return self.fail_boot(format!("forwards: {e}")).await,
         }
 
-        // Serial console: dial the chardev (retry) before waiting for the
-        // login prompt.
+        // Serial console: dial the chardev (retry); the hub task fans out
+        // every serial byte for login detection and `attach` subscribers.
         if let Err(message) = self.connect_serial(remaining()).await {
             return self.fail_boot(message).await;
         }
 
         // Guest up = mux HELLO and the login prompt, any arrival order,
-        // raced against QEMU death and the shared boot deadline. The boot
-        // future owns its inputs (console + ready watch) so the race arms
-        // can still read the child.
+        // raced against QEMU death and the shared boot deadline.
         let mut ready_rx = self.mux_ready.clone();
-        let console = self.console.take();
+        let mut serial_rx = self.serial_tx.subscribe();
         let boot = async move {
             let hello = async {
                 if *ready_rx.borrow_and_update() {
@@ -276,33 +420,26 @@ impl VmAssembly {
                 ready_rx.changed().await.is_ok() && *ready_rx.borrow_and_update()
             };
             let login = async move {
-                let Some(mut console) = console else {
-                    return (false, None);
-                };
                 let mut seen = false;
                 while !seen {
-                    match console.next_event().await {
-                        Some(ConsoleEvent::Serial(SerialEvent::Line { bytes, .. }))
-                        | Some(ConsoleEvent::Serial(SerialEvent::Data(bytes))) => {
-                            seen = is_login_line(&bytes);
-                        }
-                        Some(_) => continue,
-                        None => break,
+                    match serial_rx.recv().await {
+                        Ok(bytes) => seen = is_login_line(&bytes),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
                     }
                 }
-                (seen, Some(console))
+                seen
             };
             tokio::join!(hello, login)
         };
         tokio::pin!(boot);
-        let (hello_ok, (login_ok, console)) = loop {
+        let (hello_ok, login_ok) = loop {
             tokio::select! {
                 pair = &mut boot => break pair,
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                    if let Some(exit) = self.child.exit() {
+                    if let Some(exit) = self.child_exit() {
                         // bootAbort: a QEMU death during boot aborts the
-                        // waits immediately (the console inside `boot`
-                        // drops with it; teardown owns everything else).
+                        // waits immediately (teardown owns everything else).
                         return self
                             .fail_boot(format!(
                                 "qemu exited unexpectedly (code {}, signal {})",
@@ -317,7 +454,6 @@ impl VmAssembly {
                 }
             }
         };
-        self.console = console;
         if !hello_ok || !login_ok {
             let why = if !hello_ok {
                 "mux HELLO not observed"
@@ -326,8 +462,8 @@ impl VmAssembly {
             };
             return self.fail_boot(why.to_string()).await;
         }
-        self.milestones.mux_hello = Some(Instant::now());
-        self.milestones.login = Some(Instant::now());
+        self.milestones.mux_hello = Some(epoch_ms());
+        self.milestones.login = Some(epoch_ms());
 
         self.phase = Phase::Running;
         Ok(())
@@ -351,7 +487,7 @@ impl VmAssembly {
         // the guest's systemd shutdown runs the final unison flush). QMP
         // powerdown ONLY as fallback — sending both races two shutdowns
         // (documented oracle defect).
-        if self.child.running() {
+        if self.child_running() {
             let mut shutdown_requested = false;
             if *self.mux_ready.borrow() {
                 if let Some(bridge) = self.bridge.clone() {
@@ -376,10 +512,11 @@ impl VmAssembly {
                     .await;
                 }
             }
-            if self.child.wait_exit(grace).await.is_none() {
+            let child = self.child.clone().expect("child_running checked");
+            if child.wait_exit(grace).await.is_none() {
                 killed = true;
-                self.child.force_stop().await;
-                self.child.wait_exit(Duration::from_secs(5)).await;
+                child.force_stop().await;
+                child.wait_exit(Duration::from_secs(5)).await;
             }
         }
 
@@ -387,6 +524,7 @@ impl VmAssembly {
         if let Some(forwards) = self.forwards.take() {
             forwards.close();
         }
+        self.serial_stop.store(true, Ordering::SeqCst);
         self.mux_stop.store(true, Ordering::SeqCst);
         if let Some(qmp) = &self.qmp {
             qmp.shutdown().await;
@@ -416,6 +554,17 @@ impl VmAssembly {
     }
 
     // ---- internals ---------------------------------------------------------
+
+    /// Recorded child exit, if the child exists and died (`None` before the
+    /// launcher ran).
+    fn child_exit(&self) -> Option<ChildExit> {
+        self.child.as_ref().and_then(|c| c.exit())
+    }
+
+    /// Whether the child exists and is still running.
+    fn child_running(&self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.running())
+    }
 
     /// §3 steps 2–6: dirs, share first, marker, proxy, tokens, fw_cfg files.
     async fn pre_spawn(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -483,13 +632,16 @@ impl VmAssembly {
             &plan.runtime_dir.join("share-config.json"),
             share_payload.as_bytes(),
         )?;
+        let mut mitm_ca = None;
         if let Some(ca) = &plan.guest_ca_file {
             let dest = plan.runtime_dir.join("mitm-ca.pem");
             std::fs::copy(ca, &dest)?;
             chmod(&dest, 0o600)?;
+            mitm_ca = Some(dest);
         }
         // Gap: the proxy's own MITM CA is not exposed by vb-egress-io (no CA
         // accessor); `guestCaFile` is the delivered-CA path today.
+        self.mitm_ca_file = mitm_ca;
         Ok(())
     }
 
@@ -542,6 +694,8 @@ impl VmAssembly {
         }
         let bridge = builder.build();
         self.bridge = Some(bridge.clone());
+        *self.bridge_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(bridge.clone());
         std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -615,7 +769,40 @@ impl VmAssembly {
         let console = Console::connect(SerialAddress::Unix(self.plan.serial_path.clone()), options)
             .await
             .map_err(|e| format!("serial: {e:?}"))?;
-        self.console = Some(console);
+        // Serial hub (oracle `serial:data` broadcast + `sendInput`): owns
+        // the console; fans output bytes to subscribers (login detection,
+        // `attach`) and forwards queued host input to the guest.
+        let mut in_rx = self
+            .serial_in_rx
+            .take()
+            .ok_or("serial input queue already consumed")?;
+        let out_tx = self.serial_tx.clone();
+        let stop = Arc::clone(&self.serial_stop);
+        tokio::spawn(async move {
+            let mut console = console;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    event = console.next_event() => match event {
+                        Some(ConsoleEvent::Serial(SerialEvent::Line { bytes, .. }))
+                        | Some(ConsoleEvent::Serial(SerialEvent::Data(bytes))) => {
+                            let _ = out_tx.send(bytes);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    input = in_rx.recv() => match input {
+                        Some(bytes) => {
+                            let _ = console.send_input(&bytes);
+                        }
+                        None => break,
+                    },
+                }
+            }
+            console.shutdown().await;
+        });
         Ok(())
     }
 
@@ -623,7 +810,7 @@ impl VmAssembly {
     /// boot does not get the full grace). Always returns `Err`.
     async fn fail_boot(&mut self, message: String) -> Result<(), BootFailure> {
         self.phase = Phase::Failed;
-        let record = if let Some(exit) = self.child.exit() {
+        let record = if let Some(exit) = self.child_exit() {
             LastExit::Failed {
                 failure: FailureKind::QemuExit,
                 exit_code: exit.code.map(f64::from),
@@ -644,9 +831,12 @@ impl VmAssembly {
     }
 
     async fn fast_teardown(&mut self) {
+        self.serial_stop.store(true, Ordering::SeqCst);
         self.mux_stop.store(true, Ordering::SeqCst);
-        if self.child.running() {
-            self.child.force_stop().await;
+        if let Some(child) = self.child.clone() {
+            if child.running() {
+                child.force_stop().await;
+            }
         }
         if let Some(forwards) = self.forwards.take() {
             forwards.close();
@@ -690,6 +880,15 @@ fn chmod(path: &Path, mode: u32) -> io::Result<()> {
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(path, bytes)?;
     chmod(path, 0o600)
+}
+
+/// Epoch milliseconds (oracle `Date.now()`; milestone timestamps on the
+/// `vm.get` status surface).
+pub fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// ISO-8601 UTC timestamp (the oracle uses `new Date().toISOString()`;

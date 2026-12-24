@@ -1,0 +1,621 @@
+//! `vb-workerd` — the native per-VM detached worker (the
+//! `sandbox/src/core/worker-main.ts` equivalent). Blueprint:
+//! `docs/rewrite/worker-entry-design.md`; section numbers below mirror both
+//! that document and the oracle's numbered steps.
+//!
+//! Process model: one process per VM, spawned detached by the client with
+//! stdio wired to `<vmDir>/worker.log`. Order: §0 argv → §1 lock → §2/§3
+//! refusal gates + plan → §3 assembly (QEMU spawned inside `start()` via
+//! the launcher) → §4 RPC surface → §5 auto-start + lifecycle → exit
+//! (stopped → 0, failed → 1, both after the 250 ms response-flush grace).
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::mpsc;
+use vb_arbitrate::{run_arbitration, ArbitrationInput};
+use vb_config::defaults::resolve_stop_grace_ms;
+use vb_egress::config::egress_config_from_json;
+use vb_forwards::config::validate_forward;
+use vb_forwards::{ForwardCandidate, Protocol};
+use vb_model::json::Value;
+use vb_paths::{EnvContext, Exists, GuestArch, Paths, PathsOptions};
+use vb_qemu::profile::{machine_for_resolved, Accel, Arch};
+use vb_qemu::{GuestProfile, ProcessEnv, QemuOptions, Transport};
+use vb_qemu_img::QemuImg;
+use vb_registry::meta::GuestArch as MetaArch;
+use vb_registry::Registry;
+use vb_registry_fs::FsRegistryStore;
+use vb_rpc::ServerConfig;
+use vb_rpc_io::{ControlServer, ControlServerOptions, MethodRegistry};
+use vb_workerd::args::{parse_worker_argv, WorkerArgs};
+use vb_workerd::assembly::{now_iso, ChildLauncher, LaunchFacts, VmAssembly, WorkerPlan};
+use vb_workerd::child::ProcChild;
+use vb_workerd::gates::{
+    base_gate, load_host_config, load_meta, record_config_error, write_boot_generation,
+};
+use vb_workerd::lock::{acquire_lock, LockedWorker};
+use vb_workerd::nonce::new_nonce;
+use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore, WorkerPhase};
+
+/// Oracle `DEFAULT_BOOT_TIMEOUT_MS` (`vm-instance.ts:48`).
+const BOOT_TIMEOUT: Duration = Duration::from_secs(240);
+/// Oracle `beginExit` flush grace before `process.exit`.
+const EXIT_FLUSH: Duration = Duration::from_millis(250);
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_worker_argv(&argv) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(run(args));
+}
+
+fn log_line(msg: &str) {
+    println!("[{ts}] worker: {msg}", ts = now_iso());
+    let _ = std::io::stdout().flush();
+}
+
+async fn run(args: WorkerArgs) -> ! {
+    let vm_dir = PathBuf::from(&args.state_dir).join("vms").join(&args.vm_id);
+    let runtime_dir = PathBuf::from(&args.runtime_dir);
+    let nonce = match new_nonce() {
+        Ok(n) => n,
+        Err(e) => {
+            log_line(&format!("nonce: {e}"));
+            std::process::exit(1);
+        }
+    };
+
+    // ---- §1 per-VM lock (bind-before-publication) ----
+    let lock = match acquire_lock(&runtime_dir, &nonce, vb_rpc::PROTOCOL_VERSION).await {
+        Ok(l) => l,
+        Err(e) => {
+            log_line(&format!("lock: {e}"));
+            std::process::exit(1);
+        }
+    };
+    if args.client_protocol_version != vb_rpc::PROTOCOL_VERSION {
+        log_line(&format!(
+            "client protocol {} != worker protocol {} — serving only for the handshake refusal and 'stop'",
+            args.client_protocol_version,
+            vb_rpc::PROTOCOL_VERSION
+        ));
+    }
+
+    // ---- §2/§3 refusal gates + resolved plan (config-error failures) ----
+    let setup = match prepare(&args, &vm_dir, &runtime_dir, &nonce).await {
+        Ok(s) => s,
+        Err(msg) => {
+            log_line(&format!("config error: {msg}"));
+            let _ = record_config_error(&vm_dir, &msg, &now_iso());
+            lock.release();
+            std::process::exit(1);
+        }
+    };
+
+    // ---- §3 assembly (QEMU spawns inside start() via the launcher) ----
+    let launcher = build_launcher(setup.launcher);
+    let mut assembly = VmAssembly::new(setup.plan, launcher);
+
+    // ---- §4 RPC surface ----
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let core = std::sync::Arc::new(WorkerCore::new(
+        vm_dir.clone(),
+        assembly.child_slot(),
+        assembly.bridge_slot(),
+        assembly.mux_ready_rx(),
+        assembly.serial_fanout(),
+        assembly.serial_input(),
+        cmd_tx,
+        setup.egress,
+    ));
+    let mut opts = ControlServerOptions::new(
+        ServerConfig::new(
+            vb_rpc::PROTOCOL_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            i64::from(std::process::id()),
+        )
+        .with_auth_nonce(nonce.clone()),
+        std::sync::Arc::clone(&core) as std::sync::Arc<dyn MethodRegistry>,
+    );
+    opts.stream_gate = Some(WorkerCore::stream_gate(&core));
+    opts.on_stream = Some(WorkerCore::stream_handler(&core));
+    opts.on_request = Some(std::sync::Arc::new(|method: &str, op: Option<&str>| {
+        log_line(&format!("rpc{} {method}", op.map_or_else(String::new, |o| format!(" op={o}"))));
+    }));
+    let LockedWorker { listener, pidfile_path, sock_path, .. } = lock;
+    if let Err(e) = ControlServer::spawn(listener, opts) {
+        log_line(&format!("control server: {e:?}"));
+        let _ = std::fs::remove_file(&pidfile_path);
+        let _ = std::fs::remove_file(&sock_path);
+        std::process::exit(1);
+    }
+
+    // ---- §5 boot + lifecycle ----
+    log_line(&format!(
+        "worker up (pid {}, protocol {}, nonce {}…{})",
+        std::process::id(),
+        vb_rpc::PROTOCOL_VERSION,
+        &nonce[..8],
+        args.op.as_ref().map_or_else(String::new, |o| format!(", op={o}"))
+    ));
+    tokio::spawn(stats_task());
+
+    // Stop requests (`vm.stop` and SIGTERM/SIGINT) fold into one signal so
+    // the boot wait and the running wait share a seam; the assembly's `&mut`
+    // is only touched once the start future is gone (the oracle serializes
+    // start/stop through its internal promises too).
+    let stop = std::sync::Arc::new(StopSignal::default());
+    {
+        let stop = std::sync::Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => if cmd.is_some() { stop.request(); return; },
+                    _ = sigterm.recv() => { log_line("SIGTERM: graceful stop"); stop.request(); return; }
+                    _ = sigint.recv() => { log_line("SIGINT: graceful stop"); stop.request(); return; }
+                }
+            }
+        });
+    }
+
+    core.set_phase(WorkerPhase::Starting);
+    let start_res = {
+        let start = assembly.start();
+        tokio::pin!(start);
+        loop {
+            tokio::select! {
+                res = &mut start => break res,
+                _ = stop.wait() => {}
+            }
+        }
+    };
+    let code: i32 = match start_res {
+        Ok(()) => {
+            core.set_phase(WorkerPhase::Running);
+            let milestones = *assembly.milestones();
+            core.set_milestones(milestones);
+            for (name, ms) in [
+                ("spawn", milestones.spawn),
+                ("qmp", milestones.qmp),
+                ("muxHello", milestones.mux_hello),
+                ("login", milestones.login),
+            ] {
+                if let Some(at) = ms {
+                    log_line(&format!("milestone {name} at {at}"));
+                }
+            }
+            log_line("vm running");
+            if !stop.requested() {
+                stop.wait().await;
+            }
+            graceful_stop(&mut assembly, &core).await
+        }
+        Err(failure) => {
+            // The assembly already recorded the honest last-exit.
+            core.set_phase(WorkerPhase::Failed);
+            log_line(&format!("vm failed ({}) — worker exiting", failure.message));
+            1
+        }
+    };
+    begin_exit(&pidfile_path, &sock_path, code).await
+}
+
+/// First-wins stop latch shared by the RPC surface and the signal forwarder
+/// (`notify_one` stores a permit, so a request racing the waits is never
+/// lost).
+#[derive(Default)]
+struct StopSignal {
+    requested: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StopSignal {
+    fn request(&self) {
+        if !self.requested.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        self.notify.notified().await;
+    }
+}
+
+/// `vm.stop` / signal path: run the §5 stop ladder, then exit 0 (the
+/// oracle's `beginExit(0)` after `instance.stop()`).
+async fn graceful_stop(assembly: &mut VmAssembly, core: &WorkerCore) -> i32 {
+    core.set_phase(WorkerPhase::Stopping);
+    let reason = assembly.stop().await;
+    core.set_phase(WorkerPhase::Stopped);
+    log_line(&format!("vm stopped ({}) — worker exiting", reason.as_str()));
+    0
+}
+
+/// Oracle `beginExit`: first-wins, 250 ms flush so in-flight RPC responses
+/// leave before the socket goes away, then the §1 exit cleanup (unlink
+/// pidfile + `worker.sock`, idempotent).
+async fn begin_exit(pidfile_path: &Path, sock_path: &Path, code: i32) -> ! {
+    tokio::time::sleep(EXIT_FLUSH).await;
+    let _ = std::fs::remove_file(pidfile_path);
+    let _ = std::fs::remove_file(sock_path);
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+/// 30 s self-stats line (oracle `selfStats`): RSS/fd from `/proc` on Linux;
+/// mux stream / proxy connection counters are a documented gap (`n/a`).
+async fn stats_task() {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let (rss, fds) = self_stats();
+        log_line(&format!(
+            "stats rss={}MiB fds={} muxStreams=n/a proxyConns=n/a",
+            rss.map_or_else(|| "n/a".to_string(), |v| v.to_string()),
+            fds.map_or_else(|| "n/a".to_string(), |v| v.to_string()),
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn self_stats() -> (Option<u64>, Option<u64>) {
+    let rss_mb = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<u64>().ok()))
+        .map(|pages| pages * 4 / 1024);
+    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count() as u64).ok();
+    (rss_mb, fds)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn self_stats() -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+// ---- §2/§3 gates + plan ------------------------------------------------------
+
+/// Everything the child launcher needs beyond the [`LaunchFacts`] the
+/// assembly produces inside `start()`.
+struct LauncherSetup {
+    binary: PathBuf,
+    firmware_dir: String,
+    profile: GuestProfile,
+    machine: vb_qemu::profile::Machine,
+    accels: Vec<Accel>,
+    memory_mb: u32,
+    smp: u32,
+    base_image: String,
+    seed_image: Option<String>,
+}
+
+struct Prepared {
+    plan: WorkerPlan,
+    launcher: LauncherSetup,
+    egress: EgressSummary,
+}
+
+struct RealFs;
+static REAL_FS: RealFs = RealFs;
+impl Exists for RealFs {
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+fn env_context() -> EnvContext {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }));
+    EnvContext {
+        platform: if cfg!(target_os = "windows") {
+            vb_paths::Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            vb_paths::Platform::Macos
+        } else {
+            vb_paths::Platform::Linux
+        },
+        home_dir: home.clone(),
+        uid: current_uid(&home),
+        tmp_dir: std::env::var("TMPDIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\Temp" } else { "/tmp" })),
+        local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    }
+}
+
+/// Without libc there is no `getuid()`: the home-dir owner is the same user
+/// for every realistic layout (mirrors the `vb-registry-fs` adapter).
+fn current_uid(home: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(home).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        None
+    }
+}
+
+/// Hardware accelerator detection (oracle `detectAccelerators`): Linux
+/// probes `/dev/kvm` read+write; macOS assumes HVF; Windows WHPX is a
+/// documented gap (no probe without platform APIs).
+fn detect_hw_accel() -> Option<Accel> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .ok()
+            .map(|_| Accel::Kvm)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accel::Hvf)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn spec_i64(spec: &Value, key: &str) -> i64 {
+    spec.get(key).and_then(Value::as_f64).map(|v| v as i64).unwrap_or(0)
+}
+
+/// Tilde expansion for `egress.guestCaFile` (oracle `expandHome`).
+fn expand_home(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix('~') {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        return home.join(rest.trim_start_matches('/'));
+    }
+    PathBuf::from(raw)
+}
+
+async fn prepare(
+    args: &WorkerArgs,
+    vm_dir: &Path,
+    runtime_dir: &Path,
+    nonce: &str,
+) -> Result<Prepared, String> {
+    let meta = load_meta(vm_dir, &args.vm_id).map_err(|e| e.to_string())?;
+    let host_cfg = load_host_config(Path::new(&args.host_config_path)).map_err(|e| e.to_string())?;
+    let ctx = env_context();
+    let paths = Paths::new(
+        PathsOptions {
+            resource_root: PathBuf::from(&args.resource_root),
+            images_root: PathBuf::from(&args.images_root),
+            state_root: Some(PathBuf::from(&args.state_dir)),
+            runtime_root: Some(
+                runtime_dir.parent().map(std::path::Path::to_path_buf).unwrap_or_default(),
+            ),
+        },
+        &ctx,
+        &REAL_FS,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Base-hash refusal (design item 22), override = --allow-base-mismatch.
+    if let Some(warning) =
+        base_gate(&paths.bases_dir(), paths.images_dir(), &meta.base_hash, args.allow_base_mismatch)
+            .map_err(|e| e.to_string())?
+    {
+        log_line(&warning);
+    }
+    // Boot-generation marker (`start` writes it; reconcile reads it).
+    write_boot_generation(vm_dir, &meta.generation, nonce).map_err(|e| e.to_string())?;
+
+    // Host arbitration (item 25) under the lock: uniqueness / free disk /
+    // memory. The confirmation gate ran at create/start (skip_gate).
+    let qemu_img = paths.qemu_img_path().ok();
+    let staged_dir = paths.qemu_platform_dir();
+    let store = FsRegistryStore::new(
+        &args.state_dir,
+        paths.runtime_root(),
+        qemu_img.clone(),
+        if staged_dir.is_dir() { Some(staged_dir) } else { None },
+    );
+    let registry = Registry::new(store);
+    let overlay = vm_dir.join("overlay.qcow2");
+    let overlay_actual = match &qemu_img {
+        Some(img) => vb_arbitrate::overlay_actual_bytes(&QemuImg::new(img), &overlay).await,
+        None => 0,
+    };
+    let spec = meta.spec.clone();
+    let arbitration = run_arbitration(
+        &paths,
+        ArbitrationInput {
+            registry: &registry,
+            vm_id: &args.vm_id,
+            workspace_dir: Path::new(&meta.workspace_dir),
+            mem_mb: spec_i64(&spec, "memMb"),
+            balloon_floor_mb: spec_i64(&spec, "balloonFloorMb"),
+            overlay_actual_bytes: overlay_actual,
+            allowlist: None,
+            stdin_is_tty: false,
+            yes: false,
+            confirm: None,
+            probe: None,
+            skip_gate: true,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    for warning in arbitration.warnings {
+        log_line(&format!("WARNING: {warning}"));
+    }
+
+    // Egress config (fail-closed) + guest CA (tilde-expanded).
+    let egress_json = spec.get("egress").cloned().unwrap_or(Value::Obj(Vec::new()));
+    let egress = egress_config_from_json(&egress_json).map_err(|e| e.to_string())?;
+    let guest_ca_file = egress_json
+        .get("guestCaFile")
+        .and_then(Value::as_str)
+        .map(expand_home);
+
+    // Port forwards (socket inversion): hostCfg.portForwards, validated
+    // fail-closed (UDP refuses).
+    let mut forwards = Vec::new();
+    if let Some(Value::Arr(items)) = host_cfg.get("portForwards") {
+        for item in items {
+            let candidate = ForwardCandidate {
+                name: item.get("name").and_then(Value::as_str).map(str::to_string),
+                guest_port: item
+                    .get("guestPort")
+                    .and_then(Value::as_f64)
+                    .ok_or("portForwards: guestPort must be a number")? as u32,
+                host_port: item.get("hostPort").and_then(Value::as_f64).map(|v| v as u32),
+                protocol: item
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .map(|p| if p == "udp" { Protocol::Udp } else { Protocol::Tcp }),
+                host_ip: item.get("hostIp").and_then(Value::as_str).map(str::to_string),
+                label: item.get("label").and_then(Value::as_str).map(str::to_string),
+            };
+            forwards.push(validate_forward(&candidate).map_err(|e| e.to_string())?);
+        }
+    }
+
+    // Stop grace: spec is authoritative (resolveVmSpec bakes the host knob);
+    // hostCfg is the defensive fallback (oracle `vm-instance.ts:165`).
+    let stop_grace_ms = spec
+        .get("stopGraceMs")
+        .and_then(Value::as_f64)
+        .map(|v| v as u64)
+        .or_else(|| resolve_stop_grace_ms(&host_cfg).ok())
+        .unwrap_or(120_000);
+
+    // Guest profile + argv inputs (oracle worker-main §3 tail).
+    let (guest_arch, qemu_arch) = match meta.guest {
+        MetaArch::X86_64 => (GuestArch::X86_64, Arch::X86_64),
+        MetaArch::Aarch64 => (GuestArch::Aarch64, Arch::Aarch64),
+    };
+    let binary = paths.qemu_binary_path(Some(guest_arch)).map_err(|e| e.to_string())?;
+    let firmware_dir = paths.firmware_dir().map_err(|e| e.to_string())?;
+    let kernel = paths.kernel_path(Some(guest_arch)).display().to_string();
+    let initrd = paths.initrd_path(Some(guest_arch)).display().to_string();
+    let profile = match meta.guest {
+        MetaArch::X86_64 => GuestProfile::x86_64(
+            vm_dir.join("overlay.qcow2").display().to_string(),
+            vm_dir.join("workspace.qcow2").display().to_string(),
+            Some(kernel),
+            Some(initrd),
+        ),
+        MetaArch::Aarch64 => GuestProfile::aarch64(
+            vm_dir.join("overlay.qcow2").display().to_string(),
+            vm_dir.join("workspace.qcow2").display().to_string(),
+            Some(kernel),
+            Some(initrd),
+        ),
+    };
+    let accel_cfg = spec
+        .get("accel")
+        .and_then(Value::as_str)
+        .or_else(|| host_cfg.get("accel").and_then(Value::as_str));
+    let accels = ProcessEnv::resolved_accels(accel_cfg, detect_hw_accel());
+    let machine = machine_for_resolved(qemu_arch, &accels);
+    let seed_image = vm_dir.join("seed.img").exists().then(|| vm_dir.join("seed.img").display().to_string());
+    let base_image = paths.bases_dir().join(&meta.base_hash).join("root.qcow2").display().to_string();
+
+    Ok(Prepared {
+        plan: WorkerPlan {
+            vm_dir: vm_dir.to_path_buf(),
+            runtime_dir: runtime_dir.to_path_buf(),
+            workspace_dir: PathBuf::from(&meta.workspace_dir),
+            egress: egress.clone(),
+            guest_ca_file,
+            forwards,
+            boot_timeout: BOOT_TIMEOUT,
+            stop_grace: Duration::from_millis(stop_grace_ms),
+            qmp_path: runtime_dir.join("qmp.sock"),
+            mux_path: runtime_dir.join("mux.sock"),
+            serial_path: runtime_dir.join("serial.sock"),
+            balloon_floor_mb: spec.get("balloonFloorMb").and_then(Value::as_f64).map(|v| v as u64),
+        },
+        launcher: LauncherSetup {
+            binary,
+            firmware_dir: firmware_dir.display().to_string(),
+            profile,
+            machine,
+            accels,
+            memory_mb: spec_i64(&spec, "memMb").max(1) as u32,
+            smp: spec_i64(&spec, "smp").max(1) as u32,
+            base_image,
+            seed_image,
+        },
+        egress: EgressSummary::from_input(&egress),
+    })
+}
+
+// ---- §3 child launcher -------------------------------------------------------
+
+/// The QEMU spawn closure the assembly runs inside `start()`, after the
+/// share/proxy/fw_cfg setup produced the [`LaunchFacts`] embedded here
+/// (oracle ordering: tokens and fw_cfg files exist before boot).
+fn build_launcher(setup: LauncherSetup) -> ChildLauncher {
+    Box::new(move |facts: &LaunchFacts| {
+        let qmp = Transport::Unix { path: facts.qmp_path.display().to_string() };
+        let serial = Transport::Unix { path: facts.serial_path.display().to_string() };
+        let mux = Transport::Unix { path: facts.mux_path.display().to_string() };
+        let env = ProcessEnv {
+            freeze: false,
+            accels: setup.accels.clone(),
+            qmp,
+            serial,
+            serial_logfile: std::env::var("VALENCEBOX_SERIAL_LOGFILE").ok(),
+            firmware_dir: setup.firmware_dir.clone(),
+        };
+        let opts = QemuOptions {
+            memory_mb: setup.memory_mb,
+            smp: setup.smp,
+            kernel: None,
+            initrd: None,
+            kernel_cmdline: Some(setup.profile.kernel_cmdline.to_string()),
+            root_image: None,
+            workspace_image: None,
+            base_image: Some(setup.base_image.clone()),
+            seed_image: setup.seed_image.clone(),
+            share_port: Some(u32::from(facts.guest_share_relay_port)),
+            proxy_port: Some(u32::from(facts.guest_proxy_relay_port)),
+            proxy_token: Some(facts.proxy_token.clone()),
+            // Gap: proxy-side secret injection is not wired yet (the
+            // assembly's ProxyConfig carries no secrets), so the cmdline
+            // omits `valencebox.secrets` exactly like the oracle does for
+            // an empty secret list.
+            proxy_secrets: None,
+            share_config_file: Some(facts.share_config_file.display().to_string()),
+            mitm_ca_file: facts.mitm_ca_file.as_ref().map(|p| p.display().to_string()),
+            tunnel_loss: None,
+        };
+        let argv = env.build(&setup.profile, &opts, setup.machine, None, Some(&mux));
+        let spec = vb_qemu_proc::SpawnSpec::new(setup.binary.clone(), argv);
+        let child = vb_qemu_proc::QemuChild::spawn(spec).map_err(|e| e.to_string())?;
+        Ok(Box::new(ProcChild(child)) as Box<dyn vb_workerd::child::QemuProcess>)
+    })
+}

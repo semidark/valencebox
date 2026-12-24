@@ -19,11 +19,9 @@ use vb_egress::config::EgressConfigInput;
 use vb_forwards::{ForwardConfig, Protocol};
 use vb_model::domain::{EgressPolicy, FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
-use vb_workerd::assembly::{VmAssembly, WorkerPlan};
-use vb_workerd::child::{ChildExit, ChildHandle, QemuProcess};
-use vb_workerd_testkit::{
-    ExitReason, FakeExit, FakeQemu, FakeQemuBuilder, FakeQemuHandle, FakeQemuProbe,
-};
+use vb_workerd::assembly::{ChildLauncher, VmAssembly, WorkerPlan};
+use vb_workerd::child::{ChildExit, QemuProcess};
+use vb_workerd_testkit::{ExitReason, FakeExit, FakeQemu, FakeQemuBuilder, FakeQemuHandle, FakeQemuProbe};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -153,7 +151,9 @@ fn plan(dirs: &Dirs, boot: Duration, grace: Duration) -> WorkerPlan {
     }
 }
 
-/// Spawn the fake on the plan's chardev paths and build the assembly.
+/// Spawn the fake on the plan's chardev paths and hand it to the assembly
+/// through a launcher (the assembly spawns the "child" inside `start()`,
+/// like the oracle spawns QEMU after pre-spawn setup).
 fn harness(
     dirs: &Dirs,
     plan: WorkerPlan,
@@ -164,13 +164,16 @@ fn harness(
         .mux_unix(dirs.runtime().join("mux.sock"))
         .serial_unix(dirs.runtime().join("serial.sock"));
     let fake = configure(fake);
-    let handle = fake.spawn().expect("fake qemu spawn");
-    let probe = handle.probe();
-    let child = ChildHandle::spawn(Box::new(FakeChild {
-        handle: Some(handle),
-        killed: Arc::new(AtomicBool::new(false)),
-    }));
-    (VmAssembly::new(plan, child), probe)
+    let mut handle = Some(fake.spawn().expect("fake qemu spawn"));
+    let probe = handle.as_ref().expect("fake present").probe();
+    let launcher: ChildLauncher = Box::new(move |_facts| {
+        let taken = handle.take().expect("launcher invoked once");
+        Ok(Box::new(FakeChild {
+            handle: Some(taken),
+            killed: Arc::new(AtomicBool::new(false)),
+        }) as Box<dyn QemuProcess>)
+    });
+    (VmAssembly::new(plan, launcher), probe)
 }
 
 fn read_last_exit(vm_dir: &Path) -> vb_model::json::Value {

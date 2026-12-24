@@ -17,9 +17,13 @@ pub mod child;
 pub mod gates;
 pub mod lock;
 pub mod nonce;
+pub mod rpc;
 
 pub use args::{parse_worker_argv, WorkerArgs};
-pub use assembly::{BootFailure, Milestones, VmAssembly, WorkerPlan};
+pub use assembly::{
+    BootFailure, ChildLauncher, LaunchFacts, Milestones, VmAssembly, WorkerPlan,
+};
 pub use child::{ChildExit, ChildHandle, ProcChild, QemuProcess};
 pub use lock::{LockError, LockedWorker};
 pub use nonce::new_nonce;
+pub use rpc::{EgressSummary, WorkerCmd, WorkerCore, WorkerPhase};

@@ -1,0 +1,1238 @@
+{
+  "evidenceDir": "/tmp/opencode/vb-accept-m6/evidence",
+  "gates": [
+    {
+      "name": "pure-model-golden",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-model"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test json_escape_matches_json_stringify ... ok",
+        "test string_escapes_and_surrogate_pairs ... ok",
+        "test json_number_matches_json_stringify_for_common_values ... ok",
+        "test parses_valid_stopped ... ok",
+        "Running tests/last_exit.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "pure-transform-golden",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-transform"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test derive_state_table ... ok",
+        "test state_line_golden ... ok",
+        "test egress_summary_golden ... ok",
+        "test unclean_start_block_refuses_dirty_overlay ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "pure-hash-golden",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-hash"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test golden_c1_keyorder ... ok",
+        "test golden_c7_unicode ... ok",
+        "test golden_b1_arch_domain ... ok",
+        "test golden_verify_path ... ok",
+        "test hash::tests::abc_vector ... ok",
+        "Running tests/golden_records.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "pure-qemu-golden-argv",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-qemu"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test golden_x86_64_microvm_kvm ... ok",
+        "test golden_x86_64_pc_tcg_full ... ok",
+        "test golden_aarch64_virt_hvf ... ok",
+        "test resolve_accels_fallback_ordering ... ok",
+        "test fw_cfg_and_cmdline_builders ... ok",
+        "Running tests/golden.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "worker-lock-and-boot-lifecycle",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-workerd"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 900000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test fresh_acquire_binds_writes_pidfile_and_cleans_up ... ok",
+        "test second_acquire_refuses_while_first_holds_the_lock ... ok",
+        "test stale_socket_file_is_unlinked_and_rebound ... ok",
+        "test happy_boot_writes_artifacts_and_stops_via_mux_shutdown ... ok",
+        "test stop_grace_expiry_kills_and_records_grace_timeout ... ok",
+        "test base_gate_refuses_upgrade_available ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "mux-tunnel-service",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-mux-svc"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 900000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test ready_fires_on_hello_and_host_open_shutdown_fins ... ok",
+        "test proxy_connect_end_to_end_through_injection ... ok",
+        "test tproxy_stream_end_to_end_and_malformed_refused ... ok",
+        "test unknown_targets_refused ... ok",
+        "Running tests/bridge.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "rpc-control-plane",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-rpc-io"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 900000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test tests::hello_success_and_method_roundtrip ... ok",
+        "test tests::wrong_nonce_refused_and_gates_every_request ... ok",
+        "test tests::protocol_mismatch_keeps_stop_alive ... ok",
+        "test tests::stream_bridge_bridges_both_directions ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "egress-policy-pure",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-egress"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test decide_request_precedence_auth_then_host_then_port ... ok",
+        "test allowlist_mode_denies_unlisted ... ok",
+        "test rewrite_rejects_unauthorized_placeholder_hosts ... ok",
+        "test rejects_dropped_strict_knobs_with_messages ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "egress-proxy-live",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-egress-io"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 900000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test connect_without_token_gets_407 ... ok",
+        "test connect_denied_host_gets_403 ... ok",
+        "test connect_tunnel_echoes_bidirectionally ... ok",
+        "test transparent_tproxy_stream_is_tunnelled ... ok",
+        "test connect_chains_through_upstream_proxy ... ok",
+        "Running tests/e2e.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "share-webdav-protocol",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-share"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test policy::tests::missing_auth_is_401_before_path_and_method_checks ... ok",
+        "test path::tests::normalize_target_refuses_raw_and_nul ... ok",
+        "test auth::tests::authenticate_success ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "share-store-memory",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-sharefs"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test service::tests::encoded_traversal_stays_inside_the_root_end_to_end ... ok",
+        "test service::tests::get_through_symlink_is_refused_403 ... ok",
+        "test store::tests::write_over_symlink_or_collection_is_refused ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "share-store-disk",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-share-fs --quiet"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test result: ok. 12 passed; 0 failed; 0 ignored",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "share-http-server",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-share-http"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test propfind_is_207_multistatus ... ok",
+        "test unauthenticated_get_is_401_with_challenge ... ok",
+        "test put_create_then_get_round_trip ... ok",
+        "test mem_and_disk_stores_render_identical_propfind_bodies ... ok",
+        "Running tests/e2e.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "cli-contract-refusals",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-cli"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test exit::tests::contract_codes_match_ts_exit_object ... ok",
+        "test command::tests::unknown_verb_refusal_contract ... ok",
+        "test messages::tests::workspace_conflict_exit_4 ... ok",
+        "test messages::tests::rebuild_rm_running_refusals ... ok",
+        "test usage::tests::help_matches_oracle_shape ... ok",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "cli-blackbox-refusals",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-bin"
+      ],
+      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "USER": "semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "timeoutMs": 900000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "test start_already_running_exits_5 ... ok",
+        "test start_base_mismatch_exits_2 ... ok",
+        "test protocol_mismatch_exits_6 ... ok",
+        "test rm_refuses_running_without_force ... ok",
+        "test ssh_requires_debug_key ... ok",
+        "Running tests/cli.rs",
+        "test result: ok."
+      ],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1"
+      },
+      "effectiveSettings": {},
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": false
+    },
+    {
+      "name": "strict-boot-native-kvm",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "set -eu; VM=gate-strict; ROOT=${VB_ACCEPT_STATE:?VB_ACCEPT_STATE must be a disposable scratch root}; VB=${VB_ACCEPT_VB:?VB_ACCEPT_VB must be the staged native vb binary}; WORKERD=${VB_ACCEPT_WORKERD:?VB_ACCEPT_WORKERD must be the staged native worker binary}; RES=${VB_ACCEPT_RESOURCES:?VB_ACCEPT_RESOURCES must be the staged resources root}; IMG=${VB_ACCEPT_IMAGES:?VB_ACCEPT_IMAGES must be the staged images root}; test -x \"$WORKERD\"; mkdir -p \"$ROOT\"; S=$(mktemp -d \"$ROOT/strict-boot.XXXXXX\"); trap 'rm -rf \"$S\"' EXIT INT TERM; export VALENCEBOX_STATE_DIR=\"$S\"; export VALENCEBOX_RESOURCES_ROOT=\"$RES\"; export VALENCEBOX_IMAGES_ROOT=\"$IMG\"; export VALENCEBOX_RUNTIME_DIR=\"$S/run\"; \"$VB\" --state-dir \"$S\" create \"$VM\" --yes; echo \"VB-BOOT vm-created\"; \"$VB\" --state-dir \"$S\" start \"$VM\"; echo \"VB-BOOT vm-started\"; i=0; while [ \"$i\" -lt 120 ]; do;   if \"$VB\" --state-dir \"$S\" ls | awk -v v=\"$VM\" '$1==v && $2==\"running\"{f=1} END{exit !f}'; then echo \"VB-BOOT vm-running\"; break; fi;   i=$((i+1)); sleep 5; done; if [ \"$i\" -ge 120 ]; then echo \"VB-BOOT FAIL vm-running-not-observed\"; exit 1; fi; QPID=''; for p in $(ls /proc | grep -E '^[0-9]+$'); do;   if [ -r \"/proc/$p/cmdline\" ] && tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null | grep -q -- \"$S/vms/$VM\"; then QPID=$p; break; fi; done; if [ -z \"$QPID\" ]; then echo \"VB-BOOT FAIL qemu-process-not-found\"; exit 1; fi; QCMD=$(tr '\\0' ' ' < \"/proc/$QPID/cmdline\"); if ! printf '%s' \"$QCMD\" | grep -q -- '-nic none'; then echo \"VB-BOOT FAIL qemu-nic-none\"; exit 1; fi; echo \"VB-BOOT qemu-nic-none\"; ACCEL=$(printf '%s' \"$QCMD\" | awk '{for(i=1;i<NF;i++) if($i==\"-accel\") {print $(i+1); exit}}'); MACHINE=$(printf '%s' \"$QCMD\" | awk '{for(i=1;i<NF;i++) if($i==\"-machine\") {print $(i+1); exit}}'); if [ -z \"$ACCEL\" ] || [ -z \"$MACHINE\" ]; then echo \"VB-BOOT FAIL effective-settings-unobserved\"; exit 1; fi; echo \"VB-BOOT effective-accel=$ACCEL machine=$MACHINE\"; PC=$(\"$VB\" --state-dir \"$S\" ssh \"$VM\" 2>/dev/null | head -n 1 | sed 's/^ProxyCommand=//' || true); if [ -z \"$PC\" ]; then echo \"VB-BOOT FAIL ssh-proxy-command\"; exit 1; fi; echo \"VB-BOOT ssh-proxy-command\"; runssh() { ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ProxyCommand=\"$PC\" -i \"$IMG/vm-debug\" \"root@$VM\" \"$@\"; }; LINKS=$(runssh 'ip -o link show' 2>/dev/null || true); if ! printf '%s\\n' \"$LINKS\" | grep -Eq '^[0-9]+: lo[:.]'; then echo \"VB-BOOT FAIL strict-no-nic\"; exit 1; fi; if printf '%s\\n' \"$LINKS\" | grep -Eq '^[0-9]+: (en|eth|wl|tap|vnet)'; then echo \"VB-BOOT FAIL strict-no-nic\"; exit 1; fi; echo \"VB-BOOT strict-no-nic\"; if [ \"$(runssh 'systemctl is-active valencebox-mux' 2>/dev/null)\" != \"active\" ]; then echo \"VB-BOOT FAIL mux-service-active\"; exit 1; fi; echo \"VB-BOOT mux-service-active\"; if ! runssh 'mountpoint -q /workspace' 2>/dev/null; then echo \"VB-BOOT FAIL workspace-mounted\"; exit 1; fi; echo \"VB-BOOT workspace-mounted\"; CODE=$(runssh \"curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/\" 2>/dev/null || true); if [ \"$CODE\" != \"207\" ] && [ \"$CODE\" != \"401\" ]; then echo \"VB-BOOT FAIL share-relay code=$CODE\"; exit 1; fi; echo \"VB-BOOT share-relay\"; \"$VB\" --state-dir \"$S\" stop \"$VM\"; echo \"VB-BOOT vm-stopped\"; \"$VB\" --state-dir \"$S\" rm --yes \"$VM\"; if [ -d \"$S/vms/$VM\" ]; then echo \"VB-BOOT FAIL vm-dir-removed\"; exit 1; fi; echo \"VB-BOOT vm-removed\"; echo \"VB-BOOT all-checks-passed\""
+      ],
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
+        "VB_ACCEPT_VB": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin",
+        "VB_ACCEPT_WORKERD": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd",
+        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources",
+        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images"
+      },
+      "timeoutMs": 1800000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /dev/kvm && test -w /dev/kvm"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-system-x86_64"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-img"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/pc-bios"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/root.qcow2"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vmlinuz.bin"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/initramfs.bin"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vm-debug"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /tmp/opencode"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v ssh >/dev/null 2>&1"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v mktemp >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "VB-BOOT vm-created",
+        "VB-BOOT vm-started",
+        "VB-BOOT vm-running",
+        "VB-BOOT qemu-nic-none",
+        "VB-BOOT effective-accel=kvm machine=microvm",
+        "VB-BOOT strict-no-nic",
+        "VB-BOOT mux-service-active",
+        "VB-BOOT workspace-mounted",
+        "VB-BOOT share-relay",
+        "VB-BOOT vm-stopped",
+        "VB-BOOT vm-removed",
+        "VB-BOOT all-checks-passed"
+      ],
+      "skipPhrases": [],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1",
+        "qemu-system-x86_64": "11.1.4",
+        "qemu-img": "11.1.4",
+        "ssh": "OpenSSH_9.6p1"
+      },
+      "requestedSettings": {
+        "ACCEL": "kvm",
+        "GUEST_ARCH": "x86_64"
+      },
+      "effectiveSettings": {
+        "ACCEL": "kvm",
+        "GUEST_ARCH": "x86_64",
+        "MACHINE": "microvm"
+      },
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": true
+    },
+    {
+      "name": "multi-vm-isolation-4x",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "set -eu; ROOT=${VB_ACCEPT_STATE:?VB_ACCEPT_STATE must be a disposable scratch root}; VB=${VB_ACCEPT_VB:?VB_ACCEPT_VB must be the staged native vb binary}; WORKERD=${VB_ACCEPT_WORKERD:?VB_ACCEPT_WORKERD must be the staged native worker binary}; RES=${VB_ACCEPT_RESOURCES:?VB_ACCEPT_RESOURCES must be the staged resources root}; IMG=${VB_ACCEPT_IMAGES:?VB_ACCEPT_IMAGES must be the staged images root}; test -x \"$WORKERD\"; IDS=\"iso-a iso-b iso-c iso-d\"; mkdir -p \"$ROOT\"; S=$(mktemp -d \"$ROOT/multi-vm.XXXXXX\"); trap 'rm -rf \"$S\"' EXIT INT TERM; export VALENCEBOX_STATE_DIR=\"$S\"; export VALENCEBOX_RESOURCES_ROOT=\"$RES\"; export VALENCEBOX_IMAGES_ROOT=\"$IMG\"; export VALENCEBOX_RUNTIME_DIR=\"$S/run\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" create \"$id\" --yes; done; echo \"VB-ISO four-vms-created\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" start \"$id\"; done; i=0; while [ \"$i\" -lt 240 ]; do;   N=$(\"$VB\" --state-dir \"$S\" ls | awk '$2==\"running\"' | wc -l);   if [ \"$N\" -ge 4 ]; then echo \"VB-ISO four-vms-running\"; break; fi;   i=$((i+1)); sleep 5; done; if [ \"$i\" -ge 240 ]; then echo \"VB-ISO FAIL four-vms-running-not-observed\"; exit 1; fi; TOK=$(for id in $IDS; do sha256sum \"$S/vms/$id/proxy.token\" | cut -d' ' -f1; done | sort -u | wc -l); if [ \"$TOK\" -ne 4 ]; then echo \"VB-ISO FAIL tokens-distinct\"; exit 1; fi; echo \"VB-ISO tokens-distinct\"; SOCK=$(find \"$S/run\" -name worker.sock | sort -u | wc -l); if [ \"$SOCK\" -ne 4 ]; then echo \"VB-ISO FAIL sockets-distinct\"; exit 1; fi; echo \"VB-ISO sockets-distinct\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" stop \"$id\"; done; LEFT=$(\"$VB\" --state-dir \"$S\" ls | awk '$2==\"running\"' | wc -l); if [ \"$LEFT\" -ne 0 ]; then echo \"VB-ISO FAIL no-running-left\"; exit 1; fi; echo \"VB-ISO all-stopped\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" rm --yes \"$id\"; done; echo \"VB-ISO four-vms-removed\"; echo \"VB-ISO all-checks-passed\""
+      ],
+      "env": {
+        "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/semidark",
+        "TERM": "dumb",
+        "LANG": "C.UTF-8",
+        "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
+        "VB_ACCEPT_VB": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin",
+        "VB_ACCEPT_WORKERD": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd",
+        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources",
+        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images"
+      },
+      "timeoutMs": 3600000,
+      "prerequisites": [
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v cargo >/dev/null 2>&1"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /dev/kvm && test -w /dev/kvm"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-system-x86_64"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-img"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/pc-bios"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/root.qcow2"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vmlinuz.bin"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/initramfs.bin"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vm-debug"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "test -d /tmp/opencode"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v ssh >/dev/null 2>&1"
+          ],
+          "required": true
+        },
+        {
+          "kind": "command",
+          "program": "/bin/sh",
+          "args": [
+            "-c",
+            "command -v mktemp >/dev/null 2>&1"
+          ],
+          "required": true
+        }
+      ],
+      "expectedMarkers": [
+        "VB-ISO four-vms-created",
+        "VB-ISO four-vms-running",
+        "VB-ISO tokens-distinct",
+        "VB-ISO sockets-distinct",
+        "VB-ISO all-stopped",
+        "VB-ISO four-vms-removed",
+        "VB-ISO all-checks-passed"
+      ],
+      "skipPhrases": [],
+      "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+      "toolVersions": {
+        "cargo": "1.93.1",
+        "rustc": "1.93.1",
+        "qemu-system-x86_64": "11.1.4",
+        "qemu-img": "11.1.4"
+      },
+      "requestedSettings": {
+        "ACCEL": "kvm",
+        "GUEST_ARCH": "x86_64",
+        "VM_COUNT": "4"
+      },
+      "effectiveSettings": {
+        "ACCEL": "kvm",
+        "GUEST_ARCH": "x86_64",
+        "MACHINE": "microvm",
+        "VM_COUNT": "4"
+      },
+      "baseline": {
+        "commit": "e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
+        "dirty": true
+      },
+      "scratchDisposable": true
+    }
+  ]
+}

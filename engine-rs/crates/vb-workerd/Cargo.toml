@@ -19,17 +19,23 @@ license.workspace = true
 description = "ValenceBox native per-VM worker: lock, refusal gates, service assembly and RPC surface (worker-main.ts replacement)"
 
 [dependencies]
-tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 vb-model = { path = "../vb-model" }
 vb-hash = { path = "../vb-hash" }
 vb-cli = { path = "../vb-cli" }
 vb-rpc = { path = "../vb-rpc" }
 vb-worker = { path = "../vb-worker" }
 vb-registry = { path = "../vb-registry" }
+vb-registry-fs = { path = "../vb-registry-fs" }
+vb-arbitrate = { path = "../vb-arbitrate" }
 vb-config = { path = "../vb-config" }
 vb-paths = { path = "../vb-paths" }
+vb-qemu = { path = "../vb-qemu" }
+vb-qemu-img = { path = "../vb-qemu-img" }
 vb-qemu-proc = { path = "../vb-qemu-proc" }
 vb-qmp-io = { path = "../vb-qmp-io" }
+vb-rpc-io = { path = "../vb-rpc-io" }
+vb-transform = { path = "../vb-transform" }
 vb-mux = { path = "../vb-mux" }
 vb-mux-svc = { path = "../vb-mux-svc" }
 vb-egress = { path = "../vb-egress" }
