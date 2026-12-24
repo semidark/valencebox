@@ -298,6 +298,28 @@ async fn mkcol_with_body_is_415() {
 }
 
 #[tokio::test]
+async fn mkcol_body_checks_run_after_auth_and_parent_checks() {
+    // W5-F7: the oracle's order is auth → parent → body. An unauthenticated
+    // MKCOL+body must be 401 (never a 415 auth-state leak), and a missing
+    // parent keeps its 409 even with a body — only a would-be 201 becomes
+    // the 415.
+    let (addr, _server) = spawn_server().await;
+    // Auth first: no credentials → 401, whatever the body says.
+    let resp = one_shot(addr, &raw("MKCOL", "/dir", None, b"<xml/>")).await;
+    assert_eq!(resp.status, 401, "unauthenticated MKCOL+body");
+    // Parent before body: /nowhere is not a collection → 409, not 415.
+    let resp = one_shot(addr, &authed("MKCOL", "/nowhere/dir", b"<xml/>")).await;
+    assert_eq!(resp.status, 409, "parent-missing MKCOL+body");
+    // A non-blank body on a would-succeed MKCOL is the 415…
+    let resp = one_shot(addr, &authed("MKCOL", "/dir", b"<xml/>")).await;
+    assert_eq!(resp.status, 415);
+    assert_eq!(one_shot(addr, &authed("GET", "/dir", &[])).await.status, 404, "415 created nothing");
+    // …while a whitespace-only body is "no body" (trim semantics): 201.
+    let resp = one_shot(addr, &authed("MKCOL", "/dir", b"  \n\t ")).await;
+    assert_eq!(resp.status, 201, "whitespace-only body proceeds");
+}
+
+#[tokio::test]
 async fn delete_round_trip() {
     let (addr, _server) = spawn_server().await;
     assert_eq!(one_shot(addr, &authed("PUT", "/gone.txt", b"x")).await.status, 201);

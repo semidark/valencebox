@@ -67,7 +67,7 @@ use vb_share::config::ShareConfig;
 use vb_share::method::WebDavMethod;
 use vb_share::policy::{self, PolicyOutcome, PolicyRequest};
 use vb_share::request::{HttpVersion, ParsedRequest, RequestParser, RequestParseError};
-use vb_sharefs::model::{BodyClass, PropfindDepth};
+use vb_sharefs::model::{BodyClass, EntryKind, PropfindDepth};
 use vb_sharefs::path::StorePath;
 use vb_sharefs::service::ShareFs;
 use vb_sharefs::store::{MemStore, ShareStore};
@@ -464,15 +464,37 @@ async fn pump_reader(stream: &mut TcpStream, reader: &mut (dyn std::io::Read + S
 
 /// Policy + service dispatch for one request → wire response.
 fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Response {
-    // MKCOL with a body is refused by the wire layer before the service
-    // (`nephele/dist/Methods/MKCOL.js`; `ShareFs::handle` docs pin it).
-    if req.method == WebDavMethod::Mkcol && !req.body.is_empty() {
-        return response::unsupported_media_type(mode);
-    }
-
     let policy_request = PolicyRequest::from_parsed(req);
     match policy::evaluate(&shared.config, &policy_request) {
         PolicyOutcome::Allowed { path, .. } => {
+            // MKCOL body refusal AFTER policy — auth first, the oracle's
+            // order (W5-F7): `nephele/dist/Methods/MKCOL.js` only faces the
+            // body while `create` streams it, so parent/resource checks win
+            // over the 415. The codec's trim semantics (blank bodies are
+            // "no body") decide; a would-be 201 with a non-blank body is the
+            // 415, while 409/403/405 keep their service statuses. Preflight
+            // the store exactly like `ShareFs::mkcol` would so nothing is
+            // created for the refused request.
+            if req.method == WebDavMethod::Mkcol
+                && vb_webdav::mkcol::check_body(Some(req.body.as_slice())).is_err()
+            {
+                let store_path = StorePath::from(&path);
+                let would_create = {
+                    let fs = shared.fs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let store = fs.store();
+                    !store_path.is_root()
+                        && !store_path.ancestors_including_self().iter().any(|a| {
+                            store.kind(a) == Some(EntryKind::Symlink)
+                        })
+                        && store.kind(&store_path.parent().expect("non-root has a parent"))
+                            == Some(EntryKind::Collection)
+                        && store.kind(&store_path).is_none()
+                };
+                if would_create {
+                    return response::unsupported_media_type(mode);
+                }
+            }
+
             // The policy layer has already validated Depth for the methods
             // that carry semantics; `from_header` defaults a missing header
             // to infinity (source behaviour), and any unparseable value
