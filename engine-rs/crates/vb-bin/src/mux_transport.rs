@@ -311,6 +311,10 @@ async fn pump(mut session: Session, mut cmds: UnboundedReceiver<Cmd>) {
         session.fail_all("worker connection closed");
         return;
     }
+    // Seed the channel clock before any command can call `open_stream`:
+    // a pending open records the last tick's `now_ms`, and an open made at
+    // the zeroed clock would "expire" on the first epoch-ms tick.
+    session.ch.tick(now_ms());
     let mut buf = vec![0u8; READ_BUF];
     let mut decoder = FrameDecoder::new();
     let mut ticker = tokio::time::interval(TICK);

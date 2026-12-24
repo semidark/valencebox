@@ -234,6 +234,7 @@ dependencies = [
  "vb-registry",
  "vb-registry-fs",
  "vb-rpc",
+ "vb-rpc-io",
  "vb-transform",
  "vb-workerd",
 ]

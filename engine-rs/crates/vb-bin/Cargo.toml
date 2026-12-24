@@ -5,8 +5,8 @@
 # a binary that parses argv through `vb-cli`, resolves host locations through
 # `vb-paths` (flag > env > platform default), enumerates the registry through
 # a real-fs adapter over `vb-registry`'s `RegistryStore` trait, talks to live
-# workers through a Unix-socket `Connector` implementing `vb-client`'s trait
-# (NDJSON RPC via the `vb-rpc` codec), and launches the native workerd behind
+# workers through the mux-framed `Connector` implementing `vb-client`'s trait
+# (the production `worker.sock` protocol), and launches the native workerd behind
 # the `vb-client` `Spawn` trait so tests inject a fake (no QEMU, no workerd
 # spawn in tests).
 #
@@ -21,9 +21,10 @@
 # worker.sock connector runs its per-connection pump on one (`net`/`io-util`/
 # `sync`). Everything else is std (Unix sockets, process spawn, threads);
 # vb-client's Connector/Spawn/Clock traits stay synchronous.
-# The single dev-dependency (vb-workerd) exists only so
-# the test suite can cross-check the built worker argv against the workerd's
-# own argv parser; vb-workerd does not depend on vb-bin, so this is no cycle.
+# The dev-dependencies exist only for the test suite: vb-workerd so the tests
+# can cross-check the built worker argv against the workerd's own argv
+# parser, and vb-rpc-io so the fake worker can serve the production
+# mux-framed control protocol. Neither depends on vb-bin, so there is no cycle.
 [package]
 name = "vb-bin"
 version.workspace = true
@@ -49,6 +50,7 @@ vb-transform = { path = "../vb-transform" }
 
 [dev-dependencies]
 vb-workerd = { path = "../vb-workerd" }
+vb-rpc-io = { path = "../vb-rpc-io" }
 
 [lints]
 workspace = true

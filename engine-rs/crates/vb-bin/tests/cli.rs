@@ -1,21 +1,24 @@
 //! End-to-end CLI tests: the whole `run()` pipeline against temp-dir
-//! registry fixtures and a fake worker speaking the real NDJSON RPC codec
-//! over `worker.sock`. No QEMU, no workerd, no guest — the fake `Spawn`
-//! records the launch intent and serves the RPC contract in-process.
+//! registry fixtures and a fake worker serving the real mux-framed control
+//! protocol over `worker.sock` (the same `vb-rpc-io` `ControlServer` the
+//! native workerd runs, so the tests exercise the production transport).
+//! No QEMU, no workerd, no guest — the fake `Spawn` records the launch
+//! intent and serves the RPC contract in-process.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use vb_bin::cli::Effects;
 use vb_bin::envio::{MapEnv, SystemClock};
-use vb_bin::transport::UnixConnector;
+use vb_bin::mux_transport::MuxConnector;
 use vb_bin::{run, RunOutput};
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
-use vb_rpc::codec::{RpcErrorCode, RpcRequest, RpcResponse};
 use vb_rpc::json::{parse, Value};
+use vb_rpc::session::MethodHandler;
+use vb_rpc::ServerConfig;
+use vb_rpc_io::{ControlServer, ControlServerOptions, FnRegistry};
 
 const NONCE: &str = "test-nonce";
 /// A sha256-hex-shaped base hash (the registry's hash-shape gate).
@@ -146,7 +149,8 @@ impl Drop for Fix {
 /// Spawn recorder + in-process RPC server. `spawn` records the workerd
 /// binary and its argv, writes a pidfile (nonce `test-nonce`, this process'
 /// pid) and binds `worker.sock` in the runtime dir the argv names, serving
-/// the frozen `vm.hello/get/start/stop` contract as bare NDJSON lines.
+/// the frozen `vm.hello/get/start/stop` contract through the production
+/// `vb-rpc-io` control server (mux-framed, nonce-authenticated).
 #[derive(Clone)]
 struct FakeSpawn {
     inner: Arc<Inner>,
@@ -162,7 +166,7 @@ struct Inner {
     get_status: Option<String>,
     /// `vm.hello` answers `protocol-mismatch` instead of accepting.
     mismatch: AtomicBool,
-    worker_up: AtomicBool,
+    worker_up: Arc<AtomicBool>,
 }
 
 impl FakeSpawn {
@@ -173,7 +177,7 @@ impl FakeSpawn {
                 get_state: get_state.to_string(),
                 get_status: None,
                 mismatch: AtomicBool::new(false),
-                worker_up: AtomicBool::new(true),
+                worker_up: Arc::new(AtomicBool::new(true)),
             }),
         }
     }
@@ -186,7 +190,7 @@ impl FakeSpawn {
                 get_state: "running".to_string(),
                 get_status: Some(status_json.to_string()),
                 mismatch: AtomicBool::new(false),
-                worker_up: AtomicBool::new(true),
+                worker_up: Arc::new(AtomicBool::new(true)),
             }),
         }
     }
@@ -258,27 +262,41 @@ impl Spawn for FakeSpawn {
 fn serve_worker(runtime_dir: &str, inner: &Inner) {
     let sock = Path::new(runtime_dir).join("worker.sock");
     let _ = std::fs::remove_file(&sock);
-    let Ok(listener) = UnixListener::bind(&sock) else {
+    // Binding a tokio listener needs a runtime; the ControlServer moves the
+    // fd onto its own accept thread's runtime internally.
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
         return;
     };
-    listener.set_nonblocking(true).ok();
-    while inner.worker_up.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).ok();
-                handle_conn(stream, inner, runtime_dir);
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => break,
+    runtime.block_on(async {
+        let Ok(listener) = tokio::net::UnixListener::bind(&sock) else {
+            return;
+        };
+        // Protocol 0 makes the server answer `vm.hello` with the frozen
+        // protocol-mismatch refusal (the mismatch fixture).
+        let protocol = if inner.mismatch.load(Ordering::SeqCst) {
+            0
+        } else {
+            vb_rpc::PROTOCOL_VERSION
+        };
+        let config = ServerConfig::new(protocol, "fake", 4242).with_auth_nonce(NONCE);
+        let registry = FnRegistry::new()
+            .with("vm.get", get_handler(inner))
+            .with("vm.start", start_handler())
+            .with("vm.stop", stop_handler(inner, runtime_dir.to_string()));
+        let Ok(handle) = ControlServer::spawn(
+            listener,
+            ControlServerOptions::new(config, Arc::new(registry)),
+        ) else {
+            return;
+        };
+        while inner.worker_up.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
         }
-    }
+        let _ = handle.shutdown(Duration::from_secs(2));
+    });
     let _ = std::fs::remove_file(&sock);
 }
 
@@ -291,78 +309,37 @@ fn obj(fields: Vec<(&str, Value)>) -> Value {
     )
 }
 
-fn handle_conn(stream: UnixStream, inner: &Inner, runtime_dir: &str) {
-    let mut line = String::new();
-    let mut reader = BufReader::new(&stream);
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-        return;
-    }
-    let Ok(req) = RpcRequest::parse(line.trim_end()) else {
-        return;
-    };
-    let response = match req.method.as_str() {
-        "vm.hello" => {
-            if inner.mismatch.load(Ordering::SeqCst) {
-                RpcResponse::err(
-                    req.id,
-                    RpcErrorCode::ProtocolMismatch,
-                    "worker protocol version 0 != 1 (pid 4242)",
-                )
-            } else {
-                let nonce = req
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("nonce"))
-                    .and_then(Value::as_str);
-                if nonce != Some(NONCE) {
-                    RpcResponse::err(req.id, RpcErrorCode::AuthRequired, "worker nonce mismatch")
-                } else {
-                    RpcResponse::ok(
-                        req.id,
-                        Some(obj(vec![
-                            ("protocolVersion", Value::Number(1.0)),
-                            ("buildVersion", Value::Str("fake".to_string())),
-                            ("pid", Value::Number(4242.0)),
-                        ])),
-                    )
-                }
-            }
-        }
-        "vm.get" => {
-            // Oracle shape: `state` is the deriveState VmStatus object.
-            let status_obj = match &inner.get_status {
-                Some(raw) => parse(raw).unwrap_or(Value::Null),
-                None => obj(vec![("state", Value::Str(inner.get_state.clone()))]),
-            };
-            RpcResponse::ok(
-                req.id,
-                Some(obj(vec![("state", status_obj), ("status", obj(vec![]))])),
-            )
-        }
-        "vm.start" => RpcResponse::ok(req.id, Some(Value::Str("starting".to_string()))),
-        "vm.stop" => {
-            // The worker shutting down: pidfile gone, listener stops.
-            let _ = std::fs::remove_file(format!("{runtime_dir}/worker.pid"));
-            inner.worker_up.store(false, Ordering::SeqCst);
-            RpcResponse::ok(req.id, Some(Value::Str("stopping".to_string())))
-        }
-        other => RpcResponse::err(
-            req.id,
-            RpcErrorCode::UnknownMethod,
-            format!("unknown method '{other}'"),
-        ),
-    };
-    let mut out = response.encode();
-    out.push('\n');
-    let mut stream = stream;
-    let _ = stream.write_all(out.as_bytes());
-    let _ = stream.flush();
+fn get_handler(inner: &Inner) -> MethodHandler {
+    let get_state = inner.get_state.clone();
+    let get_status = inner.get_status.clone();
+    Arc::new(move |_params, _session| {
+        // Oracle shape: `state` is the deriveState VmStatus object.
+        let status_obj = match &get_status {
+            Some(raw) => parse(raw).unwrap_or(Value::Null),
+            None => obj(vec![("state", Value::Str(get_state.clone()))]),
+        };
+        Ok(obj(vec![("state", status_obj), ("status", obj(vec![]))]))
+    })
+}
+
+fn start_handler() -> MethodHandler {
+    Arc::new(|_params, _session| Ok(Value::Str("starting".to_string())))
+}
+
+fn stop_handler(inner: &Inner, runtime_dir: String) -> MethodHandler {
+    let worker_up = Arc::clone(&inner.worker_up);
+    Arc::new(move |_params, _session| {
+        // The worker shutting down: pidfile gone, listener drains.
+        let _ = std::fs::remove_file(format!("{runtime_dir}/worker.pid"));
+        worker_up.store(false, Ordering::SeqCst);
+        Ok(Value::Str("stopping".to_string()))
+    })
 }
 
 // ---- harness ----
 
 fn run_with(env: &MapEnv, spawn: &FakeSpawn, argv: &[&str]) -> RunOutput {
-    static CONNECTOR: UnixConnector = UnixConnector;
+    static CONNECTOR: MuxConnector = MuxConnector;
     static CLOCK: SystemClock = SystemClock;
     let effects = Effects {
         connector: &CONNECTOR,

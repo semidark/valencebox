@@ -15,7 +15,7 @@ use vb_bin::cli::Effects;
 use vb_bin::envio::{MapEnv, SystemClock};
 use vb_bin::seed::{build_seed_image, default_seed_files, SeedFile};
 use vb_bin::spec::{egress_flag_value, resolve_vm_spec, SpecOverrides};
-use vb_bin::transport::UnixConnector;
+use vb_bin::mux_transport::MuxConnector;
 use vb_bin::{create, run, RunOutput};
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
 use vb_model::json::{parse, Value};
@@ -393,7 +393,7 @@ impl Spawn for NoopSpawn {
 }
 
 fn run_create(env: &MapEnv, argv: &[&str]) -> RunOutput {
-    static CONNECTOR: UnixConnector = UnixConnector;
+    static CONNECTOR: MuxConnector = MuxConnector;
     static CLOCK: SystemClock = SystemClock;
     let effects = Effects {
         connector: &CONNECTOR,
