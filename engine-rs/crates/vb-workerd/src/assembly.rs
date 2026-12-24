@@ -214,7 +214,9 @@ pub struct WorkerPlan {
     #[cfg(not(unix))]
     pub serial_tcp_port: u16,
     pub serial_path: PathBuf,
-    /// Balloon floor applied best-effort after QMP is up.
+    /// Balloon floor from the spec (`balloonFloorMb`). Spec metadata only:
+    /// the oracle clamps runtime balloon adjustments to it and never
+    /// inflates at boot (see the QMP connect path in [`VmAssembly`]).
     pub balloon_floor_mb: Option<u64>,
 }
 
@@ -956,9 +958,17 @@ impl VmAssembly {
         tokio::spawn(async move {
             while events.next_async().await.is_some() {}
         });
-        if let Some(floor) = self.plan.balloon_floor_mb {
-            let _ = qmp.set_balloon(floor, 5_000).await;
-        }
+        // No balloon command at boot — oracle parity. The TS oracle never
+        // inflates the balloon on start: the guest keeps its full `memMb`
+        // and `balloonFloorMb` is only the clamp of the runtime
+        // `VmInstance.setBalloon` control (`vm-manager.ts:124-127`), which
+        // nothing calls today. NOTE the QMP `balloon` value is the memory
+        // the GUEST KEEPS (`virtio_balloon_to_target`: `num_pages =
+        // ram_size - value`), so the previous boot-time
+        // `set_balloon(balloonFloorMb)` shrank every guest to the floor
+        // (4 GiB spec → 331 MiB usable, OOM-killing `apt`); it was a
+        // mistranslation of "floor" as a boot target. The field stays in
+        // the plan as spec metadata for a future runtime balloon verb.
         self.qmp = Some(qmp);
         Ok(())
     }

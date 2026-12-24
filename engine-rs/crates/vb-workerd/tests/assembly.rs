@@ -411,10 +411,14 @@ async fn stop_is_idempotent() {
 // ---- H4 / M2 / M7 / W4-4 acceptance tests ----------------------------------
 
 #[tokio::test]
-async fn qmp_negotiation_precedes_balloon() {
-    // H4: `qmp_capabilities` is submitted and settled before any command —
-    // with a balloon floor, `balloon` must come *right after* the
-    // negotiation (real QEMU rejects everything pre-negotiation).
+async fn qmp_negotiation_precedes_commands_and_no_boot_balloon() {
+    // H4: `qmp_capabilities` is submitted and settled before any command
+    // (real QEMU rejects everything pre-negotiation). Balloon parity: the
+    // oracle never inflates at boot — the QMP `balloon` value is the memory
+    // the guest KEEPS, so a boot-time `set_balloon(floor)` shrank every
+    // guest to the floor (live bug: 4 GiB spec → 331 MiB usable). With a
+    // floor configured, no `balloon` command may be sent at all during
+    // start.
     let dirs = Dirs::new("h4neg");
     let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
     p.balloon_floor_mb = Some(256);
@@ -431,10 +435,9 @@ async fn qmp_negotiation_precedes_balloon() {
         Some("qmp_capabilities"),
         "negotiation must be the first QMP command ever sent: {cmds:?}"
     );
-    assert_eq!(
-        cmds.get(1).map(String::as_str),
-        Some("balloon"),
-        "balloon floor must follow the negotiation directly: {cmds:?}"
+    assert!(
+        !cmds.iter().any(|c| c == "balloon"),
+        "no balloon command may be sent at boot (oracle keeps the guest at full memMb): {cmds:?}"
     );
     asm.stop().await;
 }
