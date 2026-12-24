@@ -320,6 +320,69 @@ async fn mkcol_body_checks_run_after_auth_and_parent_checks() {
 }
 
 #[tokio::test]
+async fn path_traversal_is_rejected_or_clamped_inside_the_root() {
+    // Port of the oracle's traversal block (`share.test.ts` testTraversal,
+    // L10/F12): raw `..` segments are refused outright (400), percent-encoded
+    // traversal decodes and CLAMPS to the root — never escapes it — and NUL
+    // segments are 400. The security property is wire-visible: an encoded
+    // traversal PUT lands under the in-root name (readable back there), and
+    // a traversal GET answers from the root's content (200/404), never host
+    // files.
+    let (addr, _server) = spawn_server().await;
+
+    // Raw (unencoded) traversal must be rejected outright.
+    for target in ["/../vb-escape-target.txt", "/subdir/../../vb-escape-target.txt"] {
+        let resp = one_shot(addr, &authed("PUT", target, b"escaped")).await;
+        assert_eq!(resp.status, 400, "raw traversal PUT {target}");
+    }
+    let resp = one_shot(addr, &authed("GET", "/../etc/passwd", &[])).await;
+    assert_eq!(resp.status, 400, "raw traversal GET");
+    assert!(!resp.body.windows(5).any(|w| w == b"root:"), "no host file content leaked");
+
+    // NUL segment (post-decode) is refused.
+    let resp = one_shot(addr, &authed("PUT", "/%00", b"x")).await;
+    assert_eq!(resp.status, 400, "NUL segment");
+    // Overlong UTF-8 encoding of '/' is refused too (matrix: %c0%af → 400).
+    let resp = one_shot(addr, &authed("PUT", "/%c0%afetc/passwd", b"x")).await;
+    assert_eq!(resp.status, 400, "overlong UTF-8 slash");
+
+    // Seed a resource so clamped GETs resolve inside the root.
+    let resp = one_shot(addr, &authed("PUT", "/seeded.txt", b"hello hello")).await;
+    assert_eq!(resp.status, 201, "seed");
+
+    // Percent-encoded traversal: decoded and CLAMPED to the root — GET
+    // answers the in-root resource (200) or a plain miss (404).
+    let resp = one_shot(addr, &authed("GET", "/%2e%2e/seeded.txt", &[])).await;
+    assert_eq!(resp.status, 200, "%2e%2e clamps to /seeded.txt");
+    assert_eq!(resp.body, b"hello hello");
+    let resp = one_shot(addr, &authed("GET", "/..%2f..%2fetc/passwd", &[])).await;
+    assert_eq!(resp.status, 404, "clamped outside-root read misses inside the root");
+    assert!(!resp.body.windows(5).any(|w| w == b"root:"));
+
+    // Encoded-traversal PUTs: whatever the clamp produces, the file lands
+    // under an in-root name and is readable there — nothing can be written
+    // outside the root (the oracle asserts only the no-escape property).
+    for (target, clamped) in [
+        ("/..%2Fvb-escape-target.txt", "/vb-escape-target.txt"),
+        ("/%2e%2e/vb-escape-target.txt", "/vb-escape-target.txt"),
+        ("/..%2f..%2fetc/passwd", "/etc/passwd"),
+    ] {
+        let put = one_shot(addr, &authed("PUT", target, b"escaped")).await;
+        // The oracle asserts only the no-escape property; in-root outcomes
+        // are 201 (create), 204 (overwrite of the alias created above) or
+        // 409 (in-root parent missing — e.g. /etc/passwd's /etc).
+        assert!([201u16, 204, 409].contains(&put.status), "clamped PUT {target} (got {})", put.status);
+        let get = one_shot(addr, &authed("GET", clamped, &[])).await;
+        if put.status == 409 {
+            assert_eq!(get.status, 404, "missing in-root parent: {clamped} unreadable");
+        } else {
+            assert_eq!(get.status, 200, "in-root name {clamped} readable");
+            assert_eq!(get.body, b"escaped");
+        }
+    }
+}
+
+#[tokio::test]
 async fn delete_round_trip() {
     let (addr, _server) = spawn_server().await;
     assert_eq!(one_shot(addr, &authed("PUT", "/gone.txt", b"x")).await.status, 201);
