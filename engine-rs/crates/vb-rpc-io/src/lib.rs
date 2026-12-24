@@ -60,11 +60,11 @@ mod methods;
 mod server;
 mod stream;
 
-pub use connection::{OnRequestFn, StreamFuture, StreamHandlerFn};
+pub use connection::{OnRequestFn, StreamFuture, StreamGateFn, StreamHandlerFn};
 pub use error::{Error, StreamError};
 pub use methods::{FnRegistry, MethodRegistry};
 pub use server::{ControlServer, ControlServerHandle, ControlServerOptions};
-pub use stream::StreamHandle;
+pub use stream::{StreamHandle, StreamReceiver, StreamSender};
 
 #[cfg(test)]
 mod tests;

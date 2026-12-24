@@ -68,6 +68,14 @@ pub type StreamHandlerFn = Arc<dyn Fn(String, StreamHandle) -> StreamFuture + Se
 /// influence policy.
 pub type OnRequestFn = Arc<dyn Fn(&str, Option<&str>) + Send + Sync + 'static>;
 
+/// Pre-accept gate for delegated stream targets (`attach`, `fwd:<port>`).
+/// Consulted synchronously inside the open handler, after the session
+/// checks: `Some(message)` answers OPEN with OPEN_FAIL + message — the
+/// faithful equivalent of the oracle `onStream` throwing (e.g.
+/// "already attached (single-attach v1…)" or "guest tunnel not up" in
+/// `worker-main.ts`); `None` accepts and the stream handler runs.
+pub type StreamGateFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync + 'static>;
+
 /// Per-server settings shared by every connection (built once in
 /// `server.rs`).
 pub(crate) struct ConnSettings {
@@ -75,6 +83,9 @@ pub(crate) struct ConnSettings {
     pub methods: Arc<dyn MethodRegistry>,
     pub on_stream: Option<StreamHandlerFn>,
     pub on_request: Option<OnRequestFn>,
+    /// Caller's pre-accept check for delegated targets (single-attach
+    /// refusal, tunnel-not-up); consulted inside `decide`.
+    pub stream_gate: Option<StreamGateFn>,
     /// Real-time cadence driving `MuxChannel::tick` (liveness PING/PONG).
     pub tick_interval: Duration,
     /// Deadline for every bridge command reply (RS-04).
@@ -111,6 +122,7 @@ struct Gate {
     session: RpcSession,
     mismatch_msg: String,
     has_stream_handler: bool,
+    stream_gate: Option<StreamGateFn>,
 }
 
 fn decide(gate: &Gate, target: &str) -> Option<String> {
@@ -125,6 +137,12 @@ fn decide(gate: &Gate, target: &str) -> Option<String> {
     }
     if !gate.has_stream_handler {
         return Some(format!("no handler for target '{target}'"));
+    }
+    // Caller's pre-accept refusal (oracle `onStream` throw → OPEN_FAIL).
+    if let Some(stream_gate) = &gate.stream_gate {
+        if let Some(message) = stream_gate(target) {
+            return Some(message);
+        }
     }
     None
 }
@@ -186,6 +204,7 @@ pub(crate) async fn run(
         session: RpcSession::default(),
         mismatch_msg,
         has_stream_handler: settings.on_stream.is_some(),
+        stream_gate: settings.stream_gate.clone(),
     }));
     {
         let shared = Arc::clone(&gate);

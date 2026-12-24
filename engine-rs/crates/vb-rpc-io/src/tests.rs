@@ -391,6 +391,33 @@ fn stream_bridge_bridges_both_directions() {
 }
 
 #[test]
+fn split_halves_pump_both_directions() {
+    // The attach/fwd bridge pattern: read and write halves driven
+    // independently (here trivially sequential, but disjoint-borrow clean).
+    let handler: StreamHandlerFn = Arc::new(|_target: String, stream: StreamHandle| {
+        Box::pin(async move {
+            let (mut rd, wr) = stream.split();
+            while let Some(chunk) = rd.read().await {
+                if wr.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.half_close().await;
+        })
+    });
+    let (path, _rt, handle) = start_server(Some(NONCE), Some(handler));
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+    let id = client.open_target("fwd:9");
+    client.expect_open_ok(id);
+    client.send(Frame::new(FrameType::Data.value(), id, b"split-echo".to_vec()));
+    let echoed =
+        client.wait_for(|f| f.frame_type == FrameType::Data.value() && f.stream_id == id);
+    assert_eq!(echoed.payload, b"split-echo".to_vec());
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
 fn stream_refused_before_handshake() {
     let (path, _rt, handle) = start_server(Some(NONCE), Some(echo_handler()));
     let mut client = TestClient::connect(&path);
@@ -405,6 +432,35 @@ fn stream_refused_before_handshake() {
     client.expect_open_ok(id);
 
     handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn stream_gate_refuses_with_caller_message() {    // The caller's pre-accept gate (oracle `onStream` throw): a busy
+    // single-attach refuses OPEN with the exact message; other targets
+    // still open.
+    let (path, listener, runtime) = bind_listener();
+    let config = ServerConfig::new(PROTOCOL_VERSION, "vb-rpc-io-test", std::process::id() as i64)
+        .with_auth_nonce(NONCE);
+    let gate: crate::StreamGateFn = Arc::new(|target| {
+        (target == "attach").then(|| "already attached (single-attach v1)".to_owned())
+    });
+    let opts = ControlServerOptions {
+        on_stream: Some(echo_handler()),
+        stream_gate: Some(gate),
+        tick_interval: NO_TICK,
+        ..ControlServerOptions::new(config, Arc::new(FakeMethods))
+    };
+    let handle = ControlServer::spawn(listener, opts).expect("spawn control server");
+
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+    let id = client.open_target("attach");
+    assert_eq!(client.expect_open_fail(id), "already attached (single-attach v1)");
+    let id = client.open_target("fwd:2222");
+    client.expect_open_ok(id);
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+    let _ = runtime;
 }
 
 #[test]

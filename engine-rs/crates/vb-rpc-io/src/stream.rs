@@ -108,4 +108,104 @@ impl StreamHandle {
     pub async fn close(&self) -> Result<(), StreamError> {
         self.cmd_tx.send(BridgeCmd::Reset { id: self.id }).await.map_err(|_| StreamError::Closed)
     }
+
+    /// Split into independent read and write halves so a bridge can pump
+    /// both directions inside one `select!` (the halves borrow disjointly).
+    #[must_use]
+    pub fn split(self) -> (StreamReceiver, StreamSender) {
+        (
+            StreamReceiver {
+                id: self.id,
+                cmd_tx: self.cmd_tx.clone(),
+                data_rx: self.data_rx,
+            },
+            StreamSender {
+                id: self.id,
+                cmd_tx: self.cmd_tx,
+                cmd_timeout: self.cmd_timeout,
+            },
+        )
+    }
+}
+
+/// Read half of a split [`StreamHandle`].
+pub struct StreamReceiver {
+    id: u32,
+    cmd_tx: mpsc::Sender<BridgeCmd>,
+    data_rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl StreamReceiver {
+    /// The mux stream id.
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Next inbound chunk; `None` when the stream ended.
+    pub async fn read(&mut self) -> Option<Vec<u8>> {
+        self.data_rx.recv().await
+    }
+
+    /// Abort the stream (RESET) and drop interest.
+    pub async fn close(&self) -> Result<(), StreamError> {
+        self.cmd_tx
+            .send(BridgeCmd::Reset { id: self.id })
+            .await
+            .map_err(|_| StreamError::Closed)
+    }
+}
+
+/// Write half of a split [`StreamHandle`].
+pub struct StreamSender {
+    id: u32,
+    cmd_tx: mpsc::Sender<BridgeCmd>,
+    cmd_timeout: Duration,
+}
+
+impl StreamSender {
+    /// The mux stream id.
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Write bytes on the stream (credit-bounded; re-send the remainder).
+    pub async fn write(&self, data: &[u8]) -> Result<usize, StreamError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BridgeCmd::Write {
+                id: self.id,
+                data: data.to_vec(),
+                reply,
+            })
+            .await
+            .map_err(|_| StreamError::Closed)?;
+        tokio::time::timeout(self.cmd_timeout, rx)
+            .await
+            .map_err(|_| StreamError::Timeout)?
+            .map_err(|_| StreamError::Closed)
+    }
+
+    /// Write every byte (bounded retry on credit backpressure).
+    pub async fn write_all(&self, data: &[u8]) -> Result<(), StreamError> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let n = self.write(&data[offset..]).await?;
+            if n == 0 {
+                return Err(StreamError::Closed);
+            }
+            offset += n;
+        }
+        Ok(())
+    }
+
+    /// Half-close our write side (FIN).
+    pub async fn half_close(&self) -> Result<(), StreamError> {
+        self.cmd_tx
+            .send(BridgeCmd::Fin { id: self.id })
+            .await
+            .map_err(|_| StreamError::Closed)
+    }
 }

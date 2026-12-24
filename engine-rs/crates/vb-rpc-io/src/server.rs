@@ -41,6 +41,10 @@ pub struct ControlServerOptions {
     /// Delegation for `attach` / `fwd:<port>` streams. Without it those
     /// targets are refused (OPEN_FAIL) like the oracle's missing handler.
     pub on_stream: Option<StreamHandlerFn>,
+    /// Pre-accept refusal for delegated targets (single-attach busy,
+    /// tunnel-not-up): `Some(message)` answers OPEN with OPEN_FAIL + the
+    /// message, mirroring the oracle's `onStream` throw.
+    pub stream_gate: Option<crate::connection::StreamGateFn>,
     /// Observability trail (TS `onRequest`): method + `op` per request.
     pub on_request: Option<OnRequestFn>,
     /// Real-time cadence driving mux liveness ticks (default: half the
@@ -59,6 +63,7 @@ impl ControlServerOptions {
             config,
             methods,
             on_stream: None,
+            stream_gate: None,
             on_request: None,
             tick_interval: Duration::from_millis(PING_INTERVAL_MS / 2),
             cmd_timeout: Duration::from_secs(30),
@@ -82,6 +87,7 @@ impl ControlServer {
             config: opts.config,
             methods: opts.methods,
             on_stream: opts.on_stream,
+            stream_gate: opts.stream_gate,
             on_request: opts.on_request,
             tick_interval: opts.tick_interval,
             cmd_timeout: opts.cmd_timeout,
