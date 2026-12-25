@@ -29,7 +29,9 @@ pub struct ProxyConfig {
     pub max_connections: usize,
     /// `rateLimitPerMin` per client IP; 0 disables.
     pub rate_limit_per_min: u32,
-    /// Upstream dial timeout (TS `socket.setTimeout(10000)`).
+    /// Upstream dial budget (TS `socket.setTimeout(10000)`). Each resolved
+    /// address is additionally capped at `PER_ADDRESS_DIAL_TIMEOUT` (5 s) in
+    /// `dial.rs`, so a dead first address costs 5 s, not the full budget.
     pub dial_timeout: Duration,
     /// Relay chunk size (TS `COPY_CHUNK_SIZE`).
     pub copy_chunk: usize,

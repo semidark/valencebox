@@ -13,7 +13,6 @@
 //!   a defined end (no HTTP/1.1 keep-alive reuse in this driver).
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use vb_proxy::dial::DialTarget;
 use vb_proxy::EgressProxyService;
@@ -76,10 +75,10 @@ where
         }
     };
 
-    let mut upstream = tokio::time::timeout(cfg.dial_timeout, TcpStream::connect((dial_host.as_str(), dial_port)))
-        .await
-        .map_err(|_| format!("upstream connection timeout: {dial_host}:{dial_port}"))?
-        .map_err(|e| format!("upstream connect failed: {e}"))?;
+    // Try every resolved address with a per-address cap (TS parity: Node
+    // `net.connect` walks all of them; a blackholed first replica must not
+    // stall the whole dial budget). See `crate::dial`.
+    let mut upstream = crate::dial::dial_host_port(&dial_host, dial_port, cfg.dial_timeout).await?;
 
     // Strip proxy hop-by-hop headers, keep everything else (TS spreads
     // req.headers and deletes proxy-authorization/proxy-connection).
