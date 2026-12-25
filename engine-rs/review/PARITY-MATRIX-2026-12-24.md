@@ -317,3 +317,23 @@ so the emitted QEMU args stay byte-identical everywhere. The old bare
 `virtio-balloon{pci|device}` golden entries were updated in both fixtures.
 All other parity rows unchanged; gates re-run green (sandbox `test:unit`,
 `cargo test --workspace` exit 0, clippy `-D warnings`).
+
+---
+
+## Doctrine appendix (2026-12-25): oracle freeze — new features are Rust-only
+
+This matrix is a **historical record** of the TS-parity work — not a backlog
+and not a forward obligation. Product decision
+(`docs/rewrite/oracle-freeze-build-decoupling.md`, workstream A2): the TS
+implementation under `sandbox/` is frozen as a read-only behavioral reference;
+new features are **Rust-only by product decision** and intentionally NOT
+implemented in TS. Parity obligations apply only to verbs historically shipped
+in TS (the rows above); existing parity rows are unaffected by this appendix.
+
+Recorded example — the Option B balloon controller
+(`docs/designs/host-memory-overcommit-ballooning.md` §Option B) is Rust-only:
+the `balloon` config block, the `vb-balloon` policy crate, the
+`deflate-on-oom` + `guest-stats-polling-interval` + `id=vb-balloon` device
+properties, and the worker-side controller exist only in `engine-rs/`. The TS
+balloon device line (`sandbox/src/core/qemu.ts:447`) and the TS golden
+fixtures remain unchanged.

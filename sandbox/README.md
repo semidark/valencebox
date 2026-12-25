@@ -1,5 +1,9 @@
 # ValenceBox
 
+> **ORACLE REFERENCE — FROZEN.** This is the TS implementation kept as a
+> read-only behavioral reference. Do not maintain, port, run, or build it.
+> Doctrine: [`docs/rewrite/oracle-freeze-build-decoupling.md`](../docs/rewrite/oracle-freeze-build-decoupling.md).
+
 A cross-platform multi-VM coding sandbox for AI agents, packaged on Linux
 (x64), macOS (arm64) and Windows (x64). Each VM is an x86-64 or aarch64
 Ubuntu guest under QEMU with a local ext4 workspace disk and bidirectional

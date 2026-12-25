@@ -1,5 +1,29 @@
 # AGENTS.md
 
+## Product doctrine (2026-12-25): Rust is the product; TS is a frozen oracle
+
+Decided, not proposed — see `docs/rewrite/oracle-freeze-build-decoupling.md`
+(workstream A). Agents working on this repo must follow it:
+
+- **Product = Rust:** `engine-rs/` (crates + workers) + the `vb` CLI + the
+  staged QEMU/images assets. All new product work happens there.
+- **`sandbox/` = frozen TS oracle reference** (Electron app, TS engine,
+  golden fixtures): read-only. **Never modify anything under `sandbox/**`,
+  never port features to/from it**, and cite it **only** as a behavioral
+  reference for what the old implementation did.
+- **New features are Rust-only.** Parity obligations apply only to verbs
+  historically shipped in TS and recorded in
+  `engine-rs/review/PARITY-MATRIX-2026-12-24.md` — a historical record of
+  the TS-parity work, not a backlog. Post-oracle features are intentionally
+  NOT implemented in TS.
+- **Deletion of `sandbox/` is a later milestone**, gated on the build
+  decoupling (workstream B, branch `phase/build-decouple`): the `## Bootstrap`
+  section below will be rewritten there to the TS-free build flow. Until then
+  `sandbox/` stays, untouched.
+- **First Rust-only feature:** the Option B balloon controller
+  (`docs/designs/host-memory-overcommit-ballooning.md` §Option B) —
+  worker-embedded policy in Rust, no TS counterpart, by product decision.
+
 ## Active: QEMU-backed VM (`-machine microvm`, `pc`, or `virt`)
 
 The product runs **QEMU** (`qemu-system-x86_64` or `qemu-system-aarch64` as a
