@@ -1,8 +1,8 @@
 //! Integration tests for the [`QemuImg`] adapter.
 //!
 //! Real-binary tests use the staged `qemu-img` under
-//! `sandbox/resources/qemu/linux/` (read-only usage; fixtures are throwaway
-//! qcow2 files under a unique `/tmp` dir removed on drop). `sandbox/images/`
+//! `stage/resources/qemu/linux/` (read-only usage; fixtures are throwaway
+//! qcow2 files under a unique `/tmp` dir removed on drop). `stage/images/`
 //! and `~/.local/share/valencebox` are never touched. If the staged binary
 //! is absent, the real-binary tests skip with a printed reason (recorded as
 //! a gap in the crate README).
@@ -51,7 +51,7 @@ impl Drop for Guard {
 /// relative). No runtime env is consulted.
 fn staged_qemu_img() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidate = manifest.join("../../../sandbox/resources/qemu/linux/qemu-img");
+    let candidate = manifest.join("../../../stage/resources/qemu/linux/qemu-img");
     candidate.exists().then_some(candidate)
 }
 
@@ -64,7 +64,7 @@ macro_rules! staged_or_skip {
             None => {
                 eprintln!(
                     "vb-qemu-img: SKIP real-binary test: staged qemu-img not found \
-                     (expected sandbox/resources/qemu/linux/qemu-img; run \
+                     (expected stage/resources/qemu/linux/qemu-img; run \
                      ./scripts/build-qemu.sh from the repo root)"
                 );
                 return;

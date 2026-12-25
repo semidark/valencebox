@@ -49,10 +49,10 @@ backing chain, clean/unclean/unfixable/error check outcomes, missing
 backing-file failure), fake-script tests (timeout kill, malformed JSON),
 missing-binary typed error, and env hygiene. Real-binary tests locate the
 staged binary relative to `CARGO_MANIFEST_DIR`
-(`sandbox/resources/qemu/linux/qemu-img`); **if it is absent they skip with
+(`stage/resources/qemu/linux/qemu-img`); **if it is absent they skip with
 a printed reason** (run `./scripts/build-qemu.sh` to build it). Fixtures
 are throwaway qcow2 files under unique `/tmp` dirs, removed on drop;
-`sandbox/images/` and `~/.local/share/valencebox` are never touched.
+`stage/images/` and `~/.local/share/valencebox` are never touched.
 
 ## Gaps
 

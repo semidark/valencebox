@@ -52,7 +52,7 @@ This describes selection logic, not verified boots or guaranteed runtime fallbac
 
 - **Product** is entirely in `sandbox/` (TypeScript/Electron). Root has no
   manifests; `cd sandbox` for all dev work.
-- QEMU is a **built, bundled binary** under `sandbox/resources/qemu/<platform>/`.
+- QEMU is a **built, bundled binary** under `stage/resources/qemu/<platform>/`.
   Each OS builds its own natively (no cross-compile): `scripts/build-qemu.sh`
   (Linux via Docker, macOS native) and `scripts/build-qemu.ps1` (Windows via
   MSYS2). Version is pinned in `scripts/qemu.version`, tarball hashes in
@@ -81,7 +81,7 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
   UDP, no ICMP. The only guest↔host path is a framed, multiplexed
   **virtio-serial tunnel** (`-device virtserialport,name=mux`, protocol in
   `sandbox/docs/mux-protocol.md`, implementation `sandbox/src/core/mux-channel.ts`
-  + `sandbox/guest/guest-mux/`). All guest egress is forced through
+  + `guest/guest-mux/`). All guest egress is forced through
   `EgressProxy` (injected streams); the WebDAV share and TCP port forwards
   also ride the tunnel. The proxy always binds `127.0.0.1`; there is no
   configurable bind host and no platform fallback.
@@ -113,14 +113,24 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
 
 ## Bootstrap
 
+Product = `engine-rs/` + the `vb` CLI; bash + cargo only, no Node. `sandbox/`
+is the frozen TS oracle — never build or run it (doctrine:
+`docs/rewrite/oracle-freeze-build-decoupling.md`).
+
 ```sh
 # from the repo root
-bash scripts/build-qemu.sh      # QEMU for this platform (mandatory; Windows: scripts\build-qemu.ps1)
-cd sandbox
-npm install
-npm run images:all              # build both x86-64 and arm64 assets (Docker)
-npm run build
-npm start
+bash scripts/build-qemu.sh      # QEMU for this platform → stage/resources/qemu/<platform>/
+                                # (mandatory; Windows: pwsh scripts/build-qemu.ps1)
+bash scripts/build-guest.sh     # guest images → stage/images/ (Docker)
+                                # both arches: --arch amd64 && --arch arm64
+cd engine-rs
+cargo build --release           # vb + vb-workerd in target/release/
+
+# point the CLI at the staged tree (or pass --images-root/--resources-root):
+export VALENCEBOX_IMAGES_ROOT="$PWD/../stage/images"
+export VALENCEBOX_RESOURCES_ROOT="$PWD/../stage/resources"
+./target/release/vb create demo && ./target/release/vb start demo
+./target/release/vb ssh demo    # vm-debug key lives in stage/images/
 ```
 
 ## Build
@@ -201,8 +211,8 @@ bridge:
 vb ssh <vm-id>
 # or with a plain ssh client:
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -i sandbox/images/vm-debug \
-    -o ProxyCommand='node sandbox/dist/cli/vb.js __sshbridge <vm-id> ssh' root@<vm-id>
+    -i stage/images/vm-debug \
+    -o ProxyCommand='vb __sshbridge <vm-id> ssh' root@<vm-id>
 ```
 
 - **Socket inversion (design item 28, now the only path):** each named forward
@@ -262,7 +272,7 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   and davfs2 only refreshes a dir's cached mtime on opendir/lookup — without the
   heartbeat, a host file created after unison's last full scan is invisible to the
   guest forever (see `docs/manual-inspection-checklist.md` §7.5).
-- Workspace disk sizing via `WORKSPACE_MB=<n> npm run images`.
+- Workspace disk sizing via `WORKSPACE_MB=<n> bash scripts/build-guest.sh`.
 
 ## Egress config (sandbox.config.json)
 
@@ -393,10 +403,10 @@ only by the Electron shell.
 - `sandbox/src/core/port-forwards.ts` — per-VM forward Unix sockets bridged
   over mux streams (socket inversion; the legacy host-TCP listener was deleted
   with the P3 repoint).
-- `sandbox/guest/guest-mux/` — the guest-side Rust daemon (static musl, zero
+- `guest/guest-mux/` — the guest-side Rust daemon (static musl, zero
   crates; built by a `rust:1-alpine` stage in `guest/Dockerfile`), runs as
   `valencebox-mux.service`.
-- `sandbox/guest/usr/local/libexec/mount-share.sh` — guest boot script that
+- `guest/usr/local/libexec/mount-share.sh` — guest boot script that
   reads the cmdline and `fw_cfg`, writes `/etc/profile.d/valencebox-proxy.sh`,
   installs MITM CA cert, and mounts `/workspace` (the share and proxy are
   reached at the `127.0.0.1` mux relays; the legacy `10.0.2.2` branch was

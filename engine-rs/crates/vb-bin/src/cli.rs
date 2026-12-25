@@ -943,7 +943,7 @@ impl VmCommand for Cli<'_> {
         let key_path = self.paths.images_dir().join("vm-debug");
         if !key_path.exists() {
             return Err(CliError::generic(format!(
-                "ssh: debug key not found at {} — build guest images first ('npm run images') or point --images-root/VALENCEBOX_IMAGES_ROOT at the images dir containing vm-debug",
+                "ssh: debug key not found at {} — build guest images first ('bash scripts/build-guest.sh') or point --images-root/VALENCEBOX_IMAGES_ROOT at the images dir containing vm-debug",
                 key_path.display()
             )));
         }

@@ -313,7 +313,7 @@ fn import_base_no_manifest_branch_has_imported_at() {
 /// guest-mux integration suite).
 fn staged_qemu_img() -> Option<PathBuf> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../sandbox/resources/qemu/linux/qemu-img");
+        .join("../../../stage/resources/qemu/linux/qemu-img");
     p.exists().then(|| std::fs::canonicalize(&p).unwrap())
 }
 

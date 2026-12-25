@@ -40,7 +40,7 @@ instead, deliberately:
 | --- | --- | --- |
 | Malformed percent-encoding (`%zz`, `%C0%80`, …) | unhandled `URIError` → 500 | 400 |
 | Unknown auth scheme / empty `Basic ` credentials | `E_UNKNOWN_AUTH_MECHANISM` / `E_EMPTY_AUTH` → 500 | 401 |
-| `Transfer-Encoding` (any value) | decoded transparently by node | typed rejection → 400 (the frozen guest's davfs2 runs `use_expect100 0` and sends `Content-Length` PUTs — `sandbox/guest/Dockerfile`) |
+| `Transfer-Encoding` (any value) | decoded transparently by node | typed rejection → 400 (the frozen guest's davfs2 runs `use_expect100 0` and sends `Content-Length` PUTs — `guest/Dockerfile`) |
 | Non-origin-form request targets (`*`, absolute-form) | not exercised | 400 |
 | NUL byte after decoding | not exercised | 400 |
 

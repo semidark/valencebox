@@ -11,7 +11,7 @@
 # If MSYS2 is not found, install with:
 #   winget install MSYS2.MSYS2
 #
-# Output: sandbox/resources/qemu/win32/
+# Output: stage/resources/qemu/win32/
 #   qemu-system-x86_64.exe, qemu-img.exe, required DLLs, pc-bios/, MANIFEST.json
 #
 # Builds are cached in build/qemu/ at repo root (delete to force a clean build).
@@ -23,7 +23,7 @@ $ProgressPreference = "SilentlyContinue"
 $scriptDir = $PSScriptRoot
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $buildDir = Join-Path $repoRoot "build\qemu"
-$outDir = Join-Path $repoRoot "sandbox\resources\qemu\win32"
+$outDir = Join-Path $repoRoot "stage\resources\qemu\win32"
 $pcbiosDir = Join-Path $outDir "pc-bios"
 
 $version = (Get-Content (Join-Path $scriptDir "qemu.version") -Raw).Trim()

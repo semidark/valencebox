@@ -58,7 +58,7 @@ real, verified authoring-time observations:
 - `toolVersions`: `cargo`/`rustc` `1.93.1` (the workspace `rust-version` pin),
   plus `qemu-system-x86_64`/`qemu-img` `11.1.4` and `ssh` for the live gates.
   Refresh with `cargo --version`, `rustc --version`,
-  `sandbox/resources/qemu/linux/qemu-system-x86_64 --version`, `ssh -V`.
+  `stage/resources/qemu/linux/qemu-system-x86_64 --version`, `ssh -V`.
 - `baseline`: `{"commit": "...", "dirty": true}` — the tree was dirty when this
   manifest was authored; record the truth of your own run.
 
@@ -170,8 +170,8 @@ The live registry (`~/.local/share/valencebox`) is never referenced — the
 manifest test asserts that no command or env value mentions it.
 
 Prerequisites (both gates, all `required: true`): `/dev/kvm` readable **and**
-writable; `sandbox/resources/qemu/linux/qemu-system-x86_64`, `qemu-img` and
-`pc-bios/` staged; `sandbox/images/{root.qcow2,vmlinuz.bin,initramfs.bin,vm-debug}`
+writable; `stage/resources/qemu/linux/qemu-system-x86_64`, `qemu-img` and
+`pc-bios/` staged; `stage/images/{root.qcow2,vmlinuz.bin,initramfs.bin,vm-debug}`
 readable; `engine-rs/target/release/vb-bin` and
 `engine-rs/target/release/vb-workerd` executable; `ssh` and `mktemp` present.
 

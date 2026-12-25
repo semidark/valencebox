@@ -5,7 +5,7 @@
 # Glue layer between the vb-mux state machine and the service crates
 # (vb-egress-io, vb-share-http); the TS oracle is `wireMux()` in
 # `sandbox/src/core/vm-instance.ts` and the target names in
-# `sandbox/guest/guest-mux/src/main.rs` + `sandbox/docs/mux-protocol.md`.
+# `guest/guest-mux/src/main.rs` + `sandbox/docs/mux-protocol.md`.
 #
 # Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
 # and declares NO standalone `[workspace]` table, so `cargo build`/`cargo test`

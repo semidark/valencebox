@@ -21,7 +21,7 @@
 //! | Error → status mapping | `nephele/dist/catchErrors.js` |
 //! | PROPFIND `Depth` rules | `nephele/dist/Methods/PROPFIND.js` |
 //! | Properties/locks "disallow" adapter config | `sandbox/src/core/http-share.ts` (`FileSystemAdapter` options) |
-//! | Share config boundary (`{port, token}` fw_cfg payload) | `sandbox/src/core/spec.ts` (`shareConfigPayload`) + `sandbox/guest/usr/local/libexec/mount-share.sh` |
+//! | Share config boundary (`{port, token}` fw_cfg payload) | `sandbox/src/core/spec.ts` (`shareConfigPayload`) + `guest/usr/local/libexec/mount-share.sh` |
 //! | Observable behaviour (401s, CRUD round-trip, traversal rejection) | `sandbox/test/share.test.ts` |
 //!
 //! # What is intentionally NOT here
@@ -37,7 +37,7 @@
 //!   classification only.
 //! - No chunked transfer decoding: the frozen guest's davfs2 is configured
 //!   with `use_expect100 0` and sends `Content-Length` bodies
-//!   (`sandbox/guest/Dockerfile`); `Transfer-Encoding` is rejected as a typed
+//!   (`guest/Dockerfile`); `Transfer-Encoding` is rejected as a typed
 //!   error. Real-client chunked interop is listed as remaining work in the
 //!   report and in `README.md`.
 //!

@@ -865,8 +865,8 @@
         "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
         "VB_ACCEPT_VB": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin",
         "VB_ACCEPT_WORKERD": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd",
-        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources",
-        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images"
+        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources",
+        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images"
       },
       "timeoutMs": 1800000,
       "prerequisites": [
@@ -902,7 +902,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-system-x86_64"
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-system-x86_64"
           ],
           "required": true
         },
@@ -911,7 +911,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-img"
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-img"
           ],
           "required": true
         },
@@ -920,7 +920,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/pc-bios"
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/pc-bios"
           ],
           "required": true
         },
@@ -929,7 +929,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/root.qcow2"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/root.qcow2"
           ],
           "required": true
         },
@@ -938,7 +938,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vmlinuz.bin"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vmlinuz.bin"
           ],
           "required": true
         },
@@ -947,7 +947,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/initramfs.bin"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/initramfs.bin"
           ],
           "required": true
         },
@@ -956,7 +956,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vm-debug"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vm-debug"
           ],
           "required": true
         },
@@ -1059,8 +1059,8 @@
         "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
         "VB_ACCEPT_VB": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin",
         "VB_ACCEPT_WORKERD": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd",
-        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources",
-        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images"
+        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources",
+        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images"
       },
       "timeoutMs": 3600000,
       "prerequisites": [
@@ -1096,7 +1096,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-system-x86_64"
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-system-x86_64"
           ],
           "required": true
         },
@@ -1105,7 +1105,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/qemu-img"
+            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-img"
           ],
           "required": true
         },
@@ -1114,7 +1114,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/resources/qemu/linux/pc-bios"
+            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/pc-bios"
           ],
           "required": true
         },
@@ -1123,7 +1123,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/root.qcow2"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/root.qcow2"
           ],
           "required": true
         },
@@ -1132,7 +1132,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vmlinuz.bin"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vmlinuz.bin"
           ],
           "required": true
         },
@@ -1141,7 +1141,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/initramfs.bin"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/initramfs.bin"
           ],
           "required": true
         },
@@ -1150,7 +1150,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/sandbox/images/vm-debug"
+            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vm-debug"
           ],
           "required": true
         },

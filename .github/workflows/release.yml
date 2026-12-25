@@ -22,8 +22,10 @@
 # - All three packages ship UNSIGNED today (mac ad-hoc only, win unsigned —
 #   spike F9/SAC open, mac not notarized). See CODE_SIGNING.md.
 # - Working directories are explicit per step: npm scripts and the P0
-#   validators run from sandbox/; scripts/build-qemu.sh resolves its own repo
-#   root, so invoking it via the npm scripts (cwd sandbox/) is correct.
+#   validators run from sandbox/; the build scripts (scripts/build-qemu.sh,
+#   scripts/build-guest.sh) run from the repo root and stage into stage/.
+#   The frozen P0 packaging validators read sandbox/ inputs, so each leg
+#   copies its stage/ QEMU tree into sandbox/resources/qemu before packaging.
 
 name: Release
 
@@ -62,31 +64,23 @@ jobs:
     name: Guest images (amd64 + arm64)
     runs-on: ubuntu-24.04 # pinned: guest builds target ubuntu:24.04; ubuntu-latest already moved on
     timeout-minutes: 240
-    defaults:
-      run:
-        working-directory: sandbox
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: sandbox/package-lock.json
-      - name: Install
-        run: npm ci
       - name: Build guest images (both arches)
-        run: npm run images:all
+        # npm-free build flow: plain POSIX sh + Docker (stage/images/ output).
+        run: bash scripts/build-guest.sh --arch amd64 && bash scripts/build-guest.sh --arch arm64
       - name: Pack allowlisted image set
         # Explicit allowlist — workspace*.qcow2 and vm-debug* SSH keys are
         # dev-only and must never leave this job (they are gitignored and
         # never packaged; the tar fails closed if an allowlisted file is gone).
-        # NOTE: on Linux runners all images/* outputs are root-owned (container
-        # runs as root on the bind mount) — do NOT chmod them here: a non-owner
-        # cannot chmod, and every earlier 0600 root-owned kernel failed the tar
-        # with EACCES (fail-closed). Readability is instead guaranteed by
-        # build-guest.sh writing outputs world-readable (install -m 0644).
+        # NOTE: on Linux runners all stage/images/* outputs are root-owned
+        # (container runs as root on the bind mount) — do NOT chmod them here:
+        # a non-owner cannot chmod, and every earlier 0600 root-owned kernel
+        # failed the tar with EACCES (fail-closed). Readability is instead
+        # guaranteed by build-guest.sh writing outputs world-readable
+        # (install -m 0644).
         run: >
-          tar czf ../guest-images.tar.gz -C images
+          tar czf guest-images.tar.gz -C stage/images
           root.qcow2 root-arm64.qcow2
           vmlinuz.bin vmlinuz-arm64.bin
           initramfs.bin initramfs-arm64.bin
@@ -129,7 +123,14 @@ jobs:
           mkdir -p images
           tar xzf ../images-dl/guest-images.tar.gz -C images
       - name: Build QEMU (native linux via docker)
-        run: npm run build:qemu
+        working-directory: .
+        run: bash scripts/build-qemu.sh
+      - name: Stage QEMU into packaging inputs
+        # The frozen P0 validators (scripts/check-package-assets.js) read the
+        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
+        run: |
+          mkdir -p resources/qemu
+          cp -r ../stage/resources/qemu/linux resources/qemu/
       - name: Build app
         run: npm run build
       - name: Validate staged inputs (fail-closed)
@@ -199,7 +200,15 @@ jobs:
           New-Item -ItemType Directory -Force images | Out-Null
           tar -xzf ..\images-dl\guest-images.tar.gz -C images
       - name: Build QEMU (native win32 via MSYS2 UCRT64)
-        run: npm run build:qemu:win
+        working-directory: .
+        run: pwsh scripts/build-qemu.ps1
+      - name: Stage QEMU into packaging inputs
+        # The frozen P0 validators (scripts/check-package-assets.js) read the
+        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force resources\qemu | Out-Null
+          Copy-Item -Recurse ..\stage\resources\qemu\win32 resources\qemu\win32
       - name: Build app
         run: npm run build
       - name: Validate staged inputs (fail-closed)
@@ -269,7 +278,14 @@ jobs:
           mkdir -p images
           tar xzf ../images-dl/guest-images.tar.gz -C images
       - name: Build QEMU (native darwin; brew deps auto-installed by the script)
-        run: npm run build:qemu
+        working-directory: .
+        run: bash scripts/build-qemu.sh
+      - name: Stage QEMU into packaging inputs
+        # The frozen P0 validators (scripts/check-package-assets.js) read the
+        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
+        run: |
+          mkdir -p resources/qemu
+          cp -r ../stage/resources/qemu/darwin resources/qemu/
       - name: Build app
         run: npm run build
       - name: Validate staged inputs (fail-closed)
@@ -332,7 +348,7 @@ jobs:
       # win-x64 leg, before archiving — ordering is mandatory:
       #   package:dir -> SignPath sign pass over release/win-unpacked
       #   (ValenceBox.exe + staged QEMU binaries/DLLs) -> regenerate
-      #   sandbox/resources/qemu/win32/MANIFEST.json to match the signed
+      #   stage/resources/qemu/win32/MANIFEST.json to match the signed
       #   binaries -> re-run package:verify -> archive + upload.
       # Signing changes file hashes, so MANIFEST.json must be regenerated
       # after signing and before verify/archive, or the fail-closed

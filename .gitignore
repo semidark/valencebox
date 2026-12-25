@@ -15,17 +15,17 @@ config-temp/
 # QEMU build artifacts (scripts/build-qemu.sh)
 build/qemu/
 
-# sandbox app build artifacts (regenerate: npm run images && npm run build)
+# Staged build outputs (regenerate: scripts/build-qemu.sh (Linux) or
+# scripts/build-qemu.ps1 (Windows) + scripts/build-guest.sh)
+stage/
+
+# Legacy oracle staging (oracle is frozen; rules kept so old working trees stay quiet)
 sandbox/images/
 sandbox/snapshots/
 sandbox/workspace/
 sandbox/build/
 sandbox/release/
-
-# QEMU bundled binary + firmware (regenerate: scripts/build-qemu.sh (Linux) or scripts/build-qemu.ps1 (Windows))
 sandbox/resources/qemu/*
-# ...but keep source files (entitlements plist consumed by build-qemu.sh signing)
-!sandbox/resources/qemu/hvf-entitlement.plist
 
 # Rust build artifacts 
 **/target/debug

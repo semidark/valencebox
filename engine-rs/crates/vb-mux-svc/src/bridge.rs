@@ -4,7 +4,7 @@
 //! Routing mirrors the TS oracle `wireMux()` in
 //! `sandbox/src/core/vm-instance.ts`: every guest-initiated OPEN is
 //! classified by its target string (exact names from
-//! `sandbox/guest/guest-mux/src/main.rs` and `sandbox/docs/mux-protocol.md`):
+//! `guest/guest-mux/src/main.rs` and `sandbox/docs/mux-protocol.md`):
 //!
 //! | Target | Route |
 //! | --- | --- |

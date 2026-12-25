@@ -21,7 +21,7 @@
 #
 # Oracles: `sandbox/src/core/workspace.ts` (resolveWorkspaceDir precedence,
 # cleanupRuntimeDir retention of workspace dirs),
-# `sandbox/guest/usr/local/libexec/workspace-sync.sh` (heartbeat, unison
+# `guest/usr/local/libexec/workspace-sync.sh` (heartbeat, unison
 # flags/ignores, stale-mount detection), `docs/rewrite/ARCHITECTURE.md` §6,
 # and `sandbox/test/shutdown.test.ts` (persistent vs legacy workspace
 # retention).
