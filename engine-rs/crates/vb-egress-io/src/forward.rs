@@ -48,13 +48,9 @@ where
 {
     // Route: dial host + request line shape (TS forwardRequest chaining).
     let (dial_host, dial_port, request_path, upstream_auth, policy_host) = match target {
-        DialTarget::Direct { host, port } => (
-            host.clone(),
-            *port,
-            fq.path.to_string(),
-            None,
-            host.clone(),
-        ),
+        DialTarget::Direct { host, port } => {
+            (host.clone(), *port, fq.path.to_string(), None, host.clone())
+        }
         DialTarget::ViaUpstream {
             target_host,
             target_port,
@@ -75,9 +71,9 @@ where
         }
     };
 
-    // Try every resolved address with a per-address cap (TS parity: Node
-    // `net.connect` walks all of them; a blackholed first replica must not
-    // stall the whole dial budget). See `crate::dial`.
+    // Race every resolved address Happy-Eyeballs style (a blackholed first
+    // replica costs the 250 ms stagger, not the per-attempt cap; the total
+    // stays bounded by `dial_timeout`). See `crate::dial`.
     let mut upstream = crate::dial::dial_host_port(&dial_host, dial_port, cfg.dial_timeout).await?;
 
     // Strip proxy hop-by-hop headers, keep everything else (TS spreads
@@ -85,7 +81,12 @@ where
     let mut headers: Vec<(String, String)> = fq
         .headers
         .iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "proxy-authorization" | "proxy-connection" | "connection"))
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "proxy-authorization" | "proxy-connection" | "connection"
+            )
+        })
         .cloned()
         .collect();
     if !headers.iter().any(|(name, _)| name == "host") {

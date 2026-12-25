@@ -1,13 +1,20 @@
 //! The `Connect` implementation over real tokio sockets.
 //!
-//! Upstream dials resolve the target host to ALL addresses and try them in
-//! DNS resolution order with a per-address cap ([`PER_ADDRESS_DIAL_TIMEOUT`]),
-//! mirroring the TS oracle where Node's `net.connect` walks every resolved
-//! address: a blackholed first address (e.g. a dead IPv6 mirror replica) must
-//! cost one per-address timeout, not the whole dial budget, and must not 502
-//! while a working replica exists. Sequential fallback in DNS order is
-//! deliberate — Happy Eyeballs (RFC 8305) interleaving is not required for
-//! parity with Node's default behavior and is deferred.
+//! Upstream dials resolve the target host to ALL addresses and race them
+//! Happy-Eyeballs style (RFC 8305): addresses are interleaved by family
+//! ([`race_order`]), the first dial starts immediately and each next one
+//! starts [`HAPPY_EYEBALLS_DELAY`] later while earlier attempts are still
+//! pending; the first success wins and the losing connects are dropped
+//! (cancelled). A blackholed first address (e.g. a dead IPv6 mirror replica)
+//! therefore costs at most the 250 ms stagger before a live address is
+//! dialed — not the full per-attempt cap — and must not 502 while a working
+//! replica exists. Each attempt is capped at
+//! `min(budget, `[`PER_ADDRESS_DIAL_TIMEOUT`]`)` and no attempt starts after
+//! the budget, so the total worst case is bounded by the caller's
+//! `dial_timeout`. Racing replaces the earlier sequential DNS-order fallback
+//! (which removed the 502s but paid the full per-address timeout per dead
+//! address — measured 5 s and 15 s stalls for apt's many-short-connections
+//! pattern when DNS sorted dead IPv6 replicas first).
 //!
 //! The machine calls `dial` synchronously inside a session transition; this
 //! actor answers `DialStatus::Pending` and spawns the real async dial
@@ -23,27 +30,32 @@
 //! that can dial, under the same service-lock hold; `dial` takes it. The
 //! slot is consumed within one lock hold, so sessions cannot interleave.
 
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::{sleep_until, Instant, Sleep};
 use vb_proxy::{Connect, DialStatus, DialTarget};
 
-/// Per-address cap for one dial attempt (TS parity: Node `net.connect` walks
-/// every resolved address instead of stalling on the first). The total dial
-/// cost is bounded by `PER_ADDRESS_DIAL_TIMEOUT × N` resolved addresses (a
-/// dead-first-address stall costs 5 s, not the full 10 s `dial_timeout`);
-/// callers additionally cap each attempt at their own `dial_timeout` budget
-/// via [`per_attempt_timeout`].
+/// Per-attempt cap for one dial in the race (TS parity: Node `net.connect`
+/// walks every resolved address instead of stalling on the first). A hung
+/// attempt must not outlive the caller's overall dial budget: each attempt
+/// is capped at `min(budget, PER_ADDRESS_DIAL_TIMEOUT)` and no attempt is
+/// started once the budget has elapsed, so the whole race is bounded by the
+/// caller's `dial_timeout`.
 pub(crate) const PER_ADDRESS_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Per-attempt cap: never exceed the caller's overall dial budget.
-fn per_attempt_timeout(budget: Duration) -> Duration {
-    budget.min(PER_ADDRESS_DIAL_TIMEOUT)
-}
+/// RFC 8305 §5 "ConnectionAttemptDelay" default: while earlier attempts are
+/// still pending, the next address's dial starts this long after the
+/// previous one began. If every started attempt has already failed the next
+/// one starts immediately (no reason to wait).
+pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 /// Dial outcome delivered to the owning session task: the connected socket
 /// plus any bytes the upstream proxy sent after its `CONNECT` response
@@ -102,35 +114,152 @@ async fn resolve_all(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     Ok(addrs)
 }
 
-/// Try each address sequentially (DNS order) with a per-attempt timeout.
-/// On success returns the connected stream; on all-fail returns an aggregate
-/// describing every attempted address and its outcome (better 502 body than
-/// a single-address error). Split out from [`dial_target`] so tests can feed
-/// a hand-built address list.
-pub(crate) async fn dial_addrs(
-    addrs: &[SocketAddr],
-    per_attempt: Duration,
-) -> Result<TcpStream, String> {
-    let mut attempts = Vec::with_capacity(addrs.len());
-    for addr in addrs {
-        match tokio::time::timeout(per_attempt, TcpStream::connect(*addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => attempts.push(format!("{addr}: {e}")),
-            Err(_) => attempts.push(format!(
-                "{addr}: timed out after {} ms",
-                per_attempt.as_millis()
-            )),
+/// Order addresses for a Happy Eyeballs race per RFC 8305 §5.3: interleave
+/// by family — first IPv6, first IPv4, second IPv6, ... — so a pile of dead
+/// IPv6 replicas never starves a live IPv4. Resolver order is preserved
+/// within each family. Pure so tests can pin the ordering.
+pub(crate) fn race_order(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let family = |v6: bool| -> Vec<SocketAddr> {
+        addrs
+            .iter()
+            .copied()
+            .filter(|a| a.is_ipv6() == v6)
+            .collect()
+    };
+    let (v6, v4) = (family(true), family(false));
+    let mut out = Vec::with_capacity(addrs.len());
+    for i in 0..v6.len().max(v4.len()) {
+        if let Some(a) = v6.get(i) {
+            out.push(*a);
+        }
+        if let Some(a) = v4.get(i) {
+            out.push(*a);
         }
     }
-    Err(format!(
-        "tried {} addresses [{}]",
-        addrs.len(),
-        attempts.join("; ")
-    ))
+    out
 }
 
-/// Direct dial of `host:port`: resolve all addresses, try each with the
-/// per-address cap (bounded by `timeout`). Error messages keep the
+/// One capped dial attempt: `TcpStream::connect` bounded by `per_attempt`,
+/// with the outcome shaped for the aggregate all-fail error.
+async fn dial_one(addr: SocketAddr, per_attempt: Duration) -> Result<TcpStream, String> {
+    match tokio::time::timeout(per_attempt, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("timed out after {} ms", per_attempt.as_millis())),
+    }
+}
+
+/// A boxed in-flight attempt. Boxed (not spawned): the race polls every
+/// pending attempt from a single task via `poll_fn`, so dropping the race
+/// — or returning early on a winner — cancels the losers by drop. No
+/// `futures` dependency needed.
+type Attempt = Pin<Box<dyn Future<Output = Result<TcpStream, String>>>>;
+
+/// Race `addrs` Happy-Eyeballs style (RFC 8305): start the first dial
+/// immediately, then start the next every [`HAPPY_EYEBALLS_DELAY`] while
+/// earlier attempts are still pending (immediately once all started attempts
+/// have failed). First success wins; losing connects are dropped. Each
+/// attempt is capped at `min(budget, PER_ADDRESS_DIAL_TIMEOUT)` and no
+/// attempt starts after `budget`, bounding the total by `budget`. On
+/// all-fail returns an aggregate describing every attempted address (and
+/// any skipped by budget exhaustion). Split out from [`dial_target`] so
+/// tests can feed a hand-built address list.
+pub(crate) async fn dial_addrs(
+    addrs: &[SocketAddr],
+    budget: Duration,
+) -> Result<TcpStream, String> {
+    let order = race_order(addrs);
+    let n = order.len();
+    if n == 0 {
+        return Err("tried 0 addresses []".to_string());
+    }
+    let per_attempt = budget.min(PER_ADDRESS_DIAL_TIMEOUT);
+    // Outcome per race position: Some once the attempt finished; None while
+    // pending or not yet started (None at the end = skipped by budget).
+    let mut outcomes: Vec<Option<String>> = (0..n).map(|_| None).collect();
+    let mut inflight: Vec<(usize, Attempt)> = Vec::new();
+    let mut next_start = 0usize;
+    let race_start = Instant::now();
+
+    loop {
+        // Start every attempt that is due: the first immediately; a later
+        // one when all started attempts have already failed or its stagger
+        // slot has elapsed — but never after the budget.
+        while next_start < n {
+            let elapsed = race_start.elapsed();
+            let due = next_start == 0
+                || inflight.is_empty()
+                || elapsed >= HAPPY_EYEBALLS_DELAY * next_start as u32;
+            if !due || elapsed >= budget {
+                break;
+            }
+            let addr = order[next_start];
+            let cap = per_attempt.min(budget - elapsed);
+            inflight.push((next_start, Box::pin(dial_one(addr, cap))));
+            next_start += 1;
+        }
+        if inflight.is_empty() {
+            // Budget exhausted with addresses never attempted; the
+            // aggregate error below reports them as skipped.
+            break;
+        }
+        // Arm the stagger timer for the next un-started attempt, if any.
+        let mut timer: Option<Pin<Box<Sleep>>> = if next_start < n {
+            Some(Box::pin(sleep_until(
+                race_start + HAPPY_EYEBALLS_DELAY * next_start as u32,
+            )))
+        } else {
+            None
+        };
+        // Wait for the first attempt to finish or the stagger timer to fire.
+        enum Event {
+            Attempt(usize, Result<TcpStream, String>),
+            Timer,
+        }
+        let event = poll_fn(|cx| {
+            for (idx, fut) in inflight.iter_mut() {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Event::Attempt(*idx, res));
+                }
+            }
+            if let Some(t) = timer.as_mut() {
+                if t.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Event::Timer);
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        match event {
+            Event::Timer => continue,
+            Event::Attempt(idx, res) => {
+                inflight.retain(|(i, _)| *i != idx);
+                match res {
+                    // First success wins; dropping `inflight` here aborts
+                    // (cancels) every losing connect.
+                    Ok(stream) => return Ok(stream),
+                    Err(detail) => outcomes[idx] = Some(detail),
+                }
+            }
+        }
+    }
+
+    let mut parts = Vec::with_capacity(n);
+    let mut tried = 0usize;
+    for (i, addr) in order.iter().enumerate() {
+        match outcomes[i].take() {
+            Some(detail) => {
+                tried += 1;
+                parts.push(format!("{addr}: {detail}"));
+            }
+            None => parts.push(format!("{addr}: not attempted (dial budget exhausted)")),
+        }
+    }
+    Err(format!("tried {tried} addresses [{}]", parts.join("; ")))
+}
+
+/// Direct dial of `host:port`: resolve all addresses, race them with the
+/// caller's budget (see [`dial_addrs`]). Error messages keep the
 /// `upstream connect failed:` prefix the 502 body surfaces.
 pub(crate) async fn dial_host_port(
     host: &str,
@@ -140,7 +269,7 @@ pub(crate) async fn dial_host_port(
     let addrs = resolve_all(host, port)
         .await
         .map_err(|detail| format!("upstream connect failed: {host}:{port}: {detail}"))?;
-    dial_addrs(&addrs, per_attempt_timeout(timeout))
+    dial_addrs(&addrs, timeout)
         .await
         .map_err(|detail| format!("upstream connect failed: {host}:{port}: {detail}"))
 }
@@ -148,7 +277,7 @@ pub(crate) async fn dial_host_port(
 /// Real dial for one route: direct connect, or chain through the upstream
 /// proxy with `CONNECT target:port` (+ pre-rendered `Proxy-Authorization`),
 /// validating the 2xx status line and returning trailing payload bytes.
-/// Both routes try every resolved address (see module docs).
+/// Both routes race every resolved address (see module docs).
 pub(crate) async fn dial_target(target: &DialTarget, timeout: Duration) -> DialResult {
     match target {
         DialTarget::Direct { host, port } => {
@@ -168,14 +297,12 @@ pub(crate) async fn dial_target(target: &DialTarget, timeout: Duration) -> DialR
                         upstream.host, upstream.port
                     )
                 })?;
-            let mut stream = dial_addrs(&addrs, per_attempt_timeout(timeout))
-                .await
-                .map_err(|detail| {
-                    format!(
-                        "upstream proxy connect failed: {}:{}: {detail}",
-                        upstream.host, upstream.port
-                    )
-                })?;
+            let mut stream = dial_addrs(&addrs, timeout).await.map_err(|detail| {
+                format!(
+                    "upstream proxy connect failed: {}:{}: {detail}",
+                    upstream.host, upstream.port
+                )
+            })?;
             let mut req = format!(
                 "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
             );
@@ -215,9 +342,15 @@ pub(crate) async fn dial_target(target: &DialTarget, timeout: Duration) -> DialR
                 .unwrap_or("")
                 .to_string();
             let status_ok = status_line.starts_with("HTTP/1.")
-                && status_line.split(' ').nth(1).is_some_and(|s| s.starts_with('2'));
+                && status_line
+                    .split(' ')
+                    .nth(1)
+                    .is_some_and(|s| s.starts_with('2'));
             if !status_ok {
-                return Err(format!("upstream proxy CONNECT failed: {}", status_line.trim()));
+                return Err(format!(
+                    "upstream proxy CONNECT failed: {}",
+                    status_line.trim()
+                ));
             }
             let prefill = buf[head_end..].to_vec();
             Ok((stream, prefill))
@@ -235,9 +368,9 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
-    /// Short per-attempt cap for tests: TEST-NET addresses blackhole, so the
+    /// Short overall budget for tests: TEST-NET addresses blackhole, so the
     /// timeout path (not an instant refusal) is what gets exercised.
-    const TEST_ATTEMPT: Duration = Duration::from_millis(250);
+    const TEST_BUDGET: Duration = Duration::from_millis(250);
 
     /// RFC 5737 TEST-NET-1: guaranteed unroutable, no traffic leaves.
     fn test_net(port: u16) -> SocketAddr {
@@ -245,26 +378,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dial_addrs_falls_back_to_second_address() {
+    async fn dial_addrs_races_dead_first_address() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = listener.local_addr().unwrap();
-        // Dead first address (TEST-NET blackhole) must not sink the dial:
-        // Node's `net.connect` walks all resolved addresses, so we must too.
-        let stream = dial_addrs(&[test_net(80), live], TEST_ATTEMPT)
+        // Dead first address (TEST-NET blackhole) must not sink the dial and
+        // must not cost the full per-attempt cap: the race starts the live
+        // dial after the 250 ms stagger and it wins immediately.
+        let started = std::time::Instant::now();
+        let stream = dial_addrs(&[test_net(80), live], Duration::from_secs(5))
             .await
-            .expect("second address must be dialed after the first stalls");
+            .expect("live address must win the race against the blackholed one");
+        let elapsed = started.elapsed();
         assert_eq!(stream.peer_addr().unwrap(), live);
+        eprintln!("race elapsed: {elapsed:?}");
+        // Sequential fallback would pay the full 5 s per-attempt cap here;
+        // racing pays the 250 ms stagger.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "racing must not pay the 5 s per-attempt cap: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn race_order_interleaves_families() {
+        let v6a: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::2]:80".parse().unwrap();
+        let v4a: SocketAddr = "192.0.2.10:80".parse().unwrap();
+        // RFC 8305 §5.3: first v6, first v4, second v6 — the live v4 is
+        // second, never starved behind the dead v6 pile.
+        assert_eq!(race_order(&[v6a, v6b, v4a]), vec![v6a, v4a, v6b]);
+        // Family interleaving always leads with the first IPv6 (RFC 8305
+        // §5.3 recommendation), resolver order is kept within a family.
+        assert_eq!(race_order(&[v4a, v6a]), vec![v6a, v4a]);
+        assert_eq!(race_order(&[v6b, v6a]), vec![v6b, v6a]);
+        assert_eq!(race_order(&[v4a]), vec![v4a]);
     }
 
     #[tokio::test]
     async fn dial_addrs_all_fail_aggregates_attempts() {
         let dead2 = SocketAddr::from(([192, 0, 2, 2], 80));
-        let err = dial_addrs(&[test_net(80), dead2], TEST_ATTEMPT)
+        let err = dial_addrs(&[test_net(80), dead2], Duration::from_millis(600))
             .await
             .expect_err("all addresses unreachable");
         assert!(err.contains("tried 2 addresses"), "got: {err}");
         assert!(err.contains("192.0.2.1:80"), "got: {err}");
         assert!(err.contains("192.0.2.2:80"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn dial_addrs_budget_exhaustion_marks_unattempted() {
+        // Budget shorter than the stagger × address count: the third
+        // address is never started and the aggregate says so.
+        let b = SocketAddr::from(([192, 0, 2, 2], 80));
+        let c = SocketAddr::from(([192, 0, 2, 3], 80));
+        let err = dial_addrs(&[test_net(80), b, c], Duration::from_millis(300))
+            .await
+            .expect_err("all addresses unreachable");
+        assert!(
+            err.contains("not attempted (dial budget exhausted)"),
+            "got: {err}"
+        );
+        assert!(err.contains("192.0.2.3:80"), "got: {err}");
     }
 
     #[tokio::test]
@@ -288,7 +462,7 @@ mod tests {
             host: "192.0.2.1".to_string(),
             port: 80,
         };
-        let err = dial_target(&target, TEST_ATTEMPT)
+        let err = dial_target(&target, TEST_BUDGET)
             .await
             .expect_err("TEST-NET is unreachable");
         assert!(
