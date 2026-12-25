@@ -1,9 +1,9 @@
 # Host Memory Overcommit: Free Page Reporting (Decision Record)
 
 * **Author:** Nico Thomaier
-* **Status:** Decided — Part 1 implemented 2026-12-25
+* **Status:** Part 1 implemented 2026-12-25; Option B controller in implementation (2026-12-25, Rust-only, default-on)
 * **Date:** 2026-12-25
-* **Related:** `engine-rs/review/REVIEW-2026-12-24.md` (boot-balloon bug `556bede` + controller-gap note `b9b8939`), `sandbox/src/core/arbitration.ts` (overcommit warning), `docs/designs/engine-decoupling-multi-vm.md`
+* **Related:** `engine-rs/review/REVIEW-2026-12-24.md` (boot-balloon bug `556bede` + controller-gap note `b9b8939`), `sandbox/src/core/arbitration.ts` (overcommit warning), `docs/designs/engine-decoupling-multi-vm.md`, `docs/rewrite/oracle-freeze-build-decoupling.md` (Rust-only doctrine)
 
 ## Background
 
@@ -53,21 +53,110 @@ own and regrows instantly when the guest touches the pages again.
   not need, which is the "machines shrink and grow" behavior the user
   remembers from Proxmox-class VMMs, minus the active controller.
 
-### Option B — Host auto-balloon controller (future, not now)
+### Option B — Host auto-balloon controller (chosen, part 2, Rust-only)
 
-A Proxmox-style policy loop: a host-side owner watches host
-`MemAvailable`, inflates idle VMs toward `balloonFloorMb` via each
-worker's QMP when the host runs low, and deflates when pressure eases.
-Guest usage would come from the balloon stats queue
-(`guest-stats-polling-interval` + `guest-stats`, already wired into the
-QMP surface).
+A Proxmox-style policy loop, but **worker-embedded**: every `vb-workerd`
+worker owns its VM's single-client QMP chardev, reads host memory pressure
+in-process, reads the guest's balloon stats, and drives its own balloon.
+No daemon, no new IPC, no new trust surface; the worker already owns the
+only path that can move the balloon.
 
-- True host-level memory manager (can reclaim memory from *many* VMs into
-  the host pool), at the cost of: no central daemon exists by design, so
-  the policy owner + a new worker RPC verb must be designed; classic
-  ballooning plus DEFLATE_ON_OOM can still OOM the guest if the host
-  inflates harder than the guest's true working set; more moving parts
-  than Option A.
+- **Rust-only by product decision** (oracle freeze, `docs/rewrite/oracle-freeze-build-decoupling.md`): the TS oracle does NOT implement this feature; the parity matrix gains a dated appendix.
+- **Default-enabled** per user decision; per-VM bound stays `balloonFloorMb` (target ∈ [floor, memMb]).
+- **Signals:** host pressure = `/proc/meminfo` `MemAvailable/MemTotal`; guest usage = QEMU balloon stats queue (`guest-stats-polling-interval=10` on the device line, read per cycle via `qom-get guest-stats`), cross-checked with `query-balloon` `actual`. **`MemTotal` is dynamic under inflation in this stack** (boot-balloon evidence): guest stats are the usage signal, `actual` is the guest's current total.
+- **Safety:** guest reserve (never reclaim below `used + reserve`), step ≤ `stepMb`/cycle, hysteresis band (no flapping), never inflate without a fresh stats sample, nothing persisted across QEMU restart (balloon resets to full memory).
+- **Companion safety valve:** `deflate-on-oom=on` device property — a cornered guest steals pages back instead of OOM-killing.
+- **Costs/limits:** classic ballooning can still OOM the guest if the guest genuinely needs more than it reports — mitigated by the reserve + step limits; no cross-VM fairness (documented later extension).
+
+#### Shared contract (coordinators' integration API — implement exactly this)
+
+**Config** (new `balloon` block, `vb-config`; guest size / floor come from the spec as today):
+
+```jsonc
+"balloon": { "enabled": true, "pollMs": 15000, "stepMb": 256,
+             "hostLowWatermarkPct": 25, "hostHighWatermarkPct": 10,
+             "guestReserveMb": 256, "logAdjustments": true }
+```
+
+- Defaults as shown; fail-closed validation: object required when present
+  (absent = defaults), unknown keys inside the block = error, wrong types =
+  error, `pollMs`/`stepMb`/`guestReserveMb` must be ≥ 1,
+  `hostLowWatermarkPct` ∈ 1..=100, `hostHighWatermarkPct` ∈ 0..=99 and
+  strictly `low > high` (else error).
+- `enabled: false` → controller task does not start; the device-line
+  properties stay on unconditionally (stats are cheap and diagnostic).
+
+**New crate `vb-balloon`** (pure policy, no IO — workspace member; the
+worker depends on it):
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalloonConfig {
+    pub enabled: bool,
+    pub poll_ms: u64,
+    pub step_mb: u64,
+    pub host_low_watermark_pct: u32,   // pressure ≥ this → give everything back
+    pub host_high_watermark_pct: u32,  // pressure ≤ this → reclaim
+    pub guest_reserve_mb: u64,
+    pub log_adjustments: bool,
+}
+
+pub struct HostSample { pub mem_total_kb: u64, pub mem_available_kb: u64 }
+pub struct GuestSample { pub actual_mb: u64, pub available_mb: u64 } // actual = query-balloon
+
+pub enum BalloonAction { Hold, MoveTo { target_mb: u64 } }
+
+/// Deterministic. `host`/`guest` None → Hold (never inflate blind).
+pub fn next_target(
+    cfg: &BalloonConfig, floor_mb: u64, mem_mb: u64, current_mb: u64,
+    host: Option<&HostSample>, guest: Option<&GuestSample>,
+) -> BalloonAction;
+```
+
+Policy rules (all enforced in the pure function, property-tested):
+1. `host`/`guest` None → Hold. Host read failure and missing/freshness-failed
+   guest stats both enter through this.
+2. `pressure = mem_available / mem_total`.
+3. Desired: `pressure >= low/100` → `mem_mb` (deflate fully); `pressure <=
+   high/100` → `clamp(saturating_sub(actual, available) + reserve, floor, mem_mb)`
+   (used + reserve, never below floor, never above mem); else → `current`
+   (hysteresis band, no cooldown timer — the band + step limit is the
+   anti-flap mechanism).
+4. `stepped = move_towards(current, desired, step_mb)`; return
+   `MoveTo(stepped)` iff `stepped != current`, else `Hold`.
+5. Invariants for property tests: `floor <= target <= mem_mb`; any MoveTo is
+   within `step_mb` of current; while reclaiming, `target >= used + reserve`
+   (modulo the `floor` clamp, which only raises it); monotone rise in
+   pressure never raises the target; bursting/noise stays bounded.
+
+**Device line** (`vb-qemu/src/args.rs`, Rust-only; TS line untouched):
+`virtio-balloon{suffix},id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10`
+→ golden fixture updates at all balloon sites.
+
+**QMP surface** (`vb-qmp-io/src/io.rs`): add `guest_stats(timeout_ms)` —
+`qom-get` on `/machine/peripheral/vb-balloon` property `guest-stats`
+(fallback path `vb-balloon`), returning `(last_update_ms, available_mb)`;
+plus keep `set_balloon`/`query_balloon`. Sample counts as "fresh" iff
+`last_update` within 3 × polling interval and `stat-available` present.
+
+**Controller task** (`vb-workerd`): spawned like `stats_task`, interval
+`pollMs`; per cycle: read host pressure (`/proc/meminfo` on unix;
+`#[cfg(windows)]` → None → Hold with a logged warning — win32 verification
+is banked), `guest_stats()` + `query_balloon` (actual) with bounded retries;
+run `next_target` with `current_mb` = last applied target (initial = `mem_mb`,
+balloon unset at boot); on MoveTo call `set_balloon`; confirm via
+`query-balloon` next cycle (tolerance ≥ 16 MB — QEMU page rounding), log +
+self-heal on mismatch (bounded retries, else Hold). Adjustments logged
+(reason, pressure %, actual, available, target) when `logAdjustments`.
+`floor_mb` = spec `balloonFloorMb`. Host pressure source behind a small
+trait so integration tests inject samples.
+
+**Integration tests** (after the above lands): worker-level with the existing
+fake-QEMU pattern — scripted `qom-get`/`balloon` responses + injected pressure
+samples; assert the `set_balloon` sequence, hold paths (no stats, stale
+stats, host read failure), and task death with the worker. One real scratch-VM
+boot smoke: stats arrive fresh, floor-honoring inflate/deflate round-trip with
+guest MemTotal moving. Disposable scratch only.
 
 ## Decision
 
@@ -78,10 +167,11 @@ the property is on unconditionally; a knob can be added later if a
 workload ever needs it off. Guests keep full `memMb`; host memory
 undercommit improves automatically.
 
-**Part 2 (later, when wanted):** the Option B controller on top, with
+**Part 2 (in implementation, 2026-12-25, Rust-only):** the Option B controller
+per the §Option B spec above — worker-embedded, default-enabled, with
 `balloonFloorMb` honored as its lower bound (this is why the floor stays
-in the spec and the plan structs). The arbitration warning stays until a
-controller exists.
+in the spec and the plan structs). The arbitration warning is revised once
+the controller lands (noted in the review appendix).
 
 ## Implementation
 
