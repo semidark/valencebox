@@ -13,17 +13,28 @@ CLI launch detached workers under that same external runtime, never under
 `VALENCEBOX_NODE` to an absolute Node 24 path if the desktop PATH does not find
 it. No system QEMU fallback is allowed.
 
+Stage QEMU and the guest images first, from the repo root — the build scripts
+write to `stage/` and npm is not part of that flow:
+
+```sh
+bash scripts/build-qemu.sh   # Windows: pwsh scripts/build-qemu.ps1
+bash scripts/build-guest.sh --arch amd64 && bash scripts/build-guest.sh --arch arm64
+```
+
+The electron-builder config and the frozen packaging validators still read
+staged inputs from `sandbox/resources/qemu/<platform>/` and `sandbox/images/`,
+so copy the staged trees there (`stage/resources/qemu/<platform>/` →
+`sandbox/resources/qemu/`, `stage/images/` → `sandbox/images/`) before
+packaging. Then, from `sandbox/`:
+
 ```sh
 npm ci
-npm run build:qemu
-npm run images:all
 npm run build
 npm run package:check
 npm run package:dir
 ```
 
-On Windows, use `npm run build:qemu:win` instead of `build:qemu`. Image builds
-require Docker; images may be built on another host and transferred together
+Image builds require Docker; images may be built on another host and transferred together
 with their matching manifests. This workflow expects already staged inputs:
 packaging itself neither builds QEMU/images nor fetches runtime assets.
 

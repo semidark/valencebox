@@ -156,15 +156,20 @@ configurable per VM (`vb create --mem/--cpus`) or host-wide (`memMb`, `smp`).
 Requires **Node 24 LTS** (`engine-strict` refuses anything else).
 
 ```sh
+# from the repo root: guest images → stage/images/ (Ubuntu Docker guest →
+# disks + kernel + initramfs for both architectures)
+bash scripts/build-guest.sh --arch amd64 && bash scripts/build-guest.sh --arch arm64
+# from sandbox/:
 npm install
-npm run images:all # Ubuntu Docker guest → disks + kernel + initramfs for both architectures
 npm run build    # compile TS → dist/
 npm start        # launch the Electron app (client)
 ```
 
-Image builds require Docker and `qemu-img`; runtime also needs the staged QEMU
-binary and firmware. `npm run images` builds only the host architecture;
-`npm run images:all` builds both. See [docs/build-from-source.md](docs/build-from-source.md)
+Image builds require Docker; runtime also needs the staged QEMU binary and
+firmware (`bash scripts/build-qemu.sh` from the repo root →
+`stage/resources/qemu/<platform>/`). `bash scripts/build-guest.sh` builds only
+the host architecture; run it once per `--arch` target to build both. See
+[docs/build-from-source.md](docs/build-from-source.md)
 for Apple Silicon build prerequisites and QEMU staging instructions.
 
 ### Local directory packages (P0)
@@ -203,7 +208,7 @@ do not establish crash-safe or mount-loss-safe synchronization.
 
 **Never synced** (any depth): `node_modules`, `.git`, `.DS_Store`,
 `lost+found`. Run `npm install` inside the guest instead. Override workspace
-disk size: `WORKSPACE_MB=<n> npm run images`.
+disk size: `WORKSPACE_MB=<n> bash scripts/build-guest.sh`.
 
 ## Egress proxy configuration
 

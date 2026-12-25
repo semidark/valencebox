@@ -42,11 +42,12 @@ inserted once certificates exist (win: package → sign → regenerate
 
 ### What CI does (5 jobs)
 
-- **images** (ubuntu-24.04): `npm run images:all` builds both guest arch sets
-  (amd64 native docker, arm64 via buildx emulation), tars the allowlisted
-  files only (`root*.qcow2`, `vmlinuz*.bin`, `initramfs*.bin`,
-  `base-manifest*.json` — never `workspace*.qcow2` or `vm-debug*` keys) and
-  uploads a short-lived artifact.
+- **images** (ubuntu-24.04): `bash scripts/build-guest.sh --arch amd64 &&
+  bash scripts/build-guest.sh --arch arm64` builds both guest arch sets
+  (amd64 native docker, arm64 via buildx emulation; output `stage/images/`),
+  tars the allowlisted files only (`root*.qcow2`, `vmlinuz*.bin`,
+  `initramfs*.bin`, `base-manifest*.json` — never `workspace*.qcow2` or
+  `vm-debug*` keys) and uploads a short-lived artifact.
 - **linux-x64 / win-x64 / mac-arm64**: each native leg stages the images,
   builds QEMU from the pinned source **natively** (docker on Linux, MSYS2
   UCRT64 on Windows, Homebrew on macOS — cross-host packaging is impossible
@@ -120,8 +121,8 @@ installation to make packaged SSH "work". See `sandbox/docs/packaging.md`
 
 | Leg | Typical failure | Meaning / first move |
 |---|---|---|
-| images | docker/buildx error during `images:all` | Usually the arm64 emulation step; re-run once, then inspect `build-guest.sh` output |
-| linux-x64 | `build:qemu` docker build | Network/hash issue against `scripts/qemu.sha256`, or docker image pull failure |
+| images | docker/buildx error during `build-guest.sh` | Usually the arm64 emulation step; re-run once, then inspect `build-guest.sh` output |
+| linux-x64 | `build-qemu.sh` docker build | Network/hash issue against `scripts/qemu.sha256`, or docker image pull failure |
 | win-x64 | pacman / MSYS2 step | Let `setup-msys2` + the ps1's own sync re-run; do not pre-touch `C:\msys64` |
 | mac-arm64 | brew dependency step | `build-qemu.sh` auto-installs brew deps; a transient brew/network failure is the usual cause |
 | any leg | `package:check` / `package:verify` / smoke | A real fail-closed gate: staged inputs or the package are wrong — fix the inputs, do not bypass the validator |

@@ -19,7 +19,8 @@ of hiding them; fail-closed surprises are findings, not failures of the gate.
   (or clone the repo and check out that branch). If a checkout already exists on
   this Windows side (e.g. `~/Projects/valencebox`), fetch + checkout instead of
   copying from the Linux side.
-- Everything needed is inside `sandbox/`. Do all work from `sandbox/`.
+- Most work runs from `sandbox/`; the QEMU build (Environment below) runs from
+  the repo root.
 - **No signing, no commits, no installs beyond what the steps require, no
   source edits** — report defects with file:line instead.
 
@@ -31,8 +32,8 @@ of hiding them; fail-closed surprises are findings, not failures of the gate.
   nodejs.org or `winget install OpenJS.NodeJS.LTS`. Verify `node -v` is 24.x.
   Older system Node is not sufficient.
 - The win32 QEMU tree is **not staged anywhere** (verified on both other hosts —
-  `sandbox/resources/qemu/win32/` is empty). It MUST be built here:
-  `npm run build:qemu:win` runs `scripts/build-qemu.ps1` (MSYS2 toolchain —
+  `stage/resources/qemu/win32/` is empty). It MUST be built here:
+  `pwsh scripts/build-qemu.ps1` from the repo root (MSYS2 toolchain —
   follow the script's prerequisites; pins in `scripts/qemu.version` +
   `scripts/qemu.sha256`, produces `MANIFEST.json`). This is the long step; run
   it first and in the background if possible.
@@ -41,11 +42,11 @@ of hiding them; fail-closed surprises are findings, not failures of the gate.
   (and for dev-tree boot tests additionally `workspace.qcow2` + `vm-debug` +
   `vm-debug.pub`). Sources, in order:
   1. An existing copy on this Windows boot (same paths as the Linux side:
-     `C:\Users\<you>\Projects\valencebox\sandbox\images\` or wherever a checkout
+     `C:\Users\<you>\Projects\valencebox\stage\images\` or wherever a checkout
      lives).
   2. A shared/accessible volume that can reach the Linux side's
-     `~/Projects/valencebox/sandbox/images/`.
-  3. `scp`/`rsync` from `semidark@titan.lan:/home/semidark/Projects/valencebox/sandbox/images/`
+     `~/Projects/valencebox/stage/images/`.
+  3. `scp`/`rsync` from `semidark@titan.lan:/home/semidark/Projects/valencebox/stage/images/`
      (the Linux side of THIS machine — reachable over the LAN by IP).
 - Docker is at `/usr/bin/docker` on the Linux side (v29) if a rebuild ever
   becomes unavoidable — but copying is preferred.
@@ -57,10 +58,13 @@ of hiding them; fail-closed surprises are findings, not failures of the gate.
      script on the Linux side. On Windows the win packager may need that
      script; if `npm ci` fails because of it, say so explicitly (do not force
      scripts blindly without reporting).
-2. `npm run build:qemu:win` — expect a populated
-   `sandbox/resources/qemu/win32/` (MANIFEST.json, `qemu-system-x86_64.exe`,
-   `qemu-img.exe`, `pc-bios/`, UCRT DLLs).
-3. Copy the x86-64 guest images into `sandbox/images/` (the 4 files above).
+2. `pwsh scripts/build-qemu.ps1` (repo root) — expect a populated
+   `stage/resources/qemu/win32/` (MANIFEST.json, `qemu-system-x86_64.exe`,
+   `qemu-img.exe`, `pc-bios/`, UCRT DLLs). Copy it to
+   `sandbox/resources/qemu/win32/` — the frozen packaging validators read
+   their staged inputs from `sandbox/`.
+3. Copy the x86-64 guest images into `sandbox/images/` (the 4 files above;
+   same rule — frozen packaging input path).
 4. `npm run build` (tsc + copy-renderer) — must pass.
 5. `npm run package:check` — expect `check-package-assets OK — target
    win32/x86_64` (this validates the staged tree including PE format of every
