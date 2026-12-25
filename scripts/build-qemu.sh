@@ -14,7 +14,7 @@
 #   ./scripts/build-qemu.sh              # build for the current host platform
 #   ./scripts/build-qemu.sh linux        # build for a specific platform
 #
-# Output goes to sandbox/resources/qemu/<platform>/ (qemu-system-*, qemu-img,
+# Output goes to stage/resources/qemu/<platform>/ (qemu-system-*, qemu-img,
 # pc-bios/, MANIFEST.json).
 #
 # Builds are cached in build/qemu/ at repo root. Re-run to rebuild
@@ -22,7 +22,7 @@
 
 set -e
 # Resolve the script dir BEFORE cd, so a relative $0 (e.g. `bash
-# ../scripts/build-qemu.sh` from sandbox/) is evaluated against the caller's
+# ../scripts/build-qemu.sh` from any directory) is evaluated against the caller's
 # directory, not the repo root.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "${SCRIPT_DIR}/.."
@@ -38,7 +38,7 @@ QEMU_TARBALL="qemu-${QEMU_VERSION}.tar.xz"
 QEMU_URL="https://download.qemu.org/${QEMU_TARBALL}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 BUILD_DIR="build/qemu"
-RESOURCE_DIR="sandbox/resources/qemu"
+RESOURCE_DIR="stage/resources/qemu"
 
 # Default target list matches what selectGuest() can auto-select: x86_64 on
 # every host (Linux ARM64 still runs x86_64 guests until selectGuest learns
@@ -423,10 +423,10 @@ build_darwin() {
 
     # ── Ad-hoc sign (install_name_tool invalidates code signatures on Apple Silicon) ──
     # Use HVF entitlement so qemu-system-aarch64 can use -accel hvf in dev mode.
-    # The entitlement plist is checked into the repo at sandbox/resources/qemu/.
+    # The entitlement plist is checked into the repo next to this script.
     echo "  signing..."
     local entitlements
-    entitlements="${SCRIPT_DIR}/../sandbox/resources/qemu/hvf-entitlement.plist"
+    entitlements="${SCRIPT_DIR}/hvf-entitlement.plist"
     for bin in "${out_dir}"/qemu-system-* "${out_dir}/qemu-img"; do
         [ -f "$bin" ] || continue
         if [ "$(basename "$bin")" = "qemu-system-aarch64" ] || [ "$(basename "$bin")" = "qemu-system-aarch64-unsigned" ]; then

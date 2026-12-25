@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the Ubuntu guest rootfs for QEMU direct kernel boot.
 # Supports x86-64 (default) and arm64 (--arch arm64) targets.
-# Output: root.qcow2, vmlinuz.bin, initramfs.bin, workspace.qcow2
+# Output (stage/images/): root.qcow2, vmlinuz.bin, initramfs.bin, workspace.qcow2
 # On arm64: root-arm64.qcow2, vmlinuz-arm64.bin, initramfs-arm64.bin, workspace-arm64.qcow2
 #
 # Host requirements: Docker only. Everything after `docker export` runs inside
@@ -62,7 +62,7 @@ if [ "$ARCH" != "amd64" ]; then
   docker run --privileged --rm tonistiigi/binfmt --install "$ARCH" 2>/dev/null || true
 fi
 
-mkdir -p images
+mkdir -p stage/images
 
 # Root image size: at least 25 GiB for growth (qcow2 is sparse — the virtual
 # ceiling costs nothing on the host until written). 5 GiB ran out as soon as
@@ -91,13 +91,13 @@ docker rm -f sandbox-export-"$ARCH" >/dev/null 2>&1 || true
 docker create --platform="$PLATFORM_FLAG" --name sandbox-export-"$ARCH" \
   $( [ "$ARCH" = "arm64" ] && echo "sandbox-guest-arm64" || echo "sandbox-guest" ) \
   >/dev/null
-docker export sandbox-export-"$ARCH" -o images/rootfs"$SUFFIX".tar
+docker export sandbox-export-"$ARCH" -o stage/images/rootfs"$SUFFIX".tar
 docker rm sandbox-export-"$ARCH" >/dev/null
 
 # Generate vm-debug SSH keypair (public key is injected into the guest by the
-# pipeline below). The private key stays in images/ for host-side SSH access.
-if [ ! -f images/vm-debug ]; then
-  ssh-keygen -t ed25519 -f images/vm-debug -N '' -q -C 'vm-debug@valencebox'
+# pipeline below). The private key stays in stage/images/ for host-side SSH access.
+if [ ! -f stage/images/vm-debug ]; then
+  ssh-keygen -t ed25519 -f stage/images/vm-debug -N '' -q -C 'vm-debug@valencebox'
 fi
 
 # ---- rootfs → qcow2 pipeline, entirely inside one container ----
@@ -109,7 +109,7 @@ fi
 # never destroy the previously good images (spike F2 destructive-order fix).
 # pwd -W: Git Bash prints Windows-style paths that Docker Desktop needs;
 # plain pwd is correct everywhere else.
-IMAGES_MOUNT="$(cd images && { pwd -W 2>/dev/null || pwd; })"
+IMAGES_MOUNT="$(cd stage/images && { pwd -W 2>/dev/null || pwd; })"
 echo "==> building root${SUFFIX}.qcow2 + workspace${SUFFIX}.qcow2 (container pipeline)"
 docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
   -v "$IMAGES_MOUNT:/images" \
@@ -178,10 +178,10 @@ sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
   else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
-H_ROOT=$(sha256_of "images/root${SUFFIX}.qcow2")
-H_VML=$(sha256_of "images/vmlinuz${SUFFIX}.bin")
-H_INIT=$(sha256_of "images/initramfs${SUFFIX}.bin")
-cat > "images/base-manifest${SUFFIX}.json" <<EOF
+H_ROOT=$(sha256_of "stage/images/root${SUFFIX}.qcow2")
+H_VML=$(sha256_of "stage/images/vmlinuz${SUFFIX}.bin")
+H_INIT=$(sha256_of "stage/images/initramfs${SUFFIX}.bin")
+cat > "stage/images/base-manifest${SUFFIX}.json" <<EOF
 {
   "schemaVersion": 1,
   "version": "$GUEST_VERSION",
@@ -194,7 +194,7 @@ cat > "images/base-manifest${SUFFIX}.json" <<EOF
 }
 EOF
 
-rm -f "images/rootfs${SUFFIX}.tar"
+rm -f "stage/images/rootfs${SUFFIX}.tar"
 
 echo "==> done"
-ls -lh images/ | grep -- "${SUFFIX}" || ls -lh images/
+ls -lh stage/images/ | grep -- "${SUFFIX}" || ls -lh stage/images/
