@@ -1,6 +1,6 @@
 //! [`SyncPolicy`]: the never-synced exclusion model for workspace sync.
 //!
-//! Oracle: `sandbox/guest/usr/local/libexec/workspace-sync.sh` passes the
+//! Oracle: `guest/usr/local/libexec/workspace-sync.sh` passes the
 //! following to unison:
 //!
 //! ```text

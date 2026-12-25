@@ -25,7 +25,7 @@
 //!   the source stack (node + express + nephele) would decode chunked
 //!   transparently, but the frozen guest never sends it (davfs2 is configured
 //!   `use_expect100 0` and PUTs with `Content-Length` — see
-//!   `sandbox/guest/Dockerfile`), and chunked framing is unimplemented here.
+//!   `guest/Dockerfile`), and chunked framing is unimplemented here.
 //!   This is a documented deviation, fail-closed at 400, until the M4
 //!   service layer implements chunked bodies.
 //! - `Expect: 100-continue` is carried as an ordinary header (the frozen

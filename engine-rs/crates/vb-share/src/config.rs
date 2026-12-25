@@ -11,7 +11,7 @@
 //!   `"ValenceBox Workspace"`, `digest: false`.
 //! - The adapter is pinned `{ properties: "disallow", locks: "disallow" }`,
 //!   i.e. the nephele default for both; no DAV lock or property management is
-//!   ever advertised. `sandbox/guest/Dockerfile`'s davfs2 config confirms the
+//!   ever advertised. `guest/Dockerfile`'s davfs2 config confirms the
 //!   guest side: `use_locks 0`, `use_expect100 0`.
 use std::fmt;
 

@@ -8,7 +8,7 @@
 //! traffic in `vb-egress-io`, WebDAV share traffic in `vb-share-http` —
 //! so vb-workerd only has to wire services in, not speak the mux protocol.
 //!
-//! # Targets (exact names from `sandbox/guest/guest-mux/src/main.rs`)
+//! # Targets (exact names from `guest/guest-mux/src/main.rs`)
 //!
 //! | Target | Direction | Handling |
 //! | --- | --- | --- |

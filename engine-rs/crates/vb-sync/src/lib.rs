@@ -38,7 +38,7 @@
 //! - `sandbox/src/core/workspace.ts` — `resolveWorkspaceDir` precedence
 //!   (config wins, no env fallback) and `cleanupRuntimeDir` retention of
 //!   workspace dirs;
-//! - `sandbox/guest/usr/local/libexec/workspace-sync.sh` — the heartbeat,
+//! - `guest/usr/local/libexec/workspace-sync.sh` — the heartbeat,
 //!   the unison invocation and its `-ignore` list, stale-mount detection;
 //! - `docs/rewrite/ARCHITECTURE.md` §6 — canonicality, durability, and the
 //!   data-preservation gate;

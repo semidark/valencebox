@@ -52,7 +52,7 @@ fn scratch(tag: &str) -> PathBuf {
 /// themselves when the staged tree is absent.
 fn staged_qemu_img() -> Option<PathBuf> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../sandbox/resources/qemu/linux/qemu-img");
+        .join("../../../stage/resources/qemu/linux/qemu-img");
     p.exists().then(|| std::fs::canonicalize(&p).unwrap())
 }
 
