@@ -19,7 +19,8 @@ use vb_model::json::Value;
 
 /// Oracle `validateNetworkConfig(cfg)`: throws when the configuration cannot
 /// be honored — the VM refuses to start. Check order matches the oracle:
-/// dropped knobs → balloonMinMb → portForwards → upstreamProxy →
+/// dropped knobs → balloonMinMb → balloon block (Rust-only addition, no
+/// oracle counterpart) → portForwards → upstreamProxy →
 /// upstreamNoProxy (an earlier failure masks later ones).
 pub fn validate_network_config(cfg: &Value) -> Result<(), ConfigError> {
     // `cfg.egress ?? {}` — absent/null egress is the empty object. A
@@ -52,6 +53,11 @@ pub fn validate_network_config(cfg: &Value) -> Result<(), ConfigError> {
             stringify_opt(cfg.get("balloonMinMb"))
         )));
     }
+
+    // 2b. `balloon` controller block (Rust-only, design Option B): a
+    // mangled block must refuse VM start through this same fail-closed
+    // entry point, exactly like the checks above.
+    crate::balloon::validate_balloon(cfg)?;
 
     // 3. Port forwards. (`cfg.portForwards ?? []`; the loader already
     // rejects a non-array, so only a real array is iterated here.)

@@ -15,6 +15,8 @@
 //!     (`--config` flag > `VALENCEBOX_CONFIG` env > statedir default).
 //!   - [`validate`]: fail-closed network-config validation (dropped knobs,
 //!     balloon rename, UDP forwards, port ranges, forward names).
+//!   - [`balloon`]: `balloon` controller-block parsing + fail-closed
+//!     validation (Rust-only Option B feature; no oracle counterpart).
 //!   - [`upstream`]: upstream proxy chaining (`parseUpstreamProxy` WHATWG-URL
 //!     subset, `parseUpstreamNoProxy`, `matchesUpstreamNoProxy`).
 //!   - [`defaults`]: HostConfig resolution + defaults.
@@ -24,6 +26,7 @@
 //! Exact oracle error texts are the contract; documented divergences (WHATWG
 //! URL subset, TypeError→ConfigError, V8 wording) are listed per module.
 
+pub mod balloon;
 pub mod defaults;
 pub mod error;
 pub mod ip;
@@ -33,4 +36,5 @@ pub mod load;
 pub mod upstream;
 pub mod validate;
 
+pub use balloon::{resolve_balloon, validate_balloon};
 pub use error::{ConfigError, ConfigLoadError};

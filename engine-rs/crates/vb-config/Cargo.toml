@@ -12,7 +12,9 @@
 # Pure string→value mapping only: no fs/env access — loading is expressed
 # through injected-contents seams for a later adapter.
 #
-# One direct dependency: vb-model (path) — its dependency-free JSON parser.
+# Two direct dependencies: vb-model (path) — its dependency-free JSON parser —
+# and vb-balloon (path) — the pure Option B policy types the `balloon` block
+# resolves into (Rust-only feature; see src/balloon.rs).
 # No third-party crates, no I/O beyond the fail-closed file-loading contract
 # (read-only; missing file = empty config).
 [package]
@@ -27,3 +29,4 @@ workspace = true
 
 [dependencies]
 vb-model = { path = "../vb-model" }
+vb-balloon = { path = "../vb-balloon" }

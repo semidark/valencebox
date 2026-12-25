@@ -19,6 +19,7 @@
 
 use crate::error::ConfigError;
 use crate::js::stringify;
+use vb_balloon::BalloonConfig;
 use vb_model::json::Value;
 
 /// HostConfig schema version (oracle: `HOST_CONFIG_VERSION`).
@@ -33,6 +34,23 @@ pub const DEFAULT_STOP_GRACE_MS: u64 = 120_000;
 pub const DEFAULT_MEM_MB: f64 = 4096.0;
 /// Default guest vCPUs (oracle: `cfg.smp ?? 2`).
 pub const DEFAULT_SMP: f64 = 2.0;
+
+/// Contract defaults for the `balloon` controller block
+/// (`docs/designs/host-memory-overcommit-ballooning.md` §Option B → "Shared
+/// contract"). Rust-only feature — the TS oracle has no counterpart, so this
+/// is the single source of the "Defaults as shown" values (default-ON per
+/// product decision).
+pub fn default_balloon_config() -> BalloonConfig {
+    BalloonConfig {
+        enabled: true,
+        poll_ms: 15_000,
+        step_mb: 256,
+        host_low_watermark_pct: 25,
+        host_high_watermark_pct: 10,
+        guest_reserve_mb: 256,
+        log_adjustments: true,
+    }
+}
 
 /// Oracle `resolveStopGraceMs(cfg)`: fail-closed knob resolution — must be
 /// an integer in 1000–600000 ms, or the error is thrown (a nonsensical value

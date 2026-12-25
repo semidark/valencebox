@@ -778,6 +778,7 @@ dependencies = [
 name = "vb-config"
 version = "0.0.0"
 dependencies = [
+ "vb-balloon",
  "vb-model",
 ]
 
