@@ -71,7 +71,7 @@ pub struct HostSample {
 
 /// One guest sample: `actual_mb` is `query-balloon` `actual` (the memory the
 /// guest currently keeps, i.e. the live balloon target), `available_mb` is the
-/// balloon stats `stat-available` in MB.
+/// balloon stats `stats.stat-available-memory` (bytes) converted to MB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestSample {
     pub actual_mb: u64,

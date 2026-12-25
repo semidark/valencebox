@@ -13,7 +13,7 @@
 //! 2. `guest_stats()` (`qom-get guest-stats`, primary path
 //!    `/machine/peripheral/vb-balloon`, fallback `vb-balloon`) — a sample is
 //!    only usable when fresh (last update within `3 × poll_ms`,
-//!    [`GuestStats::is_fresh`]) and carries `stat-available`;
+//!    [`GuestStats::is_fresh`]) and carries `stats.stat-available-memory`;
 //! 3. `query_balloon` — the guest RAM QEMU currently leaves it;
 //! 4. `vb_balloon::next_target(cfg, floor, mem, current, host, guest)` with
 //!    `current` = the last applied target (initial: the spec `memMb`, the
