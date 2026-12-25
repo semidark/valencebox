@@ -140,8 +140,16 @@ Policy rules (all enforced in the pure function, property-tested):
 **QMP surface** (`vb-qmp-io/src/io.rs`): add `guest_stats(timeout_ms)` —
 `qom-get` on `/machine/peripheral/vb-balloon` property `guest-stats`
 (fallback path `vb-balloon`), returning `(last_update_ms, available_mb)`;
-plus keep `set_balloon`/`query_balloon`. Sample counts as "fresh" iff
-`last_update` within 3 × polling interval and `stat-available` present.
+plus keep `set_balloon`/`query_balloon`. Real QEMU reply shape
+(`docs/interop/virtio-balloon-stats.rst` at the pinned QEMU): top-level
+`last-update` — host wall-clock **seconds** since the epoch, 0 while the
+guest has never polled (multiply by 1000 for the ms-based freshness math) —
+and the stat keys nested under `stats`, whose `stat-available-memory` value
+is in **bytes** (→ whole MB, floor). (An earlier draft of this contract
+named top-level `stat-last-update`/`stat-available` in KiB — wrong: no QEMU
+version emits those names, and the parser built from it failed every cycle
+against real QEMU.) Sample counts as "fresh" iff `last-update` within
+3 × polling interval and `stats.stat-available-memory` present.
 
 **Controller task** (`vb-workerd`): spawned like `stats_task`, interval
 `pollMs`; per cycle: read host pressure (`/proc/meminfo` on unix;

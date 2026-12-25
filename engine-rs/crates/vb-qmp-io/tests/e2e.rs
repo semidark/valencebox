@@ -102,7 +102,11 @@ fn reply_for(line: &str, qom: &Mutex<QomPolicy>) -> String {
                 QomPolicy::Fallback => guest_stats_ok(id),
                 QomPolicy::BothError => guest_stats_device_missing(id, path),
                 QomPolicy::MalformedPrimary if primary => {
-                    format!(r#"{{"return":{{"stat-last-update":1}},"id":"{id}"}}"#)
+                    // Real-schema reply that lacks the one stat key the
+                    // controller reads (nested dict present, key absent).
+                    format!(
+                        r#"{{"return":{{"last-update":1475399199,"stats":{{"stat-free-memory":1,"stat-total-memory":2}}}},"id":"{id}"}}"#
+                    )
                 }
                 QomPolicy::MalformedPrimary => guest_stats_ok(id),
             }
@@ -115,10 +119,16 @@ fn reply_for(line: &str, qom: &Mutex<QomPolicy>) -> String {
     }
 }
 
-/// A full `guest-stats` reply: `stat-available` 3221225472 bytes = 3072 MB,
-/// `stat-last-update` a fixed wall-clock timestamp.
+/// A full `guest-stats` reply in the real QEMU schema
+/// (`docs/interop/virtio-balloon-stats.rst`): top-level `last-update` in
+/// host wall-clock seconds, stat keys nested under `stats` with values in
+/// bytes — `stat-available-memory` 3221225472 bytes = 3072 MB. The extra
+/// stat keys mirror what a real guest reports and must not disturb the
+/// decode.
 fn guest_stats_ok(id: String) -> String {
-    format!(r#"{{"return":{{"stat-available":3221225472,"stat-last-update":1475399199738}},"id":"{id}"}}"#)
+    format!(
+        r#"{{"return":{{"last-update":1475399199,"stats":{{"stat-swap-in":0,"stat-free-memory":2147483648,"stat-total-memory":4294967296,"stat-available-memory":3221225472,"stat-disk-caches":536870912}}}},"id":"{id}"}}"#
+    )
 }
 
 /// A QMP error reply for a missing qom-get device path.
@@ -138,8 +148,8 @@ enum QomPolicy {
     Fallback,
     /// Both paths error.
     BothError,
-    /// The primary path answers malformed (missing `stat-available`), the
-    /// fallback answers.
+    /// The primary path answers malformed (nested `stats` dict without
+    /// `stat-available-memory`), the fallback answers.
     MalformedPrimary,
 }
 
@@ -372,7 +382,7 @@ fn guest_stats_reads_the_primary_device_path() {
     let stats = rt.block_on(io.guest_stats(2_000)).expect("guest stats");
     assert_eq!(
         stats,
-        vb_qmp_io::GuestStats { last_update_ms: 1_475_399_199_738, available_mb: 3072 }
+        vb_qmp_io::GuestStats { last_update_ms: 1_475_399_199_000, available_mb: 3072 }
     );
 
     rt.block_on(io.shutdown());
@@ -400,7 +410,7 @@ fn guest_stats_falls_back_to_the_bare_device_id() {
     let (rt, io, _ev_rx, _final_rx) = spawn_connected(port);
 
     let stats = rt.block_on(io.guest_stats(2_000)).expect("fallback guest stats");
-    assert_eq!(stats.last_update_ms, 1_475_399_199_738);
+    assert_eq!(stats.last_update_ms, 1_475_399_199_000);
     assert_eq!(stats.available_mb, 3072);
 
     rt.block_on(io.shutdown());
@@ -435,9 +445,10 @@ fn guest_stats_retries_the_fallback_on_a_malformed_primary_reply() {
     let (port, lines) = spawn_peer_with(false, QomPolicy::MalformedPrimary);
     let (rt, io, _ev_rx, _final_rx) = spawn_connected(port);
 
-    // The primary reply lacked `stat-available`; the fallback path supplies
-    // a complete dict (the "stat-available present" half of the freshness
-    // rule is enforced during decode, option B "QMP surface").
+    // The primary reply's nested `stats` dict lacked
+    // `stat-available-memory`; the fallback path supplies a complete dict
+    // (the "stats.stat-available-memory present" half of the freshness rule
+    // is enforced during decode, option B "QMP surface").
     let stats = rt.block_on(io.guest_stats(2_000)).expect("fallback after malformed primary");
     assert_eq!(stats.available_mb, 3072);
 

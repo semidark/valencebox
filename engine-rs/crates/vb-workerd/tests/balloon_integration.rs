@@ -61,9 +61,9 @@ const EASE_PCT: u64 = 90; // ≥ low watermark (25) → deflate fully
 /// How the fake answers `qom-get guest-stats`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatsMode {
-    /// Full dict, `stat-last-update` stamped at reply time (always fresh).
+    /// Full dict, `last-update` stamped at reply time (always fresh).
     Ok,
-    /// Full dict, `stat-last-update` one hour old (always stale).
+    /// Full dict, `last-update` one hour old (always stale).
     Stale,
     /// Both device paths error (no stats at all).
     Error,
@@ -182,8 +182,8 @@ impl FakeQemu {
                 StatsMode::Error => format!(
                     r#"{{"error":{{"class":"DeviceNotFound","desc":"Device 'vb-balloon' not found"}},"id":"{id}"}}"#
                 ),
-                StatsMode::Ok => self.stats_reply(&id, now_ms()),
-                StatsMode::Stale => self.stats_reply(&id, now_ms().saturating_sub(3_600_000)),
+                StatsMode::Ok => self.stats_reply(&id, now_s_ceil()),
+                StatsMode::Stale => self.stats_reply(&id, now_s_ceil().saturating_sub(3_600)),
             },
             "query-balloon" => {
                 let mb = match (
@@ -213,11 +213,16 @@ impl FakeQemu {
         reply
     }
 
-    fn stats_reply(&self, id: &str, last_update_ms: u64) -> String {
+    fn stats_reply(&self, id: &str, last_update_s: u64) -> String {
+        // Real QEMU schema (virtio-balloon-stats.rst): `last-update` is
+        // host wall-clock SECONDS and the stat keys are nested under
+        // `stats`, values in bytes.
         format!(
-            r#"{{"return":{{"stat-available":{},"stat-last-update":{}}},"id":"{id}"}}"#,
+            r#"{{"return":{{"last-update":{last_update_s},"stats":{{"stat-swap-in":0,"stat-free-memory":{},"stat-total-memory":{},"stat-available-memory":{},"stat-disk-caches":{}}}}},"id":"{id}"}}"#,
             GUEST_AVAIL_MB * MIB,
-            last_update_ms
+            MEM_MB * MIB,
+            GUEST_AVAIL_MB * MIB,
+            128 * MIB,
         )
     }
 
@@ -270,6 +275,14 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Wall-clock seconds, rounded up: `last-update` is whole seconds, and the
+/// test poll (25 ms) is far below the second boundary — rounding up keeps a
+/// "fresh" sample at-or-after the controller's own clock despite the
+/// seconds truncation (a floored stamp would read up to 999 ms stale).
+fn now_s_ceil() -> u64 {
+    now_ms().div_ceil(1000)
 }
 
 /// Injectable host pressure (design §Option B: "Host pressure source behind a
@@ -533,7 +546,12 @@ fn missing_guest_stats_holds_without_balloon_calls() {
         cfg(true),
         ScriptedPressure::new(&peer, &h.log, |_, _| Some(host(RECLAIM_PCT))),
     );
-    h.wait_for("4 stats-less cycles", || peer.count_lines("qom-get") >= 8);
+    // Wait on the asserted condition itself: the peer records the qom-get
+    // line before it replies, so a line-count wait can return before the
+    // controller has logged the cycle that produced it (pre-existing flake).
+    h.wait_for("4 stats-less cycles", || {
+        h.log_count("guest stats unavailable") >= 4
+    });
     assert!(
         peer.moves().is_empty(),
         "no balloon call without guest stats"

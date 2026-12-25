@@ -189,7 +189,7 @@ pub enum IoError {
     Qmp(String),
     /// The settled reply's `return` was missing or not the expected shape
     /// (e.g. `query-balloon` without `actual`, or `guest-stats` without
-    /// `stat-last-update`/`stat-available`).
+    /// `last-update`/`stats.stat-available-memory`).
     Malformed(&'static str),
 }
 
@@ -211,19 +211,21 @@ impl std::error::Error for IoError {}
 /// poll and the free-memory figure the guest reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestStats {
-    /// `stat-last-update`: wall-clock ms of the most recent guest poll
-    /// (`guest-stats-polling-interval` on the device line drives it).
+    /// `last-update` (host wall-clock **seconds** of the most recent guest
+    /// poll — `guest-stats-polling-interval` on the device line drives it)
+    /// converted to ms at decode.
     pub last_update_ms: u64,
-    /// `stat-available` (bytes) converted to whole MB (floor).
+    /// `stats.stat-available-memory` (bytes) converted to whole MB (floor).
     pub available_mb: u64,
 }
 
 impl GuestStats {
     /// The freshness rule (design §Option B "QMP surface"): a sample is
     /// usable iff its stats poll happened within `3 × poll_ms` of `now_ms`
-    /// (both wall-clock). The second half of the rule — `stat-available`
-    /// must be present — holds by construction: [`QmpIo::guest_stats`] only
-    /// resolves samples whose payload carried both fields.
+    /// (both wall-clock). The second half of the rule —
+    /// `stats.stat-available-memory` must be present — holds by construction:
+    /// [`QmpIo::guest_stats`] only resolves samples whose payload carried
+    /// both fields.
     ///
     /// `last_update_ms == 0` (the device never completed a poll) or a
     /// zero/absent polling interval are always stale.
@@ -421,11 +423,12 @@ impl QmpIo {
     /// the first path errors or the reply lacks the expected fields.
     ///
     /// Resolves with the `(last_update_ms, available_mb)` pair — the stats
-    /// poll's wall-clock timestamp and `stat-available` (bytes → whole MB,
-    /// floor). Recency is the caller's decision via
-    /// [`GuestStats::is_fresh`] (fresh iff `last_update` within `3 ×` the
-    /// controller's poll interval); presence of both fields is enforced here
-    /// — a reply without `stat-last-update`/`stat-available` resolves
+    /// poll's wall-clock timestamp (`last-update`, host seconds → ms) and
+    /// `stats.stat-available-memory` (bytes → whole MB, floor). Recency is
+    /// the caller's decision via [`GuestStats::is_fresh`] (fresh iff
+    /// `last-update` within `3 ×` the controller's poll interval); presence
+    /// of both fields is enforced here — a reply without
+    /// `last-update`/`stats.stat-available-memory` resolves
     /// [`IoError::Malformed`].
     pub async fn guest_stats(&self, timeout_ms: u64) -> Result<GuestStats, IoError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -796,7 +799,7 @@ fn settle_pending(
                     }
                     None => {
                         let _ = reply.send(Err(IoError::Malformed(
-                            "guest-stats: reply missing stat-last-update/stat-available",
+                            "guest-stats: reply missing last-update/stats.stat-available-memory",
                         )));
                     }
                 },
@@ -845,22 +848,31 @@ fn balloon_actual_mb(ret: &Value) -> Option<u64> {
     balloon_actual_bytes(ret).map(bytes_to_mb)
 }
 
-/// Decode a settled `qom-get guest-stats` `return` dict: `stat-last-update`
-/// (wall-clock ms of the last guest poll) + `stat-available` (bytes → whole
-/// MB). `None` when either field is missing or not a finite non-negative
-/// number.
+/// Decode a settled `qom-get guest-stats` `return` dict in the **real QEMU
+/// schema** (`docs/interop/virtio-balloon-stats.rst` at the pinned QEMU):
+/// top-level `last-update` (host wall-clock **seconds** of the last guest
+/// poll, 0 = never) plus the stat keys nested under `stats`, of which
+/// `stat-available-memory` (bytes) is the one the controller reads.
+/// `None` when either field is missing or not a finite non-negative number
+/// (a `-1` unsupported-stat sentinel fails the decode).
 fn guest_stats_from_reply(ret: &Value) -> Option<GuestStats> {
-    let last_update_ms = ret
-        .get("stat-last-update")
+    let last_update_s = ret
+        .get("last-update")
         .and_then(Value::as_f64)
         .filter(|f| f.is_finite() && *f >= 0.0)
         .map(|f| f as u64)?;
     let available = ret
-        .get("stat-available")
+        .get("stats")
+        .and_then(|stats| stats.get("stat-available-memory"))
         .and_then(Value::as_f64)
         .filter(|f| f.is_finite() && *f >= 0.0)
         .map(|f| f as u64)?;
-    Some(GuestStats { last_update_ms, available_mb: bytes_to_mb(available) })
+    Some(GuestStats {
+        // QEMU stamps seconds (host clock, `g_get_real_time()`); the
+        // freshness math is wall-clock ms.
+        last_update_ms: last_update_s.saturating_mul(1000),
+        available_mb: bytes_to_mb(available),
+    })
 }
 
 /// Wall-clock milliseconds since the Unix epoch (the caller-supplied clock
@@ -905,32 +917,74 @@ mod tests {
     }
 
     #[test]
-    fn guest_stats_from_reply_requires_both_fields() {
+    fn guest_stats_from_reply_decodes_the_real_qemu_schema() {
+        // Real QEMU `qom-get guest-stats` shape (virtio-balloon-stats.rst at
+        // the pinned QEMU): top-level `last-update` in host wall-clock
+        // SECONDS, stat keys nested under `stats` with values in bytes. The
+        // extra stat keys the controller never reads prove tolerant parsing.
         let full: Value = json_obj(&[
-            ("stat-last-update", Value::Number(1_475_399_199_738.0)),
-            ("stat-available", Value::Number(3_221_225_472.0)),
+            ("last-update", Value::Number(1_475_399_199.0)),
+            (
+                "stats",
+                json_obj(&[
+                    ("stat-swap-in", Value::Number(0.0)),
+                    ("stat-free-memory", Value::Number(2_147_483_648.0)),
+                    ("stat-total-memory", Value::Number(4_294_967_296.0)),
+                    ("stat-available-memory", Value::Number(3_221_225_472.0)),
+                    ("stat-disk-caches", Value::Number(536_870_912.0)),
+                ]),
+            ),
         ]);
         let s = guest_stats_from_reply(&full).expect("both fields present");
         assert_eq!(
             s,
-            GuestStats { last_update_ms: 1_475_399_199_738, available_mb: 3072 }
+            // seconds → ms at decode (freshness math is ms); bytes → MB.
+            GuestStats {
+                last_update_ms: 1_475_399_199_000,
+                available_mb: 3072
+            }
         );
 
-        // Missing either field (the "stat-available present" condition of the
-        // freshness rule) fails the decode instead of fabricating a sample.
-        let no_update: Value = json_obj(&[("stat-available", Value::Number(4096.0))]);
+        // Missing either field (the "stats.stat-available-memory present"
+        // condition of the freshness rule) fails the decode instead of
+        // fabricating a sample.
+        let no_update: Value = json_obj(&[(
+            "stats",
+            json_obj(&[("stat-available-memory", Value::Number(4096.0))]),
+        )]);
         assert_eq!(guest_stats_from_reply(&no_update), None);
-        let no_available: Value = json_obj(&[("stat-last-update", Value::Number(1.0))]);
+        let no_stats: Value = json_obj(&[("last-update", Value::Number(1.0))]);
+        assert_eq!(guest_stats_from_reply(&no_stats), None);
+        // The nested dict exists but lacks the one key the controller reads.
+        let no_available: Value = json_obj(&[
+            ("last-update", Value::Number(1.0)),
+            (
+                "stats",
+                json_obj(&[
+                    ("stat-free-memory", Value::Number(1.0)),
+                    ("stat-total-memory", Value::Number(2.0)),
+                ]),
+            ),
+        ]);
         assert_eq!(guest_stats_from_reply(&no_available), None);
         assert_eq!(guest_stats_from_reply(&Value::Obj(Vec::new())), None);
         assert_eq!(guest_stats_from_reply(&Value::Null), None);
 
-        // Non-numeric fields are not usable samples either.
+        // Non-numeric fields and the `-1` unsupported-stat sentinel are not
+        // usable samples either.
         let not_numbers: Value = json_obj(&[
-            ("stat-last-update", Value::Str("soon".to_string())),
-            ("stat-available", Value::Str("plenty".to_string())),
+            ("last-update", Value::Str("soon".to_string())),
+            ("stats", Value::Str("plenty".to_string())),
         ]);
         assert_eq!(guest_stats_from_reply(&not_numbers), None);
+        let sentinel: Value = json_obj(&[
+            ("last-update", Value::Number(1_475_399_199.0)),
+            (
+                "stats",
+                json_obj(&[("stat-available-memory", Value::Number(-1.0))]),
+            ),
+        ]);
+        assert_eq!(guest_stats_from_reply(&sentinel), None);
     }
 
     #[test]
