@@ -200,3 +200,16 @@ the controller lands (noted in the review appendix).
 - Gates: sandbox `test:unit` (incl. golden-args) exit 0; `cargo test
   --workspace` exit 0 (134 suites); clippy `--workspace --all-targets -D
   warnings` clean.
+
+## Follow-ups
+
+- **QmpIo drop-deadlock on panic** (found by the Option B integration suite):
+  if a test panics before `QmpIo::shutdown()`, `Runtime::drop` blocks forever
+  on the QmpIo blocking-pool task (observed as a 25-min hung test binary with
+  threads parked in `accept()`). Test-side mitigation in
+  `vb-workerd/tests/balloon_integration.rs` (Drop guard). Product-side fix
+  (make the blocking-pool task exit on channel close / drop-resilient runtime
+  teardown) is a follow-up for `vb-qmp-io`.
+- **win32 host pressure**: controller Holds with a logged warning on Windows
+  (`NoHostPressure`); real `GlobalMemoryStatusEx` source + hardware
+  verification banked with the other win32 items.
