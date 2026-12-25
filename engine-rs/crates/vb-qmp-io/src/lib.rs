@@ -30,7 +30,7 @@ mod io;
 mod transport;
 
 pub use crate::endpoint::QmpEndpoint;
-pub use crate::io::{IoConfig, IoError, IoEvent, IoEvents, QmpIo};
+pub use crate::io::{GuestStats, IoConfig, IoError, IoEvent, IoEvents, QmpIo};
 pub use crate::transport::{QmpTransport, DEFAULT_ATTEMPT_TIMEOUT, WRITE_BUFFER_CAP};
 
 // Types carried by the public event/ack surface — re-exported so consumers

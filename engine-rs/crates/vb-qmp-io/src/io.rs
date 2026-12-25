@@ -18,7 +18,14 @@
 //!     output as [`IoEvent`]s in TS order (greeting → events → settled →
 //!     rejected → connect_failed/greeting_rejected).
 //!   - [`QmpIo::set_balloon`] / [`QmpIo::query_balloon`] mirror the balloon
-//!     helpers (:92-100), including the MB→bytes conversion.
+//!     helpers (:92-100), including the MB→bytes conversion. The Option B
+//!     balloon controller (design `docs/designs/host-memory-overcommit-ballooning.md`
+//!     §Option B) additionally reads values back: [`QmpIo::query_balloon`]
+//!     resolves with the reply's `actual` in MB, and [`QmpIo::guest_stats`]
+//!     resolves `qom-get` `guest-stats` samples (primary path
+//!     `/machine/peripheral/vb-balloon`, fallback `vb-balloon`) as a
+//!     `(last_update_ms, available_mb)` pair — recency is the worker's
+//!     decision via [`GuestStats::is_fresh`].
 //!
 //! Why phase 1 is not `QmpClient`'s own retry loop: the client machine is
 //! caller-driven (synchronous `pump`) and its attempt path calls the
@@ -31,11 +38,16 @@
 //! greeting deadline (greeting-budget parity with TS `tryConnect`, :43).
 //!
 //! Documented limitations:
-//!   - `submit` replies are **ack-only** ("the session accepted the command"):
-//!     [`QmpSession`](vb_qmp::session::QmpSession) exposes no pending-id
-//!     accessor, so results arrive as [`IoEvent::Settled`] /
-//!     [`IoEvent::Rejected`] carrying the session's correlation id — there
-//!     is no id → reply-channel correlation in this layer.
+//!   - [`QmpIo::submit`] replies are **ack-only** ("the session accepted the
+//!     command"): [`QmpSession`](vb_qmp::session::QmpSession) exposes no
+//!     pending-id accessor, so results arrive as [`IoEvent::Settled`] /
+//!     [`IoEvent::Rejected`] carrying the session's correlation id — there is
+//!     no id → reply-channel correlation for plain submits in this layer.
+//!     The balloon value helpers are the exception: [`QmpIo::query_balloon`]
+//!     and [`QmpIo::guest_stats`] resolve through a reply channel correlated
+//!     by the session's monotonically increasing command ids (predicted
+//!     exactly by a loop-side counter — every submission enters the run loop
+//!     through the command channel, so the prediction cannot drift).
 //!   - The run loop stops at the first [`IoEvent::Disconnected`]; there is no
 //!     auto-reconnect after the first success (mirrors TS: `connectRetry`
 //!     runs per `connect()` call, `qmp.ts:27-53`). Consumers spawn a fresh
@@ -54,6 +66,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use vb_model::json::Value;
 use vb_qmp::session::{SessionError, Settled};
+use vb_qmpclient::balloon_actual_bytes;
 use vb_qmpclient::client::{ClientConfig, ClientEvent, ClientPhase, QmpClient};
 
 use crate::endpoint::QmpEndpoint;
@@ -158,7 +171,7 @@ pub enum IoEvent {
 }
 
 /// Why a [`QmpIo`] call could not be delivered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IoError {
     /// The run loop has stopped (or is stopping): the command channel is
     /// closed, so nothing can be delivered.
@@ -169,6 +182,15 @@ pub enum IoError {
     /// [`vb_qmp::session::QmpSession::submit`] rejects with *only* this
     /// error, so every session rejection maps here.
     NotConnected,
+    /// The command settled with a QMP error reply (design §Option B: qom-get
+    /// failed on both balloon-device paths, or query-balloon errored). Carries
+    /// the formatted class/desc text (matches
+    /// [`SessionError::message`](vb_qmp::session::SessionError::message)).
+    Qmp(String),
+    /// The settled reply's `return` was missing or not the expected shape
+    /// (e.g. `query-balloon` without `actual`, or `guest-stats` without
+    /// `stat-last-update`/`stat-available`).
+    Malformed(&'static str),
 }
 
 impl std::fmt::Display for IoError {
@@ -176,15 +198,44 @@ impl std::fmt::Display for IoError {
         match self {
             IoError::Shutdown => write!(f, "QMP run loop stopped"),
             IoError::NotConnected => write!(f, "QMP not connected"),
+            IoError::Qmp(msg) => write!(f, "QMP error: {msg}"),
+            IoError::Malformed(what) => write!(f, "unexpected QMP reply: {what}"),
         }
     }
 }
 
 impl std::error::Error for IoError {}
 
+/// A `qom-get guest-stats` sample from the balloon device (design §Option B
+/// "Signals"): the wall-clock time of the device's most recent guest stats
+/// poll and the free-memory figure the guest reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestStats {
+    /// `stat-last-update`: wall-clock ms of the most recent guest poll
+    /// (`guest-stats-polling-interval` on the device line drives it).
+    pub last_update_ms: u64,
+    /// `stat-available` (bytes) converted to whole MB (floor).
+    pub available_mb: u64,
+}
+
+impl GuestStats {
+    /// The freshness rule (design §Option B "QMP surface"): a sample is
+    /// usable iff its stats poll happened within `3 × poll_ms` of `now_ms`
+    /// (both wall-clock). The second half of the rule — `stat-available`
+    /// must be present — holds by construction: [`QmpIo::guest_stats`] only
+    /// resolves samples whose payload carried both fields.
+    ///
+    /// `last_update_ms == 0` (the device never completed a poll) or a
+    /// zero/absent polling interval are always stale.
+    pub fn is_fresh(&self, now_ms: u64, poll_ms: u64) -> bool {
+        self.last_update_ms != 0 && poll_ms != 0 &&
+            now_ms.saturating_sub(self.last_update_ms) <= 3_u64.saturating_mul(poll_ms)
+    }
+}
+
 /// A command for the run loop (private wire type).
 enum IoCommand {
-    /// [`QmpIo::submit`] (and the balloon helpers): the session accepts or
+    /// [`QmpIo::submit`] (and [`QmpIo::set_balloon`]): the session accepts or
     /// rejects; the oneshot carries the ack only (see the module docs).
     Submit {
         /// Command name as submitted.
@@ -197,8 +248,69 @@ enum IoCommand {
         /// the session's not-connected gate.
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    /// [`QmpIo::query_balloon`]: like `Submit`, but the oneshot resolves
+    /// with the reply's `actual` (MB) instead of an ack.
+    QueryBalloon {
+        /// Per-command timeout in ms as submitted.
+        timeout_ms: u64,
+        /// Result channel: `Ok(mb)` = settled with `actual` decoded to MB.
+        reply: oneshot::Sender<Result<u64, IoError>>,
+    },
+    /// [`QmpIo::guest_stats`]: `qom-get` the balloon device's `guest-stats`
+    /// property. The run loop retries once on the fallback device path when
+    /// the primary path errors or the payload is missing fields, then
+    /// resolves the oneshot.
+    GuestStats {
+        /// Per-command timeout in ms as submitted.
+        timeout_ms: u64,
+        /// Result channel: `Ok(sample)` = settled with both fields decoded.
+        reply: oneshot::Sender<Result<GuestStats, IoError>>,
+    },
     /// [`QmpIo::shutdown`]: tear down and stop.
     Shutdown,
+}
+
+/// The balloon-device paths searched by [`QmpIo::guest_stats`], in order
+/// (design §Option B "QMP surface": primary `/machine/peripheral/vb-balloon`,
+/// fallback `vb-balloon`). QEMU registers `-device …id=vb-balloon` under the
+/// peripheral container; the bare id covers older/alternate layouts.
+const GUEST_STATS_PATHS: [&str; 2] = ["/machine/peripheral/vb-balloon", "vb-balloon"];
+/// The `qom-get` property that returns the stats dict.
+const GUEST_STATS_PROPERTY: &str = "guest-stats";
+
+/// One outstanding value-returning command (query-balloon / qom-get) whose
+/// reply has not settled yet. Correlated by the session's command id, which
+/// the run loop predicts exactly (see [`predict_next_id`]).
+struct PendingReply {
+    /// The session correlation id this command was submitted with.
+    id: String,
+    kind: PendingKind,
+}
+
+/// What to do with the next settlement matching a [`PendingReply`]'s id.
+/// The `attempt` on [`PendingKind::GuestStats`] is the index into
+/// [`GUEST_STATS_PATHS`] of the qom-get try it awaits (0 = primary path,
+/// 1 = fallback path).
+enum PendingKind {
+    /// `query-balloon`: decode `actual` to MB.
+    Balloon(oneshot::Sender<Result<u64, IoError>>),
+    /// `qom-get guest-stats` at attempt `attempt` of `GUEST_STATS_PATHS`.
+    GuestStats {
+        attempt: usize,
+        timeout_ms: u64,
+        reply: oneshot::Sender<Result<GuestStats, IoError>>,
+    },
+}
+
+/// Predict the id the session will assign to the next accepted command.
+/// The session hands out monotonically increasing decimal ids per client
+/// instance (never reset, including across transport replacement — see
+/// `vb_qmp::session::PendingCommand::id`), and every submission enters the
+/// run loop through one place, so a loop-side counter matches exactly as
+/// long as the counter only advances when the submission succeeded.
+fn predict_next_id(submit_seq: &mut u64) -> Option<String> {
+    *submit_seq = submit_seq.checked_add(1)?;
+    Some((*submit_seq).to_string())
 }
 
 /// A handle to a running QMP run loop. Cloning is cheap (channel sender);
@@ -283,10 +395,45 @@ impl QmpIo {
     }
 
     /// Query the current balloon size (TS `queryBalloon`, `qmp.ts:98-100`):
-    /// no arguments; the reply's `actual` field (bytes) arrives via
-    /// [`IoEvent::Settled`]. Ack-only, like [`submit`](Self::submit).
-    pub async fn query_balloon(&self, timeout_ms: u64) -> Result<(), IoError> {
-        self.submit("query-balloon", None, timeout_ms).await
+    /// resolves with the reply's `actual` field — the guest RAM the balloon
+    /// currently leaves the guest, per §Option B "actual = query-balloon" —
+    /// converted from bytes to whole MB (floor).
+    ///
+    /// Unlike [`submit`](Self::submit), this is **not** ack-only: the oneshot
+    /// resolves when the reply settles (`Ok(mb)`), or fails with
+    /// [`IoError::Qmp`] on an error reply, [`IoError::Malformed`] when the
+    /// `actual` field is missing/non-numeric, and [`IoError::Shutdown`] /
+    /// [`IoError::NotConnected`] as with [`submit`](Self::submit). The
+    /// [`IoEvent::Settled`] is still forwarded on the event stream — the
+    /// result channel is additive, so existing consumers are unaffected.
+    pub async fn query_balloon(&self, timeout_ms: u64) -> Result<u64, IoError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(IoCommand::QueryBalloon { timeout_ms, reply: reply_tx })
+            .await
+            .map_err(|_| IoError::Shutdown)?;
+        reply_rx.await.map_err(|_| IoError::Shutdown)?
+    }
+
+    /// Read the balloon device's `guest-stats` dict (design §Option B "QMP
+    /// surface"): `qom-get` of property `guest-stats` on
+    /// `/machine/peripheral/vb-balloon`, falling back to `vb-balloon` when
+    /// the first path errors or the reply lacks the expected fields.
+    ///
+    /// Resolves with the `(last_update_ms, available_mb)` pair — the stats
+    /// poll's wall-clock timestamp and `stat-available` (bytes → whole MB,
+    /// floor). Recency is the caller's decision via
+    /// [`GuestStats::is_fresh`] (fresh iff `last_update` within `3 ×` the
+    /// controller's poll interval); presence of both fields is enforced here
+    /// — a reply without `stat-last-update`/`stat-available` resolves
+    /// [`IoError::Malformed`].
+    pub async fn guest_stats(&self, timeout_ms: u64) -> Result<GuestStats, IoError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(IoCommand::GuestStats { timeout_ms, reply: reply_tx })
+            .await
+            .map_err(|_| IoError::Shutdown)?;
+        reply_rx.await.map_err(|_| IoError::Shutdown)?
     }
 
     /// Request shutdown: the run loop tears the connection down and stops,
@@ -399,6 +546,12 @@ async fn run_loop(
                 Some(IoCommand::Submit { reply, .. }) => {
                     let _ = reply.send(Err(SessionError::NotConnected));
                 }
+                Some(IoCommand::QueryBalloon { reply, .. }) => {
+                    let _ = reply.send(Err(IoError::NotConnected));
+                }
+                Some(IoCommand::GuestStats { reply, .. }) => {
+                    let _ = reply.send(Err(IoError::NotConnected));
+                }
             }
         };
     }
@@ -475,6 +628,11 @@ async fn run_loop(
     // `interval`'s first tick completes immediately: the first pump runs
     // without waiting a full tick.
 
+    // Value-returning command bookkeeping (design §Option B): the balloon
+    // helpers correlate replies by the session's monotonic command ids.
+    let mut pending: Vec<PendingReply> = Vec::new();
+    let mut submit_seq: u64 = 0;
+
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -482,18 +640,58 @@ async fn run_loop(
                 match cmd {
                     None => return,
                     Some(IoCommand::Shutdown) => {
+                        // Outstanding value-command senders are dropped here;
+                        // their callers resolve as `IoError::Shutdown`.
                         let _ = ev_tx.try_send(IoEvent::Disconnected);
                         return;
                     }
                     Some(IoCommand::Submit { cmd, args, timeout_ms, reply }) => {
                         let ack = client.submit(&cmd, args.as_ref(), timeout_ms);
+                        // The session consumes a correlation id for EVERY
+                        // accepted command (ack-only or value-returning), so
+                        // the id-prediction counter advances here too.
+                        if ack.is_ok() {
+                            submit_seq = submit_seq.saturating_add(1);
+                        }
                         let _ = reply.send(ack);
+                        continue;
+                    }
+                    Some(IoCommand::QueryBalloon { timeout_ms, reply }) => {
+                        match client.submit("query-balloon", None, timeout_ms) {
+                            Ok(()) => match predict_next_id(&mut submit_seq) {
+                                Some(id) => pending.push(PendingReply {
+                                    id,
+                                    kind: PendingKind::Balloon(reply),
+                                }),
+                                None => {
+                                    let _ = reply.send(Err(IoError::Shutdown));
+                                }
+                            },
+                            Err(e) => {
+                                let _ = reply.send(Err(submit_error(&e)));
+                            }
+                        }
+                        continue;
+                    }
+                    Some(IoCommand::GuestStats { timeout_ms, reply }) => {
+                        submit_guest_stats(
+                            &mut client,
+                            &mut submit_seq,
+                            &mut pending,
+                            0,
+                            timeout_ms,
+                            reply,
+                        );
                         continue;
                     }
                 }
             }
         }
         let ev = client.pump(now_ms());
+        // Resolve outstanding value commands against this pump's
+        // settlements/rejections BEFORE forwarding: the event stream is
+        // unchanged either way (the result channels are additive).
+        drain_replies(&ev, &mut pending, &mut client, &mut submit_seq);
         if !forward_pump(&ev_tx, ev) {
             // RS-05: event queue full or consumer gone — tear down rather
             // than grow the queue or spin.
@@ -507,6 +705,164 @@ async fn run_loop(
     }
 }
 
+/// Submit `qom-get guest-stats` against `GUEST_STATS_PATHS[attempt]`, queuing
+/// a [`PendingReply`] correlated by the predicted id. A session gate failure
+/// resolves the caller's oneshot immediately (the command never entered the
+/// session, so the id counter stays untouched).
+fn submit_guest_stats(
+    client: &mut QmpClient,
+    submit_seq: &mut u64,
+    pending: &mut Vec<PendingReply>,
+    attempt: usize,
+    timeout_ms: u64,
+    reply: oneshot::Sender<Result<GuestStats, IoError>>,
+) {
+    let args = Value::Obj(vec![
+        ("path".to_string(), Value::Str(GUEST_STATS_PATHS[attempt].to_string())),
+        ("property".to_string(), Value::Str(GUEST_STATS_PROPERTY.to_string())),
+    ]);
+    match client.submit("qom-get", Some(&args), timeout_ms) {
+        Ok(()) => match predict_next_id(submit_seq) {
+            Some(id) => pending.push(PendingReply {
+                id,
+                kind: PendingKind::GuestStats { attempt, timeout_ms, reply },
+            }),
+            None => {
+                let _ = reply.send(Err(IoError::Shutdown));
+            }
+        },
+        Err(e) => {
+            let _ = reply.send(Err(submit_error(&e)));
+        }
+    }
+}
+
+/// Correlate one pump's settlements and rejections against the outstanding
+/// value-returning commands, resolving their oneshots (in settlement order).
+fn drain_replies(ev: &ClientEvent, pending: &mut Vec<PendingReply>, client: &mut QmpClient, submit_seq: &mut u64) {
+    for settled in ev.settled.iter().chain(ev.rejected.iter()) {
+        settle_pending(pending, settled, client, submit_seq);
+    }
+}
+
+/// One settlement: find the pending reply whose id the session assigned to
+/// the command, then resolve or apply the guest-stats fallback.
+fn settle_pending(
+    pending: &mut Vec<PendingReply>,
+    settled: &Settled,
+    client: &mut QmpClient,
+    submit_seq: &mut u64,
+) {
+    let id = match settled {
+        Settled::Ok { id, .. } | Settled::Err { id, .. } => id,
+    };
+    let Some(pos) = pending.iter().position(|p| &p.id == id) else {
+        // A plain submit's settlement (or a stale id) — forwarded to the
+        // event stream like before, no result channel involved.
+        return;
+    };
+    let entry = pending.remove(pos);
+    match entry.kind {
+        PendingKind::Balloon(reply) => match settled {
+            Settled::Ok { ret, .. } => match ret.as_ref().and_then(balloon_actual_mb) {
+                Some(mb) => {
+                    let _ = reply.send(Ok(mb));
+                }
+                None => {
+                    let _ = reply.send(Err(IoError::Malformed(
+                        "query-balloon: reply missing field \"actual\"",
+                    )));
+                }
+            },
+            Settled::Err { error, .. } => {
+                let _ = reply.send(Err(settle_error(error)));
+            }
+        },
+        PendingKind::GuestStats { attempt, timeout_ms, reply } => {
+            // Primary-path failure or a malformed payload retries once on the
+            // fallback path; the second attempt is final.
+            let retryable = match settled {
+                Settled::Ok { ret, .. } => ret.as_ref().and_then(guest_stats_from_reply).is_none(),
+                Settled::Err { error, .. } => matches!(error, SessionError::Qmp { .. }),
+            };
+            if retryable && attempt + 1 < GUEST_STATS_PATHS.len() {
+                submit_guest_stats(client, submit_seq, pending, attempt + 1, timeout_ms, reply);
+                return;
+            }
+            match settled {
+                Settled::Ok { ret, .. } => match ret.as_ref().and_then(guest_stats_from_reply) {
+                    Some(stats) => {
+                        let _ = reply.send(Ok(stats));
+                    }
+                    None => {
+                        let _ = reply.send(Err(IoError::Malformed(
+                            "guest-stats: reply missing stat-last-update/stat-available",
+                        )));
+                    }
+                },
+                Settled::Err { error, .. } => {
+                    let _ = reply.send(Err(settle_error(error)));
+                }
+            }
+        }
+    }
+}
+
+/// Map a submission-rejection error from the session (only its not-connected
+/// gate rejects at submit time) to the public error, matching the ack path of
+/// [`QmpIo::submit`].
+fn submit_error(e: &SessionError) -> IoError {
+    match e {
+        SessionError::NotConnected => IoError::NotConnected,
+        _ => IoError::Shutdown,
+    }
+}
+
+/// Map a settled/rejected error to the public error: QMP error replies are
+/// surfaced verbatim ([`IoError::Qmp`]); teardown errors (transport failures,
+/// command timeouts, disconnects) mean the run loop is dying, so the caller
+/// sees [`IoError::Shutdown`] (the precise kind remains visible on the
+/// forwarded event stream).
+fn settle_error(e: &SessionError) -> IoError {
+    match e {
+        SessionError::Qmp { .. } => IoError::Qmp(e.message()),
+        SessionError::NotConnected => IoError::NotConnected,
+        _ => IoError::Shutdown,
+    }
+}
+
+/// Whole MB from bytes (floor). The TS oracle ships bytes
+/// (`queryBalloon` → `{ actual: number }` bytes, `qmp.ts:98-99`); the Option
+/// B design reads balloon sizes in MB, and its ≥ 16 MB confirm tolerance
+/// absorbs the floor's page-rounding error.
+fn bytes_to_mb(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+/// The `query-balloon` reply's `actual` field in whole MB, reusing the port's
+/// shared byte decoder.
+fn balloon_actual_mb(ret: &Value) -> Option<u64> {
+    balloon_actual_bytes(ret).map(bytes_to_mb)
+}
+
+/// Decode a settled `qom-get guest-stats` `return` dict: `stat-last-update`
+/// (wall-clock ms of the last guest poll) + `stat-available` (bytes → whole
+/// MB). `None` when either field is missing or not a finite non-negative
+/// number.
+fn guest_stats_from_reply(ret: &Value) -> Option<GuestStats> {
+    let last_update_ms = ret
+        .get("stat-last-update")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| f as u64)?;
+    let available = ret
+        .get("stat-available")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| f as u64)?;
+    Some(GuestStats { last_update_ms, available_mb: bytes_to_mb(available) })
+}
+
 /// Wall-clock milliseconds since the Unix epoch (the caller-supplied clock
 /// the client machine expects; RS-04 deadlines are wall-clock bounded).
 fn now_ms() -> u64 {
@@ -514,4 +870,98 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        balloon_actual_mb, bytes_to_mb, guest_stats_from_reply, GuestStats, Value,
+    };
+
+    #[test]
+    fn bytes_to_mb_floors_on_mebibyte_boundaries() {
+        assert_eq!(bytes_to_mb(0), 0);
+        assert_eq!(bytes_to_mb(1048575), 0);
+        assert_eq!(bytes_to_mb(1048576), 1);
+        // The e2e fixture's 268435456-byte reply (256 * 2^20).
+        assert_eq!(bytes_to_mb(268435456), 256);
+        // QEMU page-rounds the balloon: actual can land a few pages off a
+        // MiB boundary; the floor keeps the MB figure stable.
+        assert_eq!(bytes_to_mb(268439552), 256);
+        assert_eq!(bytes_to_mb(268435456 + 2_147_483_648), 2304);
+    }
+
+    #[test]
+    fn balloon_actual_mb_decodes_only_finite_actual() {
+        let ok: Value = json_obj(&[("actual", Value::Number(268435456.0))]);
+        assert_eq!(balloon_actual_mb(&ok), Some(256));
+        // Negative / non-numeric / missing actual is not a usable sample.
+        let neg: Value = json_obj(&[("actual", Value::Number(-1.0))]);
+        assert_eq!(balloon_actual_mb(&neg), None);
+        assert_eq!(balloon_actual_mb(&Value::Obj(Vec::new())), None);
+        assert_eq!(balloon_actual_mb(&Value::Null), None);
+        let nan: Value = json_obj(&[("actual", Value::Number(f64::NAN))]);
+        assert_eq!(balloon_actual_mb(&nan), None);
+    }
+
+    #[test]
+    fn guest_stats_from_reply_requires_both_fields() {
+        let full: Value = json_obj(&[
+            ("stat-last-update", Value::Number(1_475_399_199_738.0)),
+            ("stat-available", Value::Number(3_221_225_472.0)),
+        ]);
+        let s = guest_stats_from_reply(&full).expect("both fields present");
+        assert_eq!(
+            s,
+            GuestStats { last_update_ms: 1_475_399_199_738, available_mb: 3072 }
+        );
+
+        // Missing either field (the "stat-available present" condition of the
+        // freshness rule) fails the decode instead of fabricating a sample.
+        let no_update: Value = json_obj(&[("stat-available", Value::Number(4096.0))]);
+        assert_eq!(guest_stats_from_reply(&no_update), None);
+        let no_available: Value = json_obj(&[("stat-last-update", Value::Number(1.0))]);
+        assert_eq!(guest_stats_from_reply(&no_available), None);
+        assert_eq!(guest_stats_from_reply(&Value::Obj(Vec::new())), None);
+        assert_eq!(guest_stats_from_reply(&Value::Null), None);
+
+        // Non-numeric fields are not usable samples either.
+        let not_numbers: Value = json_obj(&[
+            ("stat-last-update", Value::Str("soon".to_string())),
+            ("stat-available", Value::Str("plenty".to_string())),
+        ]);
+        assert_eq!(guest_stats_from_reply(&not_numbers), None);
+    }
+
+    #[test]
+    fn is_fresh_rule_bounds_last_update_to_three_poll_intervals() {
+        let now = 10_000_000;
+        let poll_ms = 15_000;
+        let fresh = |last_update_ms| {
+            GuestStats { last_update_ms, available_mb: 1024 }
+                .is_fresh(now, poll_ms)
+        };
+        // Exactly 3 × poll_ms is still fresh; older than that is stale.
+        assert!(fresh(now));
+        assert!(fresh(now - 45_000));
+        assert!(!fresh(now - 45_001));
+        assert!(!fresh(now - 60_000));
+        // Never polled (QEMU's initial 0) is stale until the first poll.
+        assert!(!fresh(0));
+        // A zero/absent polling interval can never be fresh.
+        assert!(!GuestStats { last_update_ms: now, available_mb: 0 }.is_fresh(now, 0));
+        // Clock skew (sample timestamped in the future) counts as fresh —
+        // host and QEMU share a wall clock, so this is a clock-step edge.
+        assert!(fresh(now + 100));
+    }
+
+    /// Tiny helper: a JSON object from an ordered key/value pair list.
+    fn json_obj(pairs: &[(&str, Value)]) -> Value {
+        Value::Obj(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
 }

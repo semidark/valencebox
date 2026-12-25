@@ -23,7 +23,8 @@ use vb_forwards::registry::MUX_OPEN_FAILED;
 use vb_forwards::{ForwardConfig, Protocol};
 use vb_model::domain::{EgressPolicy, FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
-use vb_workerd::assembly::{ChildLauncher, VmAssembly, WorkerPlan};
+use vb_balloon::BalloonConfig;
+use vb_workerd::assembly::{BalloonPlan, ChildLauncher, VmAssembly, WorkerPlan};
 use vb_workerd::child::{ChildExit, QemuProcess};
 use vb_workerd::lifecycle::{race_start_with_stop, StartRace, StopSignal};
 use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore};
@@ -158,7 +159,19 @@ fn plan(dirs: &Dirs, boot: Duration, grace: Duration) -> WorkerPlan {
         qmp_path: dirs.runtime().join("qmp.sock"),
         mux_path: dirs.runtime().join("mux.sock"),
         serial_path: dirs.runtime().join("serial.sock"),
-        balloon_floor_mb: None,
+        balloon: BalloonPlan {
+            config: BalloonConfig {
+                enabled: false,
+                poll_ms: 15_000,
+                step_mb: 256,
+                host_low_watermark_pct: 25,
+                host_high_watermark_pct: 10,
+                guest_reserve_mb: 256,
+                log_adjustments: false,
+            },
+            mem_mb: 4096,
+            floor_mb: 512,
+        },
     }
 }
 
@@ -418,10 +431,11 @@ async fn qmp_negotiation_precedes_commands_and_no_boot_balloon() {
     // the guest KEEPS, so a boot-time `set_balloon(floor)` shrank every
     // guest to the floor (live bug: 4 GiB spec → 331 MiB usable). With a
     // floor configured, no `balloon` command may be sent at all during
-    // start.
+    // start (the Option B controller is a post-boot task in main.rs; the
+    // assembly itself never touches the balloon).
     let dirs = Dirs::new("h4neg");
     let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
-    p.balloon_floor_mb = Some(256);
+    p.balloon.floor_mb = 256;
     let (mut asm, probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
 
     tokio::time::timeout(TEST_TIMEOUT, asm.start())

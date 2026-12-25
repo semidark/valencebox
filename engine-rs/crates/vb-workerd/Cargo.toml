@@ -46,6 +46,9 @@ vb-share-http = { path = "../vb-share-http" }
 vb-forwards = { path = "../vb-forwards" }
 vb-serial = { path = "../vb-serial" }
 vb-serial-io = { path = "../vb-serial-io" }
+# Option B balloon controller (design §Option B; pure policy consumed, never
+# reimplemented — vb-balloon owns all policy, vb-config the config block).
+vb-balloon = { path = "../vb-balloon" }
 
 [dev-dependencies]
 vb-workerd-testkit = { path = "../vb-workerd-testkit" }

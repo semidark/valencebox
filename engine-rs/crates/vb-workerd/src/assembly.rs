@@ -59,6 +59,11 @@ use crate::conditions::ConditionSink;
 use crate::gates::write_last_exit;
 use crate::nonce::{new_nonce, new_seed};
 
+/// Spec default for the balloon's lower bound (oracle `DEFAULT_BALLOON_FLOOR_MB`,
+/// `config.ts`); the Option B controller's floor when the spec omits
+/// `balloonFloorMb` (design §Option B: target ∈ [floor, memMb]).
+pub const DEFAULT_BALLOON_FLOOR_MB: u64 = 512;
+
 /// Guest-side mux relay port for the proxy (fixed by `spec.ts`; the guest
 /// reaches the proxy at this loopback port, bridged over the tunnel).
 pub const GUEST_PROXY_RELAY_PORT: u16 = 3128;
@@ -214,10 +219,30 @@ pub struct WorkerPlan {
     #[cfg(not(unix))]
     pub serial_tcp_port: u16,
     pub serial_path: PathBuf,
-    /// Balloon floor from the spec (`balloonFloorMb`). Spec metadata only:
-    /// the oracle clamps runtime balloon adjustments to it and never
-    /// inflates at boot (see the QMP connect path in [`VmAssembly`]).
-    pub balloon_floor_mb: Option<u64>,
+    /// Option B balloon controller inputs (design §Option B): the resolved
+    /// `balloon` config block plus the per-VM bounds from the spec — `memMb`
+    /// (full guest size; the balloon is unset at boot, so it is also the
+    /// controller's initial "current") and `balloonFloorMb` (lower bound,
+    /// spec default 512, [`DEFAULT_BALLOON_FLOOR_MB`]). When the target
+    /// stored here says `enabled: false` the controller task does not start;
+    /// the device-line properties stay on unconditionally (stats are cheap
+    /// and diagnostic).
+    pub balloon: BalloonPlan,
+}
+
+/// What the Option B balloon controller needs from the plan (design §Option B
+/// "Config" + "Controller task"): the resolved `balloon` block (via
+/// `vb_config::balloon::resolve_balloon`) and the spec's memory bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalloonPlan {
+    /// The validated `balloon` configuration block (absent → defaults;
+    /// `enabled: false` → no controller task).
+    pub config: vb_balloon::BalloonConfig,
+    /// The spec's `memMb` — the guest's full memory: the balloon's upper
+    /// bound and the initial `current` belief (the balloon is unset at boot).
+    pub mem_mb: u64,
+    /// The spec's `balloonFloorMb` (default 512): the balloon's lower bound.
+    pub floor_mb: u64,
 }
 
 impl WorkerPlan {
@@ -512,6 +537,20 @@ impl VmAssembly {
     #[must_use]
     pub fn milestones(&self) -> &Milestones {
         &self.milestones
+    }
+
+    /// The connected QMP channel (post-start; `None` before `start()`). The
+    /// handle is clone-able, so the Option B balloon controller and other
+    /// background tasks can share the same run loop without holding `&self`.
+    #[must_use]
+    pub fn qmp_io(&self) -> Option<QmpIo> {
+        self.qmp.clone()
+    }
+
+    /// The plan's Option B balloon inputs, copied (small, `Copy`).
+    #[must_use]
+    pub fn balloon(&self) -> BalloonPlan {
+        self.plan.balloon
     }
 
     /// The bound share server address (post-start).

@@ -39,7 +39,13 @@ use vb_rpc::ServerConfig;
 use vb_rpc_io::ControlServer;
 use vb_rpc_io::{ControlServerOptions, MethodRegistry};
 use vb_workerd::args::{parse_worker_argv, WorkerArgs};
-use vb_workerd::assembly::{now_iso, ChildLauncher, LaunchFacts, VmAssembly, WorkerPlan};
+use vb_workerd::assembly::{
+    now_iso, BalloonPlan, ChildLauncher, LaunchFacts, VmAssembly, WorkerPlan, DEFAULT_BALLOON_FLOOR_MB,
+};
+#[cfg(unix)]
+use vb_workerd::balloon::{balloon_controller, HostPressure, ProcMemInfo};
+#[cfg(not(unix))]
+use vb_workerd::balloon::{balloon_controller, HostPressure, NoHostPressure};
 use vb_workerd::child::ProcChild;
 use vb_workerd::gates::{
     base_gate, load_host_config, load_meta, record_config_error, write_boot_generation,
@@ -250,6 +256,32 @@ async fn run(args: WorkerArgs) -> ! {
                 }
             }
             log_line("vm running");
+            // Option B (design §Option B "Controller task"): start the
+            // host-pressure balloon controller now that QMP is up. Spawned
+            // like stats_task — detached, never awaited by the stop paths,
+            // dies with the worker (process::exit). `enabled: false` → the
+            // task does not start; the device-line properties stay on
+            // unconditionally (stats are diagnostic).
+            let balloon = assembly.balloon();
+            if balloon.config.enabled {
+                match assembly.qmp_io() {
+                    Some(qmp) => {
+                        log_line(&format!(
+                            "balloon: controller start (poll {}ms, floor {}MiB, mem {}MiB)",
+                            balloon.config.poll_ms, balloon.floor_mb, balloon.mem_mb
+                        ));
+                        tokio::spawn(balloon_controller(
+                            qmp,
+                            balloon.config,
+                            balloon.mem_mb,
+                            balloon.floor_mb,
+                            balloon_default_pressure(),
+                            log_line,
+                        ));
+                    }
+                    None => log_line("balloon: QMP not connected — controller not started"),
+                }
+            }
             if !stop.requested() {
                 stop.wait().await;
             }
@@ -351,6 +383,20 @@ fn self_stats() -> (Option<u64>, Option<u64>) {
 #[cfg(not(target_os = "linux"))]
 fn self_stats() -> (Option<u64>, Option<u64>) {
     (None, None)
+}
+
+/// The controller task's default host-pressure source: `/proc/meminfo` on
+/// unix (reads `MemAvailable/MemTotal` per cycle); on win32 the always-`None`
+/// source — the controller logs the warning and holds (win32 verification is
+/// banked, design §Option B).
+#[cfg(unix)]
+fn balloon_default_pressure() -> impl HostPressure + Send + Sync + 'static {
+    ProcMemInfo
+}
+
+#[cfg(not(unix))]
+fn balloon_default_pressure() -> impl HostPressure + Send + Sync + 'static {
+    NoHostPressure
 }
 
 // ---- §2/§3 gates + plan ------------------------------------------------------
@@ -511,6 +557,11 @@ async fn prepare(
 ) -> Result<Prepared, String> {
     let meta = load_meta(vm_dir, &args.vm_id).map_err(|e| e.to_string())?;
     let host_cfg = load_host_config(Path::new(&args.host_config_path)).map_err(|e| e.to_string())?;
+    // Option B `balloon` block (design §Option B "Config"): resolved from the
+    // app config (sandbox.config.json), fail-closed (absent → defaults,
+    // unknown keys / bad types / invalid ranges error here and abort the
+    // worker start). The per-VM memory bounds come from the spec below.
+    let balloon_cfg = vb_config::balloon::resolve_balloon(&host_cfg).map_err(|e| e.to_string())?;
     let ctx = env_context();
     let paths = Paths::new(
         PathsOptions {
@@ -732,7 +783,17 @@ async fn prepare(
             qmp_tcp_port: qmp_port,
             #[cfg(not(unix))]
             serial_tcp_port: serial_port,
-            balloon_floor_mb: spec.get("balloonFloorMb").and_then(Value::as_f64).map(|v| v as u64),
+            // Option B: the resolved `balloon` block + the spec's memory
+            // bounds (memMb full size, balloonFloorMb floor, default 512).
+            balloon: BalloonPlan {
+                config: balloon_cfg,
+                mem_mb: spec_i64(&spec, "memMb").max(1) as u64,
+                floor_mb: spec
+                    .get("balloonFloorMb")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as u64)
+                    .unwrap_or(DEFAULT_BALLOON_FLOOR_MB),
+            },
         },
         launcher: LauncherSetup {
             binary,

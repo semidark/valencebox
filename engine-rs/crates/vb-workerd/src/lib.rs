@@ -13,6 +13,7 @@
 
 pub mod args;
 pub mod assembly;
+pub mod balloon;
 pub mod child;
 pub mod conditions;
 pub mod gates;
@@ -25,7 +26,7 @@ pub mod rpc;
 
 pub use args::{parse_worker_argv, WorkerArgs};
 pub use assembly::{
-    BootFailure, ChildLauncher, LaunchFacts, Milestones, VmAssembly, WorkerPlan,
+    BalloonPlan, BootFailure, ChildLauncher, LaunchFacts, Milestones, VmAssembly, WorkerPlan,
 };
 pub use child::{ChildExit, ChildHandle, ProcChild, QemuProcess};
 pub use conditions::{ConditionSink, VmCondition};
