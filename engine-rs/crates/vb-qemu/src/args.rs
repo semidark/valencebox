@@ -324,11 +324,22 @@ pub fn build_qemu_args(
     args.push("-device".into());
     args.push(format!("virtio-rng{suffix}"));
     args.push("-device".into());
-    // Free page reporting (design: docs/designs/host-memory-overcommit-ballooning.md):
-    // the guest hands QEMU the pages it no longer uses, QEMU discards them, and
-    // the host RSS of an idle VM shrinks without any controller. Guest MemTotal
-    // is unchanged (the guest never gives up memory it needs → no OOM mode).
-    args.push(format!("virtio-balloon{suffix},free-page-reporting=on"));
+    // Balloon device (design §Option B "Shared contract",
+    // docs/designs/host-memory-overcommit-ballooning.md). Properties:
+    // - `free-page-reporting=on`: the guest hands QEMU the pages it no longer
+    //   uses, QEMU discards them, and the host RSS of an idle VM shrinks
+    //   without any controller. Guest MemTotal is unchanged (the guest never
+    //   gives up memory it needs → no OOM mode).
+    // - `id=vb-balloon`: stable QOM name; the controller reads guest usage via
+    //   `qom-get /machine/peripheral/vb-balloon guest-stats` (fallback path
+    //   `vb-balloon` in vb-qmp-io).
+    // - `deflate-on-oom=on`: safety valve — a cornered guest deflates the
+    //   balloon (steals pages back) instead of being OOM-killed.
+    // - `guest-stats-polling-interval=10`: the guest updates the balloon stats
+    //   queue every 10 s, which the worker reads per controller cycle.
+    args.push(format!(
+        "virtio-balloon{suffix},id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10"
+    ));
 
     // PTY channel via virtio-serial / virtserialport.
     if let Some(pty_tr) = pty {

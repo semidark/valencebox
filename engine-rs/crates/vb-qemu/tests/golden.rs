@@ -95,7 +95,7 @@ fn golden_x86_64_pc_tcg_full() {
             "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
             "-nic", "none",
             "-device", "virtio-rng-pci",
-            "-device", "virtio-balloon-pci,free-page-reporting=on",
+            "-device", "virtio-balloon-pci,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10",
             "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
             "-device", "virtio-serial-pci",
             "-device", "virtserialport,chardev=mux,name=mux",
@@ -142,7 +142,7 @@ fn golden_x86_64_microvm_kvm() {
             "-device", "virtio-blk-device,drive=vb-ws,serial=vbws",
             "-nic", "none",
             "-device", "virtio-rng-device",
-            "-device", "virtio-balloon-device,free-page-reporting=on",
+            "-device", "virtio-balloon-device,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10",
             "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
             "-device", "virtio-serial-device",
             "-device", "virtserialport,chardev=mux,name=mux",
@@ -192,7 +192,7 @@ fn golden_aarch64_virt_hvf() {
             "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
             "-nic", "none",
             "-device", "virtio-rng-pci",
-            "-device", "virtio-balloon-pci,free-page-reporting=on",
+            "-device", "virtio-balloon-pci,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10",
             "-chardev", "socket,id=mux,path=/tmp/mux.sock,server=on,wait=off",
             "-device", "virtio-serial-pci",
             "-device", "virtserialport,chardev=mux,name=mux",
@@ -210,8 +210,11 @@ fn golden_aarch64_virt_hvf() {
 // (`qemu.ts:112`) and `buildArgs` emits the block whenever the transport
 // exists (`qemu.ts:448-457`), so the live TS argv is ALWAYS
 // `-chardev socket,id=pty,…` + `-device virtio-serial${suffix}` +
-// `-device virtserialport,chardev=pty,name=pty`, spliced between
-// `-device virtio-balloon${suffix},free-page-reporting=on` and the mux block. The virtio-serial
+// `-device virtserialport,chardev=pty,name=pty`, spliced between the
+// balloon device and the mux block. The Rust balloon line (Option B shared
+// contract, docs/designs/host-memory-overcommit-ballooning.md) is
+// `virtio-balloon${suffix},id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10`;
+// the frozen TS oracle's balloon line carries only `free-page-reporting=on`. The virtio-serial
 // CONTROLLER is emitted once per block (two `-device virtio-serial*` entries
 // when pty and mux are both present — confirmed against a live TS boot argv),
 // it is NOT shared. The vectors below mirror the pty=None goldens above with
@@ -264,7 +267,7 @@ fn golden_x86_64_pc_tcg_with_pty() {
             "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
             "-nic", "none",
             "-device", "virtio-rng-pci",
-            "-device", "virtio-balloon-pci,free-page-reporting=on",
+            "-device", "virtio-balloon-pci,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10",
             "-chardev", "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off",
             "-device", "virtio-serial-pci",
             "-device", "virtserialport,chardev=pty,name=pty",
@@ -312,7 +315,7 @@ fn golden_x86_64_microvm_kvm_with_pty() {
             "-device", "virtio-blk-device,drive=vb-ws,serial=vbws",
             "-nic", "none",
             "-device", "virtio-rng-device",
-            "-device", "virtio-balloon-device,free-page-reporting=on",
+            "-device", "virtio-balloon-device,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10",
             "-chardev", "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off",
             "-device", "virtio-serial-device",
             "-device", "virtserialport,chardev=pty,name=pty",
@@ -363,7 +366,7 @@ fn golden_aarch64_virt_hvf_with_pty() {
             "-device", "virtio-blk-pci,drive=vb-ws,serial=vbws",
             "-nic", "none",
             "-device", "virtio-rng-pci",
-            "-device", "virtio-balloon-pci,free-page-reporting=on",
+            "-device", "virtio-balloon-pci,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10",
             "-chardev", "socket,id=pty,path=/tmp/pty.sock,server=on,wait=off",
             "-device", "virtio-serial-pci",
             "-device", "virtserialport,chardev=pty,name=pty",
@@ -454,7 +457,11 @@ fn pty_and_mux_emit_one_controller_each_in_oracle_order() {
         // The pty block sits after the balloon device (oracle splice point).
         let balloon = args
             .iter()
-            .position(|a| a == &format!("virtio-balloon-{suffix},free-page-reporting=on"))
+            .position(|a| {
+                a == &format!(
+                    "virtio-balloon-{suffix},id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10"
+                )
+            })
             .expect("balloon device");
         assert!(balloon < controllers[0], "pty block follows the balloon device");
         // pty=None keeps exactly one controller (the mux block) and no pty argv.
@@ -643,7 +650,7 @@ fn microvm_virtio_serial_device_suffix() {
     let args = build_qemu_args(&p_full(), &opts, Machine::Microvm, None, None, Some(&mux_unix()));
     assert!(args.iter().any(|a| a == "virtio-serial-device"));
     assert!(args.iter().any(|a| a == "virtio-rng-device"));
-    assert!(args.iter().any(|a| a == "virtio-balloon-device,free-page-reporting=on"));
+    assert!(args.iter().any(|a| a == "virtio-balloon-device,id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10"));
     assert!(args.iter().any(|a| a == "virtio-blk-device,drive=vb-root,serial=vbroot"));
     assert!(args.iter().any(|a| a == "virtio-blk-device,drive=vb-ws,serial=vbws"));
 }
