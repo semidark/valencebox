@@ -126,8 +126,12 @@ Policy rules (all enforced in the pure function, property-tested):
    `MoveTo(stepped)` iff `stepped != current`, else `Hold`.
 5. Invariants for property tests: `floor <= target <= mem_mb`; any MoveTo is
    within `step_mb` of current; while reclaiming, `target >= used + reserve`
-   (modulo the `floor` clamp, which only raises it); monotone rise in
-   pressure never raises the target; bursting/noise stays bounded.
+   (modulo the `floor` clamp, which only raises it); monotone rising
+   pressure never *raises* the target — equivalently never decreases the
+   reclaim amount (`mem_mb − target`); holds strictly from the two canonical
+   states (boot full-memory, steady reclaim); the only pointwise exception
+   is a safe deflate when `current` sits below `used + reserve` while
+   pressure crosses out of the reclaim zone. Bursting/noise stays bounded.
 
 **Device line** (`vb-qemu/src/args.rs`, Rust-only; TS line untouched):
 `virtio-balloon{suffix},id=vb-balloon,free-page-reporting=on,deflate-on-oom=on,guest-stats-polling-interval=10`
