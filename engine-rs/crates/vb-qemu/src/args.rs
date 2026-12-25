@@ -324,7 +324,11 @@ pub fn build_qemu_args(
     args.push("-device".into());
     args.push(format!("virtio-rng{suffix}"));
     args.push("-device".into());
-    args.push(format!("virtio-balloon{suffix}"));
+    // Free page reporting (design: docs/designs/host-memory-overcommit-ballooning.md):
+    // the guest hands QEMU the pages it no longer uses, QEMU discards them, and
+    // the host RSS of an idle VM shrinks without any controller. Guest MemTotal
+    // is unchanged (the guest never gives up memory it needs → no OOM mode).
+    args.push(format!("virtio-balloon{suffix},free-page-reporting=on"));
 
     // PTY channel via virtio-serial / virtserialport.
     if let Some(pty_tr) = pty {

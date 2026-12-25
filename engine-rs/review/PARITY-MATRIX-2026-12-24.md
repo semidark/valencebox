@@ -305,3 +305,15 @@ triage (fixture observation); Rust's behavior is strictly more robust.
    live driver behavior — a mid-refactor snapshot, not a settled state.
    *(Resolved later the same day: the 501 arm is gone for well-formed
    chunked bodies; see D-01.)*
+---
+
+## Post-closure appendix (2026-12-25): shared feature — free page reporting
+
+Not a deviation: a product decision applied to BOTH implementations
+(recorded in `docs/designs/host-memory-overcommit-ballooning.md`). The
+virtio-balloon device line now emits `free-page-reporting=on` on both sides
+(`sandbox/src/core/qemu.ts:447`, `engine-rs/crates/vb-qemu/src/args.rs:327`),
+so the emitted QEMU args stay byte-identical everywhere. The old bare
+`virtio-balloon{pci|device}` golden entries were updated in both fixtures.
+All other parity rows unchanged; gates re-run green (sandbox `test:unit`,
+`cargo test --workspace` exit 0, clippy `-D warnings`).
