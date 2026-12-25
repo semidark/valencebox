@@ -64,6 +64,7 @@ members = [
     "crates/vb-accept-run",
     "crates/vb-arbitrate",
     "crates/vb-registry-fs",
+    "crates/vb-balloon",
 ]
 
 [workspace.package]

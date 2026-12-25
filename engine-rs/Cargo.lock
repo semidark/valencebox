@@ -733,6 +733,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vb-balloon"
+version = "0.0.0"
+
+[[package]]
 name = "vb-bin"
 version = "0.0.0"
 dependencies = [
