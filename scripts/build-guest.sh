@@ -193,11 +193,24 @@ sha256_of() {
 H_ROOT=$(sha256_of "stage/images/root${SUFFIX}.qcow2")
 H_VML=$(sha256_of "stage/images/vmlinuz${SUFFIX}.bin")
 H_INIT=$(sha256_of "stage/images/initramfs${SUFFIX}.bin")
+# Domain-separated base content hash — byte-identical to the engine's
+# vb-hash base_digest: sha256("valencebox-base-v1\n" + arch + "\n" +
+# "root.qcow2\n" + <sha> + "\n" + "vmlinuz.bin\n" + <sha> + "\n" +
+# "initramfs.bin\n" + <sha> + "\n"). The worker's base-upgrade hint
+# (vb-workerd gates.rs base_gate) reads this `hash` member from the
+# images-dir manifest to tell VMs their registered base is stale
+# (vb start exit 2 → vb rebuild); without it the hint silently never fires.
+H_BASE=$(printf 'valencebox-base-v1\n%s\nroot.qcow2\n%s\nvmlinuz.bin\n%s\ninitramfs.bin\n%s\n' \
+  "$ARCH_LABEL" "$H_ROOT" "$H_VML" "$H_INIT" | {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum
+    else shasum -a 256; fi
+  } | awk '{print $1}')
 cat > "stage/images/base-manifest${SUFFIX}.json" <<EOF
 {
   "schemaVersion": 1,
   "version": "$GUEST_VERSION",
   "arch": "$ARCH_LABEL",
+  "hash": "$H_BASE",
   "files": {
     "root.qcow2": "$H_ROOT",
     "vmlinuz.bin": "$H_VML",
