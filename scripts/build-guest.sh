@@ -132,6 +132,15 @@ docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
     chmod 600 /stage/root/.ssh/authorized_keys
     chown -R root:root /stage/root/.ssh
 
+    # Base-state gates (fail-closed): the base must ship unminimized with
+    # valid host keys — both are baked in guest/Dockerfile. A regression
+    # here would silently push minutes of unminimize and sshd key repair
+    # back onto every VM first boot.
+    [ ! -e /stage/etc/dpkg/dpkg.cfg.d/excludes ] \
+      || { echo "ERROR: base is still minimized (/etc/dpkg/dpkg.cfg.d/excludes present)" >&2; exit 1; }
+    [ -s /stage/etc/ssh/ssh_host_ed25519_key ] \
+      || { echo "ERROR: base ships no ed25519 host key" >&2; exit 1; }
+
     rm -f /stage/.dockerenv
     # The ubuntu base image ships /usr/sbin/policy-rc.d (exit 101) to stop
     # invoke-rc.d from starting daemons during Docker builds. A bootable VM
@@ -172,7 +181,10 @@ docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
 # the actual bytes and refuses on digest mismatch, then computes the
 # domain-separated content hash itself — this manifest is provenance, not
 # trust. GUEST_VERSION pins the version string for reproducible labels.
-GUEST_VERSION="${GUEST_VERSION:-ubuntu24.04-$(date -u +%Y.%m.%d)}"
+# The `unminimized` flavor tag marks the base that baked unminimize + host-key
+# regen in (guest/Dockerfile); it shows up in the engine's base-upgrade hint
+# (`vb start` exit 2 → `vb rebuild`).
+GUEST_VERSION="${GUEST_VERSION:-ubuntu24.04-unminimized-$(date -u +%Y.%m.%d)}"
 if [ "$ARCH" = "arm64" ]; then ARCH_LABEL="aarch64"; else ARCH_LABEL="x86_64"; fi
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'

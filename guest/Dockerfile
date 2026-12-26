@@ -122,6 +122,42 @@ RUN sed -i 's/^MODULES=.*/MODULES=list/' /etc/initramfs-tools/initramfs.conf
 RUN KREL=$(ls /lib/modules | head -1) && \
     mkinitramfs -o /boot/initrd.img-"$KREL" "$KREL"
 
+# Bake `unminimize` into the base (durable product fix; the mytestvm-provision
+# seed used to run `yes | unminimize` per VM at first boot, ~7 minutes each
+# time — see test/mytestvm-provision/README.md). The ubuntu:24.04 docker image
+# is `ubuntu-oci:minimized`: a dpkg path-exclude silently drops
+# /usr/share/man, /usr/share/doc (except copyright/changelog) and locale
+# data for every package installed since, and `man` is diverted off.
+# `unminimize` lifts the excludes, upgrades installed packages, and
+# reinstalls everything with missing docs/man/translations — once here,
+# instead of once per VM.
+#
+# The kernel set is apt-mark held first: unminimize's bare `apt-get upgrade`
+# otherwise upgrades linux-image-<krel>-* in place — new kernel + initramfs
+# postinst (the bulk of the ~7 min) and a second dead kernel. Dead because
+# the VM boots the vmlinuz/initramfs that build-guest.sh extracts from this
+# image (direct kernel boot; /boot is emptied in the qcow2 pipeline) and
+# /lib/modules must keep matching the booted kernel. The hold persists into
+# every VM by design: a guest kernel upgrade could never be booted and would
+# only drift /lib/modules away from it.
+#
+# force-confdef/confold: the upgrade rewrites conffiles we own or customize
+# (sshd_config, initramfs.conf); keep ours. Placed after the initramfs
+# rebuild so an initramfs-tools upgrade regenerates the initrd with the
+# MODULES=list config above, and the qemu_fw_cfg gate below still validates
+# the final initrd. The trailing checks fail the build when unminimize did
+# not fully complete: it renames the excludes file to excludes.dpkg-tmp up
+# front and deletes it only after verifying every doc was restored, and it
+# undoes the man diversion.
+RUN dpkg -l | awk '/^ii +linux-(image|modules|tools)/{print $2}' | xargs -r apt-mark hold && \
+    printf 'Dpkg::Options {\n  "--force-confdef";\n  "--force-confold";\n};\n' > /etc/apt/apt.conf.d/99valencebox-unminimize && \
+    yes | unminimize && \
+    test ! -e /etc/dpkg/dpkg.cfg.d/excludes && \
+    test ! -e /etc/dpkg/dpkg.cfg.d/excludes.dpkg-tmp && \
+    [ "$(dpkg-divert --truename /usr/bin/man)" = "/usr/bin/man" ] && \
+    rm -f /etc/apt/apt.conf.d/99valencebox-unminimize /etc/update-motd.d/60-unminimize && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
 # Fail the build if qemu_fw_cfg did not make it into the initramfs — a silent
 # miss here loses the WebDAV share config and MITM CA at every VM boot.
 RUN KREL=$(ls /lib/modules | head -1) && \
@@ -215,7 +251,14 @@ RUN printf '\nsandbox login ready (Ubuntu 24.04)\n' > /etc/motd
 # guard), then mounts it explicitly. If fstab mounted workspace.mount, systemd
 # would fail permanently on first boot when the disk has no filesystem.
 
-# SSH: lightweight host key (ed25519-only), fast ciphers, root key auth
+# SSH: host keys regenerated at build time (ed25519-only server key), fast
+# ciphers, root key auth.
+# Every shipped host key file is deleted and `ssh-keygen -A` regenerates the
+# full set deterministically. This is the durable fix for the base defect the
+# mytestvm-provision seed worked around per VM ("0-byte ssh_host_*_key, sshd:
+# no hostkeys available"): the base can no longer ship an empty key, so the
+# seed's key step is a guarded no-op against this base (and still repairs
+# older bases). sshd itself serves only the ed25519 key (HostKey below).
 # authorized_keys is injected at build time (build-guest.sh) so the same
 # keypair works for host SSH access without manual setup.
 # UsePAM yes is load-bearing, not decoration: sshd's compiled default is no,
@@ -224,8 +267,8 @@ RUN printf '\nsandbox login ready (Ubuntu 24.04)\n' > /etc/motd
 # image) never reaches ssh sessions — TUI apps refuse to start (btop:
 # "No UTF-8 locale detected"). Console logins get it through login's PAM
 # stack; sshd has to opt in the same way.
-RUN rm -f /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub && \
-    ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N '' && \
+RUN rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub && \
+    ssh-keygen -A && \
     printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nUsePAM yes\nPasswordAuthentication no\nPermitRootLogin prohibit-password\nClientAliveInterval 30\nCiphers chacha20-poly1305@openssh.com\nKexAlgorithms curve25519-sha256\nMACs umac-64-etm@openssh.com\nSubsystem sftp internal-sftp\n' > /etc/ssh/sshd_config
 
 # debconf: preseed the Noninteractive frontend. The image ships neither
@@ -262,7 +305,10 @@ RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/workspace-sync
 COPY --from=muxbuild /src/target/release/valencebox-mux /usr/local/sbin/valencebox-mux
 RUN chmod 0755 /usr/local/sbin/valencebox-mux
 
-# Strip bloat
-RUN rm -rf /usr/share/man /usr/share/doc /usr/share/info /usr/share/i18n \
+# Strip bloat — deliberately NOT /usr/share/man or /usr/share/doc: those are
+# exactly what the baked unminimize step above restored, and deleting them
+# here would leave the base half-minimized (dpkg would consider the docs
+# installed, so no later unminimize run would ever restore them).
+RUN rm -rf /usr/share/info /usr/share/i18n \
     /usr/share/zoneinfo/iso3166.rst /usr/share/licenses \
     /var/cache/* /tmp/* /root/.cache /var/lib/apt/lists/*
