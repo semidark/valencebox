@@ -118,19 +118,22 @@ is the frozen TS oracle — never build or run it (doctrine:
 `docs/rewrite/oracle-freeze-build-decoupling.md`).
 
 ```sh
-# from the repo root
-bash scripts/build-qemu.sh      # QEMU for this platform → stage/resources/qemu/<platform>/
-                                # (mandatory; Windows: pwsh scripts/build-qemu.ps1)
-bash scripts/build-guest.sh     # guest images → stage/images/ (Docker)
-                                # both arches: --arch amd64 && --arch arm64
+# from the repo root — the standard setup/update (builds + installs `vb`):
+bash scripts/setup.sh --install     # build QEMU + guest images + release
+                                    # binaries, then symlink ~/.local/bin/vb
+                                    # (asks before long builds; --yes to auto-accept)
+# manual equivalent (when you want the pieces separately):
+bash scripts/build-qemu.sh          # QEMU for this platform → stage/resources/qemu/<platform>/
+                                    # (mandatory; Windows: pwsh scripts/build-qemu.ps1)
+bash scripts/build-guest.sh         # guest images → stage/images/ (Docker)
+                                    # both arches: --arch amd64 && --arch arm64
 cd engine-rs
-cargo build --release           # vb + vb-workerd in target/release/
+cargo build --release               # vb + vb-workerd in target/release/
 
-# point the CLI at the staged tree (or pass --images-root/--resources-root):
-export VALENCEBOX_IMAGES_ROOT="$PWD/../stage/images"
-export VALENCEBOX_RESOURCES_ROOT="$PWD/../stage/resources"
-./target/release/vb create demo && ./target/release/vb start demo
-./target/release/vb ssh demo    # vm-debug key lives in stage/images/
+# `vb` comes from the setup.sh launcher (stage/bin/vb): baked-in staged roots,
+# debug-fallback, respects VALENCEBOX_* env overrides (engine: flag < env).
+vb create demo && vb start demo
+vb ssh demo                         # vm-debug key lives in stage/images/
 ```
 
 ## Build

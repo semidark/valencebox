@@ -1,10 +1,13 @@
-# HOWTO — test the Rust rewrite on a fresh shell (Linux)
+# HOWTO — test the Rust rewrite on a fresh shell
 
 - **Created:** 2026-12-25 (after Workstream B decoupling merged; the oracle
   build lives in `sandbox/` and is frozen — **never build or run it**).
-- **Target audience:** anyone starting a fresh fish shell and wanting the
-  `demo` VM built purely from the future-path assets (`stage/`), with a fresh
-  SSH debug key.
+- **Target audience:** two groups:
+  - *Early adopters* — "somebody who just wants to use it": follow §0 + §1a
+    and you get a working `vb` with minimal interaction.
+  - *Developers* — anyone starting a fresh shell and wanting the `demo` VM
+    built purely from the future-path assets (`stage/`), with a fresh SSH
+    debug key: follow the full flow.
 
 Everything below is bash/fish, cargo and Docker only — **no Node, no npm**.
 `~/.local/share/valencebox` and `sandbox/images/` are never touched by this
@@ -12,7 +15,7 @@ flow; all scratch is disposable.
 
 ---
 
-## 0. One-time: prerequisites
+## §0. Prerequisites
 
 ```fish
 # fish, from the repo root
@@ -20,7 +23,20 @@ cd ~/Projects/valencebox-plan-rust-rewrite
 docker info >/dev/null && echo "docker OK"   # need Docker for both builds
 ```
 
-## 1. Build the staged assets (future home: `stage/`)
+## §1a. Early adopter — the one-liner
+
+```fish
+bash scripts/setup.sh --install     # builds/refreshes everything, asks before
+                                    # long artifact builds (--yes to auto-accept)
+vb create demo && vb start demo
+vb ssh demo
+```
+
+That is the entire setup: binaries built, staged assets built (fresh SSH
+debug key generated), launcher installed and symlinked to `~/.local/bin/vb`.
+Rerun `setup.sh` after pulling to update. Details in §3.
+
+## §1. Build the staged assets (future home: `stage/`)
 
 Both builds verify pins (`scripts/qemu.version` / `.sha256`) and refuse to
 fall back to a system QEMU. ~8 GB disk per QEMU build; the guest build needs
@@ -47,22 +63,33 @@ cargo build --release     # vb + vb-workerd in target/release/
 
 (For faster iteration `cargo build` (debug) works too — slower VM boots.)
 
-## 3. Define the `vb` alias (fish)
+## 3. Set up the shell (the easy way)
 
-The CLI is `engine-rs/target/release/vb`. Store state in a scratch dir so the
-demo never touches the real registry:
+One command builds/refreshes everything and installs a self-locating `vb`
+launcher — no manual alias, no cwd-fragile relative paths:
 
 ```fish
-alias vb "~/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb \
-  --state-dir /tmp/opencode/mytest/state \
-  --runtime-dir /tmp/opencode/mytest/runtime \
-  --resources-root ~/Projects/valencebox-plan-rust-rewrite/stage/resources \
-  --images-root ~/Projects/valencebox-plan-rust-rewrite/stage/images"
+bash scripts/setup.sh            # asks before long artifact builds (add --yes to skip)
 ```
 
-> If you already run a `demo` in `/tmp/opencode/mytest/state`, decide once:
-> keep it and **rebuild** (below) to rebase it onto the new image, or
-> `rm -rf /tmp/opencode/mytest` for a truly clean slate.
+That writes `stage/bin/vb` (release binary, debug fallback; baked-in staged
+roots) and prints how to get `vb` on PATH. Two ways:
+
+- **Permanent (recommended for regular testing):**
+  ```fish
+  bash scripts/setup.sh --install     # also symlinks ~/.local/bin/vb
+  ```
+- **Session-only (dev convenience):**
+  ```fish
+  source scripts/setup-shell.fish       # fish; bash/zsh: source scripts/setup.sh
+  ```
+
+`setup.sh` is idempotent — rerun it after pulling to refresh binaries and
+staged artifacts ("update"). `--fast` skips builds when everything is current.
+PowerShell (Windows): `. scripts/setup-shell.ps1`.
+
+The old manual alias approach is obsolete — the launcher resolves its own
+paths and respects `VALENCEBOX_*` env overrides if you set them.
 
 ## 4. Create / rebuild the demo VM
 

@@ -1,0 +1,217 @@
+#!/bin/sh
+# setup.sh — ValenceBox Rust product: one command to build/refresh the
+# binaries + staged artifacts and make `vb` available on PATH.
+#
+# Product doctrine (docs/rewrite/oracle-freeze-build-decoupling.md): the
+# product is engine-rs + the vb CLI + the staged assets under stage/.
+# sandbox/ is the frozen TS oracle — this script never builds or touches it.
+#
+# Usage:
+#   bash scripts/setup.sh                 # full setup/update (interactive: asks
+#                                         #   before long artifact builds)
+#   bash scripts/setup.sh --yes           # same, no prompts (CI-friendly)
+#   bash scripts/setup.sh --fast          # skip both builds; assume binaries +
+#                                         #   staged artifacts are current
+#   bash scripts/setup.sh --install       # full setup + symlink ~/.local/bin/vb
+#   source scripts/setup.sh               # session-only: export VALENCEBOX_*
+#                                         #   + prepend stage/bin to PATH
+#   bash scripts/setup.sh --help
+#
+# Re-runs are cheap: each phase is a no-op when already current. This script
+# is the "update" path — run it again after pulling to refresh.
+#
+# Exit codes: 0 ok, 1 error, 2 missing prerequisite.
+
+set -u
+
+# ---- locate the repo root (works when executed AND when sourced) ------------
+# Bash: ${BASH_SOURCE[0]}; zsh: ${(%):-%N}; plain sh executed: $0.
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+    SELF="${BASH_SOURCE[0]}"
+elif [ -n "${ZSH_VERSION:-}" ]; then
+    SELF="${(%):-%N}"
+else
+    SELF="$0"
+fi
+ROOT="$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd -P)" || {
+    echo "setup: cannot resolve repo root" >&2; exit 1
+}
+
+# Sourced or executed? (sourced: interactive shells like bash/zsh/fish shim)
+case "$0" in
+    *setup\.sh|*setup\.sh\ *) EXECUTED=1 ;;
+    *) EXECUTED=0 ;;
+esac
+
+# ---- configuration ----------------------------------------------------------
+VB_RELEASE="$ROOT/engine-rs/target/release/vb-bin"
+VB_DEBUG="$ROOT/engine-rs/target/debug/vb-bin"
+STAGE_RESOURCES="$ROOT/stage/resources"
+STAGE_IMAGES="$ROOT/stage/images"
+LAUNCHER="$ROOT/stage/bin/vb"
+ENV_STATE="${VALENCEBOX_STATE_DIR:-}"
+ENV_RESOURCES="${VALENCEBOX_RESOURCES_ROOT:-}"
+ENV_IMAGES="${VALENCEBOX_IMAGES_ROOT:-}"
+PLATFORM="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo unknown)"
+
+YES=0 FAST=0 INSTALL=0
+for a in "$@"; do
+    case "$a" in
+        --yes) YES=1 ;;
+        --fast) FAST=1 ;;
+        --install) INSTALL=1 ;;
+        --help|-h)
+            sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        --skip-builds) FAST=1 ;;
+        *) echo "setup: unknown option: $a" >&2; exit 1 ;;
+    esac
+done
+
+say() { echo "setup: $*"; }
+die() { echo "setup: ERROR: $*" >&2; [ "${2:-1}" ] && exit "${2:-1}"; exit 1; }
+
+# ---- phase 0: prerequisites -------------------------------------------------
+has() { command -v "$1" >/dev/null 2>&1; }
+
+PHASE_PREREQ=1
+MISSING=""
+for tool in cargo; do
+    has "$tool" || MISSING="$MISSING $tool"
+done
+if [ "$FAST" = 0 ]; then
+    # long builds need docker (linux guest images + qemu) or brew (darwin qemu)
+    case "$PLATFORM" in
+        linux) has docker || MISSING="$MISSING docker" ;;
+        darwin) has brew || MISSING="$MISSING brew" ;;
+    esac
+fi
+if [ -n "$MISSING" ]; then
+    die "missing prerequisites:$MISSING (install then re-run)" 2
+fi
+
+# ---- phase 1: Rust binaries (the "update" core) -----------------------------
+run_rust_build() {
+    say "building release binaries (cargo build --release)…"
+    ( cd "$ROOT/engine-rs" && cargo build --release 2>&1 ) || die "cargo build failed"
+}
+
+needs_rust_build() {
+    # stale iff any .rs under engine-rs is newer than the release vb-bin
+    [ -x "$VB_RELEASE" ] || return 0
+    find "$ROOT/engine-rs" -name '*.rs' -newer "$VB_RELEASE" -print -quit 2>/dev/null | grep -q .
+}
+
+if [ "$FAST" = 0 ] && needs_rust_build; then
+    run_rust_build
+else
+    say "rust binaries: $( [ -x "$VB_RELEASE" ] && echo current || echo 'missing (--fast)')"
+fi
+[ -x "$VB_RELEASE" ] || VB_RELEASE="$VB_DEBUG"
+if [ ! -x "$VB_RELEASE" ]; then
+    if [ "$FAST" = 1 ]; then
+        die "no built binary (target/release|debug/vb-bin) and --fast skips the build — run without --fast" 1
+    else
+        say "sanity: release build did not produce an executable; continuing with debug if present"
+    fi
+fi
+
+# ---- phase 2: staged artifacts (QEMU + guest images) ------------------------
+artifact_dir() {
+    # QEMU lived at stage/resources/qemu/<platform>; guest images at stage/images
+    case "$PLATFORM" in
+        linux|darwin) printf '%s' "$STAGE_RESOURCES/qemu/$PLATFORM" ;;
+        *) printf '%s' "$STAGE_RESOURCES/qemu/linux" ;;
+    esac
+}
+
+needs_artifacts() {
+    # need QEMU binary + guest kernel/rootfs + the debug key (build-guest.sh
+    # generates it) — missing any => not ready
+    qemu=$(artifact_dir)
+    [ -x "$qemu/qemu-system-x86_64" ] || [ -x "$qemu/qemu-system-aarch64" ] || return 0
+    [ -f "$STAGE_IMAGES/root.qcow2" ] || return 0
+    [ -f "$STAGE_IMAGES/vmlinuz.bin" ] || return 0
+    [ -f "$STAGE_IMAGES/vm-debug" ] || return 0
+    return 1
+}
+
+build_artifacts() {
+    say "building QEMU ($PLATFORM) and guest images — this is the long step (~8 GB disk, network)…"
+    ( cd "$ROOT" && bash scripts/build-qemu.sh "$PLATFORM" 2>&1 ) || die "build-qemu.sh failed"
+    ( cd "$ROOT" && bash scripts/build-guest.sh 2>&1 ) || die "build-guest.sh failed"
+}
+
+if [ "$FAST" = 0 ] && needs_artifacts; then
+    if [ "$YES" = 1 ]; then
+        build_artifacts
+    else
+        printf 'setup: staged artifacts are missing; build QEMU + guest images now? [y/N] '
+        read -r REPLY
+        case "$REPLY" in y|Y|yes) build_artifacts ;; *) say "artifacts NOT built — vb will fail at start until you run this without --fast";; esac
+    fi
+else
+    say "staged artifacts: $( needs_artifacts; [ $? -eq 1 ] && echo already-built || echo 'missing (--fast)')"
+fi
+
+# ---- phase 3: install the launcher ------------------------------------------
+# Self-locating (survives the ~/.local/bin symlink), bakes the staged roots so
+# a plain `vb` works in any shell/terminal. Env overrides still win (CLI
+# flag < env in the engine, so we only pass flags when the env var is unset).
+mkdir -p "$ROOT/stage/bin"
+{
+    printf '%s\n' '#!/bin/sh'
+    printf '%s\n' '# vb — ValenceBox CLI launcher (self-locating; managed by scripts/setup.sh)'
+    printf '%s\n' '# This file is generated — edit scripts/setup.sh instead.'
+    printf '%s\n' "# This launcher was created for the repo at: $ROOT"
+    printf '%s\n' '# It resolves its own path so it keeps working if you move the repo.'
+    printf '%s\n' '# ---- auto-derived (edit scripts/setup.sh to change) ----'
+    printf '%s\n' 'SELF="$0"'
+    printf '%s\n' 'while [ -L "$SELF" ]; do'
+    printf '%s\n' '    LINK="$(readlink "$SELF")"'
+    printf '%s\n' '    case "$LINK" in'
+    printf '%s\n' '        /*) SELF="$LINK" ;;'
+    printf '%s\n' '        *)  SELF="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)/$LINK" ;;'
+    printf '%s\n' '    esac'
+    printf '%s\n' 'done'
+    printf '%s\n' 'ROOT="$(CDPATH= cd -- "$(dirname -- "$SELF")/../.." && pwd -P)"'
+    printf '%s\n' 'BIN="$ROOT/engine-rs/target/release/vb-bin"'
+    printf '%s\n' '[ -x "$BIN" ] || BIN="$ROOT/engine-rs/target/debug/vb-bin"'
+    printf '%s\n' '[ -x "$BIN" ] || { echo "vb: engine-rs binary not built — run scripts/setup.sh" >&2; exit 1; }'
+    printf '%s\n' '# Staged roots are baked in; explicit VALENCEBOX_* env still wins (engine: flag < env).'
+    printf '%s\n' '[ -n "${VALENCEBOX_RESOURCES_ROOT:-}" ] || set -- --resources-root "$ROOT/stage/resources" "$@"'
+    printf '%s\n' '[ -n "${VALENCEBOX_IMAGES_ROOT:-}" ] || set -- --images-root "$ROOT/stage/images" "$@"'
+    printf '%s\n' 'exec "$BIN" "$@"'
+} > "$LAUNCHER"
+chmod +x "$LAUNCHER"
+say "launcher installed: $LAUNCHER"
+
+# ---- phase 4: shell visibility ----------------------------------------------
+if [ "$INSTALL" = 1 ]; then
+    mkdir -p "$HOME/.local/bin"
+    if ln -sf "$LAUNCHER" "$HOME/.local/bin/vb" 2>/dev/null; then
+        say "symlinked ~/.local/bin/vb (make sure that dir is on your PATH)"
+    else
+        say "could not symlink ~/.local/bin/vb — add $ROOT/stage/bin to your PATH"
+    fi
+fi
+
+# ---- sourced mode: session exports (no rc edits) ----------------------------
+if [ "$EXECUTED" = 0 ]; then
+    export VALENCEBOX_RESOURCES_ROOT="${ENV_RESOURCES:-$STAGE_RESOURCES}"
+    export VALENCEBOX_IMAGES_ROOT="${ENV_IMAGES:-$STAGE_IMAGES}"
+    [ -n "$ENV_STATE" ] && export VALENCEBOX_STATE_DIR="$ENV_STATE"
+    case ":$PATH:" in
+        *":$ROOT/stage/bin:"*) ;;
+        *) export PATH="$ROOT/stage/bin:$PATH" ;;
+    esac
+    say "session ready: vb = $(command -v "$LAUNCHER") (try: vb ls)"
+    return 0 2>/dev/null || true
+fi
+
+# ---- executed mode: final status --------------------------------------------
+say "done — add to your shell config once:"
+say "  export PATH=\"$ROOT/stage/bin:\$PATH\""
+[ "$INSTALL" = 1 ] || say "  (or rerun: bash scripts/setup.sh --install for ~/.local/bin/vb)"
+say "then: vb ls"
+exit 0
