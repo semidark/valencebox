@@ -1,0 +1,25 @@
+#!/bin/sh
+# Launch the Playwright MCP server headlessly using Node from nvm.
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+fi
+NODE_BIN="$(command -v node 2>/dev/null || true)"
+[ -n "$NODE_BIN" ] || NODE_BIN="/root/.nvm/versions/node/v26.15.1/bin/node"
+[ -f "${NODE_EXTRA_CA_CERTS:-}" ] || unset NODE_EXTRA_CA_CERTS
+
+CLI="/root/.nvm/versions/node/v26.15.1/lib/node_modules/@playwright/mcp/cli.js"
+
+set -- --browser chromium --headless --ignore-https-errors --no-sandbox "$@"
+
+# Chromium ignores shell proxy env vars; forward them explicitly when present.
+PROXY="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
+if [ -n "$PROXY" ]; then
+  set -- --proxy-server "$PROXY" "$@"
+fi
+BYPASS="${NO_PROXY:-${no_proxy:-}}"
+if [ -n "$BYPASS" ]; then
+  set -- --proxy-bypass "$BYPASS" "$@"
+fi
+
+exec "$NODE_BIN" "$CLI" "$@"

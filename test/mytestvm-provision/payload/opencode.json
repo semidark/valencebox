@@ -1,0 +1,1196 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "websearch": false,
+  "model": "frmwrk01/qwen3.8-flash-next",
+  "small_model": "frmwrk01/qwen3.8-flash-next",
+  "autoupdate": true,
+  "compaction": {
+    "background": false
+  },
+  "enabled_providers": ["aihub","aihub-anthropic","frmwrk01","llama-cpp","adesso-chat"],
+  "plugins": [
+    {
+      "options": {
+        "fraction": 0.3,
+        "minContext": 272000
+      },
+      "package": "@semidark/opencode-session-compaction"
+    },
+    {
+      "options": {
+        "keyInfoURL": "https://adesso-ai-hub.3asabc.de/key/info",
+        "providerID": "aihub"
+      },
+      "package": "@semidark/opencode-litellm-budget"
+    },
+    {
+      "options": {
+        "cacheTtlMinutes": 5
+      },
+      "package": "@semidark/opencode-plugin-cacheindicator"
+    }
+  ]
+  ,
+  "watcher": {
+    "ignore": [
+      "node_modules/**",
+      "dist/**",
+      ".git/**",
+      ".env"
+    ]
+  },
+  "providers": {
+    "adesso-chat": {
+      "models": {
+        "plain-agent-confidential/gpt-5.6-luna": {
+          "capabilities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "tools": true
+          },
+          "limit": {
+            "context": 256000,
+            "output": 32768
+          },
+          "name": "GPT 5.6 Luna"
+        },
+        "plain-agent-confidential/gpt-6-luna": {
+          "capabilities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "tools": true
+          },
+          "limit": {
+            "context": 256000,
+            "output": 32768
+          },
+          "name": "GPT 6 Luna"
+        },
+        "plain-agent-confidential/gpt-6.1-sol": {
+          "capabilities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "tools": true
+          },
+          "limit": {
+            "context": 256000,
+            "output": 32768
+          },
+          "name": "GPT 6.1 Sol"
+        },
+        "plain-agent-confidential/gpt-6.1-terra": {
+          "capabilities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "tools": true
+          },
+          "limit": {
+            "context": 256000,
+            "output": 32768
+          },
+          "name": "GPT 6.1 Terra"
+        }
+      },
+      "name": "adesso-chat",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "{env:FRMWRK01_API_KEY}",
+        "baseURL": "http://titan.lan:8787/v1"
+      }
+    },
+    "aihub": {
+      "models": {
+        "deepseek-v4-flash": {
+          "body": {
+            "chat_template_kwargs": {
+              "preserve_thinking": true
+            }
+          },
+          "capabilities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "none",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "limit": {
+            "context": 220000,
+            "output": 16000
+          },
+          "modelID": "deepseek-v4-flash-sovereign",
+          "name": "DeepSeek V4 Flash",
+          "settings": {
+            "reasoningEffort": "high"
+          }
+        },
+        "gemini-3.8-flash": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "video",
+              "audio",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "requireReasoning": false
+          },
+          "cost": {
+            "cache": {
+              "read": 0.0825
+            },
+            "input": 0.825,
+            "output": 4.125
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "name": "Gemini 3.8 Flash"
+        },
+        "gemini-4-argon": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "video",
+              "audio",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "requireReasoning": false
+          },
+          "cost": {
+            "cache": {
+              "read": 0.11
+            },
+            "input": 2.2,
+            "output": 11
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "name": "Gemini 4 Argon"
+        },
+        "gemini-4-carbon": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "video",
+              "audio",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "requireReasoning": false
+          },
+          "cost": {
+            "cache": {
+              "read": 0.11
+            },
+            "input": 2.2,
+            "output": 11
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "name": "Gemini 4 Carbon"
+        },
+        "gemini-4-hydrogen": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "video",
+              "audio",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "requireReasoning": false
+          },
+          "cost": {
+            "cache": {
+              "read": 0.0825
+            },
+            "input": 1.65,
+            "output": 8.25
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "name": "Gemini 4 Hydrogen"
+        },
+        "gemini-4-neon": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "video",
+              "audio",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "requireReasoning": false
+          },
+          "cost": {
+            "cache": {
+              "read": 0.165
+            },
+            "input": 3.3,
+            "output": 16.5
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "name": "Gemini 4 Neon"
+        },
+        "gpt-6-astra": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 1.2,
+                "write": 15
+              },
+              "input": 12,
+              "output": 60
+            },
+            {
+              "cache": {
+                "read": 2.4,
+                "write": 30
+              },
+              "input": 24,
+              "output": 90,
+              "tier": {
+                "size": 272000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 922000,
+            "output": 128000
+          },
+          "name": "GPT-6 Astra"
+        },
+        "gpt-6-luna": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "none",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 0.012,
+                "write": 0.15
+              },
+              "input": 0.12,
+              "output": 0.6
+            },
+            {
+              "cache": {
+                "read": 0.024,
+                "write": 0.3
+              },
+              "input": 0.24,
+              "output": 0.9,
+              "tier": {
+                "size": 272000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 922000,
+            "output": 128000
+          },
+          "name": "GPT-6 Luna"
+        },
+        "gpt-6.1-sol": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 0.12,
+                "write": 3
+              },
+              "input": 2.4,
+              "output": 12
+            },
+            {
+              "cache": {
+                "read": 0.24,
+                "write": 6
+              },
+              "input": 4.8,
+              "output": 18,
+              "tier": {
+                "size": 272000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 922000,
+            "output": 128000
+          },
+          "name": "GPT-6.1 Sol"
+        },
+        "gpt-6.1-terra": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 0.06,
+                "write": 1.5
+              },
+              "input": 1.2,
+              "output": 6
+            },
+            {
+              "cache": {
+                "read": 0.12,
+                "write": 3
+              },
+              "input": 2.4,
+              "output": 9,
+              "tier": {
+                "size": 272000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 922000,
+            "output": 128000
+          },
+          "name": "GPT-6.1 Terra"
+        },
+        "gpt-6.2-astra": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 0.48,
+                "write": 12
+              },
+              "input": 9.6,
+              "output": 48
+            },
+            {
+              "cache": {
+                "read": 0.96,
+                "write": 24
+              },
+              "input": 19.2,
+              "output": 72,
+              "tier": {
+                "size": 272000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 922000,
+            "output": 128000
+          },
+          "name": "GPT-6.2 Astra"
+        },
+        "gpt-6.2-sol": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 0.12,
+                "write": 3
+              },
+              "input": 2.4,
+              "output": 12
+            },
+            {
+              "cache": {
+                "read": 0.24,
+                "write": 6
+              },
+              "input": 4.8,
+              "output": 18,
+              "tier": {
+                "size": 272000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 922000,
+            "output": 128000
+          },
+          "name": "GPT-6.2 Sol"
+        },
+        "qwen-3.6-35b-sovereign": {
+          "body": {
+            "chat_template_kwargs": {
+              "enable_thinking": true,
+              "preserve_thinking": false
+            }
+          },
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "none",
+                "medium",
+                "high"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "limit": {
+            "context": 220000,
+            "output": 16000
+          },
+          "name": "Qwen 3.6 (35b)",
+          "variants": [
+            {
+              "body": {
+                "chat_template_kwargs": {
+                  "enable_thinking": false
+                }
+              },
+              "id": "none"
+            }
+          ]
+        }
+      },
+      "name": "aihub",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "{env:AIHUB_API_KEY}",
+        "baseURL": "https://adesso-ai-hub.3asabc.de/v1"
+      }
+    },
+    "aihub-anthropic": {
+      "models": {
+        "claude-fable-5-1*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": {
+            "cache": {
+              "read": 0.275,
+              "write": 13.75
+            },
+            "input": 11,
+            "output": 55
+          },
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          },
+          "name": "Claude Fable (5.1)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "claude-fable-5-2*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": {
+            "cache": {
+              "read": 0.22,
+              "write": 11
+            },
+            "input": 8.8,
+            "output": 44
+          },
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          },
+          "name": "Claude Fable (5.2)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "claude-haiku-4-5*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": {
+            "cache": {
+              "read": 0.11,
+              "write": 1.375
+            },
+            "input": 1.1,
+            "output": 5.5
+          },
+          "limit": {
+            "context": 200000,
+            "output": 64000
+          },
+          "name": "Claude Haiku (4.5)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "claude-haiku-5-5*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": [
+            {
+              "cache": {
+                "read": 0.011,
+                "write": 0.1375
+              },
+              "input": 0.11,
+              "output": 0.55
+            },
+            {
+              "cache": {
+                "read": 0.055,
+                "write": 0.6875
+              },
+              "input": 0.55,
+              "output": 2.75,
+              "tier": {
+                "size": 100000,
+                "type": "context"
+              }
+            }
+          ],
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          },
+          "name": "Claude Haiku (5.5)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "claude-opus-4-8*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": {
+            "cache": {
+              "read": 0.55,
+              "write": 6.875
+            },
+            "input": 5.5,
+            "output": 27.5
+          },
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          },
+          "name": "Claude Opus (4.8)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "claude-opus-5-5*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": {
+            "cache": {
+              "read": 0.22,
+              "write": 5.5
+            },
+            "input": 4.4,
+            "output": 22
+          },
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          },
+          "name": "Claude Opus (5.5)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "claude-sonnet-5-5*": {
+          "capabilities": {
+            "input": [
+              "text",
+              "image",
+              "pdf"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "cacheFormat": "anthropic",
+            "reasoningField": "reasoning_content"
+          },
+          "cost": {
+            "cache": {
+              "read": 0.11,
+              "write": 2.75
+            },
+            "input": 2.2,
+            "output": 11
+          },
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          },
+          "name": "Claude Sonnet (5.5)",
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        }
+      },
+      "name": "aihub (Anthropic)",
+      "package": "aisdk:@ai-sdk/anthropic",
+      "settings": {
+        "apiKey": "{env:AIHUB_API_KEY}",
+        "baseURL": "https://adesso-ai-hub.3asabc.de/v1"
+      }
+    },
+    "frmwrk01": {
+      "models": {
+        "qwen3.8-flash-next": {
+          "body": {
+            "chat_template_kwargs": {
+              "preserve_thinking": true
+            }
+          },
+          "capabilities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "supported": true
+            },
+            "tools": true
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "limit": {
+            "context": 200000,
+            "output": 16384
+          },
+          "modelID": "halogen-qwen3.8-flash-next",
+          "name": "Qwen3.8 Flash Next",
+          "variants": [
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "none",
+              "settings": {
+                "reasoningEffort": "none"
+              }
+            },
+            {
+              "id": "xhigh",
+              "settings": {
+                "reasoningEffort": "xhigh"
+              }
+            }
+          ]
+        }
+      },
+      "name": "wandschrank",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "{env:FRMWRK01_API_KEY}",
+        "baseURL": "http://frmwrk01.lan:8080/v1",
+        "chunkTimeout": 120000,
+        "timeout": 900000
+      }
+    },
+    "llama-cpp": {
+      "models": {
+        "qwen-4-35b": {
+          "body": {
+            "chat_template_kwargs": {
+              "preserve_thinking": true
+            }
+          },
+          "capabilities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "reasoning": {
+              "effort": [
+                "none",
+                "low",
+                "high",
+                "xhigh"
+              ],
+              "supported": true
+            },
+            "tools": true
+          },
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          },
+          "name": "Qwen4 35B A3B",
+          "settings": {
+            "min_p": 0,
+            "reasoningEffort": "high",
+            "top_k": 20
+          },
+          "variants": [
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "body": {
+                "chat_template_kwargs": {
+                  "enable_thinking": false
+                }
+              },
+              "id": "none",
+              "settings": {
+                "reasoningEffort": "none",
+                "top_p": 0.8
+              }
+            },
+            {
+              "id": "xhigh",
+              "settings": {
+                "reasoningEffort": "xhigh"
+              }
+            }
+          ]
+        }
+      },
+      "name": "wandschrank",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        "apiKey": "{env:FRMWRK01_API_KEY}",
+        "baseURL": "http://llama-cpp.lan:8080"
+      }
+    }
+  }
+  ,
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp",
+        "oauth": false,
+        "headers": {
+          "CONTEXT7_API_KEY": "{env:CONTEXT7_API_KEY}"
+        }
+      },
+      "deepwiki": {
+        "type": "remote",
+        "url": "https://mcp.deepwiki.com/mcp"
+      },
+      "github": {
+        "type": "remote",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "disabled": true,
+        "headers": {
+          "Authorization": "Bearer {env:GITHUB_TOKEN}"
+        }
+      },
+      "searxng": {
+        "type": "local",
+        "command": ["/root/.local/bin/searxng-mcp"]
+      },
+      "playwright": {
+        "type": "local",
+        "command": ["/root/.local/bin/playwright-mcp"],
+        "environment": {
+          "PLAYWRIGHT_MCP_BROWSER": "chromium",
+          "PLAYWRIGHT_MCP_HEADLESS": "true"
+        }
+      }
+    }
+  }
+}

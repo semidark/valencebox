@@ -1,0 +1,38 @@
+{
+  "memMb": 4096,
+  "smp": 2,
+  "egress": {
+    "policy": "none",
+    "allowAll": true,
+    "allowPorts": [80, 443, 8080, 8787],
+    "enableMitm": true,
+    "secrets": [
+      {
+        "env": "AIHUB_API_KEY",
+        "fromFile": "~/.secrets/aihub.key",
+        "hosts": ["adesso-ai-hub.3asabc.de"]
+      },
+      {
+        "env": "FRMWRK01_API_KEY",
+        "fromFile": "~/.secrets/frmwrk01.key",
+        "hosts": ["titan.lan", "frmwrk01.lan", "llama-cpp.lan"]
+      },
+      {
+        "env": "CONTEXT7_API_KEY",
+        "fromFile": "~/.secrets/context7.key",
+        "hosts": ["mcp.context7.com"]
+      },
+      {
+        "env": "GITHUB_TOKEN",
+        "fromFile": "~/.secrets/gh.key",
+        "hosts": ["api.githubcopilot.com"]
+      }
+    ]
+  },
+  "portForwards": [
+    { "hostPort": 2222, "guestPort": 22, "name": "ssh", "label": "SSH debug access" },
+    { "hostPort": 8080, "guestPort": 8080, "name": "http", "label": "HTTP dev server" }
+  ],
+  "stopGraceMs": 120000,
+  "balloonFloorMb": 512
+}
