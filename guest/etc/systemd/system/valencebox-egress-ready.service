@@ -22,13 +22,14 @@ Requires=valencebox-egress.service
 After=valencebox-egress.service
 Wants=valencebox-mux.service
 After=valencebox-mux.service
-# Script bounds itself to 90 s; this outer bound only fires if the script
-# itself hangs, so its own diagnostics win.
-TimeoutStartSec=150
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Script bounds itself to 90 s; this outer bound only fires if the script
+# itself hangs, so its own diagnostics win. (Service key — in [Unit] systemd
+# would ignore it and the 90 s manager default would race the script.)
+TimeoutStartSec=150
 ExecStart=/usr/local/libexec/valencebox-egress-ready.sh
 
 [Install]
