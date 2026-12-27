@@ -73,6 +73,48 @@ fn arbitrate_err(err: vb_arbitrate::ArbitrationError) -> CliError {
     CliError::with_code(err.exit_code, err.message)
 }
 
+/// Read the `hash` (+ optional `version`) member of a `base-manifest.json`.
+/// `None` when the file is missing, unparsable, or has no string `hash`
+/// member — the same contract as the worker gate's `read_manifest`.
+fn read_base_manifest(dir: &Path) -> Option<(String, Option<String>)> {
+    let text = std::fs::read_to_string(dir.join("base-manifest.json")).ok()?;
+    let value = vb_model::json::parse(&text).ok()?;
+    let hash = value.get("hash")?.as_str()?.to_string();
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Some((hash, version))
+}
+
+/// CLI-side `baseUpgradeHint` (oracle `registry.ts` `baseUpgradeHint`, CUJ
+/// 4): the current images manifest names a different base than the VM's
+/// registered one. Manifest-based only — no image re-hash (see the start
+/// verb's gate comment). `None` = no hint (manifest absent/unreadable, no
+/// `hash` member, or the hashes match). The description renders
+/// `<prev.version ?? hash12> → <cur.version ?? hash12>` via the shared
+/// `vb-hash` helpers, mirroring the worker gate.
+fn base_upgrade_hint(images_dir: &Path, bases_dir: &Path, base_hash: &str) -> Option<String> {
+    let (cur_hash, cur_version) = read_base_manifest(images_dir)?;
+    if cur_hash == base_hash {
+        return None;
+    }
+    let (prev_hash, prev_version) = match read_base_manifest(&bases_dir.join(base_hash)) {
+        Some(pair) => pair,
+        None => (base_hash.to_string(), None),
+    };
+    Some(vb_hash::base::upgrade_hint_text(
+        &vb_hash::base::HintSide {
+            version: prev_version,
+            hash: prev_hash,
+        },
+        &vb_hash::base::HintSide {
+            version: cur_version,
+            hash: cur_hash,
+        },
+    ))
+}
+
 /// The live CLI: resolved paths + config + injected effects.
 pub struct Cli<'a> {
     pub store: FsRegistryStore,
@@ -700,14 +742,40 @@ impl VmCommand for Cli<'_> {
                 entry.meta_error.as_deref().unwrap_or("no meta")
             )));
         };
-        // Base-image gate (exit 2). The upgrade hint (image rescan) is a
-        // gap; the existence/attestation half runs through the store.
+        // Base-image gate (exit 2): the existence/attestation half runs
+        // through the store; the upgrade hint is manifest-based only — the
+        // CLI reads the `hash`/`version` members of
+        // `<images-dir>/base-manifest.json` and NEVER re-hashes the multi-GB
+        // image files (the oracle's digest short-circuit + full rehash stay
+        // in the worker gate, which still runs as defense in depth). A
+        // missing, unparsable or hash-less images manifest, or a manifest
+        // whose hash equals the registered base, yields no hint — exactly
+        // like the worker gate's `read_manifest`.
         let mut extra_args: Vec<String> = Vec::new();
         if let Err(reason) = self.store.base_image_ok(&meta.base_hash) {
             if !cmd.allow_base_mismatch {
                 return Err(messages::refuse_base_mismatch(&reason, id));
             }
             extra_args.push("--allow-base-mismatch".to_string());
+        }
+        if let Some(desc) = base_upgrade_hint(
+            self.paths.images_dir(),
+            &self.paths.bases_dir(),
+            &meta.base_hash,
+        ) {
+            if !cmd.allow_base_mismatch {
+                return Err(messages::refuse_base_upgrade(
+                    &desc,
+                    id,
+                    &meta.base_hash[..meta.base_hash.len().min(12)],
+                ));
+            }
+            eprintln!(
+                "warning: base upgrade available ({desc}) — proceeding per --allow-base-mismatch"
+            );
+            if extra_args.is_empty() {
+                extra_args.push("--allow-base-mismatch".to_string());
+            }
         }
         if matches!(
             entry.status.state,
