@@ -8,8 +8,21 @@
 # one (shutdown-flush, workspace-sync) an ordering cycle systemd breaks by
 # deleting jobs. The daemon exits and Restart=always retries if the mux port
 # device is not ready yet, so early start is safe.
+#
+# DefaultDependencies=no (egress readiness): the default
+# After=sysinit.target would place the relays AFTER cloud-init.service
+# (Before=sysinit.target), so cloud-init's bootcmd stage could never wait
+# for them without an ordering cycle. Starting early is safe (the daemon
+# retries), and the explicit shutdown edges below preserve the previous
+# default-dependency behavior: shutdown-flush and workspace-sync (ordered
+# After this unit) still stop before the tunnel does.
 [Unit]
 Description=ValenceBox Mux Tunnel Daemon
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 ExecStart=/usr/local/sbin/valencebox-mux

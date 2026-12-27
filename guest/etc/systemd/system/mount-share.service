@@ -4,10 +4,13 @@
 # depends on mount-share.service, not a systemd-fstab mount unit, eliminating
 # a race where an unformatted first-boot disk would cause workspace.mount to
 # fail permanently.
+# Egress preparation was split out to valencebox-egress.service; ordering
+# after it keeps boot order deterministic (disk work never blocks egress,
+# and the davfs secrets land after the tunnel-side plumbing exists).
 [Unit]
 Description=Mount workspace disk and prepare WebDAV share
 DefaultDependencies=no
-After=dev-vdb.device
+After=dev-vdb.device valencebox-egress.service
 Requires=dev-vdb.device
 Before=workspace-sync.service
 
