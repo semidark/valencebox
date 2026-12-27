@@ -337,3 +337,13 @@ the `balloon` config block, the `vb-balloon` policy crate, the
 properties, and the worker-side controller exist only in `engine-rs/`. The TS
 balloon device line (`sandbox/src/core/qemu.ts:447`) and the TS golden
 fixtures remain unchanged.
+
+---
+
+## Rust-only appendix (2026-12-27): Option B balloon controller — intentionally no TS counterpart
+
+The Option B host-memory balloon controller (`docs/designs/host-memory-overcommit-ballooning.md` §Option B) is implemented and **Rust-only by product decision**: a worker-embedded, host-pressure-driven inflate/deflate policy loop driving its VM's QMP balloon. Per the oracle freeze (`docs/rewrite/oracle-freeze-build-decoupling.md`) the TS oracle intentionally has no counterpart and none will be added — this row is not a parity gap and is not a backlog item.
+
+Rust-side locations: `balloon` config block with fail-closed validation (`crates/vb-config/src/balloon.rs`), pure policy crate (`crates/vb-balloon`), QMP `guest_stats` + balloon command surface (`crates/vb-qmp-io`), worker controller task, default-on (`crates/vb-workerd/src/balloon.rs`, spawned in `crates/vb-workerd/src/main.rs`), integration suite (`crates/vb-workerd/tests/balloon_integration.rs`).
+
+What stays shared: the virtio-balloon device line's `free-page-reporting=on` (the 2026-12-25 shared-feature appendix above) is unchanged on both sides. **Honesty note on divergence:** the emitted device line is no longer byte-identical across implementations. The Rust line now carries three controller-era properties TS does not — `id=vb-balloon`, `deflate-on-oom=on`, `guest-stats-polling-interval=10` (`engine-rs/crates/vb-qemu/src/args.rs:340-342`) — while the oracle keeps the bare `virtio-balloon{suffix},free-page-reporting=on` (`sandbox/src/core/qemu.ts:451`, frozen). The claim of byte-parity in the 2026-12-25 appendix held only for that shared property and no longer holds for the full line.
