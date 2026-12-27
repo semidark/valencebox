@@ -80,7 +80,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends cloud-init lsb-
 #   build epoch and the clock is wildly wrong. x86-64 (pc/microvm) uses the
 #   built-in rtc_cmos, so this one only matters on arm64.
 # - qemu_fw_cfg: fw_cfg sysfs glue, required on ALL architectures.
-#   mount-share.sh reads the WebDAV share config and MITM CA from -fw_cfg
+#   mount-share.sh reads the WebDAV share config and valencebox-egress.sh
+#   reads the MITM CA from -fw_cfg
 #   entries via /sys/firmware/qemu_fw_cfg/by_name. On x86-64 microvm the ACPI
 #   device (QEMU0002) is present, but without this module the sysfs tree never
 #   appears and the share config is silently lost.
@@ -285,21 +286,30 @@ RUN systemctl enable dhcpcd
 RUN systemctl enable ssh
 
 # Copy systemd unit files for mount-share, workspace-sync, pty-daemon, mux,
-# and the shutdown flush (item 31: guest-wins final sync, ordered after the
-# sync loop stops and before the tunnel/mounts go away).
+# the shutdown flush (item 31: guest-wins final sync, ordered after the
+# sync loop stops and before the tunnel/mounts go away), and the base egress
+# preparation + readiness pair (egress must be provably usable before
+# cloud-init's bootcmd/packages/final stages run; the cloud-init.service
+# drop-in gates the network stage, and cloud-config/cloud-final follow it
+# transitively).
 COPY etc/systemd/system/mount-share.service /etc/systemd/system/mount-share.service
 COPY etc/systemd/system/workspace-sync.service /etc/systemd/system/workspace-sync.service
 COPY etc/systemd/system/shutdown-flush.service /etc/systemd/system/shutdown-flush.service
 COPY etc/systemd/system/pty-daemon.service /etc/systemd/system/pty-daemon.service
 COPY etc/systemd/system/valencebox-mux.service /etc/systemd/system/valencebox-mux.service
-RUN systemctl enable mount-share && systemctl enable workspace-sync && systemctl enable shutdown-flush && systemctl enable pty-daemon && systemctl enable valencebox-mux
+COPY etc/systemd/system/valencebox-egress.service /etc/systemd/system/valencebox-egress.service
+COPY etc/systemd/system/valencebox-egress-ready.service /etc/systemd/system/valencebox-egress-ready.service
+COPY etc/systemd/system/cloud-init.service.d/valencebox-egress.conf /etc/systemd/system/cloud-init.service.d/valencebox-egress.conf
+RUN systemctl enable mount-share && systemctl enable workspace-sync && systemctl enable shutdown-flush && systemctl enable pty-daemon && systemctl enable valencebox-mux && systemctl enable valencebox-egress && systemctl enable valencebox-egress-ready
 
 # Copy helper scripts
 COPY usr/local/libexec/mount-share.sh /usr/local/libexec/mount-share.sh
+COPY usr/local/libexec/valencebox-egress.sh /usr/local/libexec/valencebox-egress.sh
+COPY usr/local/libexec/valencebox-egress-ready.sh /usr/local/libexec/valencebox-egress-ready.sh
 COPY usr/local/libexec/workspace-sync.sh /usr/local/libexec/workspace-sync.sh
 COPY usr/local/libexec/shutdown-flush.sh /usr/local/libexec/shutdown-flush.sh
 COPY usr/local/libexec/pty-daemon.py /usr/local/libexec/pty-daemon.py
-RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/workspace-sync.sh /usr/local/libexec/shutdown-flush.sh /usr/local/libexec/pty-daemon.py
+RUN chmod +x /usr/local/libexec/mount-share.sh /usr/local/libexec/valencebox-egress.sh /usr/local/libexec/valencebox-egress-ready.sh /usr/local/libexec/workspace-sync.sh /usr/local/libexec/shutdown-flush.sh /usr/local/libexec/pty-daemon.py
 
 # Mux tunnel daemon (static musl, no runtime deps)
 COPY --from=muxbuild /src/target/release/valencebox-mux /usr/local/sbin/valencebox-mux
