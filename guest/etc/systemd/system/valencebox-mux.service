@@ -23,6 +23,11 @@ Requires=local-fs.target
 After=local-fs.target
 Conflicts=shutdown.target
 Before=shutdown.target
+# Early start (DefaultDependencies=no) means the first attempts can race
+# virtio-serial device enumeration and exit; Restart=always retries them.
+# Disable the start-rate budget so a slow device can never leave this unit
+# permanently failed (the relays are the only guest network path).
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/sbin/valencebox-mux
