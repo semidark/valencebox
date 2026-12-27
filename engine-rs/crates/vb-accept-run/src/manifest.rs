@@ -20,6 +20,86 @@ use crate::spec::{CommandCheck, FileCheck, GateSpec, PrerequisiteCheck, Required
 /// Largest accepted per-gate timeout: 24 h in milliseconds.
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 
+/// Placeholder for the `engine-rs/` workspace root (the checkout under test).
+pub const PLACEHOLDER_ENGINE_RS: &str = "{engineRs}";
+/// Placeholder for the repository root (parent of `engine-rs/`, holds `stage/`).
+pub const PLACEHOLDER_REPO_ROOT: &str = "{repoRoot}";
+
+/// Roots that manifest path placeholders anchor to.
+///
+/// The committed manifests live at `<repoRoot>/engine-rs/gates/<name>.json`,
+/// so the roots derive from the manifest file's own location: a manifest is
+/// portable with the checkout instead of pinning one author's absolute path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRoots {
+    /// The `engine-rs/` workspace directory.
+    pub engine_rs: PathBuf,
+    /// The repository root (parent of `engine-rs/`).
+    pub repo_root: PathBuf,
+}
+
+impl ManifestRoots {
+    /// Derive the roots from a manifest file location (lexically absolute;
+    /// the file need not exist). Anchors only the committed
+    /// `<repoRoot>/engine-rs/gates/<name>.json` layout — a manifest anywhere
+    /// else has no anchor and its placeholders fail closed.
+    pub fn from_manifest_path(path: &std::path::Path) -> Option<Self> {
+        let absolute = std::path::absolute(path).ok()?;
+        let gates = absolute.parent()?;
+        let engine_rs = gates.parent()?;
+        let repo_root = engine_rs.parent()?;
+        if gates.file_name()? != "gates" || engine_rs.file_name()? != "engine-rs" {
+            return None;
+        }
+        Some(Self { engine_rs: engine_rs.to_path_buf(), repo_root: repo_root.to_path_buf() })
+    }
+}
+
+/// Replace the known placeholder tokens in every string value of the parsed
+/// document. Only the exact tokens are touched — shell bodies (`${VAR:?…}`,
+/// awk `{f=1}`) keep their braces. Object keys are schema names and never
+/// expanded.
+fn expand_placeholders(value: &mut json::Value, roots: &ManifestRoots) {
+    match value {
+        json::Value::Str(text) => {
+            if text.contains(PLACEHOLDER_ENGINE_RS) || text.contains(PLACEHOLDER_REPO_ROOT) {
+                *text = text
+                    .replace(PLACEHOLDER_ENGINE_RS, &roots.engine_rs.display().to_string())
+                    .replace(PLACEHOLDER_REPO_ROOT, &roots.repo_root.display().to_string());
+            }
+        }
+        json::Value::Arr(items) => {
+            for item in items {
+                expand_placeholders(item, roots);
+            }
+        }
+        json::Value::Obj(fields) => {
+            for (_, item) in fields {
+                expand_placeholders(item, roots);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// First string still containing a placeholder token after expansion (i.e. an
+/// unanchored placeholder), with its document context for the error message.
+fn find_placeholder(value: &json::Value, context: &str) -> Option<String> {
+    match value {
+        json::Value::Str(text) if text.contains(PLACEHOLDER_ENGINE_RS) || text.contains(PLACEHOLDER_REPO_ROOT) => {
+            Some(context.to_string())
+        }
+        json::Value::Arr(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| find_placeholder(item, &format!("{context}[{i}]"))),
+        json::Value::Obj(fields) => fields
+            .iter()
+            .find_map(|(key, item)| find_placeholder(item, &format!("{context}.{key}"))),
+        _ => None,
+    }
+}
+
 /// A parsed run plan: where evidence goes and which gates to run, in order.
 #[derive(Debug, Clone)]
 pub struct RunPlan {
@@ -51,29 +131,62 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 /// Read and parse a manifest file.
+///
+/// Path placeholders ([`PLACEHOLDER_ENGINE_RS`], [`PLACEHOLDER_REPO_ROOT`])
+/// anchor to the manifest's own location: the roots derive from the file path
+/// (see [`ManifestRoots::from_manifest_path`]), so a committed manifest stays
+/// portable with the checkout.
 pub fn parse_manifest_file(path: &std::path::Path) -> Result<RunPlan, ManifestError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| ManifestError::new(format!("cannot read manifest {}: {e}", path.display())))?;
-    parse_manifest_str(&text)
+    parse_manifest_str_anchored(&text, ManifestRoots::from_manifest_path(path).as_ref())
 }
 
-/// Parse a manifest document.
+/// Parse a manifest document without a file anchor: placeholders are a hard
+/// error because nothing exists to expand them against.
+pub fn parse_manifest_str(input: &str) -> Result<RunPlan, ManifestError> {
+    parse_manifest_str_anchored(input, None)
+}
+
+/// Parse a manifest document with explicit placeholder roots.
+pub fn parse_manifest_str_with_roots(input: &str, roots: &ManifestRoots) -> Result<RunPlan, ManifestError> {
+    parse_manifest_str_anchored(input, Some(roots))
+}
+
+/// Shared parse path. Expansion happens on the parsed document BEFORE the
+/// strict structural validation, and any placeholder that could not be
+/// anchored is a hard error (fail-closed: the runner never executes a
+/// command with a literal `{engineRs}` in it).
+fn parse_manifest_str_anchored(input: &str, roots: Option<&ManifestRoots>) -> Result<RunPlan, ManifestError> {
+    let mut value = json::parse(input)
+        .map_err(|e| ManifestError::new(format!("manifest is not valid JSON: {e:?}")))?;
+    if let Some(roots) = roots {
+        expand_placeholders(&mut value, roots);
+    }
+    if let Some(context) = find_placeholder(&value, "manifest") {
+        return Err(ManifestError::new(format!(
+            "{context} contains an unanchored path placeholder ({PLACEHOLDER_ENGINE_RS}/{PLACEHOLDER_REPO_ROOT}); \
+             parse the manifest from a file under engine-rs/gates/ or pass explicit roots"
+        )));
+    }
+    parse_anchored_value(&value)
+}
+
+/// Structural validation of an (already placeholder-expanded) document.
 ///
 /// Top-level schema (all keys required unless optional):
 ///
 /// ```text
 /// { "evidenceDir": "<dir>",
-///   "gates": [ { "name", "command": [argv], 
+///   "gates": [ { "name", "command": [argv],
 ///                "env"?, "cwd"?, "timeoutMs"?, "prerequisites"?,
 ///                "expectedMarkers"?, "skipPhrases"?, "applicable"?,
 ///                "notApplicableRule"?, "engineDigest"?, "toolVersions"?,
 ///                "requestedSettings"?, "effectiveSettings"?, "baseline"?,
 ///                "scratchDisposable"? } ] }
 /// ```
-pub fn parse_manifest_str(input: &str) -> Result<RunPlan, ManifestError> {
-    let root = json::parse(input)
-        .map_err(|e| ManifestError::new(format!("manifest is not valid JSON: {e:?}")))?;
-    let root = expect_obj(&root, "manifest")?;
+fn parse_anchored_value(value: &json::Value) -> Result<RunPlan, ManifestError> {
+    let root = expect_obj(value, "manifest")?;
     reject_unknown(root, &["evidenceDir", "gates"], "manifest")?;
 
     let evidence_dir = req_str(root, "evidenceDir", "manifest")?;
@@ -545,5 +658,71 @@ mod tests {
         // The FileCheck name mentions the path.
         assert!(prereq.name().contains("/x"));
         let _ = PrerequisiteStatus::Met; // vocabulary sanity
+    }
+
+    #[test]
+    fn placeholders_expand_from_explicit_roots() {
+        let roots = ManifestRoots {
+            engine_rs: PathBuf::from("/work/checkout/engine-rs"),
+            repo_root: PathBuf::from("/work/checkout"),
+        };
+        let text = r#"{
+            "evidenceDir": "/e",
+            "gates": [{
+                "name": "g",
+                "command": ["/bin/sh", "-c", "cd {engineRs} && cargo test -p x; test -d {repoRoot}/stage"],
+                "cwd": "{engineRs}",
+                "env": {"VB_ACCEPT_VB": "{engineRs}/target/release/vb-bin"},
+                "prerequisites": [{"kind": "file", "path": "{repoRoot}/stage/images/root.qcow2"}]
+            }]
+        }"#;
+        let plan = parse_manifest_str_with_roots(text, &roots).unwrap();
+        let gate = &plan.gates[0];
+        assert_eq!(gate.cwd, Some(PathBuf::from("/work/checkout/engine-rs")));
+        assert!(gate.command[2].contains("cd /work/checkout/engine-rs"));
+        assert!(gate.command[2].contains("test -d /work/checkout/stage"));
+        assert_eq!(
+            gate.env.iter().find(|(k, _)| k == "VB_ACCEPT_VB").unwrap().1,
+            "/work/checkout/engine-rs/target/release/vb-bin"
+        );
+        assert!(gate.prerequisites[0].name().contains("/work/checkout/stage/images/root.qcow2"));
+    }
+
+    #[test]
+    fn unanchored_placeholder_is_a_hard_error() {
+        // No file anchor and no explicit roots: the runner must never carry a
+        // literal placeholder into a command (fail-closed).
+        let text = r#"{
+            "evidenceDir": "/e",
+            "gates": [{"name": "g", "command": ["/bin/true"], "cwd": "{engineRs}"}]
+        }"#;
+        let err = parse_manifest_str(text).unwrap_err();
+        assert!(err.to_string().contains("unanchored path placeholder"), "{err}");
+    }
+
+    #[test]
+    fn shell_braces_survive_expansion() {
+        // Gate bodies are shell: `${VAR:?…}` and awk `{f=1}` must not be
+        // touched — only the exact placeholder tokens expand.
+        let roots = ManifestRoots {
+            engine_rs: PathBuf::from("/e-rs"),
+            repo_root: PathBuf::from("/"),
+        };
+        let text = r#"{"evidenceDir": "/e", "gates": [{"name": "g",
+            "command": ["/bin/sh", "-c", "V=${S:?need}; awk '{f=1}' {engineRs}/x"]}]}"#;
+        let plan = parse_manifest_str_with_roots(text, &roots).unwrap();
+        assert_eq!(plan.gates[0].command[2], "V=${S:?need}; awk '{f=1}' /e-rs/x");
+    }
+
+    #[test]
+    fn roots_derive_only_from_the_committed_layout() {
+        let roots =
+            ManifestRoots::from_manifest_path(std::path::Path::new("/repo/engine-rs/gates/m6-gates.json"))
+                .expect("committed layout anchors");
+        assert_eq!(roots.engine_rs, PathBuf::from("/repo/engine-rs"));
+        assert_eq!(roots.repo_root, PathBuf::from("/repo"));
+        // Anywhere else there is no anchor.
+        assert!(ManifestRoots::from_manifest_path(std::path::Path::new("/elsewhere/m6-gates.json")).is_none());
+        assert!(ManifestRoots::from_manifest_path(std::path::Path::new("/repo/engine-rs/other/m.json")).is_none());
     }
 }
