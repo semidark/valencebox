@@ -211,13 +211,17 @@ the controller lands (noted in the review appendix).
 
 ## Follow-ups
 
-- **QmpIo drop-deadlock on panic** (found by the Option B integration suite):
-  if a test panics before `QmpIo::shutdown()`, `Runtime::drop` blocks forever
-  on the QmpIo blocking-pool task (observed as a 25-min hung test binary with
-  threads parked in `accept()`). Test-side mitigation in
-  `vb-workerd/tests/balloon_integration.rs` (Drop guard). Product-side fix
-  (make the blocking-pool task exit on channel close / drop-resilient runtime
-  teardown) is a follow-up for `vb-qmp-io`.
+- **QmpIo drop-deadlock on panic** (found by the Option B integration suite) —
+  **fixed 2026-12-27**: the run loop now runs on its own named thread
+  (`vb-qmp-io`), the house pattern of `vb-mux-io`/`vb-egress-io`, so dropping
+  the caller's runtime never waits for it and the drop-order cycle cannot
+  form. The "exit on channel close" half was already true — the real cycle was
+  field-drop order: `Runtime::drop` blocked on the blocking-pool task while
+  the last command sender sat, unreachable, in the same struct (observed as a
+  25-min hung test binary with threads parked in `accept()`). Regression
+  suite: `vb-qmp-io/tests/drop_teardown.rs` (verified to fail against the
+  pre-fix code). The Drop guard in `vb-workerd/tests/balloon_integration.rs`
+  stays as clean-shutdown hygiene.
 - **win32 host pressure**: controller Holds with a logged warning on Windows
   (`NoHostPressure`); real `GlobalMemoryStatusEx` source + hardware
   verification banked with the other win32 items.
