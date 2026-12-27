@@ -50,6 +50,12 @@
 //! * **`paths` positional.** `run_arbitration` takes `&Paths` as its first
 //!   argument (the TS keeps it in the input struct; only `stateDir()`/platform
 //!   are read).
+//! * **Overcommit warning tail revised.** The TS tail "ballooning is cooperative
+//!   and unenforced — expect swap/thrash" predates the Option B balloon
+//!   controller, which now enforces host-side reclamation down to the floors by
+//!   default; the Rust text says so and keeps the guest-cooperation caveat
+//!   (`docs/designs/host-memory-overcommit-ballooning.md`, "the arbitration
+//!   warning is revised once the controller lands").
 //!
 //! ## What the worker (`vb-workerd`) must inject when calling [`run_arbitration`]
 //!
