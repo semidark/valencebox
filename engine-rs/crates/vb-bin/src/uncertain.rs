@@ -13,11 +13,18 @@
 //! host shutdown, orphaned QEMU) so a VM that died outside any `vb stop`
 //! call is covered too. A clean stop (`stopped(user-stop)` or a never-booted
 //! VM) clears the marker.
+//!
+//! One derived failure is NOT uncertain: a `failed(config-error)` run died in
+//! the worker's §2 gates / §3 pre-spawn phase, before QEMU ever spawned — the
+//! guest never booted, so it cannot hold edits the host lacks (see
+//! [`status_uncertainty`]). A refused `vb start` therefore leaves the previous
+//! stop's certainty standing instead of stranding the VM behind
+//! `--force-after-uncertain-sync`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use vb_model::domain::{StopReason, VmState};
+use vb_model::domain::{FailureKind, StopReason, VmState};
 use vb_registry::state::VmStatus;
 
 /// Marker file under `<vm dir>/state/`.
@@ -111,7 +118,18 @@ pub fn clear(vm_dir: &Path) {
 /// Live states are the caller's problem (stop first), hence `None` here.
 pub fn status_uncertainty(status: &VmStatus) -> Option<Detail> {
     match status.state {
-        VmState::Failed => Some("the last worker run failed".to_string()),
+        VmState::Failed => match status.failure {
+            // `failed(config-error)` is a pre-QEMU-spawn death (the §2
+            // config-load/base-hash gates in the worker, or §3 pre-spawn /
+            // child-spawn errors — the guest never booted, so no guest edit
+            // can exist). The previous clean stop's certainty stands: a
+            // refused `vb start` must not leave the VM refusing `rebuild`/
+            // `rm` without the override.
+            Some(FailureKind::ConfigError) => None,
+            // Every post-boot failure (QemuExit, BootTimeout) may have left
+            // edits in the workspace qcow2 — uncertain, exactly as before.
+            _ => Some("the last worker run failed".to_string()),
+        },
         VmState::Orphaned => {
             Some("QEMU outlived its worker (no final guest flush ran)".to_string())
         }
@@ -247,6 +265,11 @@ mod tests {
             None
         );
         assert_eq!(status_uncertainty(&status(VmState::Running, None)), None);
+        // A gate-refused start recorded `failed(config-error)` before QEMU
+        // ever spawned: no guest edits can exist, certainty stands.
+        let mut refused = status(VmState::Failed, None);
+        refused.failure = Some(FailureKind::ConfigError);
+        assert_eq!(status_uncertainty(&refused), None);
     }
 
     #[test]
@@ -254,6 +277,11 @@ mod tests {
         let mut failed = status(VmState::Failed, None);
         failed.failure = Some(FailureKind::QemuExit);
         assert!(status_uncertainty(&failed).is_some());
+        // BootTimeout = QEMU ran but the guest never came up — the guest may
+        // have touched the workspace disk, so it stays uncertain.
+        let mut boot = status(VmState::Failed, None);
+        boot.failure = Some(FailureKind::BootTimeout);
+        assert!(status_uncertainty(&boot).is_some());
         assert!(status_uncertainty(&status(VmState::Orphaned, None)).is_some());
         for reason in [
             StopReason::WorkerCrash,
