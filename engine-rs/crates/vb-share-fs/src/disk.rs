@@ -419,6 +419,52 @@ impl ShareStore for DiskStore {
         }
     }
 
+    /// Real rename(2) over the workspace: `std::fs::rename` moves files and
+    /// whole directory trees in one operation (same-filesystem by
+    /// construction — everything lives under `root`). Replace-on-existing
+    /// deletes the destination first (recursively for collections), the same
+    /// delete-then-rename order [`Self::atomic_write`] relies on for Windows,
+    /// where the target must be gone for the rename to succeed.
+    fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError> {
+        if from.is_root() || to.is_root() {
+            return Err(StoreError::Forbidden);
+        }
+        let host_from = self.host_path(from)?;
+        let host_to = self.host_path(to)?;
+        match self.stat_walk(from)?.map(|stat| stat.kind) {
+            None => return Err(StoreError::NotFound),
+            Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
+            Some(EntryKind::File | EntryKind::Collection) => {}
+        }
+        match self.stat_walk(&to.parent().expect("non-root has parent"))?.map(|stat| stat.kind) {
+            None => return Err(StoreError::ParentMissing),
+            Some(EntryKind::Collection) => {}
+            Some(EntryKind::File | EntryKind::Symlink) => {
+                return Err(StoreError::ParentNotCollection);
+            }
+        }
+        // A subtree can never be moved onto itself or into its own ancestor
+        // or descendant (the service 400s/403s these first; belt and braces —
+        // and it keeps the destination-delete below from ever eating the
+        // source).
+        if to.segments().starts_with(from.segments())
+            || from.segments().starts_with(to.segments())
+        {
+            return Err(StoreError::Forbidden);
+        }
+        match self.stat_walk(to)?.map(|stat| stat.kind) {
+            Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
+            Some(EntryKind::Collection) => self.remove_tree(&host_to)?,
+            Some(EntryKind::File) => remove_file_lenient(&host_to)?,
+            None => {}
+        }
+        std::fs::rename(&host_from, &host_to).map_err(|err| match err.kind() {
+            ErrorKind::NotFound => StoreError::NotFound,
+            ErrorKind::NotADirectory => StoreError::ParentNotCollection,
+            _ => StoreError::Forbidden,
+        })
+    }
+
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
         match self.stat_walk(path)?.map(|stat| stat.kind) {
             None => return Err(StoreError::NotFound),
@@ -730,6 +776,73 @@ mod tests {
     }
 
     #[test]
+    fn move_path_replaces_existing_file_and_moves_subtree() {
+        let tmp = TempDir::new("move");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        // Publish-temp-then-rename shape (the unison flow): a file move.
+        store.write_file(&sp(&["file.txt.unison.tmp"]), b"new").expect("seed tmp");
+        store.write_file(&sp(&["file.txt"]), b"old").expect("seed target");
+        assert!(store
+            .move_path(&sp(&["file.txt.unison.tmp"]), &sp(&["file.txt"]))
+            .is_ok());
+        assert_eq!(store.read(&sp(&["file.txt"])).unwrap(), b"new");
+        assert_eq!(store.kind(&sp(&["file.txt.unison.tmp"])), None);
+
+        // A whole subtree moves in one operation (children included).
+        store.mkcol(&sp(&["dir"])).expect("mkcol");
+        store.mkcol(&sp(&["dir", "inner"])).expect("mkcol inner");
+        store.write_file(&sp(&["dir", "inner", "deep.txt"]), b"deep").expect("deep");
+        store.mkcol(&sp(&["moved"])).expect("mkcol moved");
+        assert!(store.move_path(&sp(&["dir"]), &sp(&["moved"])).is_ok());
+        assert_eq!(store.kind(&sp(&["dir"])), None);
+        assert_eq!(store.kind(&sp(&["moved"])), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&sp(&["moved", "inner"])), Some(EntryKind::Collection));
+        assert_eq!(store.read(&sp(&["moved", "inner", "deep.txt"])).unwrap(), b"deep");
+        // Replace-on-existing collection: the destination tree is gone, the
+        // source tree stands in its place.
+        assert_eq!(store.list(&sp(&["moved"])), Ok(vec![sp(&["moved", "inner"])]));
+    }
+
+    #[test]
+    fn move_path_refuses_root_missing_source_and_bad_destination_parents() {
+        let tmp = TempDir::new("move-refuse");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.write_file(&sp(&["f.txt"]), b"x").expect("seed file");
+        store.mkcol(&sp(&["dir"])).expect("mkcol dir");
+        // Root on either side is refused (the workspace anchor is untouchable).
+        assert_eq!(store.move_path(&StorePath::root(), &sp(&["x"])), Err(StoreError::Forbidden));
+        assert_eq!(store.move_path(&sp(&["f.txt"]), &StorePath::root()), Err(StoreError::Forbidden));
+        // Missing source.
+        assert_eq!(store.move_path(&sp(&["missing"]), &sp(&["x"])), Err(StoreError::NotFound));
+        // Destination parent missing / not a collection.
+        assert_eq!(
+            store.move_path(&sp(&["f.txt"]), &sp(&["no", "such.txt"])),
+            Err(StoreError::ParentMissing)
+        );
+        assert_eq!(
+            store.move_path(&sp(&["f.txt"]), &sp(&["f.txt", "x"])),
+            Err(StoreError::ParentNotCollection)
+        );
+        // Self-move and move-into-own-descendant are refused structurally.
+        assert_eq!(store.move_path(&sp(&["dir"]), &sp(&["dir"])), Err(StoreError::Forbidden));
+        assert_eq!(
+            store.move_path(&sp(&["dir"]), &sp(&["dir", "sub"])),
+            Err(StoreError::Forbidden)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(tmp.path().join("outside"), tmp.path().join("link")).expect("symlink");
+            assert_eq!(store.move_path(&sp(&["link"]), &sp(&["x"])), Err(StoreError::Symlink));
+            assert_eq!(store.move_path(&sp(&["f.txt"]), &sp(&["link"])), Err(StoreError::Symlink));
+        }
+        // Nothing was disturbed by the refusals.
+        assert_eq!(store.kind(&sp(&["f.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["dir"])), Some(EntryKind::Collection));
+        assert_eq!(store.kind(&sp(&["x"])), None);
+    }
+
+    #[test]
     fn list_is_sorted_and_filters_tmp_litter() {
         let tmp = TempDir::new("list");
         let mut store = DiskStore::new(tmp.path().to_path_buf());
@@ -925,7 +1038,7 @@ mod tests {
     fn end_to_end_status_codes_match_the_oracle() {
         use vb_share::method::WebDavMethod;
         use vb_share::path::normalize_target;
-        use vb_sharefs::{PropfindDepth, ShareFs};
+        use vb_sharefs::{PropfindDepth, RequestHeaders, ShareFs};
 
         let tmp = TempDir::new("e2e");
         let mut fs = ShareFs::new(DiskStore::new(tmp.path().to_path_buf()));
@@ -933,16 +1046,16 @@ mod tests {
 
         // PUT new file → 201; PUT overwrite → 204; GET → 200 + body.
         assert_eq!(
-            fs.handle(&WebDavMethod::Put, &np("/a.txt"), PropfindDepth::Zero, Some(b"hello"))
+            fs.handle(&WebDavMethod::Put, &np("/a.txt"), PropfindDepth::Zero, Some(b"hello"), RequestHeaders::default())
                 .status,
             201
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Put, &np("/a.txt"), PropfindDepth::Zero, Some(b"v2"))
+            fs.handle(&WebDavMethod::Put, &np("/a.txt"), PropfindDepth::Zero, Some(b"v2"), RequestHeaders::default())
                 .status,
             204
         );
-        let get = fs.handle(&WebDavMethod::Get, &np("/a.txt"), PropfindDepth::Zero, None);
+        let get = fs.handle(&WebDavMethod::Get, &np("/a.txt"), PropfindDepth::Zero, None, RequestHeaders::default());
         assert_eq!(get.status, 200);
         // GET is streamed (H3): the outcome carries the size; the bytes
         // themselves are drained by the wire layer via open_read.
@@ -951,20 +1064,20 @@ mod tests {
 
         // MKCOL → 201; nested PUT → 201; DELETE subtree → 204.
         assert_eq!(
-            fs.handle(&WebDavMethod::Mkcol, &np("/sub"), PropfindDepth::Zero, None).status,
+            fs.handle(&WebDavMethod::Mkcol, &np("/sub"), PropfindDepth::Zero, None, RequestHeaders::default()).status,
             201
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Put, &np("/sub/inner.txt"), PropfindDepth::Zero, Some(b"i"))
+            fs.handle(&WebDavMethod::Put, &np("/sub/inner.txt"), PropfindDepth::Zero, Some(b"i"), RequestHeaders::default())
                 .status,
             201
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Delete, &np("/sub"), PropfindDepth::Zero, None).status,
+            fs.handle(&WebDavMethod::Delete, &np("/sub"), PropfindDepth::Zero, None, RequestHeaders::default()).status,
             204
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Get, &np("/sub/inner.txt"), PropfindDepth::Zero, None)
+            fs.handle(&WebDavMethod::Get, &np("/sub/inner.txt"), PropfindDepth::Zero, None, RequestHeaders::default())
                 .status,
             404
         );
@@ -972,30 +1085,30 @@ mod tests {
         // Integrity refusals: missing parent 409, file parent 403, root PUT
         // 403, GET missing 404, MKCOL over existing 405.
         assert_eq!(
-            fs.handle(&WebDavMethod::Put, &np("/no/where.txt"), PropfindDepth::Zero, Some(b"x"))
+            fs.handle(&WebDavMethod::Put, &np("/no/where.txt"), PropfindDepth::Zero, Some(b"x"), RequestHeaders::default())
                 .status,
             409
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Put, &np("/a.txt/x"), PropfindDepth::Zero, Some(b"x"))
+            fs.handle(&WebDavMethod::Put, &np("/a.txt/x"), PropfindDepth::Zero, Some(b"x"), RequestHeaders::default())
                 .status,
             403
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Put, &np("/"), PropfindDepth::Zero, Some(b"x")).status,
+            fs.handle(&WebDavMethod::Put, &np("/"), PropfindDepth::Zero, Some(b"x"), RequestHeaders::default()).status,
             403
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Get, &np("/missing"), PropfindDepth::Zero, None).status,
+            fs.handle(&WebDavMethod::Get, &np("/missing"), PropfindDepth::Zero, None, RequestHeaders::default()).status,
             404
         );
         assert_eq!(
-            fs.handle(&WebDavMethod::Mkcol, &np("/a.txt"), PropfindDepth::Zero, None).status,
+            fs.handle(&WebDavMethod::Mkcol, &np("/a.txt"), PropfindDepth::Zero, None, RequestHeaders::default()).status,
             405
         );
 
         // PROPFIND / Depth 1 lists root + a.txt (sorted by URL).
-        let prop = fs.handle(&WebDavMethod::Propfind, &np("/"), PropfindDepth::One, None);
+        let prop = fs.handle(&WebDavMethod::Propfind, &np("/"), PropfindDepth::One, None, RequestHeaders::default());
         assert_eq!(prop.status, 207);
         match &prop.body {
             BodyClass::Multistatus { entries } => {
@@ -1018,17 +1131,18 @@ mod tests {
                     &WebDavMethod::Put,
                     &np("/link/escape.txt"),
                     PropfindDepth::Zero,
-                    Some(b"x")
+                    Some(b"x"),
+                    RequestHeaders::default(),
                 )
                 .status,
                 403
             );
             assert_eq!(
-                fs.handle(&WebDavMethod::Get, &np("/link"), PropfindDepth::Zero, None).status,
+                fs.handle(&WebDavMethod::Get, &np("/link"), PropfindDepth::Zero, None, RequestHeaders::default()).status,
                 403
             );
             assert_eq!(
-                fs.handle(&WebDavMethod::Delete, &np("/link"), PropfindDepth::Zero, None)
+                fs.handle(&WebDavMethod::Delete, &np("/link"), PropfindDepth::Zero, None, RequestHeaders::default())
                     .status,
                 403
             );

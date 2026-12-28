@@ -394,6 +394,84 @@ async fn delete_round_trip() {
     assert_eq!(resp.status, 404);
 }
 
+// ---- MOVE: the unison guest→host publish flow ----
+
+/// A MOVE request with the `Destination` header (and optional `Overwrite`)
+/// — the exact shape davfs2/unison produce: absolute-form Destination.
+fn move_request(target: &str, destination: &str, overwrite: Option<&str>) -> Vec<u8> {
+    let mut out = format!(
+        "MOVE {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\nDestination: {destination}\r\n",
+        auth_header()
+    )
+    .into_bytes();
+    if let Some(overwrite) = overwrite {
+        out.extend_from_slice(format!("Overwrite: {overwrite}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
+}
+
+#[tokio::test]
+async fn move_publishes_unison_temp_on_the_disk_store() {
+    // The defect this closes: unison publishes every guest→host change as
+    // PUT `<name>.unison.tmp` + rename → MOVE; a 501 on MOVE made davfs2
+    // return EIO. Drive the full flow over real sockets against the real
+    // filesystem store, and assert the bytes land on the host.
+    let tmp = TempDir::new("move");
+    let server = ShareHttp::new(config())
+        .with_store(DiskStore::new(tmp.path().to_path_buf()))
+        .bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+
+    // MKCOL the directory, then publish a temp file and rename it.
+    assert_eq!(one_shot(addr, &authed("MKCOL", "/dir", &[])).await.status, 201);
+    assert_eq!(
+        one_shot(addr, &authed("PUT", "/dir/file.unison.tmp", b"v1")).await.status,
+        201
+    );
+    let destination = format!("http://127.0.0.1:{}/dir/file", addr.port());
+    let resp = one_shot(addr, &move_request("/dir/file.unison.tmp", &destination, None)).await;
+    assert_eq!(resp.status, 201, "new destination → 201");
+    assert_eq!(resp.header("Location"), Some("/dir/file"), "Location names the destination");
+    let resp = one_shot(addr, &authed("GET", "/dir/file", &[])).await;
+    assert_eq!((resp.status, resp.body.as_slice()), (200, &b"v1"[..]));
+    assert_eq!(one_shot(addr, &authed("GET", "/dir/file.unison.tmp", &[])).await.status, 404);
+    // The rename really happened on the host workspace.
+    assert_eq!(std::fs::read(tmp.path().join("dir/file")).expect("host file"), b"v1");
+    assert!(!tmp.path().join("dir/file.unison.tmp").exists(), "temp is gone from the host");
+
+    // Second publish over the existing file → 204 (replace).
+    assert_eq!(
+        one_shot(addr, &authed("PUT", "/dir/file.unison.tmp", b"v2")).await.status,
+        201
+    );
+    let resp = one_shot(addr, &move_request("/dir/file.unison.tmp", &destination, None)).await;
+    assert_eq!(resp.status, 204, "existing destination replaced → 204");
+    assert_eq!(std::fs::read(tmp.path().join("dir/file")).expect("host file"), b"v2");
+
+    // Overwrite: F against the existing file → 412, nothing moves.
+    assert_eq!(
+        one_shot(addr, &authed("PUT", "/dir/file.unison.tmp", b"v3")).await.status,
+        201
+    );
+    let resp = one_shot(addr, &move_request("/dir/file.unison.tmp", &destination, Some("F"))).await;
+    assert_eq!(resp.status, 412, "Overwrite: F + existing destination");
+    assert_eq!(std::fs::read(tmp.path().join("dir/file")).expect("untouched"), b"v2");
+    assert!(tmp.path().join("dir/file.unison.tmp").exists(), "refused move leaves the temp");
+
+    // Error shapes over the wire: missing source 404, missing Destination 400.
+    let resp = one_shot(addr, &move_request("/missing.txt", "/anywhere.txt", None)).await;
+    assert_eq!(resp.status, 404);
+    let no_destination = format!(
+        "MOVE /dir/file HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+        auth_header()
+    );
+    let resp = one_shot(addr, no_destination.as_bytes()).await;
+    assert_eq!(resp.status, 400);
+}
+
 // ---- PROPFIND / OPTIONS ----
 
 /// The davfs2 PROPFIND body shape (frozen guest: `D:` prefix + `ns0` alias).

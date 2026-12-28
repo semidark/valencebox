@@ -107,7 +107,13 @@ fn disk_store(dir: &Path) -> DiskStore {
 
 fn propfind_entries<S: ShareStore>(store: S) -> Vec<PropfindEntry> {
     let mut fs = ShareFs::new(store);
-    let outcome = fs.handle(&WebDavMethod::Propfind, &np("/"), PropfindDepth::Infinity, None);
+    let outcome = fs.handle(
+        &WebDavMethod::Propfind,
+        &np("/"),
+        PropfindDepth::Infinity,
+        None,
+        vb_sharefs::RequestHeaders::default(),
+    );
     match outcome.body {
         BodyClass::Multistatus { entries } => entries,
         other => panic!("expected multistatus, got {other:?}"),

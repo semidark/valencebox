@@ -296,6 +296,13 @@ pub fn from_outcome(outcome: &Outcome, mode: ConnMode) -> Response {
             resp.headers.push(("Content-Length", size.to_string()));
         }
         BodyClass::Created => set_content_length(&mut resp),
+        // MOVE to a new destination: the source sets `Location` +
+        // `Content-Length: 0` (`MOVE.js`); this server sends the canonical
+        // share-relative URL as the Location value.
+        BodyClass::CreatedWithLocation { location } => {
+            resp.headers.push(("Location", location.clone()));
+            set_content_length(&mut resp);
+        }
         // 204: no body, no Content-Length.
         BodyClass::PutOk => {}
         BodyClass::Multistatus { entries } => {
@@ -321,6 +328,7 @@ pub fn from_outcome(outcome: &Outcome, mode: ConnMode) -> Response {
         | BodyClass::NotFound
         | BodyClass::MethodNotAllowed
         | BodyClass::Conflict
+        | BodyClass::PreconditionFailed
         | BodyClass::NotImplemented
         | BodyClass::Internal => {
             resp.headers.push(("Content-Type", "text/plain; charset=utf-8".to_string()));
@@ -364,6 +372,27 @@ mod tests {
         assert!(!text.contains("Content-Length"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    /// MOVE to a new destination: the source's `201 + Location +
+    /// Content-Length: 0` (`MOVE.js`).
+    #[test]
+    fn move_created_carries_location_and_zero_length() {
+        let resp = from_outcome(&Outcome::created_at("/dir/file.txt".to_string()), ConnMode::KeepAlive);
+        assert_eq!(resp.status, 201);
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.starts_with("HTTP/1.1 201 Created\r\n"), "{text}");
+        assert!(text.contains("Location: /dir/file.txt\r\n"), "{text}");
+        assert!(text.contains("Content-Length: 0\r\n"), "{text}");
+    }
+
+    /// 412 (Overwrite: F) renders like the other error classes.
+    #[test]
+    fn precondition_failed_is_412_with_body() {
+        let resp = from_outcome(&Outcome::precondition_failed(), ConnMode::KeepAlive);
+        assert_eq!(resp.status, 412);
+        let text = String::from_utf8(resp.serialize()).expect("ascii");
+        assert!(text.starts_with("HTTP/1.1 412 Precondition Failed\r\n"), "{text}");
     }
 
     #[test]

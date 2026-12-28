@@ -69,7 +69,7 @@ use vb_share::policy::{self, PolicyOutcome, PolicyRequest};
 use vb_share::request::{HttpVersion, ParsedRequest, RequestParser, RequestParseError};
 use vb_sharefs::model::{BodyClass, EntryKind, PropfindDepth};
 use vb_sharefs::path::StorePath;
-use vb_sharefs::service::ShareFs;
+use vb_sharefs::service::{RequestHeaders, ShareFs};
 use vb_sharefs::store::{MemStore, ShareStore};
 
 use crate::multistatus;
@@ -501,9 +501,16 @@ fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Respo
             // (ignored by the policy for other methods) falls back to it.
             let depth =
                 PropfindDepth::from_header(req.headers.get("Depth")).unwrap_or(PropfindDepth::Infinity);
+            // MOVE reads `Destination`/`Overwrite` (express `req.get`:
+            // case-insensitive, first value wins — same as the policy layer's
+            // Authorization/Depth extraction).
+            let headers = RequestHeaders {
+                destination: req.headers.get("Destination"),
+                overwrite: req.headers.get("Overwrite"),
+            };
             let (outcome, stream) = {
                 let mut fs = shared.fs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let outcome = fs.handle(&req.method, &path, depth, Some(&req.body));
+                let outcome = fs.handle(&req.method, &path, depth, Some(&req.body), headers);
                 // A streamed GET's reader is opened under the same lock as
                 // the dispatch (the service just validated existence/kind);
                 // a store error here is the race answer the service would

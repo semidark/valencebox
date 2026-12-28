@@ -27,9 +27,9 @@
 //!   fails closed on symlinks — see below).
 //! - **No WebDAV XML.** PROPFIND yields the depth-selected [`model::PropfindEntry`]
 //!   list *as data* (canonical URL, kind, and the store's size/mtime when
-//!   available); 207 XML serialization (and PROPPATCH/COPY/MOVE/LOCK
-//!   bodies) are separate later items. Routed-but-unmodeled methods return
-//!   501 here.
+//!   available); 207 XML serialization (and PROPPATCH/COPY/LOCK bodies) are
+//!   separate later items. MOVE is modeled (header-driven, no body — the
+//!   davfs2 rename path); COPY/PROPPATCH/LOCK/UNLOCK return 501 here.
 //! - **No HTTP server / no auth / no codec.** Byte transport, Basic auth,
 //!   `Depth`-header validation and raw-vs-encoded path policy all live in
 //!   `vb-share`; this crate consumes their outputs ([`vb_share::path::NormalizedPath`],
@@ -56,7 +56,7 @@
 //!        │  NormalizedPath + WebDavMethod + Depth
 //!        ▼
 //! service.rs  ShareFs —— containment/refusal + status mapping
-//!        │  ShareStore::stat/read/write_file/mkcol/delete/list (StorePath)
+//!        │  ShareStore::stat/read/write_file/mkcol/delete/move_path/list (StorePath)
 //!        ▼
 //! store.rs    ShareStore trait + MemStore (deterministic in-memory tree)
 //! ```
@@ -69,5 +69,5 @@ pub mod store;
 
 pub use model::{BodyClass, Entry, EntryKind, EntryStat, Outcome, PropfindDepth, PropfindEntry};
 pub use path::StorePath;
-pub use service::ShareFs;
+pub use service::{RequestHeaders, ShareFs};
 pub use store::{MemStore, ShareStore, StoreError};
