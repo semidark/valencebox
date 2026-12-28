@@ -120,6 +120,12 @@ impl OutQueue {
         self.inner.lock().expect("out queue lock").fin
     }
 
+    /// Whether every queued chunk has been popped (FIN may only follow a
+    /// fully drained queue, not just an empty `pending` window).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.lock().expect("out queue lock").queue.is_empty()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.inner.lock().expect("out queue lock").closed
     }
