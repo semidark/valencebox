@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -72,6 +72,8 @@ mod sys {
     unsafe extern "C" {
         pub fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
         pub fn shutdown(fd: c_int, how: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn getsockopt(
             sockfd: c_int,
             level: c_int,
@@ -320,20 +322,29 @@ impl OutQueue {
     }
 }
 
-/// write(2) on a raw fd (needed for the mux File fd mid-loop).
+/// write(2) on a raw fd (needed for the mux File fd mid-loop). Direct syscall
+/// so no `File` wrapper is constructed and dropped around the borrowed fd —
+/// the previous `ManuallyDrop<File>` + `mem::forget` dance tripped
+/// `clippy::forget_non_drop` (H-40) and was never actually needed.
 unsafe fn unsafe_write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
-    let f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let r = (&*f).write(buf);
-    std::mem::forget(f);
-    r
+    // SAFETY: fd is a valid open descriptor for the call; buf is a valid slice.
+    let n = unsafe { sys::write(fd, buf.as_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
 }
 
 /// read(2) on a raw fd.
 unsafe fn unsafe_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    let f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let r = (&*f).read(buf);
-    std::mem::forget(f);
-    r
+    // SAFETY: fd is a valid open descriptor for the call; buf is a valid slice.
+    let n = unsafe { sys::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
 }
 
 /// Holds the mux transport alive for the process lifetime (fd stays valid).
