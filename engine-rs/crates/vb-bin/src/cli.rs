@@ -1280,6 +1280,12 @@ impl VmCommand for Cli<'_> {
             &self.store,
         )
         .map_err(CliError::generic)?;
+        // M6-R1 / M-19: the rebuild discarded the overlay and workspace
+        // disks — the only holders of the unconfirmed guest edits the marker
+        // refers to. A fresh instance makes the recorded uncertainty moot;
+        // clearing it keeps the next `vb rm`/`vb rebuild` from being poisoned
+        // by a marker about state that no longer exists.
+        uncertain::clear(&self.vm_dir(id));
         Ok(CommandOutcome::message(format!(
             "rebuilt vm '{id}' (generation {}{})",
             meta.generation,
