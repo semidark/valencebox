@@ -4,8 +4,9 @@
 //! `vb_qemu` profile fns), missing-binary typing, and `Stdio::from(File)`
 //! plumbing.
 //!
-//! No QEMU involved: the fakes are `/bin/true`, `/bin/false`, `/bin/sh`
-//! and `/bin/sleep` (POSIX-standard on every target platform).
+//! No QEMU involved: the fakes are `/bin/sh` (exit-code contract + force-stop
+//! scripts) and `/bin/sleep` (the running-before-stop probes) — POSIX-standard
+//! on every target platform (the GH macOS runner has no `/bin/true`/`/bin/false`).
 //!
 //! Env hygiene: NO test in this file mutates process env, so the
 //! env-isolation proof lives in its own test binary
@@ -68,21 +69,30 @@ fn sh_argv(script: &Path) -> Vec<String> {
     vec![script.to_str().expect("utf8 temp path").to_string()]
 }
 
-// 1. Natural exit: exit code capture.
+// 1. Natural exit: exit code capture. The GH macOS runner has no
+// `/bin/true`, so the contract runs through the stable `/bin/sh` interpreter
+// (`exit 0`), the same fixture shape as the shell tests below.
 #[tokio::test]
 async fn true_exits_with_code_zero() {
-    let mut child =
-        QemuChild::spawn(SpawnSpec::new("/bin/true", vec![])).expect("spawn /bin/true");
+    let mut child = QemuChild::spawn(SpawnSpec::new(
+        "/bin/sh",
+        vec!["-c".into(), "exit 0".into()],
+    ))
+    .expect("spawn sh -c exit 0");
     let info = child.exited().await;
     assert_eq!(info, ExitInfo { code: Some(0), signal: None });
     assert_eq!(info.to_string(), "exit code 0");
 }
 
-// 2. Natural exit: non-zero code capture.
+// 2. Natural exit: non-zero code capture (ditto: `/bin/false` is present
+// nowhere it needs to be on the hosted runners).
 #[tokio::test]
 async fn false_exits_with_code_one() {
-    let mut child =
-        QemuChild::spawn(SpawnSpec::new("/bin/false", vec![])).expect("spawn /bin/false");
+    let mut child = QemuChild::spawn(SpawnSpec::new(
+        "/bin/sh",
+        vec!["-c".into(), "exit 1".into()],
+    ))
+    .expect("spawn sh -c exit 1");
     let info = child.exited().await;
     assert_eq!(info, ExitInfo { code: Some(1), signal: None });
 }
