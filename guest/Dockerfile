@@ -29,7 +29,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dbus \
     openssh-server \
     openssh-client \
-    dhcpcd5 \
     apt-utils \
     curl \
     ripgrep \
@@ -279,8 +278,13 @@ RUN rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub && \
 # answers. Noninteractive answers defaults silently.
 RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections
 
-# DHCP on eth0 via dhcpcd (systemd-networkd is masked)
-RUN systemctl enable dhcpcd
+# No DHCP client: strict containment boots with -nic none (no eth0 ever
+# exists), resolv.conf is managed by valencebox-egress.sh (Fake-DNS at
+# 127.0.0.1), cloud-init uses the NoCloud datasource only, and
+# systemd-networkd-wait-online is masked. dhcpcd5 install + enable (predecessor
+# of the SLIRP-era guest) ran against zero interfaces and was dead weight.
+# (Removed 2026-12-28; verified unused: no unit/script in guest/ references
+# dhcpcd besides this line.)
 
 # Enable SSH
 RUN systemctl enable ssh

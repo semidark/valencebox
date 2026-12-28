@@ -4,6 +4,11 @@
 # toward the host and discard exactly the guest edits this flush exists to
 # save. See usr/local/libexec/shutdown-flush.sh for the dedicated profile.
 #
+# C-02 data-loss guard: the profile no longer forces /workspace and only
+# runs when a completed sync pass is provable (marker + unison archive
+# present) — a missing proof skips the flush, never blocks the stop, and
+# never touches the canonical host tree.
+#
 # Shutdown ordering (systemd stops in reverse of start order):
 #   Before=workspace-sync.service  -> at shutdown, the sync loop stops
 #       FIRST (its stop is synchronous), so the flush never races a second

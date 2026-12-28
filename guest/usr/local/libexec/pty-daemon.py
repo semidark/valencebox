@@ -9,6 +9,14 @@ import fcntl
 import errno
 
 VPORT_PATH = '/dev/virtio-ports/pty'
+# Wire sanity cap, mirroring the host side of this same frame protocol
+# (oracle sandbox/src/core/pty-channel.ts `MAX_FRAME_SIZE = 16 MiB`): frames
+# are length-prefixed (>IB), so an attacker or a host bug can claim any
+# length up to 2^32-1 and make the daemon accumulate forever. Reject the
+# frame on its header before buffering its payload, and tear the session
+# down the same way the host side does on an oversized frame (error + close;
+# pty-daemon.service Restart=always re-spawns).
+MAX_FRAME_PAYLOAD = 16 * 1024 * 1024
 
 def open_port():
     try:
@@ -16,6 +24,15 @@ def open_port():
     except Exception as e:
         sys.stderr.write(f"pty-daemon: failed to open {VPORT_PATH}: {e}\n")
         sys.exit(1)
+
+def write_all(fd, buf):
+    """os.write may write fewer bytes than requested; loop until done."""
+    view = memoryview(buf)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("pty-daemon: zero-length write")
+        view = view[n:]
 
 def main():
     port_fd = open_port()
@@ -46,6 +63,11 @@ def main():
 
                 while len(port_buf) >= 5:
                     payload_len, msg_type = struct.unpack('>IB', port_buf[:5])
+                    if payload_len > MAX_FRAME_PAYLOAD:
+                        sys.stderr.write(
+                            f"pty-daemon: frame payload too large ({payload_len} bytes, "
+                            f"cap {MAX_FRAME_PAYLOAD}) — closing session\n")
+                        return
                     frame_len = 5 + payload_len
                     if len(port_buf) < frame_len:
                         break
@@ -53,7 +75,7 @@ def main():
                     del port_buf[:frame_len]
 
                     if msg_type == 1:
-                        os.write(master_fd, payload)
+                        write_all(master_fd, payload)
                     elif msg_type == 2:
                         if len(payload) == 4:
                             cols, rows = struct.unpack('>HH', payload)
@@ -77,7 +99,7 @@ def main():
                     raise
 
                 header = struct.pack('>IB', len(data), 1)
-                os.write(port_fd, header + data)
+                write_all(port_fd, header + data)
 
     finally:
         try:
