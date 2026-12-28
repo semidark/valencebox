@@ -876,6 +876,13 @@ impl VmAssembly {
             secrets,
             mitm_ca_dir: plan.mitm_ca_dir.clone(),
             upstream_ca_file: plan.upstream_ca_file.clone(),
+            // H-08: wire the validated `maxConnections`/`rateLimitPerMin`
+            // knobs (P06 stores them as `Option`; absent key = the spec.ts
+            // `buildProxyConfig` defaults 256 / 0 — NOT
+            // `ProxyConfig::default()`'s 128, whose vb-egress-io default is
+            // deliberately left untouched by this wiring).
+            max_connections: plan.egress.max_connections.unwrap_or(256),
+            rate_limit_per_min: plan.egress.rate_limit_per_min.unwrap_or(0),
             ..Default::default()
         };
         let proxy = ProxyServer::start(proxy_cfg).map_err(StartError)?;

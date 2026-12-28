@@ -537,6 +537,59 @@ async fn boot_with_upstream_no_proxy_wires_the_entries() {
 }
 
 #[tokio::test]
+async fn max_connections_from_plan_enforces_the_admission_limit() {
+    // H-08: the validated `maxConnections` knob must reach the proxy
+    // service (`ProxyConfig.max_connections`; absent key = the spec.ts
+    // default 256, NOT vb-egress-io's internal 128). With
+    // `max_connections: Some(1)` the first connection holds the only
+    // admission slot and the second is refused with 503 at admission —
+    // before auth and before the request head (H-03 ordering:
+    // `run_explicit` accepts first), so a silent client holds the slot.
+    let dirs = Dirs::new("h08max");
+    let mut p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    p.egress.max_connections = Some(1);
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    let proxy = asm
+        .proxy_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("proxy published after pre-spawn");
+    let addr = proxy.local_addr();
+
+    // conn1: connect and hold the only admission slot with a partial
+    // head (the bounded head read — 15 s — keeps the slot held).
+    let mut hold = TcpStream::connect(addr).await.expect("conn1 connects");
+    hold.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    // Let conn1's admission land before conn2 arrives.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // conn2: over the limit → the 503 is written at admission and the
+    // socket is torn down once the write pump drains.
+    let mut c2 = TcpStream::connect(addr).await.expect("conn2 connects");
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c2.read_to_end(&mut buf))
+        .await
+        .expect("the 503 arrives without waiting for the head timeout")
+        .expect("socket readable");
+    assert!(
+        buf.starts_with(b"HTTP/1.1 503"),
+        "expected the admission 503, got: {:?}",
+        String::from_utf8_lossy(&buf)
+    );
+
+    drop(hold);
+    asm.stop().await;
+}
+
+#[tokio::test]
 async fn stop_during_boot_breaks_the_wait_and_stops_cleanly() {
     // W4-4: a stop request races the boot future; it must win immediately
     // (login is deferred 60 s — the old code deferred the stop that long),
