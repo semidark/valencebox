@@ -245,6 +245,9 @@ fn publish(opts: &Materialize<'_>, tmp: &Path) -> Result<(), String> {
 
 /// Lexical path resolution (Node `path.resolve` semantics without touching
 /// the filesystem): absolutize against the cwd, then collapse `.`/`..`.
+/// The win32 drive/UNC [`Component::Prefix`] (`C:`, `\\server\share`) is
+/// PRESERVED (H-28): dropping it corrupted cross-drive overlay backing
+/// paths. On unix no Prefix component is ever produced.
 fn resolve_lexical(p: &Path) -> PathBuf {
     let joined = if p.is_absolute() {
         p.to_path_buf()
@@ -253,29 +256,58 @@ fn resolve_lexical(p: &Path) -> PathBuf {
             .map(|cwd| cwd.join(p))
             .unwrap_or_else(|_| p.to_path_buf())
     };
-    let mut out = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+    let mut out = PathBuf::new();
     for comp in joined.components() {
         match comp {
-            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(s) => out.push(s.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
             }
             Component::Normal(s) => out.push(s),
-            #[allow(unreachable_patterns)]
-            _ => {}
         }
     }
     out
 }
 
+/// The path's anchor: the leading `Prefix` (win32 drive/UNC) plus `RootDir`
+/// components. Unix paths always anchor at the single `RootDir`.
+fn anchor_of(p: &Path) -> Vec<Component<'_>> {
+    p.components()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect()
+}
+
+/// Native-absolute path rendered with forward slashes (the oracle's
+/// `split(path.sep).join("/")`). Backslashes are only a separator on Windows,
+/// so the substitution is gated there (a unix filename may contain `\`).
+fn to_posix(p: &Path) -> String {
+    let s = p.display().to_string();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
 /// `path.relative(from, to)` + the oracle's `split(path.sep).join("/")`:
 /// a forward-slash relative path from `from` to `to`, computed lexically.
+/// When the two paths have different anchors (cross-drive `C:` vs `D:`, or
+/// drive vs UNC) no relative path exists — the absolute target is returned
+/// instead (H-28), so the overlay backing file still resolves instead of a
+/// corrupt `../../…` walk off the wrong volume.
 /// `pub(crate)`: the rebuild materializer computes the same backing path.
 pub(crate) fn relative_posix(from: &Path, to: &Path) -> String {
     let f = resolve_lexical(from);
     let t = resolve_lexical(to);
-    let fs: Vec<Component> = f.components().skip(1).collect(); // skip RootDir
-    let ts: Vec<Component> = t.components().skip(1).collect();
+    let anchor = anchor_of(&f);
+    if anchor_of(&t) != anchor {
+        return to_posix(&t);
+    }
+    let skip = anchor.len();
+    let fs: Vec<Component> = f.components().skip(skip).collect();
+    let ts: Vec<Component> = t.components().skip(skip).collect();
     let common = fs
         .iter()
         .zip(ts.iter())
@@ -402,5 +434,63 @@ mod tests {
     #[test]
     fn random_bytes_are_distinct() {
         assert_ne!(random_bytes(16), random_bytes(16));
+    }
+
+    #[test]
+    fn resolve_lexical_collapses_dots_on_absolute_paths() {
+        assert_eq!(
+            resolve_lexical(Path::new("/s/vms/./vm1/../vm2")),
+            PathBuf::from("/s/vms/vm2")
+        );
+    }
+
+    // H-28: the win32 drive/UNC prefix must survive lexical resolution, and a
+    // cross-anchor relative path is impossible — the absolute target is
+    // returned so the overlay backing file still resolves.
+    #[cfg(windows)]
+    #[test]
+    fn resolve_lexical_preserves_drive_prefix() {
+        assert_eq!(
+            resolve_lexical(Path::new("C:\\state\\..\\state\\vms\\vm1")),
+            PathBuf::from("C:\\state\\vms\\vm1")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_posix_same_drive_is_relative() {
+        assert_eq!(
+            relative_posix(
+                Path::new("C:\\state\\vms\\vm1"),
+                Path::new("C:\\state\\bases\\abcd\\root.qcow2"),
+            ),
+            "../../bases/abcd/root.qcow2"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_posix_cross_drive_returns_absolute_target() {
+        // Overlay on C:, base on D: — the backing path must be the absolute
+        // target (forward-slash form), not a corrupt `../../` walk.
+        assert_eq!(
+            relative_posix(
+                Path::new("C:\\state\\vms\\vm1"),
+                Path::new("D:\\bases\\abcd\\root.qcow2"),
+            ),
+            "D:/bases/abcd/root.qcow2"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_posix_drive_to_unc_returns_absolute_target() {
+        assert_eq!(
+            relative_posix(
+                Path::new("C:\\state\\vms\\vm1"),
+                Path::new("\\\\fileserver\\bases\\abcd\\root.qcow2"),
+            ),
+            "//fileserver/bases/abcd/root.qcow2"
+        );
     }
 }
