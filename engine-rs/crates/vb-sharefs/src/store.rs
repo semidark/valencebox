@@ -1,5 +1,5 @@
 //! The deterministic store model: [`ShareStore`] — read/write/delete/list/
-//! stat/mkcol over injected abstract [`StorePath`]s — plus a pure in-memory
+//! stat/mkcol/move over injected abstract [`StorePath`]s — plus a pure in-memory
 //! implementation used by the tests and by any driver that wants a
 //! deterministic store without a filesystem.
 //!
@@ -86,6 +86,15 @@ pub trait ShareStore {
     /// Delete a file or collection (collections delete recursively).
     fn delete(&mut self, path: &StorePath) -> Result<(), StoreError>;
 
+    /// Move the entry at `from` onto `to` (the WebDAV MOVE verb). An existing
+    /// `to` is replaced (collections recursively — the source's MOVE deletes
+    /// a destination collection before moving into its place). Refusals:
+    /// `Forbidden` for either endpoint being the root or a self/descendant
+    /// move, `NotFound` for a missing `from`, `ParentMissing` /
+    /// `ParentNotCollection` for `to`'s parent, `Symlink` for either endpoint
+    /// (the service performs the same checks earlier; belt and braces).
+    fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError>;
+
     /// The direct children of a collection (one more segment), sorted
     /// deterministically.
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError>;
@@ -116,6 +125,9 @@ impl<S: ShareStore + ?Sized> ShareStore for Box<S> {
     }
     fn delete(&mut self, path: &StorePath) -> Result<(), StoreError> {
         (**self).delete(path)
+    }
+    fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError> {
+        (**self).move_path(from, to)
     }
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
         (**self).list(path)
@@ -319,6 +331,65 @@ impl ShareStore for MemStore {
             return Err(StoreError::NotFound);
         }
         self.remove_tree(path);
+        Ok(())
+    }
+
+    fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError> {
+        if from.is_root() || to.is_root() {
+            return Err(StoreError::Forbidden);
+        }
+        match self.kind(from) {
+            None => return Err(StoreError::NotFound),
+            Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
+            Some(EntryKind::File | EntryKind::Collection) => {}
+        }
+        match self.kind(&to.parent().expect("non-root has parent")) {
+            None => return Err(StoreError::ParentMissing),
+            Some(EntryKind::Collection) => {}
+            Some(EntryKind::File | EntryKind::Symlink) => {
+                return Err(StoreError::ParentNotCollection);
+            }
+        }
+        // A subtree can never be moved onto itself or into its own ancestor
+        // or descendant (the service 400s/403s these first; belt and braces —
+        // and it keeps the destination-delete below from ever eating the
+        // source).
+        if to.segments().starts_with(from.segments())
+            || from.segments().starts_with(to.segments())
+        {
+            return Err(StoreError::Forbidden);
+        }
+        match self.kind(to) {
+            Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
+            // Replace-on-existing: the destination subtree is deleted first
+            // (the source's MOVE recursively deletes a destination
+            // collection before moving into its place).
+            Some(EntryKind::File | EntryKind::Collection) => self.remove_tree(to),
+            None => {}
+        }
+        // Re-key the whole subtree: kinds, contents, and seeded mtimes all
+        // travel with their entries (live-property data follows the entry).
+        let subtree: Vec<StorePath> = self
+            .kinds
+            .range(from.clone()..)
+            .take_while(|(key, _)| key.segments().starts_with(from.segments()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let cut = from.segments().len();
+        for key in subtree {
+            let mut segments = to.segments().to_vec();
+            segments.extend_from_slice(&key.segments()[cut..]);
+            let moved = StorePath::from_segments(segments);
+            if let Some(kind) = self.kinds.remove(&key) {
+                self.kinds.insert(moved.clone(), kind);
+            }
+            if let Some(bytes) = self.files.remove(&key) {
+                self.files.insert(moved.clone(), bytes);
+            }
+            if let Some(mtime) = self.mtimes.remove(&key) {
+                self.mtimes.insert(moved, mtime);
+            }
+        }
         Ok(())
     }
 
@@ -555,5 +626,81 @@ mod tests {
         store.delete(&sp(&["back.txt"])).expect("delete again");
         assert_eq!(store.mtime(&sp(&["gone.txt"])), None);
         assert_eq!(store.mtime(&sp(&["back.txt"])), None);
+    }
+
+    #[test]
+    fn move_path_rekeys_subtree_with_live_prop_data() {
+        let mut store = MemStore::new();
+        store.seed_collection(sp(&["src"]));
+        store.seed_file_with_mtime(sp(&["src", "a.txt"]), b"aaa", 11);
+        store.seed_collection(sp(&["src", "inner"]));
+        store.seed_file(sp(&["src", "inner", "deep.txt"]), b"deep");
+        store.seed_file(sp(&["keep.txt"]), b"k");
+        assert!(store.move_path(&sp(&["src"]), &sp(&["dst"])).is_ok());
+        // The whole subtree moved, live-property data included.
+        assert_eq!(store.kind(&sp(&["src"])), None);
+        assert_eq!(store.kind(&sp(&["src", "a.txt"])), None);
+        assert_eq!(store.kind(&sp(&["dst"])), Some(EntryKind::Collection));
+        assert_eq!(store.contents(&sp(&["dst", "a.txt"])), Some(&b"aaa"[..]));
+        assert_eq!(store.mtime(&sp(&["dst", "a.txt"])), Some(11));
+        assert_eq!(store.kind(&sp(&["dst", "inner"])), Some(EntryKind::Collection));
+        assert_eq!(store.contents(&sp(&["dst", "inner", "deep.txt"])), Some(&b"deep"[..]));
+        // Neighbours are untouched.
+        assert_eq!(store.kind(&sp(&["keep.txt"])), Some(EntryKind::File));
+    }
+
+    #[test]
+    fn move_path_replaces_existing_destination_recursively() {
+        let mut store = MemStore::new();
+        store.seed_file(sp(&["tmp.txt"]), b"new");
+        store.seed_collection(sp(&["file.txt"]));
+        store.seed_file(sp(&["file.txt", "stale.txt"]), b"stale");
+        assert!(store.move_path(&sp(&["tmp.txt"]), &sp(&["file.txt"])).is_ok());
+        // The destination collection (and its children) were replaced by the
+        // source file — MOVE-over-existing deletes the destination first.
+        assert_eq!(store.kind(&sp(&["file.txt"])), Some(EntryKind::File));
+        assert_eq!(store.contents(&sp(&["file.txt"])), Some(&b"new"[..]));
+        assert_eq!(store.kind(&sp(&["file.txt", "stale.txt"])), None);
+        assert_eq!(store.kind(&sp(&["tmp.txt"])), None);
+    }
+
+    #[test]
+    fn move_path_refuses_root_missing_source_and_bad_destination_parents() {
+        let mut store = MemStore::new();
+        store.seed_file(sp(&["f.txt"]), b"x");
+        store.seed_collection(sp(&["dir"]));
+        store.seed_symlink(sp(&["link"]));
+        // Root on either side is refused.
+        assert_eq!(store.move_path(&StorePath::root(), &sp(&["x"])), Err(StoreError::Forbidden));
+        assert_eq!(store.move_path(&sp(&["f.txt"]), &StorePath::root()), Err(StoreError::Forbidden));
+        // Missing source.
+        assert_eq!(store.move_path(&sp(&["missing"]), &sp(&["x"])), Err(StoreError::NotFound));
+        // Symlink on either endpoint.
+        assert_eq!(store.move_path(&sp(&["link"]), &sp(&["x"])), Err(StoreError::Symlink));
+        store.seed_file(sp(&["link2.txt"]), b"y");
+        store.seed_symlink(sp(&["target.txt"]));
+        assert_eq!(
+            store.move_path(&sp(&["link2.txt"]), &sp(&["target.txt"])),
+            Err(StoreError::Symlink)
+        );
+        // Destination parent missing / not a collection.
+        assert_eq!(
+            store.move_path(&sp(&["f.txt"]), &sp(&["no", "such.txt"])),
+            Err(StoreError::ParentMissing)
+        );
+        assert_eq!(
+            store.move_path(&sp(&["f.txt"]), &sp(&["f.txt", "x"])),
+            Err(StoreError::ParentNotCollection)
+        );
+        // Self-move and move-into-own-descendant are refused (the service
+        // 400s these first; the store refuses them structurally).
+        assert_eq!(store.move_path(&sp(&["dir"]), &sp(&["dir"])), Err(StoreError::Forbidden));
+        assert_eq!(
+            store.move_path(&sp(&["dir"]), &sp(&["dir", "sub"])),
+            Err(StoreError::Forbidden)
+        );
+        // Nothing was disturbed by the refusals.
+        assert_eq!(store.kind(&sp(&["f.txt"])), Some(EntryKind::File));
+        assert_eq!(store.kind(&sp(&["dir"])), Some(EntryKind::Collection));
     }
 }

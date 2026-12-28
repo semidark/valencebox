@@ -149,7 +149,12 @@ pub enum BodyClass {
     StreamFile { size: u64 },
     /// `created` — 201 with an empty body (PUT create, MKCOL).
     Created,
-    /// `put-ok` — 204 with an empty body (PUT overwrite, DELETE success).
+    /// 201 with a `Location` — MOVE creating a new destination resource.
+    /// The source sets `Location: <destination>` (`MOVE.js`); this server
+    /// sends the canonical share-relative URL of the destination.
+    CreatedWithLocation { location: String },
+    /// `put-ok` — 204 with an empty body (PUT overwrite, DELETE success,
+    /// MOVE over an existing destination).
     PutOk,
     /// PROPFIND — 207 with the selected resources as data (no XML body;
     /// serialization is a separate milestone). Each entry carries the store's
@@ -169,7 +174,11 @@ pub enum BodyClass {
     MethodNotAllowed,
     /// 409 — intermediate collections missing.
     Conflict,
-    /// 501 — routed method with no filesystem model yet (COPY/MOVE/LOCK/…).
+    /// 412 — `Overwrite: F` with an existing MOVE destination
+    /// (`PreconditionFailedError` in the source's MOVE).
+    PreconditionFailed,
+    /// 501 — routed method with no filesystem model yet (COPY/PROPPATCH/
+    /// LOCK/UNLOCK).
     NotImplemented,
     /// 500 — defensive only: a store reported a failure the service's
     /// preconditions ruled out (a future filesystem adapter could still fail
@@ -209,6 +218,16 @@ impl Outcome {
         Self {
             status: 201,
             body: BodyClass::Created,
+        }
+    }
+
+    /// 201 with a `Location` header value (MOVE to a destination that did
+    /// not exist — the source's `201 + Location` shape).
+    #[must_use]
+    pub fn created_at(location: String) -> Self {
+        Self {
+            status: 201,
+            body: BodyClass::CreatedWithLocation { location },
         }
     }
 
@@ -273,6 +292,14 @@ impl Outcome {
         Self {
             status: 409,
             body: BodyClass::Conflict,
+        }
+    }
+
+    #[must_use]
+    pub fn precondition_failed() -> Self {
+        Self {
+            status: 412,
+            body: BodyClass::PreconditionFailed,
         }
     }
 
