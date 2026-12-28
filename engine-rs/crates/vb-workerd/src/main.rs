@@ -521,15 +521,65 @@ fn env_context() -> EnvContext {
         },
         home_dir: home.clone(),
         uid: current_uid(&home),
-        tmp_dir: std::env::var("TMPDIR")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\Temp" } else { "/tmp" })),
+        tmp_dir: resolve_tmp_dir(),
         local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
         xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
     }
+}
+
+/// Resolve [`EnvContext`]'s `tmp_dir` — the `os.tmpdir()` fact (M-15).
+///
+/// Order: `TMPDIR` (POSIX convention, honored on every platform) →
+/// Windows-only `TEMP` → `TMP` → the first candidate that actually exists
+/// among `%SYSTEMROOT%\Temp`, `%WINDIR%\Temp`, `C:\Temp`. Node's
+/// `os.tmpdir()` returns `%SystemRoot%\temp` unconditionally, which often
+/// does not exist — the existence scan is the M-15 fix (mirrors
+/// `vb-bin`'s `resolve_tmp_dir`; the two copies must stay in sync).
+/// POSIX: `/tmp` (always present; `TEMP`/`TMP` are not POSIX conventions
+/// and stay ignored).
+fn resolve_tmp_dir() -> PathBuf {
+    resolve_tmp_dir_with(
+        cfg!(windows),
+        |key| std::env::var(key).ok(),
+        |path| path.exists(),
+    )
+}
+
+/// [`resolve_tmp_dir`] with the env reader, the existence probe and the
+/// platform injected — the test seam (the M-15 regression tests drive
+/// every branch, Windows included, from any host).
+fn resolve_tmp_dir_with(
+    windows: bool,
+    mut get: impl FnMut(&str) -> Option<String>,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> PathBuf {
+    let configured = |v: Option<String>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = configured(get("TMPDIR")) {
+        return dir;
+    }
+    if !windows {
+        return PathBuf::from("/tmp");
+    }
+    if let Some(dir) = configured(get("TEMP")) {
+        return dir;
+    }
+    if let Some(dir) = configured(get("TMP")) {
+        return dir;
+    }
+    // No temp variable configured: prefer a candidate that actually exists
+    // (Node returns `%SystemRoot%\temp` whether or not it exists).
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(root_dir) = configured(get(root)) {
+            candidates.push(root_dir.join("Temp"));
+        }
+    }
+    candidates.push(PathBuf::from("C:\\Temp"));
+    candidates
+        .into_iter()
+        .find(|candidate| exists(candidate))
+        .unwrap_or_else(|| PathBuf::from("C:\\Temp"))
 }
 
 /// Without libc there is no `getuid()`: the home-dir owner is the same user
@@ -1349,5 +1399,126 @@ mod tests {
             std::path::PathBuf::from("C:\\Users\\alice\\certs\\ca.pem")
         );
         assert_ne!(out, std::path::PathBuf::from("C:\\certs\\ca.pem"));
+    }
+
+    // ---- M-15: tmp dir resolution (TMPDIR → TEMP → TMP → existing fallback) ----
+
+    fn env_with<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    fn exists_with<'a>(existing: &'a [&'a str]) -> impl Fn(&std::path::Path) -> bool + 'a {
+        move |p| existing.iter().any(|e| std::path::Path::new(e) == p)
+    }
+
+    #[test]
+    fn tmp_dir_posix_is_tmpdir_else_tmp() {
+        // TMPDIR wins when set (POSIX convention — Node getTempDir()).
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                false,
+                env_with(&[("TMPDIR", "/var/tmp"), ("TEMP", "C:\\x")]),
+                exists_with(&[])
+            ),
+            std::path::PathBuf::from("/var/tmp")
+        );
+        // TEMP/TMP are NOT POSIX conventions: ignored, /tmp fallback.
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                false,
+                env_with(&[("TEMP", "C:\\x"), ("TMP", "D:\\y")]),
+                exists_with(&[])
+            ),
+            std::path::PathBuf::from("/tmp")
+        );
+        // An empty TMPDIR is treated as unset.
+        assert_eq!(
+            super::resolve_tmp_dir_with(false, env_with(&[("TMPDIR", "")]), exists_with(&[])),
+            std::path::PathBuf::from("/tmp")
+        );
+    }
+
+    #[test]
+    fn tmp_dir_windows_prefers_temp_then_tmp() {
+        // M-15: TEMP then TMP (the Node os.tmpdir() order).
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                true,
+                env_with(&[("TEMP", "C:\\U\\t"), ("TMP", "C:\\U\\t2")]),
+                exists_with(&[])
+            ),
+            std::path::PathBuf::from("C:\\U\\t")
+        );
+        assert_eq!(
+            super::resolve_tmp_dir_with(true, env_with(&[("TMP", "C:\\U\\t2")]), exists_with(&[])),
+            std::path::PathBuf::from("C:\\U\\t2")
+        );
+        // TMPDIR still wins when set (kept from the pre-M-15 behavior).
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                true,
+                env_with(&[("TMPDIR", "D:\\td"), ("TEMP", "C:\\U\\t")]),
+                exists_with(&[])
+            ),
+            std::path::PathBuf::from("D:\\td")
+        );
+        // Empty TEMP falls through to TMP.
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                true,
+                env_with(&[("TEMP", ""), ("TMP", "C:\\U\\t2")]),
+                exists_with(&[])
+            ),
+            std::path::PathBuf::from("C:\\U\\t2")
+        );
+    }
+
+    #[test]
+    fn tmp_dir_windows_fallback_prefers_an_existing_dir() {
+        // M-15: no temp var configured — the old code returned the
+        // hardcoded `C:\Temp` whether or not it existed. Now the first
+        // existing candidate wins. (The probe literals use `/` so the
+        // comparison holds on every host: Windows parses both separators,
+        // and the expected values below are built with the same native
+        // `join` the resolver uses.)
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                true,
+                env_with(&[("SYSTEMROOT", "C:\\Windows")]),
+                exists_with(&["C:\\Windows/Temp"])
+            ),
+            std::path::PathBuf::from("C:\\Windows").join("Temp")
+        );
+        // Nothing exists → deterministic last resort (the old shape).
+        assert_eq!(
+            super::resolve_tmp_dir_with(
+                true,
+                env_with(&[("SYSTEMROOT", "C:\\Windows")]),
+                exists_with(&[])
+            ),
+            std::path::PathBuf::from("C:\\Temp")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m15_env_context_tmp_dir_honors_temp_on_windows() {
+        // Real-env smoke (Windows CI): a configured variable must win in
+        // TMPDIR→TEMP→TMP order, and an unconfigured fallback must be a
+        // dir that actually exists — the pre-fix code returned the
+        // hardcoded C:\Temp blindly.
+        let dir = super::resolve_tmp_dir();
+        let first_set = ["TMPDIR", "TEMP", "TMP"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.is_empty());
+        match first_set {
+            Some(v) => assert_eq!(dir, std::path::PathBuf::from(v)),
+            None => assert!(dir.exists(), "fallback tmp dir {dir:?} must exist"),
+        }
     }
 }

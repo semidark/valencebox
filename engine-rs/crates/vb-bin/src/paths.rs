@@ -45,15 +45,65 @@ pub fn env_context(env: &dyn Env) -> EnvContext {
         },
         home_dir: home.clone(),
         uid: current_uid(&home),
-        tmp_dir: env
-            .var("TMPDIR")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\Temp" } else { "/tmp" })),
+        tmp_dir: resolve_tmp_dir(env),
         local_app_data: env.var("LOCALAPPDATA").map(PathBuf::from),
         xdg_data_home: env.var("XDG_DATA_HOME").map(PathBuf::from),
         xdg_runtime_dir: env.var("XDG_RUNTIME_DIR").map(PathBuf::from),
     }
+}
+
+/// Resolve [`EnvContext`]'s `tmp_dir` — the `os.tmpdir()` fact (M-15).
+///
+/// Order: `TMPDIR` (POSIX convention, honored on every platform) →
+/// Windows-only `TEMP` → `TMP` → the first candidate that actually exists
+/// among `%SYSTEMROOT%\Temp`, `%WINDIR%\Temp`, `C:\Temp`. Node's
+/// `os.tmpdir()` returns `%SystemRoot%\temp` unconditionally, which often
+/// does not exist — the existence scan is the M-15 fix, so a configured
+/// variable (or an existing system dir) always wins over the old
+/// hardcoded nonexistent `C:\Temp`. POSIX: `/tmp` (always present;
+/// `TEMP`/`TMP` are not POSIX conventions and stay ignored).
+fn resolve_tmp_dir(env: &dyn Env) -> PathBuf {
+    resolve_tmp_dir_with(
+        cfg!(target_os = "windows"),
+        |key| env.var(key),
+        |path| path.exists(),
+    )
+}
+
+/// [`resolve_tmp_dir`] with the env reader, the existence probe and the
+/// platform injected — the test seam (the M-15 regression tests drive
+/// every branch, Windows included, from any host).
+fn resolve_tmp_dir_with(
+    windows: bool,
+    mut get: impl FnMut(&str) -> Option<String>,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> PathBuf {
+    let configured = |v: Option<String>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = configured(get("TMPDIR")) {
+        return dir;
+    }
+    if !windows {
+        return PathBuf::from("/tmp");
+    }
+    if let Some(dir) = configured(get("TEMP")) {
+        return dir;
+    }
+    if let Some(dir) = configured(get("TMP")) {
+        return dir;
+    }
+    // No temp variable configured: prefer a candidate that actually exists
+    // (Node returns `%SystemRoot%\temp` whether or not it exists).
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(root_dir) = configured(get(root)) {
+            candidates.push(root_dir.join("Temp"));
+        }
+    }
+    candidates.push(PathBuf::from("C:\\Temp"));
+    candidates
+        .into_iter()
+        .find(|candidate| exists(candidate))
+        .unwrap_or_else(|| PathBuf::from("C:\\Temp"))
 }
 
 /// Resolve [`Paths`] from global flags + env (oracle `makePaths`: flag, then
@@ -172,4 +222,153 @@ pub fn load_config(
         source: resolved.source,
         stop_grace_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_tmp_dir_with;
+    use std::path::{Path, PathBuf};
+
+    fn env_with<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    fn exists_with<'a>(existing: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+        move |p| existing.iter().any(|e| Path::new(e) == p)
+    }
+
+    #[test]
+    fn posix_tmp_dir_is_tmpdir_else_tmp() {
+        // TMPDIR wins when set (POSIX convention — Node getTempDir()).
+        assert_eq!(
+            resolve_tmp_dir_with(
+                false,
+                env_with(&[("TMPDIR", "/var/tmp"), ("TEMP", "C:\\x")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("/var/tmp")
+        );
+        // TEMP/TMP are NOT POSIX conventions: ignored, /tmp fallback.
+        assert_eq!(
+            resolve_tmp_dir_with(
+                false,
+                env_with(&[("TEMP", "C:\\x"), ("TMP", "D:\\y")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("/tmp")
+        );
+        // An empty TMPDIR is treated as unset.
+        assert_eq!(
+            resolve_tmp_dir_with(false, env_with(&[("TMPDIR", "")]), exists_with(&[])),
+            PathBuf::from("/tmp")
+        );
+    }
+
+    #[test]
+    fn windows_tmp_dir_prefers_temp_then_tmp() {
+        // M-15: TEMP then TMP (the Node os.tmpdir() order).
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("TEMP", "C:\\U\\t"), ("TMP", "C:\\U\\t2")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("C:\\U\\t")
+        );
+        assert_eq!(
+            resolve_tmp_dir_with(true, env_with(&[("TMP", "C:\\U\\t2")]), exists_with(&[])),
+            PathBuf::from("C:\\U\\t2")
+        );
+        // TMPDIR still wins when set (kept from the pre-M-15 behavior).
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("TMPDIR", "D:\\td"), ("TEMP", "C:\\U\\t")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("D:\\td")
+        );
+        // Empty TEMP falls through to TMP.
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("TEMP", ""), ("TMP", "C:\\U\\t2")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("C:\\U\\t2")
+        );
+    }
+
+    #[test]
+    fn windows_tmp_dir_fallback_prefers_an_existing_dir() {
+        // M-15: no temp var configured — the old code returned the
+        // hardcoded `C:\Temp` whether or not it existed. Now the first
+        // existing candidate wins. (The probe literals use `/` so the
+        // comparison holds on every host: Windows parses both separators,
+        // and the expected values below are built with the same native
+        // `join` the resolver uses.)
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("SYSTEMROOT", "C:\\Windows")]),
+                exists_with(&["C:\\Windows/Temp"])
+            ),
+            PathBuf::from("C:\\Windows").join("Temp")
+        );
+        // SYSTEMROOT\Temp missing → WINDIR\Temp when it exists.
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("SYSTEMROOT", "C:\\Windows"), ("WINDIR", "C:\\Win")]),
+                exists_with(&["C:\\Win/Temp"])
+            ),
+            PathBuf::from("C:\\Win").join("Temp")
+        );
+        // Nothing exists → deterministic last resort (the old shape).
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("SYSTEMROOT", "C:\\Windows")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("C:\\Temp")
+        );
+    }
+
+    #[test]
+    fn windows_configured_temp_wins_even_when_absent() {
+        // A configured variable is honored as-is (the app creates dirs
+        // under it); the existence scan only applies to the fallback.
+        assert_eq!(
+            resolve_tmp_dir_with(
+                true,
+                env_with(&[("TEMP", "C:\\missing\\t")]),
+                exists_with(&[])
+            ),
+            PathBuf::from("C:\\missing\\t")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m15_env_context_tmp_dir_honors_temp_on_windows() {
+        // Real-env smoke (Windows CI): a configured variable must win in
+        // TMPDIR→TEMP→TMP order, and an unconfigured fallback must be a
+        // dir that actually exists — the pre-fix code returned the
+        // hardcoded C:\Temp blindly.
+        use crate::envio::RealEnv;
+        let dir = super::resolve_tmp_dir(&RealEnv);
+        let first_set = ["TMPDIR", "TEMP", "TMP"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.is_empty());
+        match first_set {
+            Some(v) => assert_eq!(dir, PathBuf::from(v)),
+            None => assert!(dir.exists(), "fallback tmp dir {dir:?} must exist"),
+        }
+    }
 }
