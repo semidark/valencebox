@@ -54,9 +54,12 @@
 //! - **Unexpected I/O failures (EACCES/ENOSPC/…) map to `StoreError::Forbidden`**
 //!   — the taxonomy has no I/O variant, and fail-closed refusal beats a
 //!   dishonest 404/405.
-//! - **Windows path semantics are not differentially tested**
-//!   (case-insensitivity, `rename`-over-existing, non-UTF-8 names); the crate
-//!   compiles on all target platforms, symlink-refusal tests are `#[cfg(unix)]`.
+//! - **Windows path semantics are covered by `#[cfg(windows)]` tests only**
+//!   (case-insensitive identity fallback, reparse-point classification,
+//!   reserved-name/ADS refusal, read-only replace — all compiled in but run
+//!   only on a native Windows runner); Linux CI exercises the crate on unix,
+//!   where symlink-refusal and hardlink-identity tests are `#[cfg(unix)]`,
+//!   and macOS must verify the case-only-rename path end to end.
 //! - **Atomic writes do not `fsync`.** Temp-file + `rename` in the same
 //!   directory is atomic for visibility (the oracle's `writeFileAtomic`
 //!   guarantee level); crash durability of the contents is not claimed.

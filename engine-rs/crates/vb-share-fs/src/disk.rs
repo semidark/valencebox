@@ -33,8 +33,65 @@
 //! materializes whole files (the streaming `open_read` is the wire layer's
 //! GET path), metadata-level symlink checks leave a TOCTOU window against
 //! concurrent host-side mutation, unexpected I/O errors map to `Forbidden`
-//! (the taxonomy has no I/O variant), and Windows path semantics are not
-//! differentially tested.
+//! (the taxonomy has no I/O variant), and Windows path semantics are only
+//! covered by `#[cfg(windows)]` tests (a native Windows runner must run
+//! them).
+//!
+//! # MOVE identity and replace semantics (C-03 / M-26)
+//!
+//! [`ShareStore::same_entry`] is the identity seam the service layer uses to
+//! refuse aliased-ancestor MOVEs and to skip the `Overwrite: F` refusal for
+//! same-entry destinations. [`DiskStore`] overrides it with real filesystem
+//! identity:
+//!
+//! - **Unix:** `(dev, ino)` from [`std::os::unix::fs::MetadataExt`] over
+//!   `symlink_metadata` — hardlink aliases and (on a case-insensitive
+//!   volume) case-only spellings of a name resolve to the same entry.
+//! - **Windows:** documented weaker fallback — a case-folded comparison of
+//!   the two segment lists. Real NTFS identity needs
+//!   `GetFileInformationByHandle` (volume serial + file index), whose std
+//!   accessors (`MetadataExt::volume_serial_number`/`file_index`) are
+//!   nightly-only, and `windows-sys` calls are `unsafe` — impossible under
+//!   this crate's `#![forbid(unsafe_code)]` (RS-07). NTFS is case-insensitive
+//!   by default, so fold-equality *is* same-entry there and every
+//!   C-03 aliasing hazard is still caught; on a case-sensitive volume the
+//!   fold comparison may wrongly report "same entry", which makes the
+//!   rename fail cleanly (the source and destination are distinct) instead
+//!   of deleting anything. A real Windows identity implementation needs a
+//!   narrowly scoped approved FFI crate (RS-07 boundary) or std
+//!   stabilization.
+//!
+//! `move_path` never **pre-deletes** the destination (the old
+//! delete-then-rename opened a data-loss window and destroyed the source of
+//! a case-only rename on APFS/NTFS):
+//!
+//! - **Same-entry destination** (case-only rename, hardlink alias): direct
+//!   `rename` — no delete, no replace (POSIX no-op for same-inode).
+//! - **Distinct existing file:** file→file replace WITHOUT delete-first —
+//!   POSIX `rename(2)` (resp. Windows `MoveFileExW` with
+//!   `MOVEFILE_REPLACE_EXISTING`, which std's `rename` uses) replaces the
+//!   target atomically. Windows first clears the target's read-only
+//!   attribute (`set_permissions`), which otherwise fails the rename with
+//!   `PermissionDenied` (M-26; deviation from the oracle's
+//!   `fsp.rename`, which fails instead).
+//! - **Distinct existing collection:** two-phase exchange (Windows cannot
+//!   rename over a non-empty directory at all; POSIX `rename` refuses a
+//!   non-empty target with `ENOTEMPTY`): (1) `rename(to → tmp)` parks the
+//!   old tree, (2) `rename(from → to)` lands the source, (3) the old tree is
+//!   deleted. If step 2 fails, step 1 is rolled back (`rename(tmp → to)`)
+//!   and the error is reported with both trees intact. The temp name lives
+//!   in the reserved [`TMP_PREFIX`] namespace, so a crash mid-exchange
+//!   leaves only invisible, boundary-refused litter (the old destination
+//!   tree at a `TMP_PREFIX` name), never a half-replaced resource.
+//!
+//! # Windows share-path hardening (M-26)
+//!
+//! On `#[cfg(windows)]` the [`DiskStore::host_path`] boundary additionally
+//! refuses segments containing `:` (NTFS alternate data streams), segments
+//! ending in `.` or ` ` (stripped by Win32 on creation, so the on-disk name
+//! would silently differ from the segment), and Windows reserved device
+//! names (`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`, with any extension).
+//! The reserved [`TMP_PREFIX`] atomic-write namespace is untouched.
 
 use std::ffi::OsStr;
 use std::fs::{Metadata, OpenOptions};
@@ -42,6 +99,14 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+// Trait-only imports (safe method calls, no `unsafe` blocks): unix
+// `(dev, ino)` identity for `same_entry`, Windows `file_attributes()` for
+// reparse-point classification.
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
 
 use vb_sharefs::{EntryKind, EntryStat, ShareStore, StoreError, StorePath};
 
@@ -100,6 +165,20 @@ impl DiskStore {
             // them, stat/append skipped); on Windows it is the path
             // separator and stays refused.
             let backslash_forbidden = cfg!(windows) && segment.contains('\\');
+            // M-26 (Windows): the Win32 layer quietly accepts names that
+            // change identity on disk — NTFS alternate data streams (`:`),
+            // trailing `.`/` ` (stripped on creation, so the on-disk name
+            // would silently differ from the segment), and reserved device
+            // names (`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`, with any
+            // extension). Refusing them keeps the segment contract
+            // truthful. The reserved TMP_PREFIX namespace does not collide
+            // (`is_windows_reserved_name` keys on the pre-dot base name,
+            // which is empty for `.vb-sharefs-tmp-…`).
+            let windows_hardening = cfg!(windows)
+                && (segment.contains(':')
+                    || segment.ends_with('.')
+                    || segment.ends_with(' ')
+                    || is_windows_reserved_name(segment));
             // TMP_PREFIX is a reserved namespace (W5-F6): atomic-write
             // publish works inside it, and anything there is never a
             // resource. The boundary refuses it for every operation, so
@@ -112,6 +191,7 @@ impl DiskStore {
                 || segment == ".."
                 || segment.contains('/')
                 || backslash_forbidden
+                || windows_hardening
                 || tmp_reserved
                 || segment.contains('\0')
             {
@@ -138,7 +218,9 @@ impl DiskStore {
     /// PROPFIND `getlastmodified`).
     fn root_kind(&self) -> Option<EntryStat> {
         match std::fs::symlink_metadata(&self.root) {
-            Ok(meta) if meta.is_symlink() => Some(EntryStat::kind_only(EntryKind::Symlink)),
+            Ok(meta) if meta.is_symlink() || is_reparse_point(&meta) => {
+                Some(EntryStat::kind_only(EntryKind::Symlink))
+            }
             Ok(meta) if meta.is_dir() => Some(EntryStat {
                 kind: EntryKind::Collection,
                 size: None,
@@ -191,7 +273,10 @@ impl DiskStore {
                 }
                 Err(_) => return Err(StoreError::Forbidden),
             };
-            if meta.is_symlink() {
+            if meta.is_symlink() || is_reparse_point(&meta) {
+                // C-04: Windows directory junctions are dir-kind reparse
+                // points (not file-type symlinks) — classified as symlinks
+                // so the walk stops here, fail-closed like any other link.
                 return Ok(Some(EntryStat::kind_only(EntryKind::Symlink)));
             }
             if index + 1 == segments.len() {
@@ -244,6 +329,8 @@ impl DiskStore {
                 file.write_all(chunk).map_err(|_| StoreError::Forbidden)?;
             }
             drop(file);
+            #[cfg(windows)]
+            clear_readonly_if_present(host)?;
             std::fs::rename(&tmp, host).map_err(|_| StoreError::Forbidden)
         })();
         if result.is_err() {
@@ -266,7 +353,18 @@ impl DiskStore {
             match std::fs::symlink_metadata(&path) {
                 Err(err) if err.kind() == ErrorKind::NotFound => return Err(StoreError::NotFound),
                 Err(_) => return Err(StoreError::Forbidden),
-                Ok(meta) if meta.is_symlink() => remove_file_lenient(&path)?,
+                Ok(meta) if meta.is_symlink() || is_reparse_point(&meta) => {
+                    // Unlink the link itself, never follow it (C-04): a
+                    // Windows directory junction is a dir-kind reparse point
+                    // and needs `remove_dir` (RemoveDirectory removes the
+                    // junction, not the target) — `read_dir` on it would
+                    // have walked INTO the target and deleted its contents.
+                    if meta.is_dir() {
+                        std::fs::remove_dir(&path).map_err(|_| StoreError::Forbidden)?;
+                    } else {
+                        remove_file_lenient(&path)?;
+                    }
+                }
                 Ok(meta) if meta.is_dir() => {
                     let entries = std::fs::read_dir(&path).map_err(|_| StoreError::Forbidden)?;
                     dirs.push(path);
@@ -284,6 +382,46 @@ impl DiskStore {
             std::fs::remove_dir(dir).map_err(|_| StoreError::Forbidden)?;
         }
         Ok(())
+    }
+
+    /// Two-phase replace of a distinct existing destination (C-03/M-26):
+    ///
+    /// 1. `rename(to → tmp)` parks the old destination at a `TMP_PREFIX`
+    ///    name in the same directory;
+    /// 2. `rename(from → to)` lands the source — on failure step 1 is
+    ///    rolled back (`rename(tmp → to)`) and the error reported with both
+    ///    trees intact;
+    /// 3. the parked tree is deleted. A failure here still returns `Ok`:
+    ///    the replace is complete and the leftover is invisible
+    ///    `TMP_PREFIX` litter (never a resource, filtered from listings,
+    ///    refused at the boundary).
+    ///
+    /// Windows cannot rename over a non-empty directory at all; POSIX
+    /// `rename` refuses a non-empty target with `ENOTEMPTY` — hence the
+    /// exchange instead of a plain rename. A crash mid-exchange leaves the
+    /// source at `from` and the old destination parked (steps 1-2) or the
+    /// replace complete with parked litter (step 3): never a
+    /// half-replaced resource, never data loss.
+    fn exchange_dirs(&self, host_from: &Path, host_to: &Path) -> Result<(), StoreError> {
+        let parent = host_to.parent().expect("non-root host paths have a parent");
+        let name = host_to.file_name().and_then(OsStr::to_str).unwrap_or("dir");
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or(0);
+        let seq = self.tmp_counter.fetch_add(1, Ordering::SeqCst);
+        let tmp = parent.join(format!("{TMP_PREFIX}{name}-{nanos}-{seq}"));
+        std::fs::rename(host_to, &tmp).map_err(rename_error)?;
+        if let Err(err) = std::fs::rename(host_from, host_to) {
+            // The source could not land: restore the parked destination.
+            let _ = std::fs::rename(&tmp, host_to);
+            return Err(rename_error(err));
+        }
+        match self.remove_tree(&tmp) {
+            Ok(()) => Ok(()),
+            // Invisible litter: the replace is done; nothing is surfaced.
+            Err(_) => Ok(()),
+        }
     }
 }
 
@@ -303,6 +441,67 @@ fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(_) => Err(StoreError::Forbidden),
+    }
+}
+
+/// Windows reparse-point classification (C-04): `FILE_ATTRIBUTE_REPARSE_POINT`
+/// (0x0400) marks every link kind NTFS exposes — symlinks, directory
+/// junctions and mount points. Rust's `Metadata::is_symlink` only sees the
+/// symlink tag, so directory junctions would otherwise be walked as real
+/// directories (`read_dir` follows them!). Always `false` off Windows
+/// (symlinks there are caught by `is_symlink`).
+#[inline]
+fn is_reparse_point(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        meta.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Windows reserved device names (M-26): `CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9` — with **any** extension (Win32 resolves the
+/// device behind the extension too). Case-insensitive. Never true on the
+/// `TMP_PREFIX` namespace (its pre-dot base name is empty). Off Windows it
+/// is only ever consulted behind the `cfg!(windows)` short-circuit in
+/// [`DiskStore::host_path`], so it never refuses a legal unix name.
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or("");
+    let upper = base.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+}
+
+/// Windows: clear a destination file's read-only attribute so the rename
+/// (atomic replace) can land (M-26; deviation from the oracle's
+/// `fsp.rename`, which fails over a read-only target). Off Windows a
+/// file's read-only mode does not block rename-over — no-op.
+#[cfg(windows)]
+fn clear_readonly_if_present(host: &Path) -> Result<(), StoreError> {
+    match std::fs::metadata(host) {
+        Ok(meta) if meta.permissions().readonly() => {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(host, permissions).map_err(|_| StoreError::Forbidden)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Map a `rename(2)` failure onto the `StoreError` taxonomy (shared by the
+/// plain-move and exchange paths).
+fn rename_error(err: std::io::Error) -> StoreError {
+    match err.kind() {
+        ErrorKind::NotFound => StoreError::NotFound,
+        ErrorKind::NotADirectory => StoreError::ParentNotCollection,
+        _ => StoreError::Forbidden,
     }
 }
 
@@ -421,21 +620,34 @@ impl ShareStore for DiskStore {
 
     /// Real rename(2) over the workspace: `std::fs::rename` moves files and
     /// whole directory trees in one operation (same-filesystem by
-    /// construction — everything lives under `root`). Replace-on-existing
-    /// deletes the destination first (recursively for collections), the same
-    /// delete-then-rename order [`Self::atomic_write`] relies on for Windows,
-    /// where the target must be gone for the rename to succeed.
+    /// construction — everything lives under `root`).
+    ///
+    /// MOVE never **pre-deletes** the destination (the old
+    /// delete-then-rename order destroyed the source of a case-only rename
+    /// on APFS/NTFS and opened a data-loss window between delete and
+    /// rename; see the module docs):
+    ///
+    /// - same-entry destination (case-only spelling on a case-insensitive
+    ///   volume, hardlink alias — [`Self::same_entry`] identity): direct
+    ///   rename, no delete, no replace;
+    /// - distinct existing file: file→file replace without delete-first —
+    ///   POSIX `rename(2)` (resp. Windows `MoveFileExW` with
+    ///   `MOVEFILE_REPLACE_EXISTING`, which std's `rename` uses) replaces
+    ///   the target atomically; Windows first clears the target's read-only
+    ///   attribute;
+    /// - distinct existing collection (or a file destination of a tree
+    ///   source): two-phase exchange (see [`Self::exchange_dirs`]).
     fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError> {
         if from.is_root() || to.is_root() {
             return Err(StoreError::Forbidden);
         }
         let host_from = self.host_path(from)?;
         let host_to = self.host_path(to)?;
-        match self.stat_walk(from)?.map(|stat| stat.kind) {
+        let from_kind = match self.stat_walk(from)?.map(|stat| stat.kind) {
             None => return Err(StoreError::NotFound),
             Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
-            Some(EntryKind::File | EntryKind::Collection) => {}
-        }
+            Some(kind) => kind,
+        };
         match self.stat_walk(&to.parent().expect("non-root has parent"))?.map(|stat| stat.kind) {
             None => return Err(StoreError::ParentMissing),
             Some(EntryKind::Collection) => {}
@@ -445,24 +657,84 @@ impl ShareStore for DiskStore {
         }
         // A subtree can never be moved onto itself or into its own ancestor
         // or descendant (the service 400s/403s these first; belt and braces —
-        // and it keeps the destination-delete below from ever eating the
+        // and it keeps the destination-replace below from ever eating the
         // source).
         if to.segments().starts_with(from.segments())
             || from.segments().starts_with(to.segments())
         {
             return Err(StoreError::Forbidden);
         }
-        match self.stat_walk(to)?.map(|stat| stat.kind) {
-            Some(EntryKind::Symlink) => return Err(StoreError::Symlink),
-            Some(EntryKind::Collection) => self.remove_tree(&host_to)?,
-            Some(EntryKind::File) => remove_file_lenient(&host_to)?,
-            None => {}
+        // C-03 identity: same-entry destinations rename directly. The old
+        // pre-delete would have destroyed the source (on APFS/NTFS the two
+        // spellings ARE the same entry); a plain rename is a no-op for
+        // identical paths and a pure name change for aliases.
+        if self.same_entry(from, to)? {
+            return std::fs::rename(&host_from, &host_to).map_err(rename_error);
         }
-        std::fs::rename(&host_from, &host_to).map_err(|err| match err.kind() {
-            ErrorKind::NotFound => StoreError::NotFound,
-            ErrorKind::NotADirectory => StoreError::ParentNotCollection,
-            _ => StoreError::Forbidden,
-        })
+        match self.stat_walk(to)?.map(|stat| stat.kind) {
+            Some(EntryKind::Symlink) => Err(StoreError::Symlink),
+            // file→file: atomic replace with no delete-first; Windows
+            // clears a read-only target (M-26).
+            Some(EntryKind::File) if from_kind == EntryKind::File => {
+                #[cfg(windows)]
+                clear_readonly_if_present(&host_to)?;
+                std::fs::rename(&host_from, &host_to).map_err(rename_error)
+            }
+            // Collection destination (or a tree source over a file): the
+            // exchange never pre-deletes — the old destination is parked,
+            // the source lands, the park is deleted.
+            Some(EntryKind::File | EntryKind::Collection) => {
+                self.exchange_dirs(&host_from, &host_to)
+            }
+            None => std::fs::rename(&host_from, &host_to).map_err(rename_error),
+        }
+    }
+
+    /// C-03 identity seam: `true` when `from` and `to` resolve to the same
+    /// filesystem entry.
+    ///
+    /// - **Unix:** `(dev, ino)` over `symlink_metadata` — hardlink aliases
+    ///   and (on a case-insensitive volume) case-only spellings of a name
+    ///   resolve together. A missing path can never be the same entry as
+    ///   anything (the service asks about not-yet-existing destinations).
+    /// - **Windows:** the documented weaker fallback — case-folded segment
+    ///   comparison (see the module docs: real NTFS identity needs unsafe
+    ///   FFI, forbidden here). On default case-insensitive NTFS the fold
+    ///   comparison *is* same-entry; on a case-sensitive volume a false
+    ///   positive makes the rename fail cleanly instead of deleting
+    ///   anything.
+    fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
+        let host_from = self.host_path(from)?;
+        let host_to = self.host_path(to)?;
+        #[cfg(unix)]
+        {
+            match (
+                std::fs::symlink_metadata(&host_from),
+                std::fs::symlink_metadata(&host_to),
+            ) {
+                (Ok(meta_from), Ok(meta_to)) => {
+                    Ok(meta_from.dev() == meta_to.dev() && meta_from.ino() == meta_to.ino())
+                }
+                // Either side absent → distinct entries (a missing path has
+                // no identity to collide with).
+                _ => Ok(false),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let fold = |path: &StorePath| -> Vec<String> {
+                path.segments()
+                    .iter()
+                    .map(|segment| segment.to_lowercase())
+                    .collect()
+            };
+            Ok(fold(from) == fold(to))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (host_from, host_to);
+            Ok(from == to)
+        }
     }
 
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
@@ -1151,5 +1423,299 @@ mod tests {
                 b"keep"
             );
         }
+    }
+
+    // ---- C-03 / M-26: MOVE identity + replace semantics ----
+
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_uses_device_and_inode_identity() {
+        let tmp = TempDir::new("identity");
+        std::fs::write(tmp.path().join("orig.txt"), b"x").expect("seed");
+        std::fs::hard_link(tmp.path().join("orig.txt"), tmp.path().join("alias.txt"))
+            .expect("hardlink");
+        std::fs::write(tmp.path().join("other.txt"), b"y").expect("seed");
+
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        // Hardlink alias → the same entry.
+        assert_eq!(store.same_entry(&sp(&["orig.txt"]), &sp(&["alias.txt"])), Ok(true));
+        assert_eq!(store.same_entry(&sp(&["orig.txt"]), &sp(&["orig.txt"])), Ok(true));
+        // Distinct files → distinct entries.
+        assert_eq!(store.same_entry(&sp(&["orig.txt"]), &sp(&["other.txt"])), Ok(false));
+        // A missing path has no identity: never "same entry" (the service
+        // asks the seam about destinations that do not exist yet and must
+        // get `false`, not an error).
+        assert_eq!(store.same_entry(&sp(&["orig.txt"]), &sp(&["missing.txt"])), Ok(false));
+        assert_eq!(store.same_entry(&sp(&["missing.txt"]), &sp(&["missing.txt"])), Ok(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_path_renames_hardlink_alias_without_deleting() {
+        // C-03: /orig.txt and /alias.txt are hardlinks to the same inode —
+        // `same_entry` is true and MOVE must be a rename, never a
+        // delete-then-rename. POSIX rename(2) over two names of one inode
+        // is a no-op (both names stay, the content is untouched); the old
+        // delete-first logic deleted the alias, which (same inode) left the
+        // source a dangling nothing.
+        let tmp = TempDir::new("hardlink-move");
+        std::fs::write(tmp.path().join("orig.txt"), b"content").expect("seed");
+        std::fs::hard_link(tmp.path().join("orig.txt"), tmp.path().join("alias.txt"))
+            .expect("hardlink");
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(store.same_entry(&sp(&["orig.txt"]), &sp(&["alias.txt"])), Ok(true));
+        assert!(store.move_path(&sp(&["orig.txt"]), &sp(&["alias.txt"])).is_ok());
+        // The content survives under the alias (the addressable name).
+        assert_eq!(store.read(&sp(&["alias.txt"])).unwrap(), b"content");
+        assert_eq!(store.read(&sp(&["orig.txt"])).unwrap(), b"content");
+    }
+
+    #[test]
+    fn move_path_replaces_distinct_file_without_delete_first() {
+        // M-26: the old implementation pre-deleted the destination, opening
+        // a window where a failed rename lost both files. POSIX rename(2)
+        // (std's MoveFileExW+MOVEFILE_REPLACE_EXISTING on Windows) replaces
+        // the target atomically — no delete-first.
+        let tmp = TempDir::new("replace-file");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.write_file(&sp(&["new.txt"]), b"new").expect("seed");
+        store.write_file(&sp(&["old.txt"]), b"old").expect("seed");
+
+        assert!(store.move_path(&sp(&["new.txt"]), &sp(&["old.txt"])).is_ok());
+        assert_eq!(store.read(&sp(&["old.txt"])).unwrap(), b"new");
+        assert_eq!(store.kind(&sp(&["new.txt"])), None);
+        // No temp litter left behind.
+        let dir_entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+            .collect();
+        assert_eq!(dir_entries, vec!["old.txt".to_string()]);
+    }
+
+    #[test]
+    fn move_path_exchange_replaces_an_existing_collection() {
+        // Distinct collection destination: two-phase exchange — the old
+        // tree is parked, the source lands, the park is deleted. Never
+        // delete-first (a crash between delete and rename would have lost
+        // everything; the exchange only ever leaves invisible litter).
+        let tmp = TempDir::new("exchange");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.mkcol(&sp(&["src"])).expect("mkcol");
+        store.write_file(&sp(&["src", "inner.txt"]), b"inner").expect("seed");
+        store.mkcol(&sp(&["dst"])).expect("mkcol");
+        store.write_file(&sp(&["dst", "stale.txt"]), b"stale").expect("seed");
+
+        assert!(store.move_path(&sp(&["src"]), &sp(&["dst"])).is_ok());
+        assert_eq!(store.kind(&sp(&["src"])), None);
+        assert_eq!(store.kind(&sp(&["dst"])), Some(EntryKind::Collection));
+        assert_eq!(store.read(&sp(&["dst", "inner.txt"])).unwrap(), b"inner");
+        // The old destination tree is gone, not merged.
+        assert_eq!(store.kind(&sp(&["dst", "stale.txt"])), None);
+        assert_eq!(store.list(&sp(&["dst"])), Ok(vec![sp(&["dst", "inner.txt"])]));
+        // No temp litter at the root (the parked tree was deleted).
+        assert_eq!(store.list(&StorePath::root()), Ok(vec![sp(&["dst"])]));
+    }
+
+    #[test]
+    fn move_path_replaces_a_file_destination_with_a_tree() {
+        // A tree source over a distinct file destination: the exchange
+        // parks the file, lands the tree, deletes the file (the oracle
+        // deletes the destination first — same visible outcome, no crash
+        // window).
+        let tmp = TempDir::new("tree-over-file");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.mkcol(&sp(&["src"])).expect("mkcol");
+        store.write_file(&sp(&["src", "a.txt"]), b"a").expect("seed");
+        store.write_file(&sp(&["file.txt"]), b"old").expect("seed");
+
+        assert!(store.move_path(&sp(&["src"]), &sp(&["file.txt"])).is_ok());
+        assert_eq!(store.kind(&sp(&["src"])), None);
+        assert_eq!(store.kind(&sp(&["file.txt"])), Some(EntryKind::Collection));
+        assert_eq!(store.read(&sp(&["file.txt", "a.txt"])).unwrap(), b"a");
+    }
+
+    #[test]
+    fn exchange_dirs_rolls_back_when_the_landing_rename_fails() {
+        // Step 2 of the two-phase exchange fails (the source vanished): the
+        // parked destination is restored and no temp litter remains — a
+        // crash-equivalent injected mid-exchange must not lose the
+        // destination tree.
+        let tmp = TempDir::new("exchange-rollback");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.mkcol(&sp(&["dest"])).expect("mkcol");
+        store.write_file(&sp(&["dest", "marker.txt"]), b"keep").expect("seed");
+
+        let err = store
+            .exchange_dirs(&tmp.path().join("missing-src"), &tmp.path().join("dest"))
+            .expect_err("missing source must fail the exchange");
+        assert!(matches!(err, StoreError::NotFound), "got {err:?}");
+        // The destination came back intact.
+        assert_eq!(store.kind(&sp(&["dest"])), Some(EntryKind::Collection));
+        assert_eq!(store.read(&sp(&["dest", "marker.txt"])).unwrap(), b"keep");
+        // No temp litter in the root directory.
+        let dir_entries: Vec<String> = std::fs::read_dir(tmp.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+            .collect();
+        assert_eq!(dir_entries, vec!["dest".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e2e_move_overwrite_f_is_not_412_for_hardlink_alias_destination() {
+        use vb_share::method::WebDavMethod;
+        use vb_share::path::normalize_target;
+        use vb_sharefs::{PropfindDepth, RequestHeaders, ShareFs};
+
+        let tmp = TempDir::new("e2e-hardlink");
+        let mut fs = ShareFs::new(DiskStore::new(tmp.path().to_path_buf()));
+        let np = |s: &str| normalize_target(s).expect("valid target");
+        let _ = fs.handle(
+            &WebDavMethod::Put,
+            &np("/orig.txt"),
+            PropfindDepth::Zero,
+            Some(b"data"),
+            RequestHeaders::default(),
+        );
+        std::fs::hard_link(tmp.path().join("orig.txt"), tmp.path().join("alias.txt"))
+            .expect("hardlink");
+        // `Overwrite: F` refuses a DISTINCT existing destination; a
+        // same-inode alias is not a distinct resource (C-03) → 204, never
+        // 412, and the content survives (a delete-first would have eaten
+        // the shared inode).
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/orig.txt"),
+            PropfindDepth::Zero,
+            None,
+            RequestHeaders {
+                destination: Some("/alias.txt"),
+                overwrite: Some("F"),
+            },
+        );
+        assert_eq!(outcome.status, 204, "same-entry destination is not a 412");
+        assert_eq!(fs.store().read(&sp(&["alias.txt"])).unwrap(), b"data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_reparse_points_are_refused_like_symlinks() {
+        use std::os::windows::fs::symlink_dir;
+
+        let tmp = TempDir::new("reparse");
+        let outside = TempDir::new("reparse-target");
+        std::fs::write(outside.path().join("secret.txt"), b"keep").expect("seed");
+        if symlink_dir(outside.path(), tmp.path().join("jlink")).is_err() {
+            // Dir symlink/junction creation needs privileges or Developer
+            // Mode; skip gracefully instead of failing CI without them.
+            return;
+        }
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        // The junction is classified as a symlink (C-04) — the walk stops
+        // at it, never following into the target…
+        assert_eq!(store.kind(&sp(&["jlink"])), Some(EntryKind::Symlink));
+        assert_eq!(
+            store.kind(&sp(&["jlink", "secret.txt"])),
+            Some(EntryKind::Symlink)
+        );
+        // …every operation through it is refused…
+        assert_eq!(
+            store.read(&sp(&["jlink", "secret.txt"])),
+            Err(StoreError::Symlink)
+        );
+        assert_eq!(store.delete(&sp(&["jlink"])), Err(StoreError::Symlink));
+        // …and the target stays untouched.
+        assert_eq!(
+            std::fs::read(outside.path().join("secret.txt")).expect("read"),
+            b"keep"
+        );
+
+        // remove_tree unlinks a junction litter entry as a LINK (remove_dir
+        // removes the junction), never read_dir'ing through it — the old
+        // walk would have deleted the TARGET's contents (C-04).
+        std::fs::create_dir(tmp.path().join("dir")).expect("mkdir");
+        symlink_dir(outside.path(), tmp.path().join("dir").join("j")).expect("junction inside");
+        assert!(store.delete(&sp(&["dir"])).is_ok());
+        assert_eq!(store.kind(&sp(&["dir"])), None);
+        assert_eq!(
+            std::fs::read(outside.path().join("secret.txt")).expect("read"),
+            b"keep",
+            "the delete must not follow the junction"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_path_refuses_ads_reserved_names_and_trailing_traps() {
+        // M-26: names the Win32 layer would quietly mutate or alias —
+        // ADS colons, trailing dot/space (stripped on creation), reserved
+        // device names with any extension — are refused at the boundary so
+        // the on-disk name always equals the segment.
+        let tmp = TempDir::new("win-boundary");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let bad = [
+            "file:ads.txt", // NTFS alternate data stream
+            "trailing.",    // Win32 strips the dot
+            "trailing ",    // Win32 strips the space
+            "CON",
+            "CON.txt",
+            "con.log",
+            "PRN",
+            "prn.x",
+            "AUX",
+            "aux.1",
+            "NUL",
+            "nul",
+            "NUL.pipe",
+            "COM1",
+            "com4.txt",
+            "LPT1",
+            "lpt9.archive",
+        ];
+        for name in bad {
+            let path = StorePath::from_segments(vec![name.to_string()]);
+            assert_eq!(store.write_file(&path, b"x"), Err(StoreError::Forbidden), "write {name}");
+            assert_eq!(store.mkcol(&path), Err(StoreError::Forbidden), "mkcol {name}");
+            assert_eq!(store.list(&path), Err(StoreError::Forbidden), "list {name}");
+        }
+        // Legal names still work — names that merely resemble the devices
+        // (different pre-dot base) are untouched, and so is the reserved
+        // TMP_PREFIX atomic-write workspace.
+        assert!(store.write_file(&sp(&["normal.txt"]), b"ok").is_ok());
+        assert_eq!(store.read(&sp(&["normal.txt"])).unwrap(), b"ok");
+        assert!(store.write_file(&sp(&["conman.txt"]), b"ok").is_ok());
+        assert!(store.write_file(&sp(&[".meta"]), b"ok").is_ok());
+        assert_eq!(
+            store.list(&StorePath::root()),
+            Ok(vec![sp(&["normal.txt"]), sp(&["conman.txt"]), sp(&[".meta"])])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_targets_are_cleared_and_replaced() {
+        // M-26: a read-only destination blocks rename-over on Windows (the
+        // oracle's fsp.rename fails). The store clears the attribute before
+        // replacing — PUT overwrite (atomic_write) and MOVE file→file alike.
+        let tmp = TempDir::new("readonly");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.write_file(&sp(&["target.txt"]), b"old").expect("seed");
+        let host = tmp.path().join("target.txt");
+        let make_readonly = || {
+            let mut permissions = std::fs::metadata(&host).expect("meta").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&host, permissions).expect("set readonly");
+        };
+        make_readonly();
+        assert!(store.write_file(&sp(&["target.txt"]), b"new").is_ok());
+        assert_eq!(store.read(&sp(&["target.txt"])).unwrap(), b"new");
+
+        store.write_file(&sp(&["source.txt"]), b"moved").expect("seed source");
+        make_readonly();
+        assert!(store.move_path(&sp(&["source.txt"]), &sp(&["target.txt"])).is_ok());
+        assert_eq!(store.read(&sp(&["target.txt"])).unwrap(), b"moved");
+        assert_eq!(store.kind(&sp(&["source.txt"])), None);
     }
 }
