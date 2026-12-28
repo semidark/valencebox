@@ -95,6 +95,27 @@ pub trait ShareStore {
     /// (the service performs the same checks earlier; belt and braces).
     fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError>;
 
+    /// Whether `from` and `to` resolve to the **same filesystem entry**
+    /// (identity comparison). The default is the structural same-path check:
+    /// a pure in-memory store has no identity concept beyond the path itself
+    /// ([`MemStore`] keeps it, so the seam costs nothing and stays
+    /// deterministic). A real filesystem adapter overrides it with the OS
+    /// identity — `(dev, ino)` on Unix, volume identity on Windows — so the
+    /// service layer can, without any filesystem knowledge (C-03):
+    ///
+    /// - refuse 400 a MOVE whose destination **aliases an ancestor** of its
+    ///   source (a case-insensitive spelling of a parent/child, which the
+    ///   lexical ancestor check misses on APFS/NTFS), and
+    /// - skip the `Overwrite: F` refusal when the destination is merely a
+    ///   same-entry spelling of the source (a case-only rename is not a
+    ///   replacement).
+    ///
+    /// `Ok(false)` when either side does not exist (a missing entry cannot
+    /// be identical to anything).
+    fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
+        Ok(from.segments() == to.segments())
+    }
+
     /// The direct children of a collection (one more segment), sorted
     /// deterministically.
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError>;
@@ -128,6 +149,9 @@ impl<S: ShareStore + ?Sized> ShareStore for Box<S> {
     }
     fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError> {
         (**self).move_path(from, to)
+    }
+    fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
+        (**self).same_entry(from, to)
     }
     fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
         (**self).list(path)
@@ -419,6 +443,23 @@ mod tests {
 
     fn sp(parts: &[&str]) -> StorePath {
         StorePath::from_segments(parts.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    #[test]
+    fn same_entry_default_is_structural() {
+        // The identity seam's default: a pure in-memory store has no identity
+        // beyond the path itself. Equal paths are the same entry exactly when
+        // their segments are equal — the case-differing spelling is *not* an
+        // alias here (the filesystem adapter decides that; MemStore stays
+        // deterministic).
+        let store = MemStore::new();
+        assert_eq!(store.same_entry(&sp(&["a"]), &sp(&["a"])), Ok(true));
+        assert_eq!(store.same_entry(&sp(&["a"]), &sp(&["b"])), Ok(false));
+        assert_eq!(store.same_entry(&sp(&["a"]), &sp(&["a", "b"])), Ok(false));
+        assert_eq!(store.same_entry(&StorePath::root(), &StorePath::root()), Ok(true));
+        // Missing paths are covered by the structural rule too (nothing is
+        // "same" that is not the same path).
+        assert_eq!(store.same_entry(&sp(&["nope"]), &sp(&["nope"])), Ok(true));
     }
 
     #[test]

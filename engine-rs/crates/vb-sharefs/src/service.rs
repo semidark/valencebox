@@ -38,9 +38,9 @@
 //! | MKCOL | existing target | `resource.create` `ResourceExistsError` | 405 |
 //! | MOVE | missing source | `getResource` `ResourceNotFoundError` | 404 |
 //! | MOVE | root source | `isAdapterRoot` `ForbiddenError` | 403 |
-//! | MOVE | missing/invalid `Destination` | `BadRequestError` | 400 |
-//! | MOVE | destination is source/ancestor/descendant | `BadRequestError` | 400 |
-//! | MOVE | `Overwrite: F` + existing destination | `PreconditionFailedError` | 412 |
+//! | MOVE | missing/invalid `Destination`; `Overwrite` not `"T"`/`"F"` | `BadRequestError` | 400 |
+//! | MOVE | destination is source/ancestor/descendant, incl. identity aliases (case-folded names, hardlinks) | `BadRequestError` | 400 |
+//! | MOVE | `Overwrite: F` + distinct existing destination | `PreconditionFailedError` | 412 |
 //! | MOVE | new destination | `201` + `Location` | 201 |
 //! | MOVE | existing destination (replaced) | `204` | 204 |
 //!
@@ -251,8 +251,11 @@ impl<S: ShareStore> ShareFs<S> {
     /// 1. root source → 403 (`isAdapterRoot` runs first in the source);
     /// 2. symlink-blocked source → 403 (this codebase's fail-closed refusal,
     ///    mirroring DELETE);
-    /// 3. a present-but-invalid `Destination` → 400 (the source parses the
-    ///    header *before* resolving the source resource);
+    /// 3. a present-but-invalid `Destination`, or an `Overwrite` header that
+    ///    is not exactly `"T"`/`"F"` → 400 (the source parses the header
+    ///    *before* resolving the source resource; M-25 adds the `Overwrite`
+    ///    validation — the oracle silently overwrites on any value other
+    ///    than `"F"`);
     /// 4. missing source → 404 (`getResource` `ResourceNotFoundError`);
     /// 5. missing `Destination` → 400 (the source's null-check runs *after*
     ///    the lookup, so a missing source outranks it);
@@ -262,17 +265,22 @@ impl<S: ShareStore> ShareFs<S> {
     ///    PUT/MKCOL parent rules; the source's adapter fails the same way);
     /// 8. destination equal to the source, an ancestor of it (the source's
     ///    own-ancestor check), or a descendant of it (RFC 4918 §8.3.1, which
-    ///    the source leaves to the adapter) → 400;
-    /// 9. `Overwrite: F` with an existing destination → 412
-    ///    (`PreconditionFailedError`);
+    ///    the source leaves to the adapter) → 400 — including aliases that
+    ///    only *resolve* to an ancestor/descendant (case-insensitive
+    ///    filesystems, hardlinks; C-03 identity guard);
+    /// 9. `Overwrite: F` with an existing destination that is NOT the same
+    ///    entry as the source → 412 (`PreconditionFailedError`); a same-entry
+    ///    destination (case-only rename) is not a replacement and passes;
     /// 10. success → 204 when the destination existed (it was replaced), else
-    ///     201 + `Location` (the canonical destination URL).
+    ///     201 + `Location` (the canonical destination URL; collections carry
+    ///     the trailing `/`).
     ///
     /// Deviations from the source (documented): a non-blank request body is
     /// ignored (the source answers 415; davfs2 never sends one), relative
     /// `Destination` values are refused 400 instead of being resolved
-    /// against the request URL, and `Location` carries the canonical
-    /// share-relative URL instead of the echoed absolute URI.
+    /// against the request URL, `Location` carries the canonical
+    /// share-relative URL instead of the echoed absolute URI, and invalid
+    /// `Overwrite` values are 400 (fail-closed; see item 3).
     fn move_resource(&mut self, target: &NormalizedPath, headers: RequestHeaders<'_>) -> Outcome {
         let from = StorePath::from(target);
         // isAdapterRoot runs first in the source → moving the root is 403.
@@ -291,6 +299,17 @@ impl<S: ShareStore> ShareFs<S> {
             },
             // …but a *missing* header is only refused after the lookup: a
             // missing source is a 404 even without a Destination.
+            None => None,
+        };
+        // M-25: the Overwrite header must be exactly "T" or "F" (after OWS
+        // trimming); anything else — "f", "false", "TRUE" — is a 400. The
+        // oracle treats every non-"F" value as overwrite-allowed; failing
+        // closed here stops silent destination deletion on typos.
+        let overwrite = match headers.overwrite {
+            Some(raw) => match raw.trim() {
+                "T" | "F" => Some(raw.trim()),
+                _ => return Outcome::bad_request(),
+            },
             None => None,
         };
         match self.store.kind(&from) {
@@ -321,15 +340,90 @@ impl<S: ShareStore> ShareFs<S> {
         {
             return Outcome::bad_request();
         }
+        // C-03 identity guard: the lexical check above misses destinations
+        // whose *resolved* identity collides with the source's chain — a
+        // case-insensitive spelling of the source, its parent, or a child
+        // (APFS/NTFS), or a hardlink alias. Same-entry destinations (a
+        // case-only rename) stay legal; every other identity collision is a
+        // self/ancestor/descendant move → 400, exactly like item 8.
+        match self.identity_blocked(&from, &to) {
+            Ok(true) => return Outcome::bad_request(),
+            Ok(false) => {}
+            Err(err) => return self.store_error(err),
+        }
         let destination_existed = self.store.kind(&to).is_some();
-        if destination_existed && headers.overwrite == Some("F") {
+        let same_entry = match self.store.same_entry(&from, &to) {
+            Ok(same) => same,
+            Err(err) => return self.store_error(err),
+        };
+        // `Overwrite: F` refuses a *distinct existing* destination. A
+        // same-entry destination is not a replacement (a case-only rename
+        // touches the same inode) — refusing it would be a false 412 and a
+        // pre-delete would have destroyed the source (C-03).
+        if destination_existed && overwrite == Some("F") && !same_entry {
             return Outcome::precondition_failed();
         }
+        // The source kind is needed for the Location trailing slash AFTER
+        // the move renames the entry away — capture it before.
+        let source_is_collection = self.store.kind(&from) == Some(EntryKind::Collection);
         match self.store.move_path(&from, &to) {
             Ok(()) if destination_existed => Outcome::put_ok(),
-            Ok(()) => Outcome::created_at(to.to_url()),
+            Ok(()) => {
+                // The MOVE Location: the canonical destination URL; a
+                // collection keeps the trailing `/` (davfs2 distinguishes
+                // directories by the slash, and the oracle's echoed
+                // destination URL carries it for collections).
+                let mut location = to.to_url();
+                if source_is_collection {
+                    location.push('/');
+                }
+                Outcome::created_at(location)
+            }
             Err(err) => self.store_error(err),
         }
+    }
+
+    /// C-03 identity guard: `true` when the destination resolves to the
+    /// source itself or to any of its ancestors/descendants — the alias
+    /// collisions a lexically case-sensitive check cannot see.
+    ///
+    /// The root is excluded (it is trivially the same entry for every MOVE
+    /// and never a move target). A collision between two *proper* ancestors
+    /// is the ordinary sibling-move shape (a shared parent directory —
+    /// every move under the same parent aliases its own parent) and stays
+    /// legal. Only a collision involving the full source path or the full
+    /// destination path is dangerous:
+    ///
+    /// - `a == from` (source aliases an ancestor of the destination) →
+    ///   moving the source tree into its own descendant;
+    /// - `b == to` (destination aliases a proper ancestor of the source) →
+    ///   moving the source tree onto its own ancestor;
+    /// - `a == from && b == to` is a same-entry rename (case-only/hardlink
+    ///   alias) and is legal — a rename, not a replacement.
+    fn identity_blocked(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
+        let from_chain = from.ancestors_including_self();
+        let to_chain = to.ancestors_including_self();
+        for a in &from_chain {
+            if a.is_root() {
+                continue;
+            }
+            for b in &to_chain {
+                if b.is_root() {
+                    continue;
+                }
+                if !self.store.same_entry(a, b)? {
+                    continue;
+                }
+                if a == from || b == to {
+                    if a == from && b == to {
+                        // Same-entry rename: legal, not a replacement.
+                        continue;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn propfind(&self, target: &NormalizedPath, depth: PropfindDepth) -> Outcome {
@@ -419,46 +513,53 @@ impl<S: ShareStore> ShareFs<S> {
 /// keep their path component; the origin is ignored — the share has exactly
 /// one adapter, so the source's `pathsHaveSameAdapter` check always passes
 /// and only `destination.pathname` is ever consulted (`MOVE.js`). Query and
-/// fragment are cut like the request target. `None` = refuse with 400:
-/// empty value, a relative path (the source resolves those against the
-/// request URL; failing closed here is the documented deviation), a
-/// non-URI-shaped value, raw dot segments, malformed percent-escapes, or a
-/// NUL.
+/// fragment are cut like the request target, and the path is taken from the
+/// authority-delimited remainder — a `/` inside `?query`/`#fragment` is
+/// never a path separator (M-25). Only `http`/`https` schemes (any case) and
+/// a non-empty authority are accepted; `http:///foo` and `ftp://…` are 400s
+/// (M-25). `None` = refuse with 400: an empty value, a relative path (the
+/// source resolves those against the request URL; failing closed here is the
+/// documented deviation), a non-URI-shaped value, raw dot segments,
+/// malformed percent-escapes, or a NUL.
 fn destination_target(header: &str) -> Option<vb_share::path::NormalizedPath> {
-    let rest = if header.starts_with('/') {
-        header
-    } else if let Some(scheme_end) = header.find("://") {
-        // RFC 3986 scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
-        let scheme = &header[..scheme_end];
-        let scheme_ok = !scheme.is_empty()
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        if !scheme_ok {
-            return None;
-        }
-        let after_authority = &header[scheme_end + 3..];
-        if after_authority.is_empty() {
-            // `http://` — empty authority, malformed URI (the source's
-            // `new URL` throws → 400).
-            return None;
-        }
-        match after_authority.find('/') {
-            Some(slash) => &after_authority[slash..],
-            // `http://host` (no path): the share root.
-            None => "/",
-        }
-    } else {
+    // Express `req.get` trims header OWS (`http_parser`); mirror it so
+    // `Destination:  http://host/a ` parses like the oracle's.
+    let header = header.trim();
+    if header.is_empty() {
         return None;
+    }
+    // M-25: cut `?query`/`#fragment` BEFORE path extraction. The oracle's
+    // `new URL()` parses the same way (`url.pathname` excludes search and
+    // hash); the old `find('/')` over the authority+query remainder matched
+    // a `/` inside the query and truncated the wrong path.
+    let target = vb_share::path::split_query(header);
+    if target.starts_with('/') {
+        // Origin-form: the whole value (minus query/fragment) is the path.
+        return vb_share::path::normalize_target(target).ok();
+    }
+    // Absolute-form: `scheme://authority[/path[/…]]`.
+    let (scheme, rest) = target.split_once("://")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        // `rest[slash..]` keeps the leading `/` (path form).
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        // `http://host` (no path): the share root.
+        None => (rest, "/"),
     };
-    vb_share::path::normalize_target(vb_share::path::split_query(rest)).ok()
+    if authority.is_empty() {
+        // `http:///foo` — RFC 3986 requires a non-empty authority.
+        return None;
+    }
+    vb_share::path::normalize_target(path).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::BodyClass;
+    use crate::model::EntryStat;
     use crate::store::MemStore;
 
     fn np(raw: &str) -> NormalizedPath {
@@ -1054,6 +1155,95 @@ mod tests {
 
     // ---- MOVE (the davfs2 rename path) ----
 
+    /// Test seam for the identity capability (C-03): a `MemStore` whose
+    /// `same_entry` treats segments case-insensitively — the pure-store
+    /// stand-in for a case-insensitive filesystem (APFS/NTFS). The service
+    /// layer's identity guard (aliased ancestors → 400, same-entry
+    /// `Overwrite: F` not refused) is exercised without a real filesystem;
+    /// `DiskStore` provides the real identity on unix.
+    struct CaseAliasStore {
+        inner: MemStore,
+    }
+
+    impl CaseAliasStore {
+        fn new() -> Self {
+            Self {
+                inner: MemStore::new(),
+            }
+        }
+
+        /// Seed passthroughs (`MemStore`'s helpers, same names).
+        fn seed_file(&mut self, path: StorePath, contents: impl Into<Vec<u8>>) -> &mut Self {
+            self.inner.seed_file(path, contents);
+            self
+        }
+
+        fn seed_collection(&mut self, path: StorePath) -> &mut Self {
+            self.inner.seed_collection(path);
+            self
+        }
+
+        fn contents(&self, path: &StorePath) -> Option<&[u8]> {
+            self.inner.contents(path)
+        }
+
+        fn kind(&self, path: &StorePath) -> Option<EntryKind> {
+            self.inner.kind(path)
+        }
+    }
+
+    impl ShareStore for CaseAliasStore {
+        fn stat(&self, path: &StorePath) -> Option<EntryStat> {
+            if let Some(stat) = self.inner.stat(path) {
+                return Some(stat);
+            }
+            // Case-insensitive alias lookup, exactly like a real APFS/NTFS
+            // volume: a different-case spelling of an existing path resolves
+            // to the stored entry (so `kind("/dir")` finds `/Dir`).
+            let folded_eq = |key: &StorePath, probe: &StorePath| -> bool {
+                let fold = |path: &StorePath| -> Vec<String> {
+                    path.segments()
+                        .iter()
+                        .map(|segment| segment.to_lowercase())
+                        .collect()
+                };
+                fold(key) == fold(probe)
+            };
+            self.inner
+                .entries()
+                .map(|(key, _)| key.clone())
+                .find(|key| folded_eq(key, path))
+                .and_then(|key| self.inner.stat(&key))
+        }
+        fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
+            self.inner.read(path)
+        }
+        fn write_file(&mut self, path: &StorePath, contents: &[u8]) -> Result<(), StoreError> {
+            self.inner.write_file(path, contents)
+        }
+        fn mkcol(&mut self, path: &StorePath) -> Result<(), StoreError> {
+            self.inner.mkcol(path)
+        }
+        fn delete(&mut self, path: &StorePath) -> Result<(), StoreError> {
+            self.inner.delete(path)
+        }
+        fn move_path(&mut self, from: &StorePath, to: &StorePath) -> Result<(), StoreError> {
+            self.inner.move_path(from, to)
+        }
+        fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
+            let fold = |path: &StorePath| -> Vec<String> {
+                path.segments()
+                    .iter()
+                    .map(|segment| segment.to_lowercase())
+                    .collect()
+            };
+            Ok(fold(from) == fold(to))
+        }
+        fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
+            self.inner.list(path)
+        }
+    }
+
     /// `move_headers` — MOVE with a Destination header (the only shape that
     /// gets past the 400 checks).
     fn move_headers<'a>(destination: &'a str) -> RequestHeaders<'a> {
@@ -1342,6 +1532,44 @@ mod tests {
     }
 
     #[test]
+    fn move_collection_location_carries_the_trailing_slash() {
+        // A MOVE that creates a collection destination answers 201 with the
+        // canonical `Location`; collections keep the trailing `/` (davfs2
+        // distinguishes directories by the slash, and the oracle echoes the
+        // destination URL, which carries it for collections).
+        let mut fs = test_tree();
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/subdir"),
+            PropfindDepth::Zero,
+            None,
+            move_headers("/other"),
+        );
+        assert_eq!(outcome.status, 201);
+        assert_eq!(
+            outcome.body,
+            BodyClass::CreatedWithLocation {
+                location: "/other/".to_string()
+            }
+        );
+        // A file destination keeps its plain URL.
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/seeded.txt"),
+            PropfindDepth::Zero,
+            None,
+            move_headers("/flattened.txt"),
+        );
+        assert_eq!(outcome.status, 201);
+        assert_eq!(
+            outcome.body,
+            BodyClass::CreatedWithLocation {
+                location: "/flattened.txt".to_string()
+            }
+        );
+    }
+
+    #[test]
     fn move_root_is_403() {
         let mut fs = seeded();
         assert_eq!(
@@ -1428,6 +1656,260 @@ mod tests {
             201
         );
         assert_eq!(fs.store().contents(&sp(&["moved.txt"])), Some(&b"hello"[..]));
+    }
+
+    #[test]
+    fn move_destination_cuts_query_and_fragment_before_the_path() {
+        // M-25: the old `after_authority.find('/')` matched a `/` inside
+        // `?query` (or `#fragment`) and truncated the wrong path. Query and
+        // fragment are stripped FIRST, then the path is taken from the
+        // authority-delimited remainder.
+        let mut fs = seeded();
+        for raw in [
+            "http://host/moved.txt?x=/2",
+            "http://host/moved.txt?query=/other.txt",
+            "http://host/moved.txt#/frag",
+            "http://host/moved.txt?x=/2#/frag",
+            "https://host/moved.txt",
+            "HTTP://HOST/moved.txt",
+            "  http://host/moved.txt  ",
+        ] {
+            let outcome = fs.handle(
+                &WebDavMethod::Move,
+                &np("/seeded.txt"),
+                PropfindDepth::Zero,
+                None,
+                move_headers(raw),
+            );
+            assert_eq!(outcome.status, 201, "destination {raw:?}");
+            assert_eq!(
+                fs.store().kind(&sp(&["moved.txt"])),
+                Some(EntryKind::File),
+                "lands at /moved.txt for {raw:?}"
+            );
+            // Clean up for the next row.
+            assert_eq!(
+                fs.handle(
+                    &WebDavMethod::Delete,
+                    &np("/moved.txt"),
+                    PropfindDepth::Zero,
+                    None,
+                    RequestHeaders::default(),
+                )
+                .status,
+                204
+            );
+            assert_eq!(
+                fs.handle(
+                    &WebDavMethod::Put,
+                    &np("/seeded.txt"),
+                    PropfindDepth::Zero,
+                    Some(b"hello"),
+                    RequestHeaders::default(),
+                )
+                .status,
+                201
+            );
+        }
+    }
+
+    #[test]
+    fn move_destination_rejects_bad_scheme_and_empty_authority() {
+        // M-25: only http/https with a non-empty authority are legal; a `/`
+        // in the query never becomes the path.
+        let mut fs = seeded();
+        for raw in [
+            "http:///foo",        // empty authority
+            "http://",            // empty authority, no path
+            "http://?x=/2",       // empty authority, query only
+            "ftp://host/x",       // non-http scheme
+            "file:///etc/passwd", // non-http scheme
+            "gopher://host/x",    // non-http scheme
+        ] {
+            let outcome = fs.handle(
+                &WebDavMethod::Move,
+                &np("/seeded.txt"),
+                PropfindDepth::Zero,
+                None,
+                move_headers(raw),
+            );
+            assert_eq!(outcome.status, 400, "destination {raw:?}");
+        }
+        // A query-only absolute form yields the root target → 403 (moving
+        // onto the root is refused — never silently mounted under the
+        // query's path, the M-25 defect).
+        assert_eq!(
+            fs.handle(
+                &WebDavMethod::Move,
+                &np("/seeded.txt"),
+                PropfindDepth::Zero,
+                None,
+                move_headers("http://host?x=/2"),
+            )
+            .status,
+            403
+        );
+        assert_eq!(fs.store().kind(&sp(&["seeded.txt"])), Some(EntryKind::File));
+        assert_eq!(fs.store().kind(&sp(&["x"])), None, "nothing landed under the query");
+        assert_eq!(fs.store().kind(&sp(&["2"])), None, "nothing landed under the query");
+    }
+
+    #[test]
+    fn move_overwrite_must_be_exactly_t_or_f() {
+        // M-25: the oracle treats every non-"F" value as overwrite-allowed
+        // (a typo like `false` silently deletes the destination). Failing
+        // closed: any value other than exactly "T" or "F" (after OWS trim)
+        // is a 400.
+        let mut fs = seeded();
+        assert_eq!(
+            fs.handle(
+                &WebDavMethod::Put,
+                &np("/tmp.txt"),
+                PropfindDepth::Zero,
+                Some(b"v2"),
+                RequestHeaders::default(),
+            )
+            .status,
+            201
+        );
+        for bad in ["f", "FALSE", "false", "TRUE", "yes", ""] {
+            let outcome = fs.handle(
+                &WebDavMethod::Move,
+                &np("/tmp.txt"),
+                PropfindDepth::Zero,
+                None,
+                RequestHeaders {
+                    destination: Some("/seeded.txt"),
+                    overwrite: Some(bad),
+                },
+            );
+            assert_eq!(outcome.status, 400, "Overwrite {bad:?}");
+        }
+        // Nothing moved and nothing was deleted.
+        assert_eq!(fs.store().contents(&sp(&["seeded.txt"])), Some(&b"hello"[..]));
+        assert_eq!(fs.store().kind(&sp(&["tmp.txt"])), Some(EntryKind::File));
+        // Trimmed "T " is legal (Express trims OWS) and replaces.
+        assert_eq!(
+            fs.handle(
+                &WebDavMethod::Move,
+                &np("/tmp.txt"),
+                PropfindDepth::Zero,
+                None,
+                RequestHeaders {
+                    destination: Some("/seeded.txt"),
+                    overwrite: Some("T "),
+                },
+            )
+            .status,
+            204
+        );
+    }
+
+    #[test]
+    fn move_case_only_rename_is_not_blocked_and_not_412() {
+        // C-03: on a case-insensitive filesystem `/Foo.txt` and `/foo.txt`
+        // are the SAME entry. The identity guard must let the rename through
+        // (it is not a self/ancestor/descendant move) and the `Overwrite: F`
+        // refusal must not fire (the destination is not a distinct resource).
+        // The old lexical checks passed these through to the store, which
+        // then pre-deleted the destination — destroying the source.
+        let mut fs = ShareFs::new(CaseAliasStore::new());
+        fs.store_mut().seed_file(sp(&["Foo.txt"]), b"same");
+        // The alias-aware store reports the destination as existing (it IS
+        // the same entry, exactly like the fs) → 204, never 412.
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/Foo.txt"),
+            PropfindDepth::Zero,
+            None,
+            move_headers("/foo.txt"),
+        );
+        assert_eq!(outcome.status, 204, "case-only rename is a rename, not an error (204)");
+        assert_eq!(fs.store().contents(&sp(&["foo.txt"])), Some(&b"same"[..]));
+    }
+
+    #[test]
+    fn move_aliased_ancestor_and_descendant_are_400() {
+        // C-03 identity guard: `/dir` resolves to `/Dir`, so moving
+        // `/Dir/sub` onto `/dir` is a move into the source's own ancestor
+        // and `/Dir` onto `/dir/x` is a move into its own descendant — the
+        // lexical checks miss both (different segment spellings), and the
+        // old store pre-delete would have eaten the source tree. The
+        // identity seam makes them 400 like their lexical counterparts.
+        let mut fs = ShareFs::new(CaseAliasStore::new());
+        fs.store_mut().seed_collection(sp(&["Dir"]));
+        fs.store_mut().seed_file(sp(&["Dir", "sub"]), b"inside");
+        // Move into an aliased ancestor of the source → 400.
+        assert_eq!(
+            fs.handle(
+                &WebDavMethod::Move,
+                &np("/Dir/sub"),
+                PropfindDepth::Zero,
+                None,
+                move_headers("/dir"),
+            )
+            .status,
+            400,
+            "destination aliases the source's parent"
+        );
+        // Move into an aliased descendant of the source → 400.
+        assert_eq!(
+            fs.handle(
+                &WebDavMethod::Move,
+                &np("/Dir"),
+                PropfindDepth::Zero,
+                None,
+                move_headers("/dir/x"),
+            )
+            .status,
+            400,
+            "destination aliases a child of the source"
+        );
+        // The tree is untouched by the refusals.
+        assert_eq!(fs.store().contents(&sp(&["Dir", "sub"])), Some(&b"inside"[..]));
+        assert_eq!(fs.store().kind(&sp(&["Dir"])), Some(EntryKind::Collection));
+        // A same-entry rename of the tree (alias of the source itself) is
+        // NOT an ancestor move and stays legal — the alias-aware store
+        // reports the destination as existing (it IS the same entry) → 204,
+        // and the whole tree lands under the new spelling.
+        assert_eq!(
+            fs.handle(
+                &WebDavMethod::Move,
+                &np("/Dir"),
+                PropfindDepth::Zero,
+                None,
+                move_headers("/dir"),
+            )
+            .status,
+            204
+        );
+        assert_eq!(fs.store().contents(&sp(&["dir", "sub"])), Some(&b"inside"[..]));
+    }
+
+    #[test]
+    fn move_overwrite_f_on_same_entry_is_not_412() {
+        // C-03: `Overwrite: F` refuses a DISTINCT existing destination. A
+        // destination that resolves to the source's own entry (a case-only
+        // rename) is not a replacement — the oracle's 412 would block a
+        // legitimate rename on APFS/NTFS, and the old store's pre-delete
+        // would have destroyed the source instead of renaming it. (Same-
+        // inode hardlink aliases exercise the same skip through DiskStore's
+        // real (dev, ino) identity — see vb-share-fs.)
+        let mut fs = ShareFs::new(CaseAliasStore::new());
+        fs.store_mut().seed_file(sp(&["Tmp.txt"]), b"v2");
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/Tmp.txt"),
+            PropfindDepth::Zero,
+            None,
+            RequestHeaders {
+                destination: Some("/tmp.txt"),
+                overwrite: Some("F"),
+            },
+        );
+        assert_eq!(outcome.status, 204, "same-entry destination replaces (no 412)");
+        assert_eq!(fs.store().contents(&sp(&["tmp.txt"])), Some(&b"v2"[..]));
+        assert_eq!(fs.store().kind(&sp(&["Tmp.txt"])), None);
     }
 
     #[test]

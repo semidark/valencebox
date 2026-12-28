@@ -56,7 +56,8 @@
 //!        │  NormalizedPath + WebDavMethod + Depth
 //!        ▼
 //! service.rs  ShareFs —— containment/refusal + status mapping
-//!        │  ShareStore::stat/read/write_file/mkcol/delete/move_path/list (StorePath)
+//!        │  ShareStore::stat/read/write_file/mkcol/delete/move_path/list
+//!        │  /same_entry (StorePath)
 //!        ▼
 //! store.rs    ShareStore trait + MemStore (deterministic in-memory tree)
 //! ```
