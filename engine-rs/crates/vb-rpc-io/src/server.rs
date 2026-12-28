@@ -26,7 +26,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -35,11 +35,19 @@ use vb_mux::PING_INTERVAL_MS;
 use vb_rpc::ServerConfig;
 
 #[cfg(unix)]
-use crate::connection::{self, ConnSettings, OnRequestFn, StreamHandlerFn};
+use crate::connection::{self, ConnSettings, OnRequestFn, StreamDoneFn, StreamHandlerFn};
 #[cfg(not(unix))]
-use crate::connection::{ConnSettings, OnRequestFn, StreamHandlerFn};
+use crate::connection::{ConnSettings, OnRequestFn, StreamDoneFn, StreamHandlerFn};
 use crate::error::Error;
 use crate::methods::MethodRegistry;
+
+/// Hard cap on concurrently accepted connections (M-09 admission policy):
+/// each POSIX connection owns an OS thread (and every connection, on any
+/// transport, owns a mux channel + bounded queues + an RPC session), so an
+/// un-capped flood of local clients would exhaust OS threads. The control
+/// plane serves a handful of CLI/UI clients; 64 is generous. Connections
+/// beyond the cap are refused immediately (the peer sees EOF).
+pub(crate) const MAX_CONNECTIONS: usize = 64;
 
 /// Tunables for [`ControlServer::spawn`].
 pub struct ControlServerOptions {
@@ -56,6 +64,13 @@ pub struct ControlServerOptions {
     /// tunnel-not-up): `Some(message)` answers OPEN with OPEN_FAIL + the
     /// message, mirroring the oracle's `onStream` throw.
     pub stream_gate: Option<crate::connection::StreamGateFn>,
+    /// Teardown trail for accepted bridged streams (H-22): called exactly
+    /// once per stream — on `StreamDone`, or at connection teardown for any
+    /// bridge the connection died with (including the case where the
+    /// stream handler never ran). This is the rollback channel for
+    /// reservations made synchronously inside `stream_gate` (e.g.
+    /// vb-workerd's single-attach slot).
+    pub stream_done: Option<StreamDoneFn>,
     /// Observability trail (TS `onRequest`): method + `op` per request.
     pub on_request: Option<OnRequestFn>,
     /// Real-time cadence driving mux liveness ticks (default: half the
@@ -75,6 +90,7 @@ impl ControlServerOptions {
             methods,
             on_stream: None,
             stream_gate: None,
+            stream_done: None,
             on_request: None,
             tick_interval: Duration::from_millis(PING_INTERVAL_MS / 2),
             cmd_timeout: Duration::from_secs(30),
@@ -91,6 +107,7 @@ impl ControlServerOptions {
             methods: self.methods,
             on_stream: self.on_stream,
             stream_gate: self.stream_gate,
+            stream_done: self.stream_done,
             on_request: self.on_request,
             tick_interval: self.tick_interval,
             cmd_timeout: self.cmd_timeout,
@@ -128,6 +145,8 @@ impl ControlServer {
         let (accept_done_tx, accept_done_rx) = std::sync::mpsc::channel();
         let connections: Arc<Mutex<Vec<Receiver<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let accept_connections = Arc::clone(&connections);
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let accept_permits = Arc::clone(&permits);
         let describe = "worker.sock accept loop".to_owned();
         std::thread::Builder::new()
             .name("vb-rpc-io-accept".to_owned())
@@ -142,6 +161,7 @@ impl ControlServer {
                             settings,
                             shutdown_rx,
                             accept_connections,
+                            accept_permits,
                             accept_done_tx,
                         ));
                     }
@@ -245,6 +265,7 @@ async fn accept_loop(
     settings: Arc<ConnSettings>,
     mut shutdown_rx: watch::Receiver<bool>,
     connections: Arc<Mutex<Vec<Receiver<()>>>>,
+    permits: Arc<Semaphore>,
     accept_done: std::sync::mpsc::Sender<()>,
 ) {
     let listener = match UnixListener::from_std(std_listener) {
@@ -260,6 +281,11 @@ async fn accept_loop(
             _ = shutdown_rx.changed() => break,
             accepted = listener.accept() => match accepted {
                 Ok((socket, _addr)) => {
+                    // M-09 admission: refuse connections beyond the cap
+                    // (each owns an OS thread + runtime + bounded queues).
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue; // socket dropped: the peer sees EOF
+                    };
                     // Hand the socket to the connection thread via std:
                     // tokio IO objects must be (re)registered on the
                     // runtime that polls them, and each connection owns
@@ -271,11 +297,22 @@ async fn accept_loop(
                     if std_socket.set_nonblocking(true).is_err() {
                         continue;
                     }
-                    let (done_tx, done_rx) = std::sync::mpsc::channel();
-                    connections
+                    // M-09: prune completion channels whose connection
+                    // already finished, so the drain set stays bounded by
+                    // the live-connection count instead of growing with the
+                    // number of clients ever accepted.
+                    let mut pending = connections
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(done_rx);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pending.retain(|done| {
+                        matches!(
+                            done.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty)
+                        )
+                    });
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    pending.push(done_rx);
+                    drop(pending);
                     let conn_shutdown = shutdown_rx.clone();
                     let settings = Arc::clone(&settings);
                     // On spawn failure the closure (and `done_tx`) is
@@ -301,6 +338,7 @@ async fn accept_loop(
                                     });
                                 }
                             }));
+                            drop(permit);
                             let _ = done_tx.send(());
                         });
                 }

@@ -60,12 +60,12 @@ use std::sync::mpsc::Receiver as StdReceiver;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::LocalSet;
 
 use crate::connection::{self, ConnSettings};
 use crate::error::Error;
-use crate::server::{ControlServerHandle, ControlServerOptions};
+use crate::server::{ControlServerHandle, ControlServerOptions, MAX_CONNECTIONS};
 
 /// How long the accept loop waits for a fresh pending instance after a
 /// creation hiccup before retrying (safe-Rust stand-in for a hot spin).
@@ -269,6 +269,7 @@ async fn serve_accept(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (accept_done_tx, accept_done_rx) = std::sync::mpsc::channel();
     let connections: Arc<Mutex<Vec<StdReceiver<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let handle = ControlServerHandle::new(shutdown_tx, accept_done_rx, Arc::clone(&connections));
     let _ = reply.send(Ok(handle));
 
@@ -282,7 +283,7 @@ async fn serve_accept(
     let conns = Arc::clone(&connections);
     local
         .run_until(async move {
-            accept_loop(first, &name, settings, shutdown_rx, conns, accept_done_tx, local_ref).await;
+            accept_loop(first, &name, settings, shutdown_rx, conns, permits, accept_done_tx, local_ref).await;
         })
         .await;
     // Drain remaining connection tasks within a bounded grace; stragglers
@@ -302,6 +303,7 @@ async fn accept_loop(
     settings: Arc<ConnSettings>,
     mut shutdown_rx: watch::Receiver<bool>,
     connections: Arc<Mutex<Vec<StdReceiver<()>>>>,
+    permits: Arc<Semaphore>,
     accept_done: std::sync::mpsc::Sender<()>,
     local: &LocalSet,
 ) {
@@ -330,7 +332,11 @@ async fn accept_loop(
                         // connected instance into its own connection task
                         // (same thread, same runtime, same driver).
                         let connected = pending.take().expect("select holds the instance");
-                        spawn_pipe_connection(connected, Arc::clone(&settings), shutdown_rx.clone(), &connections, local);
+                        // M-09 admission: beyond the cap the instance is
+                        // dropped unserved (the client sees its pipe close).
+                        if permits.clone().try_acquire_owned().is_ok() {
+                            spawn_pipe_connection(connected, Arc::clone(&settings), shutdown_rx.clone(), &connections, &permits, local);
+                        }
                     }
                     Err(_) => {
                         // Connect failed (client vanished mid-open or an
@@ -367,15 +373,22 @@ fn spawn_pipe_connection(
     settings: Arc<ConnSettings>,
     shutdown_rx: watch::Receiver<bool>,
     connections: &Arc<Mutex<Vec<StdReceiver<()>>>>,
+    permits: &Arc<Semaphore>,
     local: &LocalSet,
 ) {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    connections
+    // M-09: prune completion channels whose connection already finished, so
+    // the drain set stays bounded by the live-connection count.
+    let mut pending = connections
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(done_rx);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain(|done| matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    pending.push(done_rx);
+    drop(pending);
+    let permit = permits.clone().try_acquire_owned().expect("caller holds the permit");
     local.spawn_local(async move {
         connection::run(instance, settings, shutdown_rx).await;
+        drop(permit);
         let _ = done_tx.send(());
     });
 }

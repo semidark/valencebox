@@ -24,11 +24,12 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 use vb_mux::{Event, MuxChannel, Role};
@@ -52,6 +53,12 @@ const BRIDGE_CMD_QUEUE: usize = 64;
 const BRIDGE_DATA_QUEUE: usize = 32;
 /// Max bytes pulled off a stream per pump pass.
 const PULL_MAX: usize = 64 * 1024;
+/// Cap on simultaneous `rpc` streams awaiting their first request line
+/// (M-10): each holds a [`LineDecoder`] buffer up to `MAX_REQUEST_LINE`
+/// (1 MiB), so the cap bounds worst-case partial-line retention to
+/// `MAX_RPC_STREAMS * 1 MiB`. The gate refuses additional `rpc` opens with
+/// OPEN_FAIL (fail-closed); a real CLI opens one `rpc` stream at a time.
+const MAX_RPC_STREAMS: usize = 32;
 /// Grace given to the writer task to flush queued frames on connection end.
 const WRITER_GRACE: Duration = Duration::from_secs(1);
 
@@ -63,6 +70,15 @@ pub type StreamFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 /// connection's runtime; it must terminate when the handle reports
 /// end-of-stream (dropping the handle is enough).
 pub type StreamHandlerFn = Arc<dyn Fn(String, StreamHandle) -> StreamFuture + Send + Sync + 'static>;
+
+/// Teardown trail for one accepted, bridged stream (H-22): invoked exactly
+/// once per stream, with its id and target, when the transport side ends —
+/// either via `StreamDone` (both FINs, RESET, or the bridge being dropped)
+/// or because the whole connection closed. The caller uses it to roll back
+/// per-target reservations made synchronously in its [`StreamGateFn`]
+/// (e.g. vb-workerd's single-attach slot) even when the stream handler task
+/// never actually ran.
+pub type StreamDoneFn = Arc<dyn Fn(u32, &str) + Send + Sync + 'static>;
 
 /// Observability trail (TS `onRequest`): method + client `op` for every
 /// parsed request. Must not panic (vb-rpc's design note) and must not
@@ -87,6 +103,9 @@ pub(crate) struct ConnSettings {
     /// Caller's pre-accept check for delegated targets (single-attach
     /// refusal, tunnel-not-up); consulted inside `decide`.
     pub stream_gate: Option<StreamGateFn>,
+    /// Teardown trail for accepted bridged streams (H-22): the caller's
+    /// rollback hook for reservations made in `stream_gate`.
+    pub stream_done: Option<StreamDoneFn>,
     /// Real-time cadence driving `MuxChannel::tick` (liveness PING/PONG).
     pub tick_interval: Duration,
     /// Deadline for every bridge command reply (RS-04).
@@ -95,7 +114,22 @@ pub(crate) struct ConnSettings {
 
 /// Per-bridge pump state.
 struct BridgeState {
+    target: String,
     data_tx: Option<mpsc::Sender<Vec<u8>>>,
+    /// Outbound bytes admitted by the bridge (Write commands) but not yet
+    /// emitted as DATA frames because the stream's mux send credit is
+    /// exhausted (H-13). Flushed by [`Pump::flush_bridge`] as CREDIT grants
+    /// arrive; FIFO order is preserved (bridges drive the handle
+    /// sequentially, so the pending size is bounded by one write).
+    pending_out: Vec<u8>,
+    /// The parked Write awaiting full admission (H-13): completed with the
+    /// admitted count once `pending_out` drains to empty. At most one write
+    /// is in flight per bridge (bridges drive the handle sequentially).
+    pending_reply: Option<(usize, oneshot::Sender<usize>)>,
+    /// A `BridgeCmd::Fin` that arrived while outbound bytes were still
+    /// pending: FIN must follow every DATA frame, so it is deferred until
+    /// the flush completes (H-13).
+    fin_deferred: bool,
 }
 
 /// Why a connection ended (internal; every path flushes and closes, so the
@@ -118,16 +152,31 @@ enum Inbound {
 /// Incoming-OPEN gating state shared between the pump and the channel's
 /// open handler (the handler runs synchronously inside `feed`). Mirrors
 /// `RpcServer::gate_target`'s three checks; the session copy is refreshed
-/// after every handled request.
+/// after every handled request. The `rpc`-stream counter (M-10) is shared
+/// because the handler decides inside `feed` while the pump registers the
+/// decoder afterwards.
 struct Gate {
     session: RpcSession,
     mismatch_msg: String,
     has_stream_handler: bool,
     stream_gate: Option<StreamGateFn>,
+    /// Live `rpc` streams awaiting their first request line (bounded by
+    /// [`MAX_RPC_STREAMS`]); incremented as streams register, decremented
+    /// as they complete.
+    rpc_open: Arc<AtomicUsize>,
 }
 
 fn decide(gate: &Gate, target: &str) -> Option<String> {
     if target == RPC_TARGET {
+        // M-10: refuse additional partial `rpc` lines once the cap is
+        // reached (each may buffer up to 1 MiB while awaiting its line).
+        // The pump re-checks the registered count when the event lands, so
+        // the refusal is belt-and-braces enforced.
+        if gate.rpc_open.load(Ordering::SeqCst) >= MAX_RPC_STREAMS {
+            return Some(format!(
+                "too many concurrent rpc streams (cap {MAX_RPC_STREAMS})"
+            ));
+        }
         return None;
     }
     if gate.session.mismatched {
@@ -209,6 +258,7 @@ pub(crate) async fn run<S>(
         mismatch_msg,
         has_stream_handler: settings.on_stream.is_some(),
         stream_gate: settings.stream_gate.clone(),
+        rpc_open: Arc::new(AtomicUsize::new(0)),
     }));
     {
         let shared = Arc::clone(&gate);
@@ -254,7 +304,7 @@ pub(crate) async fn run<S>(
                     // pump runs; None is unreachable but maps to shutdown.
                     None => break End::Shutdown,
                     Some(cmd) => {
-                        apply_cmd(&mut pump.channel, cmd);
+                        pump.apply_cmd(cmd);
                         if let Some(end) = pump.pump().await { break end; }
                     }
                 }
@@ -281,7 +331,28 @@ pub(crate) async fn run<S>(
         End::PeerClosed | End::Io | End::ChannelDied | End::Shutdown => {}
     }
 
-    // Flush what the pump queued, then close the socket (the peer sees EOF).
+    // H-22: the caller's reservation trail (single-attach slot etc.) must
+    // be released for every bridge this connection dies with. Streams that
+    // ended cleanly already fired `stream_done` via StreamDone; only the
+    // survivors are left here (including the handler-never-spawned case).
+    if let Some(done) = &settings.stream_done {
+        for (id, bridge) in &pump.bridges {
+            done(*id, &bridge.target);
+        }
+    }
+
+    // Final drain: flush frames the pump queued (a credit/flush pass under
+    // shutdown, or a deferred FIN) before the writer closes.
+    let tail = pump.channel.drain_out();
+    for event in tail {
+        if let Event::Frame(frame) = event {
+            let mut bytes = Vec::new();
+            frame.encode(&mut bytes);
+            if pump.out_tx.send(bytes).await.is_err() {
+                break;
+            }
+        }
+    }
     drop(pump.out_tx);
     if timeout(WRITER_GRACE, &mut writer).await.is_err() {
         writer.abort();
@@ -324,10 +395,20 @@ impl Pump {
                     }
                     Event::StreamIncoming { id, target } => self.accept_stream(id, target),
                     Event::StreamDone { id } => {
-                        // Dropping the bridge data sender makes the handle's
-                        // read() report end-of-stream.
-                        self.rpc.remove(&id);
-                        self.bridges.remove(&id);
+                        // H-22: the caller's teardown trail fires exactly
+                        // once per bridged stream; dropping the data sender
+                        // makes the handle's read() report end-of-stream.
+                        if let Some(bridge) = self.bridges.remove(&id) {
+                            if let Some(done) = &self.settings.stream_done {
+                                done(id, &bridge.target);
+                            }
+                        } else if self.rpc.remove(&id).is_some() {
+                            // M-10: the partial-line slot is released. The
+                            // `.is_some()` guard keeps the counter exact
+                            // when the open was refused before registration
+                            // (OPEN_FAIL also emits StreamDone).
+                            self.dec_rpc_open();
+                        }
                     }
                     Event::LivenessTimeout | Event::ProtocolError(_) => {
                         return Some(End::ChannelDied);
@@ -368,18 +449,35 @@ impl Pump {
             let ids: Vec<u32> = self.bridges.keys().copied().collect();
             for id in ids {
                 let Some(bridge) = self.bridges.get_mut(&id) else { continue };
+                let Some(tx) = &bridge.data_tx else { continue };
+                if tx.capacity() == 0 {
+                    // H-14 (AB-BA deadlock): the bridge's data queue is
+                    // full — do NOT block the pump on `send`. Leaving the
+                    // bytes in the mux receive buffer holds CREDIT for this
+                    // single stream, which stalls the peer (and only the
+                    // peer); the pump stays free to answer commands and
+                    // finish the bridge's own writes, which is what lets
+                    // the queue drain.
+                    continue;
+                }
                 let chunk = self.channel.stream_read(id, PULL_MAX);
                 if !chunk.is_empty() {
                     pulled = true;
-                    if let Some(tx) = &bridge.data_tx {
-                        // Bounded queue: a slow bridge parks the pump (backpressure).
-                        if tx.send(chunk).await.is_err() {
+                    // `try_send` cannot block (capacity was > 0; the pump
+                    // is the only sender of this queue). An Err means the
+                    // bridge gave up: reset the stream.
+                    match tx.try_send(chunk) {
+                        Ok(()) => {}
+                        Err(_) => {
                             bridge.data_tx = None;
                             self.channel.stream_reset(id);
                         }
                     }
-                } else if bridge.data_tx.is_some()
-                    && self.channel.registry().get(id).is_some_and(|s| s.fin_received())
+                } else if self
+                    .channel
+                    .registry()
+                    .get(id)
+                    .is_some_and(|s| s.fin_received())
                 {
                     // Peer FIN with the buffer drained: report EOF to the
                     // handler (read() -> None) while the write side stays
@@ -387,9 +485,62 @@ impl Pump {
                     bridge.data_tx = None;
                 }
             }
-            if !had_events && !pulled {
+
+            // H-13: credit may have arrived (a CREDIT frame was fed in
+            // before this pass) or a Write/Fin command landed: admit queued
+            // outbound bytes as DATA frames and complete parked writes.
+            let mut flushed = false;
+            let ids: Vec<u32> = self.bridges.keys().copied().collect();
+            for id in ids {
+                flushed |= self.flush_bridge(id);
+            }
+
+            if !had_events && !flushed && !pulled {
                 return None;
             }
+        }
+    }
+
+    /// Emit as much of a bridge's `pending_out` as mux send credit allows;
+    /// completes the parked write once its bytes are fully admitted, and
+    /// releases a deferred FIN when the queue empties (H-13). Returns
+    /// `true` when any DATA frame was emitted (frames drain on the next
+    /// pass).
+    fn flush_bridge(&mut self, id: u32) -> bool {
+        let Some(bridge) = self.bridges.get_mut(&id) else { return false };
+        if bridge.pending_out.is_empty() {
+            return false;
+        }
+        let n = self.channel.stream_write(id, &bridge.pending_out);
+        if n > 0 {
+            bridge.pending_out.drain(..n);
+            if bridge.pending_out.is_empty() {
+                if let Some((total, reply)) = bridge.pending_reply.take() {
+                    // The receiver may be gone (the bridge timed out and
+                    // gave up); the bytes were already emitted regardless.
+                    let _ = reply.send(total);
+                }
+                if bridge.fin_deferred {
+                    bridge.fin_deferred = false;
+                    self.channel.stream_fin(id);
+                }
+            }
+            true
+        } else {
+            // No credit left (or the stream died). A dead stream must not
+            // strand the parked write: fail it immediately so the bridge
+            // sees Closed instead of hanging for `cmd_timeout`.
+            let stream_dead = self
+                .channel
+                .registry()
+                .get(id)
+                .is_none_or(|s| s.fin_sent() || s.is_reset());
+            if stream_dead {
+                if let Some((_, reply)) = bridge.pending_reply.take() {
+                    let _ = reply.send(0);
+                }
+            }
+            false
         }
     }
 
@@ -397,11 +548,26 @@ impl Pump {
     /// decoder; anything else becomes a bridge with a spawned handler.
     fn accept_stream(&mut self, id: u32, target: String) {
         if target == RPC_TARGET {
+            // M-10 enforcement (the gate's OPEN_FAIL is UX; this reset
+            // covers the counter race inside one ready batch): never grow
+            // the partial-line set past the cap.
+            if self.rpc.len() >= MAX_RPC_STREAMS {
+                self.channel.stream_reset(id);
+                return;
+            }
+            self.inc_rpc_open();
             self.rpc.insert(id, LineDecoder::new());
             return;
         }
         let (data_tx, data_rx) = mpsc::channel(BRIDGE_DATA_QUEUE);
-        self.bridges.insert(id, BridgeState { data_tx: Some(data_tx) });
+        let state = BridgeState {
+            target: target.clone(),
+            data_tx: Some(data_tx),
+            pending_out: Vec::new(),
+            pending_reply: None,
+            fin_deferred: false,
+        };
+        self.bridges.insert(id, state);
         // The open handler only accepts non-rpc targets when a stream
         // handler exists; the guard is belt-and-braces.
         if let Some(handler) = &self.settings.on_stream {
@@ -413,6 +579,82 @@ impl Pump {
                 self.settings.cmd_timeout,
             );
             tokio::spawn(handler(target, handle));
+        }
+    }
+
+    /// One bridge command from a stream handle.
+    fn apply_cmd(&mut self, cmd: BridgeCmd) {
+        match cmd {
+            BridgeCmd::Write { id, data, reply } => {
+                if data.is_empty() {
+                    let _ = reply.send(0);
+                    return;
+                }
+                // Queue the whole write and park its reply; the flush pass
+                // admits it as mux send credit allows and completes the
+                // reply once every byte is emitted as a DATA frame (H-13).
+                let _accepted = match self.bridges.get_mut(&id) {
+                    Some(bridge) if bridge.pending_reply.is_none() => {
+                        let total = data.len();
+                        bridge.pending_out.extend(data);
+                        bridge.pending_reply = Some((total, reply));
+                        true
+                    }
+                    _ => {
+                        // Stream gone, or a second write raced the parked
+                        // one (bridges drive the handle sequentially, so
+                        // this is a contract violation): answer Ok(0),
+                        // which write() maps to Closed for the
+                        // still-outstanding remainder.
+                        let _ = reply.send(0);
+                        false
+                    }
+                };
+                self.flush_bridge(id);
+            }
+            BridgeCmd::Fin { id } => {
+                // Ordering (H-13): FIN must follow every admitted DATA
+                // frame; defer while outbound bytes are still pending.
+                let deferred = self
+                    .bridges
+                    .get_mut(&id)
+                    .is_some_and(|b| {
+                        if b.pending_out.is_empty() {
+                            false
+                        } else {
+                            b.fin_deferred = true;
+                            true
+                        }
+                    });
+                if !deferred {
+                    self.channel.stream_fin(id);
+                }
+            }
+            BridgeCmd::Reset { id } => self.channel.stream_reset(id),
+        }
+    }
+
+    fn inc_rpc_open(&self) {
+        if let Ok(g) = self.gate.lock() {
+            g.rpc_open.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rpc_open
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn dec_rpc_open(&self) {
+        if let Ok(g) = self.gate.lock() {
+            g.rpc_open.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rpc_open
+                .fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -433,18 +675,6 @@ impl Pump {
             Ok(mut g) => g.session = session,
             Err(poisoned) => poisoned.into_inner().session = session,
         }
-    }
-}
-
-/// Apply one bridge command to the channel.
-fn apply_cmd(channel: &mut MuxChannel, cmd: BridgeCmd) {
-    match cmd {
-        BridgeCmd::Write { id, data, reply } => {
-            let written = channel.stream_write(id, &data);
-            let _ = reply.send(written);
-        }
-        BridgeCmd::Fin { id } => channel.stream_fin(id),
-        BridgeCmd::Reset { id } => channel.stream_reset(id),
     }
 }
 

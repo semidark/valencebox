@@ -9,6 +9,7 @@
 //! split in `lib.rs`).
 #![cfg(unix)]
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use vb_mux::{Frame, FrameDecoder, FrameType};
 use vb_rpc::json::{self, Value};
 use vb_rpc::{RpcRequest, RpcSession, ServerConfig, PROTOCOL_VERSION};
 
-use crate::connection::{OnRequestFn, StreamHandlerFn};
+use crate::connection::{OnRequestFn, StreamDoneFn, StreamHandlerFn};
 use crate::methods::MethodRegistry;
 use crate::stream::StreamHandle;
 use crate::{ControlServer, ControlServerHandle, ControlServerOptions};
@@ -29,6 +30,11 @@ const NONCE: &str = "test-nonce-0123456789abcdef";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Effectively disables liveness pings for the (fast) test connections.
 const NO_TICK: Duration = Duration::from_secs(3600);
+
+/// Frame-type codes as consts so tests can match on them directly.
+const FT_DATA: u8 = FrameType::Data.value();
+const FT_FIN: u8 = FrameType::Fin.value();
+const FT_CREDIT: u8 = FrameType::Credit.value();
 
 static SOCK_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -128,13 +134,22 @@ struct TestClient {
     sock: StdUnixStream,
     decoder: FrameDecoder,
     next_id: u32,
+    /// Decoded-but-unconsumed frames. A single socket read can decode
+    /// several frames (large DATA + the answering FIN); without this queue
+    /// a `wait_for` that returns the first match would drop the rest.
+    pending: VecDeque<Frame>,
 }
 
 impl TestClient {
     fn connect(path: &Path) -> TestClient {
         let sock = StdUnixStream::connect(path).expect("client connect");
         sock.set_read_timeout(Some(CALL_TIMEOUT)).expect("read timeout");
-        let mut client = TestClient { sock, decoder: FrameDecoder::new(), next_id: 2 };
+        let mut client = TestClient {
+            sock,
+            decoder: FrameDecoder::new(),
+            next_id: 2,
+            pending: VecDeque::new(),
+        };
         client.send(Frame::new(FrameType::Hello.value(), 0, b"1".to_vec()));
         client
     }
@@ -153,7 +168,9 @@ impl TestClient {
         id
     }
 
-    fn next_frames(&mut self) -> Vec<Frame> {
+    /// One blocking socket read, decoded into frames (panics on timeout or
+    /// EOF). Timeout is the socket read timeout (CALL_TIMEOUT).
+    fn read_frames(&mut self) -> Vec<Frame> {
         let mut buf = [0u8; 8192];
         match self.sock.read(&mut buf) {
             Ok(0) => panic!("server closed the connection"),
@@ -172,11 +189,16 @@ impl TestClient {
 
     fn wait_for(&mut self, pred: impl Fn(&Frame) -> bool) -> Frame {
         loop {
-            for frame in self.next_frames() {
-                if pred(&frame) {
-                    return frame;
-                }
+            if let Some(i) = self.pending.iter().position(&pred) {
+                return self.pending.remove(i).unwrap();
             }
+            // Nothing queued matches: block on the socket for more frames.
+            // A single read can decode several frames (a large DATA and the
+            // FIN that answers it, or DATA for another stream). Every
+            // decoded frame is kept in `pending` for the wait that matches
+            // it — the queue only ever loses the frame being returned.
+            let fresh = self.read_frames();
+            self.pending.extend(fresh);
         }
     }
 
@@ -231,6 +253,54 @@ impl TestClient {
             Ok(n) => panic!("expected EOF, got {n} byte(s)"),
             Err(err) => panic!("expected EOF, got error: {err}"),
         }
+    }
+
+    /// Grant the server `amount` more bytes of send credit for `id`
+    /// (server -> client direction). A real mux peer grants automatically
+    /// as it drains; this raw client grants manually so tests can hold a
+    /// stream at zero credit to exercise backpressure (H-13/H-14).
+    fn grant_credit(&mut self, id: u32, amount: u32) {
+        self.send(Frame::new(FrameType::Credit.value(), id, amount.to_be_bytes().to_vec()));
+    }
+
+    /// Drain whatever is immediately available without a quiet-socket
+    /// timeout (sets the socket non-blocking for the drain; restores the
+    /// blocking mode afterwards). Returns the decoded frames, empty when
+    /// the server has nothing pending.
+    fn try_frames(&mut self) -> Vec<Frame> {
+        if !self.pending.is_empty() {
+            return self.pending.drain(..).collect();
+        }
+        self.sock.set_nonblocking(true).expect("set nonblocking");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match self.sock.read(&mut buf) {
+                Ok(0) => {
+                    self.sock.set_nonblocking(false).expect("restore blocking");
+                    panic!("server closed the connection while draining");
+                }
+                Ok(n) => {
+                    let decoded = self.decoder.push(&buf[..n]).expect("frame decode");
+                    out.extend(decoded);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    self.sock.set_nonblocking(false).expect("restore blocking");
+                    panic!("client drain error: {err}");
+                }
+            }
+        }
+        self.sock.set_nonblocking(false).expect("restore blocking");
+        out
     }
 }
 
@@ -553,4 +623,314 @@ fn on_request_trail_records_method_and_op() {
     drop(entries);
 
     handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn rpc_single_batch_open_data_fin_yields_full_response() {
+    // C-06 regression: OPEN + request line + FIN arrive in ONE transport
+    // batch (a burst read by the connection). The request must be fully
+    // decoded and answered; an early stream release would drop the line.
+    let (path, _rt, handle) = start_server(Some(NONCE), None);
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+
+    let id = client.alloc_id();
+    let mut line = RpcRequest::encode(
+        f64::from(id),
+        "vm.get",
+        Some(&obj(vec![("probe", Value::Number(9.0))])),
+        None,
+    );
+    line.push('\n');
+    let mut one_batch = Vec::new();
+    one_batch.extend_from_slice(&Frame::new(FrameType::Open.value(), id, b"rpc".to_vec()).to_bytes());
+    one_batch.extend_from_slice(&Frame::new(FrameType::Data.value(), id, line.into_bytes()).to_bytes());
+    one_batch.extend_from_slice(&Frame::control(FrameType::Fin.value(), id).to_bytes());
+    client.send_raw(&one_batch);
+
+    let frame =
+        client.wait_for(|f| f.frame_type == FrameType::Data.value() && f.stream_id == id);
+    let response = json::parse(String::from_utf8_lossy(&frame.payload).trim()).expect("response json");
+    assert!(is_ok(&response), "single-batch rpc refused: {response:?}");
+    assert_eq!(
+        result(&response).get("probe").and_then(Value::as_f64),
+        Some(9.0),
+        "response: {response:?}"
+    );
+    client.send(Frame::control(FrameType::Reset.value(), id));
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn bridge_one_batch_data_fin_echoes_every_byte() {
+    // C-06 regression at the bridge level: DATA + FIN in one read batch.
+    // The echo handler must see every byte before EOF, and every echoed
+    // byte must arrive before the answering FIN (no truncation from an
+    // early stream release).
+    let (path, _rt, handle) = start_server(Some(NONCE), Some(echo_handler()));
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+
+    let id = client.open_target("attach");
+    client.expect_open_ok(id);
+    let payload = b"c-06 single-batch payload: every one of these bytes must survive the echo"
+        .to_vec();
+    let mut one_batch = Vec::new();
+    one_batch.extend_from_slice(&Frame::new(FrameType::Data.value(), id, payload.clone()).to_bytes());
+    one_batch.extend_from_slice(&Frame::control(FrameType::Fin.value(), id).to_bytes());
+    client.send_raw(&one_batch);
+
+    let mut echoed = Vec::new();
+    loop {
+        let frame = client.wait_for(|f| f.stream_id == id);
+        match frame.frame_type {
+            FT_DATA => echoed.extend_from_slice(&frame.payload),
+            FT_FIN => break,
+            FT_CREDIT => {} // server-side drain grant, not data
+            other => panic!("unexpected frame type {other} on bridge stream"),
+        }
+    }
+    assert_eq!(echoed, payload, "echo truncated or reordered");
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn sustained_transfer_beyond_mux_window_completes() {
+    // H-13 regression: a single write_all larger than the 256 KiB mux send
+    // window must survive temporary credit exhaustion. The pump queues the
+    // overflow and emits it as CREDIT grants arrive, instead of failing
+    // the write (which used to kill `vb __sshbridge`/`vb attach` streams).
+    const PAYLOAD: usize = 700 * 1024;
+    let handler: StreamHandlerFn = Arc::new(|_target: String, stream: StreamHandle| {
+        Box::pin(async move {
+            let payload = vec![0xA5u8; PAYLOAD];
+            let (rd, wr) = stream.split();
+            let _ = rd;
+            if wr.write_all(&payload).await.is_err() {
+                return;
+            }
+            let _ = wr.half_close().await;
+        })
+    });
+    let (path, _rt, handle) = start_server(Some(NONCE), Some(handler));
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+
+    let id = client.open_target("attach");
+    client.expect_open_ok(id);
+
+    let mut received = 0usize;
+    let mut corruption = false;
+    loop {
+        let frame = client.wait_for(|f| f.stream_id == id);
+        match frame.frame_type {
+            FT_DATA => {
+                if frame.payload.iter().any(|b| *b != 0xA5) {
+                    corruption = true;
+                }
+                received += frame.payload.len();
+                // Mirror the consumed bytes so the parked overflow keeps
+                // flowing (the real peer grants as it drains its mux).
+                client.grant_credit(id, u32::try_from(frame.payload.len()).expect("frame fits u32"));
+            }
+            FT_FIN => break,
+            FT_CREDIT => {} // server-side drain grant, not data
+            other => panic!("unexpected frame type {other} on bridge stream"),
+        }
+    }
+    assert_eq!(received, PAYLOAD, "payload truncated by credit exhaustion");
+    assert!(!corruption, "payload corrupted across chunk boundaries");
+    client.send(Frame::control(FrameType::Reset.value(), id));
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn stalled_bridge_does_not_wedge_the_control_plane() {
+    // H-14 AB-BA deadlock regression: the bridge handler parks on a large
+    // write_all (the client grants no send credit) while the client floods
+    // the pump's bridge data queue full. The pump must skip the full queue
+    // instead of blocking in tx.send().await, so sibling `rpc` calls on
+    // the same connection keep getting answers; afterwards, resuming
+    // credit delivers the whole parked payload.
+    const PAYLOAD: usize = 600 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    // 1 chunk is consumed by the handler's first read; 32 saturate the
+    // pump's 32-slot bridge data queue, so chunk 34 would park the base
+    // pump inside tx.send().await (<= 64 KiB left in the mux recv buffer,
+    // far under the 512 KiB hard cap, so no H-21 reset interferes).
+    const FEED_CHUNKS: usize = 34;
+    let handler: StreamHandlerFn = Arc::new(|_target: String, stream: StreamHandle| {
+        Box::pin(async move {
+            let (mut rd, wr) = stream.split();
+            if rd.read().await.is_none() {
+                return;
+            }
+            let payload = vec![0xC3u8; PAYLOAD];
+            if wr.write_all(&payload).await.is_err() {
+                return;
+            }
+            while rd.read().await.is_some() {}
+            let _ = wr.half_close().await;
+        })
+    });
+    let (path, _rt, handle) = start_server(Some(NONCE), Some(handler));
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+
+    let id = client.open_target("attach");
+    client.expect_open_ok(id);
+
+    // Flood the bridge's data queue (34 chunks), delivering no credit. The
+    // flood runs on a side thread (owning a cloned handle of the same
+    // socket) while this thread drains continuously: the parked write's
+    // initial-window DATA and the drain CREDITs must keep flowing, or raw
+    // TCP flow control wedges the socket pair — which is not the bug under
+    // test. The handler's parked write_all emits only the initial 256 KiB
+    // window before it stalls on credit.
+    let feed_bytes: Vec<u8> = (0..FEED_CHUNKS)
+        .flat_map(|_| Frame::new(FrameType::Data.value(), id, vec![0x5Au8; CHUNK]).to_bytes())
+        .collect();
+    let feed_sock = client.sock.try_clone().expect("clone flood socket");
+    let feed_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed_flag = Arc::clone(&feed_done);
+    let feeder = std::thread::Builder::new()
+        .name("h14-flood".to_owned())
+        .spawn(move || {
+            // The main thread toggles O_NONBLOCK on the shared file
+            // description while draining (try_frames). A blocking write_all
+            // can then fail with EAGAIN mid-frame, which would set the done
+            // flag early and abort the flood — the flaky failure mode this
+            // harness used to reproduce. Retry hardened, offset-tracking
+            // writes instead: every byte arrives or the flag never fires.
+            let mut sock = feed_sock;
+            let mut written = 0usize;
+            while written < feed_bytes.len() {
+                match sock.write(&feed_bytes[written..]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            feed_flag.store(true, Ordering::SeqCst);
+        })
+        .expect("spawn flood thread");
+    let mut payload_so_far = Vec::new();
+    loop {
+        for frame in client.try_frames() {
+            if frame.stream_id != id {
+                continue;
+            }
+            match frame.frame_type {
+                FT_DATA => payload_so_far.extend_from_slice(&frame.payload),
+                FT_CREDIT | FT_FIN => {}
+                other => panic!("unexpected frame type {other} while flooding"),
+            }
+        }
+        if feed_done.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    feeder.join().expect("join flood thread");
+    // The parked write can only have emitted its initial window: no credit
+    // was granted during the flood (the real assertion is the full-payload
+    // check after credit resumes). Frames still in flight are collected by
+    // the next phases (TestClient buffers decoded frames, never drops).
+    assert!(
+        payload_so_far.len() <= 256 * 1024,
+        "more than the initial send window arrived before any credit"
+    );
+
+    // The control plane must stay live while the bridge is parked: a
+    // vm.get on the SAME connection answers promptly (at base the pump is
+    // blocked in tx.send() and this read times out).
+    let rpc_id = client.alloc_id();
+    client.send(Frame::new(FrameType::Open.value(), rpc_id, b"rpc".to_vec()));
+    let mut line = RpcRequest::encode(f64::from(rpc_id), "vm.get", None, None);
+    line.push('\n');
+    client.send(Frame::new(FrameType::Data.value(), rpc_id, line.into_bytes()));
+    client.send(Frame::control(FrameType::Fin.value(), rpc_id));
+    let get_frame =
+        client.wait_for(|f| f.frame_type == FrameType::Data.value() && f.stream_id == rpc_id);
+    let response = json::parse(String::from_utf8_lossy(&get_frame.payload).trim()).expect("response json");
+    assert!(is_ok(&response), "control plane wedged by stalled bridge: {response:?}");
+
+    // Resume: grant the outstanding remainder and let the parked write
+    // finish (the client half-closes once the payload is complete so the
+    // handler sees EOF and answers with its FIN).
+    let mut expected: Vec<u8> = payload_so_far;
+    client.grant_credit(id, u32::try_from(PAYLOAD - expected.len()).expect("remainder fits u32"));
+    let mut client_fin_sent = false;
+    loop {
+        let frame = client.wait_for(|f| f.stream_id == id);
+        match frame.frame_type {
+            FT_DATA => {
+                expected.extend_from_slice(&frame.payload);
+                client.grant_credit(id, u32::try_from(frame.payload.len()).expect("frame fits u32"));
+                if expected.len() == PAYLOAD && !client_fin_sent {
+                    client.send(Frame::control(FrameType::Fin.value(), id));
+                    client_fin_sent = true;
+                }
+            }
+            FT_CREDIT => {} // server-side drain grant, not data
+            FT_FIN => break,
+            other => panic!("unexpected frame type {other} on bridge stream"),
+        }
+    }
+    assert_eq!(expected.len(), PAYLOAD, "parked write never completed");
+    assert!(expected.iter().all(|b| *b == 0xC3), "payload corrupted");
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn stream_done_fires_once_per_stream_and_on_connection_death() {
+    // H-22 regression: the reservation-rollback trail must fire exactly
+    // once per bridged stream — on clean StreamDone for streams that end
+    // while the connection lives, and at connection teardown for streams
+    // the connection dies with (the vb-workerd single-attach leak).
+    let done: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let trail = Arc::clone(&done);
+    let (path, listener, _rt) = bind_listener();
+    let config = ServerConfig::new(PROTOCOL_VERSION, "vb-rpc-io-test", std::process::id() as i64)
+        .with_auth_nonce(NONCE);
+    let hook: StreamDoneFn = Arc::new(move |id: u32, target: &str| {
+        trail.lock().unwrap().push((id, target.to_string()));
+    });
+    let opts = ControlServerOptions {
+        on_stream: Some(echo_handler()),
+        stream_done: Some(hook),
+        tick_interval: NO_TICK,
+        ..ControlServerOptions::new(config, Arc::new(FakeMethods))
+    };
+    let handle = ControlServer::spawn(listener, opts).expect("spawn control server");
+
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+
+    // Clean exchange: the echo answers FIN, the stream is released, and
+    // stream_done fires on the StreamDone event (not on teardown).
+    let clean_id = client.open_target("attach");
+    client.expect_open_ok(clean_id);
+    client.send(Frame::new(FrameType::Data.value(), clean_id, b"bye".to_vec()));
+    client.send(Frame::control(FrameType::Fin.value(), clean_id));
+    client.wait_for(|f| f.frame_type == FrameType::Fin.value() && f.stream_id == clean_id);
+
+    // Dangling bridge: the connection dies with it still registered.
+    let dangling_id = client.open_target("fwd:2222");
+    client.expect_open_ok(dangling_id);
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+    client.expect_eof(); // teardown callbacks ran before the writer closed
+
+    let trail_guard = done.lock().unwrap();
+    assert_eq!(trail_guard.len(), 2, "trail fired more than once per stream: {trail_guard:?}");
+    let mut targets: Vec<&str> = trail_guard.iter().map(|(_, t)| t.as_str()).collect();
+    targets.sort_unstable();
+    // The rpc streams (vm.hello etc.) never enter the trail.
+    assert_eq!(targets, ["attach", "fwd:2222"], "trail: {trail_guard:?}");
 }

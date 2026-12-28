@@ -9,11 +9,13 @@
 //! `onStream`).
 //!
 //! The handle is a command client to the connection pump (the sole owner of
-//! the `MuxChannel`): writes go over a bounded queue and return the byte
-//! count accepted into DATA frames (credit-bounded, like
-//! `vb_mux_io::Transport::stream_write` — the remainder stays with the
-//! caller); inbound bytes are pushed proactively into a bounded queue, so
-//! a slow bridge backpressures the pump and, through it, the socket (RS-05).
+//! the `MuxChannel`): writes go over a bounded queue; the pump admits each
+//! write into a per-bridge outbound queue and emits DATA frames as mux send
+//! credit allows, completing the command only when every byte is admitted
+//! (H-13 — temporary credit exhaustion never kills a stream). Inbound bytes
+//! are pushed proactively into a bounded queue with `try_send`, so a slow
+//! bridge backpressures just its own stream through mux credit (RS-05) and
+//! never parks the pump (H-14, AB-BA deadlock).
 
 use std::time::Duration;
 
@@ -81,8 +83,10 @@ impl StreamHandle {
         self.data_rx.recv().await
     }
 
-    /// Write bytes on the stream. Returns the count accepted into DATA
-    /// frames (send-credit bounded); re-send the remainder.
+    /// Write bytes on the stream. Returns the count accepted; blocks until
+    /// the whole write is admitted by the pump's per-bridge outbound queue
+    /// (H-13), so a successful call returns `data.len()` (a short count
+    /// means the stream finished). Bounded by `cmd_timeout`.
     pub async fn write(&self, data: &[u8]) -> Result<usize, StreamError> {
         if data.is_empty() {
             return Ok(0);
@@ -168,7 +172,14 @@ impl StreamSender {
         self.id
     }
 
-    /// Write bytes on the stream (credit-bounded; re-send the remainder).
+    /// Write bytes on the stream. Returns the count accepted; with the
+    /// pump's per-bridge outbound queue (H-13) this blocks until **all**
+    /// bytes are admitted — either emitted as DATA frames immediately or
+    /// queued behind the stream's mux send credit and emitted as CREDIT
+    /// grants arrive — so a successful call returns `data.len()`. The
+    /// await is bounded by `cmd_timeout`: a stalled peer surfaces as
+    /// `Timeout`; a stream that died before admission surfaces as `Closed`
+    /// (the pump drops the parked command, which resolves the oneshot).
     pub async fn write(&self, data: &[u8]) -> Result<usize, StreamError> {
         if data.is_empty() {
             return Ok(0);
@@ -188,15 +199,16 @@ impl StreamSender {
             .map_err(|_| StreamError::Closed)
     }
 
-    /// Write every byte (bounded retry on credit backpressure).
+    /// Write every byte. The pump admits the whole write into its
+    /// per-bridge outbound queue and the mux emits it as send credit
+    /// allows (H-13): temporary credit exhaustion is NOT an error — a
+    /// sustained transfer larger than the 256 KiB mux window completes
+    /// instead of killing the stream. A short count (Ok(n) with
+    /// `n != data.len()`) means the stream finished before admission.
     pub async fn write_all(&self, data: &[u8]) -> Result<(), StreamError> {
-        let mut offset = 0;
-        while offset < data.len() {
-            let n = self.write(&data[offset..]).await?;
-            if n == 0 {
-                return Err(StreamError::Closed);
-            }
-            offset += n;
+        let n = self.write(data).await?;
+        if n != data.len() {
+            return Err(StreamError::Closed);
         }
         Ok(())
     }

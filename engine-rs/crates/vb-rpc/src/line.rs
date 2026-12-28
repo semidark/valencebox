@@ -8,6 +8,12 @@
 //! the cap is checked **before** scanning for the newline, so a buffer
 //! over the cap fails even if a newline eventually arrives.
 //!
+//! Measuring is amortized O(1) per fed byte (M-10): the UTF-16 unit count
+//! accumulates the per-chunk lossy decode exactly like the oracle's JS
+//! string append, and the newline scan only ever looks at freshly appended
+//! bytes (a `\n` byte is its own ASCII character in every UTF-8 sequence,
+//! so the first newline never moves once present).
+//!
 //! One RPC stream carries exactly one request line (write + half-close,
 //! single response line); after a line is emitted the decoder is spent,
 //! mirroring the oracle's `handled` latch.
@@ -39,6 +45,19 @@ pub enum Feed {
 
 pub struct LineDecoder {
     buf: Vec<u8>,
+    /// Cumulative UTF-16 units of the **per-chunk** lossy decodes, the
+    /// oracle's exact accumulation (`buf += decode(chunk)`; M-10 keeps the
+    /// bookkeeping O(1) per chunk instead of re-measuring the whole buffer
+    /// on every feed). A codepoint split across a chunk boundary counts as
+    /// its replacement chars and is never retroactively fixed when the
+    /// continuation bytes arrive — exactly like JS string appends.
+    utf16_units: usize,
+    /// How many leading bytes have already been scanned for a newline.
+    /// Appending can only extend the search window (a `\n` byte is never
+    /// part of a multi-byte UTF-8 sequence, so the raw-byte scan matches
+    /// the oracle's string search); this turns the O(N²) rescan into an
+    /// amortized O(1) per byte.
+    scanned: usize,
     /// Latched once a line (or a too-large failure) has been produced; the
     /// oracle's `handled` flag ignores everything after the first outcome.
     handled: bool,
@@ -46,7 +65,12 @@ pub struct LineDecoder {
 
 impl LineDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new(), handled: false }
+        Self {
+            buf: Vec::new(),
+            utf16_units: 0,
+            scanned: 0,
+            handled: false,
+        }
     }
 
     /// Feed received bytes. Returns [`Feed::Partial`] until a newline
@@ -57,23 +81,29 @@ impl LineDecoder {
         if self.handled {
             return Feed::Partial;
         }
-        self.buf.extend_from_slice(bytes);
         // Cap check first, exactly like the oracle (`buf.length > cap` on
-        // the accumulated string, before `indexOf("\n")`). Measuring the
-        // lossy decode of the whole buffer keeps the semantics chunk-order
-        // independent and deterministic.
-        let decoded = String::from_utf8_lossy(&self.buf);
-        if utf16_len(&decoded) > MAX_REQUEST_LINE {
+        // the accumulated string, before `indexOf("\n")`). The units are
+        // accumulated per chunk (M-10: amortized; see the field docs).
+        self.utf16_units = self
+            .utf16_units
+            .saturating_add(utf16_len(&String::from_utf8_lossy(bytes)));
+        if self.utf16_units > MAX_REQUEST_LINE {
             self.handled = true;
             return Feed::TooLarge;
         }
-        if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+        self.buf.extend_from_slice(bytes);
+        // Only freshly appended bytes can contain the first newline; the
+        // preceding region was already scanned without finding one (had it
+        // contained `\n`, the earlier feed would have latched a line).
+        if let Some(rel) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+            let nl = self.scanned + rel;
             self.handled = true;
             let line = str::from_utf8(&self.buf[..nl])
                 .map(str::to_string)
                 .unwrap_or_else(|_| String::from_utf8_lossy(&self.buf[..nl]).into_owned());
             return Feed::Line(line);
         }
+        self.scanned = self.buf.len();
         Feed::Partial
     }
 }
