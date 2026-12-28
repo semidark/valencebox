@@ -69,8 +69,8 @@ fn vm_with_mem(root: &Path, id: &str, mem_mb: u64) {
 fn start_prints_memory_overcommit_warning_to_stderr_before_spawn() {
     let root = scratch("memwarn");
     vm_with_mem(&root, "demo", 1_000_000_000);
-    let out = Command::new(env!("CARGO_BIN_EXE_vb-bin"))
-        .args(["start", "demo"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vb-bin"));
+    cmd.args(["start", "demo"])
         .arg("--state-dir")
         .arg(root.join("state"))
         .arg("--runtime-dir")
@@ -82,9 +82,30 @@ fn start_prints_memory_overcommit_warning_to_stderr_before_spawn() {
         .env_clear()
         .env("HOME", &root)
         // Post-arbitration spawn must fail instantly (no real workerd).
-        .env("VALENCEBOX_WORKERD", "/nonexistent/vb-workerd-test-absent")
-        .output()
-        .expect("run vb-bin");
+        .env("VALENCEBOX_WORKERD", "/nonexistent/vb-workerd-test-absent");
+    // The C-16 `SystemProbe` shells out to the platform's own tools to
+    // measure free disk (win32: `powershell` WMI). `.env_clear()` above
+    // strips PATH — POSIX `execvp` falls back to `/usr/bin:/bin` so the
+    // Linux `df` leg still resolves, but Windows `CreateProcess` has NO
+    // default search path: with PATH gone, `powershell.exe` (reachable
+    // only via the PATH entries in `%SystemRoot%\System32\WindowsPowerShell\v1.0`)
+    // is unresolvable, the probe reads 0, and `check_free_disk` refuses
+    // with exit 3 BEFORE the memory-overcommit warning stage ever prints
+    // (hosted windows run 52407501237). A real `vb start` always inherits
+    // the shell's PATH + system roots, so restore them here to mirror a
+    // real invocation; the hermetic env base (nothing else) is kept.
+    #[cfg(windows)]
+    {
+        cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
+        if let Ok(sys) = std::env::var("SystemRoot") {
+            cmd.env("SystemRoot", &sys);
+            cmd.env("windir", &sys);
+        }
+        if let Ok(comspec) = std::env::var("ComSpec") {
+            cmd.env("ComSpec", &comspec);
+        }
+    }
+    let out = cmd.output().expect("run vb-bin");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     // The warning fired pre-spawn on the real stderr…
     assert!(
