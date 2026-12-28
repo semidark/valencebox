@@ -11,9 +11,11 @@
 //! peek the first bytes (150 ms window, TS `peekTimer`), dispatch on the
 //! machine's classification.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use std::time::{Duration, Instant};
 
@@ -23,19 +25,24 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use vb_egress::decision::{parse_connect_target, ProxyRequest};
 use vb_egress::host::normalize_host;
+use vb_proxy::dial::DialTarget;
 use vb_proxy::{
     Acceptance, Action, CloseCause, EgressProxyService, LeafHandle, SessionId, SessionPhase,
     SubmitOutcome, Transport,
 };
 
 use crate::config::ProxyConfig;
-use crate::dial::{ConnectSlot, DialResult, PendingDial};
+use crate::dial::{dial_target, ConnectSlot, DialResult, PendingDial};
 use crate::forward::{forward_plain, ForwardReq};
 use crate::mitm::{run_mitm, LeafResult, LeafSlot, MitmHandoff, PendingLeaf};
 use crate::stream::{spawn_upstream_read_pump, spawn_write_pump, StreamCmd, TokioDuplex, UpEvent};
 
 /// Request-head size cap (fail-closed; TS relies on the HTTP parser limits).
 pub(crate) const HEADER_LIMIT: usize = 64 * 1024;
+/// Bound on reading a request head off an admitted explicit client (H-03):
+/// a silent client holds its admission slot at most this long (the TS oracle
+/// relies on socket timeouts; the cap makes idle-connection DoS bounded).
+pub(crate) const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Transparent peek window (`egress-proxy.ts` `peekTimer`).
 const PEEK_WINDOW: Duration = Duration::from_millis(150);
 /// Stream queue depth per direction (bounded copies; see `stream.rs`).
@@ -51,6 +58,12 @@ pub(crate) struct Shared {
     /// One-shot leaf-outcome handoff for the MITM leaf actor (same
     /// session-attribution pattern as `connect_slot`; see `mitm.rs`).
     pub(crate) leaf_slot: LeafSlot,
+    /// Tick-dial outcome echo (H-01): SessionId → the owning session task's
+    /// dial-result channel, so an `Action::Dial` emitted by the injected
+    /// clock (housekeeping beat or a session's own peek-timeout `tick`) is
+    /// performed with session attribution and its outcome reaches the right
+    /// relay — no global `connect_slot` is involved on the tick path.
+    pub(crate) dial_echo: DialEcho,
     /// Upstream-re-encryption TLS config (system trust + `caCertFile`),
     /// built at server start when MITM is enabled.
     pub(crate) client_tls: Option<Arc<rustls::ClientConfig>>,
@@ -67,6 +80,72 @@ impl Shared {
     pub(crate) fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
+}
+
+/// The tick-dial outcome echo registry. Session tasks register their dial
+/// result channel under their session id right after admission and
+/// unregister when their task exits; whoever performs a tick-emitted
+/// `Action::Dial` (server housekeeping or the session's own peek-timeout
+/// path) delivers the outcome through `send`, so the owning session task —
+/// the only code wiring that session's pumps under the service lock —
+/// reports it via `dial_outcome`.
+#[derive(Clone)]
+pub(crate) struct DialEcho {
+    map: Arc<StdMutex<BTreeMap<SessionId, mpsc::Sender<DialResult>>>>,
+}
+
+/// Unregisters a session's dial channel when the owning task exits.
+pub(crate) struct DialEchoGuard {
+    echo: DialEcho,
+    id: SessionId,
+}
+
+impl DialEcho {
+    pub(crate) fn new() -> Self {
+        DialEcho { map: Arc::new(StdMutex::new(BTreeMap::new())) }
+    }
+
+    /// Register `tx` as the outcome channel for `id`; the returned guard
+    /// removes the entry when the session task exits.
+    pub(crate) fn register(&self, id: SessionId, tx: mpsc::Sender<DialResult>) -> DialEchoGuard {
+        self.map.lock().expect("dial echo").insert(id, tx);
+        DialEchoGuard { echo: self.clone(), id }
+    }
+
+    /// Deliver a dial outcome to the owning session's relay channel.
+    /// Returns false when the session task is gone — the outcome (a
+    /// connected stream or a failure) is dropped, which is the correct
+    /// no-op: the machine was already joined by the task's close reports
+    /// (or a late `dial_outcome` would just destroy the stream).
+    pub(crate) fn send(&self, id: SessionId, result: DialResult) -> bool {
+        let tx = self.map.lock().expect("dial echo").get(&id).cloned();
+        match tx {
+            Some(tx) => tx.try_send(result).is_ok(),
+            None => false,
+        }
+    }
+}
+
+impl Drop for DialEchoGuard {
+    fn drop(&mut self) {
+        self.echo.map.lock().expect("dial echo").remove(&self.id);
+    }
+}
+
+/// Drive one tick-emitted [`Action::Dial`](vb_proxy::Action): spawn a
+/// per-session dial actor that performs the real dial (direct or chained)
+/// and delivers the outcome through the session's registered dial channel
+/// ([`DialEcho`]), attributed by the action's own session id (H-01). The
+/// owning session task — the only code wiring that session's upstream pumps —
+/// reports it via `dial_outcome`.
+pub(crate) fn drive_tick_dial(shared: &Rc<Shared>, id: SessionId, target: DialTarget) {
+    let shared = Rc::clone(shared);
+    tokio::task::spawn_local(async move {
+        let result = dial_target(&target, shared.cfg.dial_timeout).await;
+        // Session gone (close reported / shutdown): dropping the outcome is
+        // correct — the machine joins without waiting for a report.
+        let _ = shared.dial_echo.send(id, result);
+    });
 }
 
 /// Counts live session tasks so `shutdown` can await the drain. The count is
@@ -253,11 +332,60 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
-    let Some(head) = read_head(&mut rr).await else { return };
     let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
     spawn_write_pump(wh, rx);
+    let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
+    let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
+    let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
+    let duplex = TokioDuplex::new(tx.clone());
+    let id: SessionId = {
+        let mut svc = shared.service.lock().await;
+        match svc.accept(Transport::Explicit, peer, Box::new(duplex)) {
+            Acceptance::Admitted(id) => id,
+            _ => return, // 503 written / stopping: the pump tears the socket down
+        }
+    };
+    // H-03: the connection is admitted BEFORE the request head arrives (TS
+    // `trackConnection` runs when the socket connects, not when the request
+    // parses), and the head read is bounded by HEAD_READ_TIMEOUT so a silent
+    // client cannot occupy its admission slot forever. On head failure the
+    // admitted session is joined (End), releasing the slot.
+    let head = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head(&mut rr)).await {
+        Ok(Some(head)) => head,
+        Ok(None) | Err(_) => {
+            let mut svc = shared.service.lock().await;
+            svc.client_closed(id, CloseCause::End);
+            return;
+        }
+    };
 
-    let (req, forward_path, mitm_host, mitm_port) = match classify_explicit(&head) {
+    let mut classified = classify_explicit(&head);
+    // H-04 (explicit): an absolute-form target with a `Host:` header naming
+    // a DIFFERENT host must not smuggle an unapproved target into the
+    // route (TS `handleRequest` host-header check). Fail closed with the
+    // standard deny body when the mismatched header host is not allowed by
+    // policy; an allowed mismatch is tolerated and the URL authority still
+    // routes (no header-driven redirection — TS's `isIpAddress` reroute is
+    // intentionally not reproduced; see the H-04 deviation note).
+    if let Classified::Forward { host, .. } = &classified {
+        if let Some(hdr) = header(&head, "host") {
+            let hdr_host = normalize_host(hdr);
+            if hdr_host != *host {
+                let allowed = {
+                    let svc = shared.service.lock().await;
+                    svc.host_allowed(&hdr_host)
+                };
+                if !allowed {
+                    classified = Classified::Bad {
+                        status: 403,
+                        body: format!("Egress denied: host '{hdr_host}' is not allowed\n"),
+                    };
+                }
+            }
+        }
+    }
+
+    let (req, forward_path, mitm_host, mitm_port) = match classified {
         Classified::Bad { status, body } => {
             let reason = match status {
                 403 => "Forbidden",
@@ -266,6 +394,9 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
             };
             let _ = tx.send(StreamCmd::Data(raw_response(status, reason, &body))).await;
             let _ = tx.send(StreamCmd::End).await;
+            // H-03 join: the connection was already admitted above.
+            let mut svc = shared.service.lock().await;
+            svc.client_closed(id, CloseCause::End);
             return;
         }
         Classified::Connect { host, port } => {
@@ -279,18 +410,6 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
         }
     };
     let auth = header(&head, "proxy-authorization").map(str::to_string);
-
-    let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
-    let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
-    let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
-    let duplex = TokioDuplex::new(tx.clone());
-    let id: SessionId = {
-        let mut svc = shared.service.lock().await;
-        match svc.accept(Transport::Explicit, peer, Box::new(duplex)) {
-            Acceptance::Admitted(id) => id,
-            _ => return, // 503 written / stopping: the pump tears the socket down
-        }
-    };
     let outcome = {
         let mut svc = shared.service.lock().await;
         // Both one-shot slots are primed: exactly one of dial/leaf fires
@@ -508,6 +627,23 @@ async fn tunnel_relay(
 
 // ---- Transparent (tproxy) pipeline -----------------------------------------
 
+/// Result of the transparent peek read (`egress-proxy.ts` `peekTimer`
+/// window). `Eof` and `Error` abort the session BEFORE any dial: a client
+/// that closes during the peek must not consume a dial (the machine's
+/// `tick` documents EOF as the peer of a timeout — reported via
+/// `client_closed`, never a dial action).
+enum Peek {
+    /// Bytes arrived inside the window: dispatch protocol classification.
+    Bytes(Vec<u8>),
+    /// Clean EOF inside the window.
+    Eof,
+    /// Read error inside the window.
+    Error,
+    /// Window elapsed with no bytes: the injected clock's `tick` consumes
+    /// the peek deadline and emits the raw-tunnel dial.
+    TimedOut,
+}
+
 pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host: String, port: u16) {
     let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
@@ -525,6 +661,11 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
             _ => return,
         }
     };
+    // H-01: register this session's dial-result channel so a tick-emitted
+    // `Action::Dial` (housekeeping beat or this session's own peek-timeout
+    // tick) is performed with session attribution and the outcome reaches
+    // this relay. The guard unregisters when the task exits.
+    let _dial_echo = shared.dial_echo.register(id, outcome_tx.clone());
     let outcome = {
         let mut svc = shared.service.lock().await;
         *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
@@ -540,36 +681,58 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     }
     // Peek window: first bytes dispatch the protocol, the deadline falls back
     // to a raw tunnel (`tick`).
-    let mut buf = vec![0u8; shared.cfg.copy_chunk];
-    let first: Option<Vec<u8>> = match tokio::time::timeout(PEEK_WINDOW, rr.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => Some(buf[..n].to_vec()),
-        _ => None,
+    let mut peekable = vec![0u8; shared.cfg.copy_chunk];
+    let peek = match tokio::time::timeout(PEEK_WINDOW, rr.read(&mut peekable)).await {
+        Ok(Ok(0)) => Peek::Eof,
+        Ok(Ok(n)) => Peek::Bytes(peekable[..n].to_vec()),
+        Ok(Err(_)) => Peek::Error,
+        Err(_) => Peek::TimedOut,
     };
-    let action = match &first {
-        Some(bytes) => {
+    let action = match &peek {
+        Peek::Bytes(data) => {
             let mut svc = shared.service.lock().await;
             // Both one-shot slots are primed: the peek dispatch may dial
             // (raw tunnel / forward route) or request a MITM leaf
             // (TLS + secret host); the other slot is cleared below.
             *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
             *shared.leaf_slot.lock().expect("leaf slot") = Some(PendingLeaf { outcome_tx: leaf_tx });
-            let action = svc.push_client_bytes(id, bytes);
+            let action = svc.push_client_bytes(id, data);
             let _ = shared.connect_slot.lock().expect("connect slot").take();
             let _ = shared.leaf_slot.lock().expect("leaf slot").take();
             action
         }
-        None => {
+        Peek::Eof | Peek::Error => {
+            // Peek abort: join the session, never dial.
             let mut svc = shared.service.lock().await;
-            *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
-            svc.tick(shared.now_ms());
-            let _ = shared.connect_slot.lock().expect("connect slot").take();
+            svc.client_closed(id, CloseCause::End);
+            return;
+        }
+        Peek::TimedOut => {
+            // H-01: the peek deadline is consumed by the injected clock's
+            // tick (never a connect-slot-primed submit). Drive every
+            // emitted `Action::Dial` with the action's OWN session id —
+            // the housekeeping beat can dial for sessions other than this
+            // one — delivering outcomes through the dial echo.
+            let actions = {
+                let mut svc = shared.service.lock().await;
+                svc.tick(shared.now_ms())
+            };
+            for act in actions {
+                if let Action::Dial { id: dial_id, target } = act {
+                    drive_tick_dial(&shared, dial_id, target);
+                }
+            }
             Action::None
         }
     };
     match action {
         Action::Forward { target, .. } => {
-            // Plain HTTP: the peek chunk may be a partial head; complete it.
-            let mut acc = first.clone().unwrap_or_default();
+            // Plain HTTP: the peek chunk may be a partial head; complete it
+            // (bounded by HEAD_READ_TIMEOUT, H-03).
+            let mut acc = match &peek {
+                Peek::Bytes(data) => data.clone(),
+                _ => unreachable!("Forward dispatch only follows a Bytes peek"),
+            };
             let mut tmp = [0u8; 8192];
             let head = loop {
                 if let Some((h, _)) = parse_head(&acc) {
@@ -580,15 +743,44 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                     svc.client_closed(id, CloseCause::Error);
                     return;
                 }
-                match rr.read(&mut tmp).await {
-                    Ok(0) | Err(_) => {
+                match tokio::time::timeout(HEAD_READ_TIMEOUT, rr.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         return;
                     }
-                    Ok(n) => acc.extend_from_slice(&tmp[..n]),
+                    Ok(Ok(n)) => acc.extend_from_slice(&tmp[..n]),
                 }
             };
+            // H-04 (transparent): a `Host:` header naming a DIFFERENT host
+            // than the tproxy target must not smuggle an unapproved target
+            // into the route (TS `handleTransparentHttpRequest` check). Fail
+            // closed with the standard deny body when the mismatched header
+            // host is not allowed by policy; an allowed mismatch is
+            // tolerated and the tproxy target still routes.
+            let target_host = normalize_host(&host);
+            if let Some(hdr) = header(&head, "host") {
+                let hdr_host = normalize_host(hdr);
+                if hdr_host != target_host {
+                    let allowed = {
+                        let svc = shared.service.lock().await;
+                        svc.host_allowed(&hdr_host)
+                    };
+                    if !allowed {
+                        let _ = tx
+                            .send(StreamCmd::Data(raw_response(
+                                403,
+                                "Forbidden",
+                                &format!("Egress denied: host '{hdr_host}' is not allowed\n"),
+                            )))
+                            .await;
+                        let _ = tx.send(StreamCmd::End).await;
+                        let mut svc = shared.service.lock().await;
+                        svc.client_closed(id, CloseCause::End);
+                        return;
+                    }
+                }
+            }
             let path = request_path(&head.target);
             let fq = ForwardReq {
                 method: &head.method,

@@ -510,3 +510,224 @@ fn dial_failure_returns_502() {
     assert!(head.starts_with("HTTP/1.1 502"), "got: {head}");
     server.shutdown();
 }
+
+// ---- H-01 / H-03 / H-04 ---- ------------------------------------------------
+
+/// Read until EOF (the proxy writes `Connection: close` responses and ends).
+fn read_to_eof(s: &mut TcpStream) -> String {
+    let mut got = String::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        match s.read(&mut tmp) {
+            Ok(0) | Err(_) => return got,
+            Ok(n) => got.push_str(&String::from_utf8_lossy(&tmp[..n])),
+        }
+    }
+}
+
+fn wait_until_timeout(mut pred: impl FnMut() -> bool, budget: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < budget {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    pred()
+}
+
+/// Counting echo origin: accepts are observable, so a tick-driven dial
+/// (which happens with no client bytes) can be waited on.
+fn spawn_counting_echo() -> (u16, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&accepts);
+    thread::spawn(move || {
+        for stream in l.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            t.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, accepts)
+}
+
+/// H-03: admission happens when the socket CONNECTS (TS `trackConnection`),
+/// before any request byte arrives. An admitted-but-silent client holds its
+/// slot immediately — a second client is refused 503 until the first speaks.
+#[test]
+fn explicit_connection_admitted_before_any_head_bytes() {
+    let echo = spawn_echo();
+    let mut cfg = base_cfg();
+    cfg.max_connections = 1;
+    let server = ProxyServer::start(cfg).unwrap();
+    let mut a = client_to(server.local_addr());
+    // No bytes written: the connection must already hold the admission slot.
+    assert!(
+        wait_until(|| server.active_connections() == 1),
+        "accepted socket must be admitted before any head bytes"
+    );
+    // A second client is refused while the admitted one is still silent.
+    let mut b = client_to(server.local_addr());
+    assert!(
+        read_head(&mut b).starts_with("HTTP/1.1 503"),
+        "silent admitted client must hold the only slot"
+    );
+    drop(b);
+    // The admitted client still completes a tunnel once it speaks.
+    write_all(&a, connect_line(&format!("127.0.0.1:{echo}"), true).as_bytes());
+    assert!(read_head(&mut a).starts_with("HTTP/1.1 200"), "idle client must still be served");
+    write_all(&a, b"ping");
+    assert_eq!(read_exact_n(&mut a, 4), b"ping");
+    drop(a);
+    server.shutdown();
+}
+
+/// H-03 bound: the request-head read off an admitted client is bounded
+/// (HEAD_READ_TIMEOUT, 15 s), so a client that connects and never speaks
+/// releases its slot instead of occupying the connection budget forever.
+#[test]
+fn explicit_silent_client_releases_slot_after_head_timeout() {
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let a = client_to(server.local_addr());
+    assert!(wait_until(|| server.active_connections() == 1), "admitted before head");
+    let released = wait_until_timeout(
+        || server.active_connections() == 0,
+        Duration::from_secs(20),
+    );
+    assert!(released, "silent client must be joined by the head-read timeout");
+    drop(a);
+    server.shutdown();
+}
+
+/// H-04 (explicit): an absolute-form target must route by the URL host —
+/// a mismatched `Host:` header naming an unapproved host fails closed with
+/// the standard deny body, before any upstream bytes.
+#[test]
+fn explicit_spoofed_host_header_blocked_by_policy() {
+    let origin = spawn_origin("ok");
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n").as_bytes(),
+    );
+    let got = read_to_eof(&mut c);
+    assert!(got.starts_with("HTTP/1.1 403 Forbidden"), "got: {got}");
+    assert!(
+        got.contains("Egress denied: host 'evil.example' is not allowed"),
+        "got: {got}"
+    );
+    server.shutdown();
+}
+
+/// H-04 (explicit, positive): a mismatched Host header naming an ALLOWED
+/// host is tolerated — routing stays on the URL authority and the request
+/// is forwarded (no header-driven redirection, TS `isIpAddress` deviation).
+#[test]
+fn explicit_mismatched_allowed_host_header_is_tolerated() {
+    let origin = spawn_origin("ok");
+    let mut cfg = base_cfg();
+    cfg.policy.allow_hosts = vec!["127.0.0.1".to_string(), "mirror.example".to_string()];
+    let server = ProxyServer::start(cfg).unwrap();
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: mirror.example\r\nProxy-Authorization: {AUTH}\r\n\r\n").as_bytes(),
+    );
+    let got = read_to_eof(&mut c);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    assert!(got.contains("ok"), "got: {got}");
+    server.shutdown();
+}
+
+/// H-04 (transparent): the tproxy target routes — a mismatched `Host:`
+/// header naming an unapproved host fails closed with the deny body.
+#[test]
+fn transparent_spoofed_host_header_blocked_by_policy() {
+    let origin = spawn_origin("x");
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let injected = relay.accept().unwrap().0;
+    server
+        .inject_transparent(injected, &format!("tproxy:127.0.0.1:{origin}"))
+        .unwrap();
+    // One full head: the peek dispatches plain HTTP, then H-04 blocks the
+    // mismatched, unallowed Host header.
+    write_all(&client, b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 403 Forbidden"), "got: {got}");
+    assert!(
+        got.contains("Egress denied: host 'evil.example' is not allowed"),
+        "got: {got}"
+    );
+    drop(client);
+    server.shutdown();
+}
+
+/// H-04 (transparent, positive): a mismatched Host header naming an ALLOWED
+/// host is tolerated and the request is forwarded to the tproxy target.
+#[test]
+fn transparent_mismatched_allowed_host_header_is_tolerated() {
+    let origin = spawn_origin("ok");
+    let mut cfg = base_cfg();
+    cfg.policy.allow_hosts = vec!["127.0.0.1".to_string(), "mirror.example".to_string()];
+    let server = ProxyServer::start(cfg).unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let injected = relay.accept().unwrap().0;
+    server
+        .inject_transparent(injected, &format!("tproxy:127.0.0.1:{origin}"))
+        .unwrap();
+    write_all(&client, b"GET / HTTP/1.1\r\nHost: mirror.example\r\n\r\n");
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    assert!(got.contains("ok"), "got: {got}");
+    drop(client);
+    server.shutdown();
+}
+
+/// H-01 end to end: a transparent stream that sends nothing lets the
+/// 150 ms peek window lapse; the injected clock's tick (housekeeping beat
+/// or the session's own peek-timeout tick) must emit the raw-tunnel dial,
+/// the driver must perform it with session attribution, and the tunnel must
+/// then relay bytes both ways.
+#[test]
+fn transparent_peek_timeout_drives_tick_dial() {
+    let (echo, accepts) = spawn_counting_echo();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let injected = relay.accept().unwrap().0;
+    server
+        .inject_transparent(injected, &format!("tproxy:127.0.0.1:{echo}"))
+        .unwrap();
+    // No client bytes: the dial must come from the tick path alone.
+    assert!(
+        wait_until(|| accepts.load(Ordering::SeqCst) == 1),
+        "tick must dial the tunnel target after the peek window elapsed"
+    );
+    // The raw tunnel relays in both directions afterwards.
+    write_all(&client, b"post-peek");
+    assert_eq!(read_exact_n(&mut client, 9), b"post-peek");
+    drop(client);
+    server.shutdown();
+}
+

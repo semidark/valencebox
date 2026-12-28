@@ -18,13 +18,13 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as tokio_mpsc, Mutex, Notify};
 use vb_egress::decision::parse_transparent_target;
-use vb_proxy::{EgressProxyService, FixedWindowRateLimiter, MitmLeafProvider, ServiceConfig};
+use vb_proxy::{Action, EgressProxyService, FixedWindowRateLimiter, MitmLeafProvider, ServiceConfig};
 
 use crate::certs::ensure_ca;
 use crate::config::ProxyConfig;
 use crate::dial::{ConnectSlot, TokioConnect};
 use crate::mitm::{build_client_config, MitmUnavailable, RealMitmLeafProvider, LeafSlot};
-use crate::session::{run_explicit, run_transparent, Shared};
+use crate::session::{drive_tick_dial, run_explicit, run_transparent, DialEcho, Shared};
 
 /// Grace period for in-flight sessions to join after `stop()` (the TS
 /// `stop()` resolves on the server close callback; `forceStop` tears sockets
@@ -303,6 +303,7 @@ async fn run_server(
         service: Rc::new(Mutex::new(service)),
         connect_slot,
         leaf_slot,
+        dial_echo: DialEcho::new(),
         client_tls,
         cfg,
         epoch: Instant::now(),
@@ -363,6 +364,10 @@ async fn run_server(
     }
 
     // Housekeeping: advance the machine clock (rate windows, peek deadlines).
+    // H-01: ticked sessions surface as `Action::Dial` — performed here, with
+    // the action's own session attribution, through `drive_tick_dial` (the
+    // outcome reaches the owning session's relay via the dial echo). The
+    // clock never dials through a shared connect slot.
     let house = {
         let shared = Rc::clone(&shared);
         tokio::task::spawn_local(async move {
@@ -370,8 +375,15 @@ async fn run_server(
             loop {
                 ticker.tick().await;
                 let now = shared.now_ms();
-                let mut svc = shared.service.lock().await;
-                svc.tick(now);
+                let actions = {
+                    let mut svc = shared.service.lock().await;
+                    svc.tick(now)
+                };
+                for action in actions {
+                    if let Action::Dial { id, target } = action {
+                        drive_tick_dial(&shared, id, target);
+                    }
+                }
             }
         })
     };
