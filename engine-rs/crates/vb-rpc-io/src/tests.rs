@@ -35,7 +35,7 @@ static SOCK_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Bind `worker.sock` inside a test-owned runtime (tokio net types need a
 /// runtime context at creation; the runtime stays alive for the test).
 fn bind_listener() -> (PathBuf, tokio::net::UnixListener, tokio::runtime::Runtime) {
-    let dir = PathBuf::from("/tmp/opencode");
+    let dir = PathBuf::from("/tmp/vb-rpc-io-tests");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("vb-rpc-io-{}-{seq}.sock", std::process::id()));
