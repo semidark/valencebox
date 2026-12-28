@@ -314,7 +314,9 @@ build_darwin() {
     if ! command -v meson >/dev/null 2>&1; then echo "==> installing meson"; brew install meson; fi
     if ! command -v ninja >/dev/null 2>&1; then echo "==> installing ninja"; brew install ninja; fi
     if ! command -v pkg-config >/dev/null 2>&1; then echo "==> installing pkg-config"; brew install pkg-config; fi
-    for pkg in pixman glib; do
+    # H-38: libslirp/zstd are required by --enable-slirp/--enable-zstd below;
+    # without them configure fails deep into the build (or silently degrades).
+    for pkg in pixman glib libslirp zstd; do
         brew list "$pkg" >/dev/null 2>&1 || { echo "==> installing $pkg"; brew install "$pkg"; }
     done
 
@@ -393,7 +395,14 @@ build_darwin() {
                 /usr/lib/*|/System/*|@rpath/*|@executable_path/*) continue ;;
             esac
             local name; name="$(basename "$dylib")"
-            [ ! -f "${lib_dir}/${name}" ] && cp -n "$dylib" "${lib_dir}/" 2>/dev/null && echo "    dylib: ${name}"
+            if [ ! -f "${lib_dir}/${name}" ]; then
+                cp -n "$dylib" "${lib_dir}/" 2>/dev/null && echo "    dylib: ${name}"
+            fi
+            # H-38: Homebrew Cellar files are 0444; a copied dylib must be
+            # writable before install_name_tool rewrites it further below.
+            if [ -f "${lib_dir}/${name}" ]; then
+                chmod u+w "${lib_dir}/${name}" 2>/dev/null || true
+            fi
             install_name_tool -change "$dylib" "@executable_path/lib/${name}" "$binary" 2>/dev/null
         done < "$deps_file"
     done
@@ -415,6 +424,16 @@ build_darwin() {
                 if [ ! -f "${lib_dir}/${depname}" ]; then
                     cp -n "$dep" "${lib_dir}/" 2>/dev/null && echo "    dylib (transitive): ${depname}" && changed=$((changed + 1))
                 fi
+                # H-38: same read-only Cellar problem — install_name_tool below
+                # rewrites $lib (and a later loop iteration rewrites the
+                # freshly copied ${depname}), which fails on a 0444 file and
+                # aborts the script under `set -e`.
+                if [ -f "${lib_dir}/${depname}" ]; then
+                    chmod u+w "${lib_dir}/${depname}" 2>/dev/null || true
+                fi
+                if [ -f "$lib" ]; then
+                    chmod u+w "$lib" 2>/dev/null || true
+                fi
                 install_name_tool -change "$dep" "@loader_path/${depname}" "$lib" 2>/dev/null
             done < "$deps_file"
         done
@@ -429,11 +448,16 @@ build_darwin() {
     entitlements="${SCRIPT_DIR}/hvf-entitlement.plist"
     for bin in "${out_dir}"/qemu-system-* "${out_dir}/qemu-img"; do
         [ -f "$bin" ] || continue
-        if [ "$(basename "$bin")" = "qemu-system-aarch64" ] || [ "$(basename "$bin")" = "qemu-system-aarch64-unsigned" ]; then
-            codesign --force --sign - --timestamp=none --entitlements "$entitlements" "$bin" 2>/dev/null
-        else
-            codesign --force --sign - --timestamp=none "$bin" 2>/dev/null
-        fi
+        # H-38: sign ALL qemu-system-* with the HVF entitlement — the old
+        # check matched only the aarch64 name, so qemu-system-x86_64 (the
+        # default target on Intel Macs) got a plain signature and could not
+        # use -accel hvf in dev mode. qemu-img keeps the plain signature.
+        case "$(basename "$bin")" in
+            qemu-system-*)
+                codesign --force --sign - --timestamp=none --entitlements "$entitlements" "$bin" 2>/dev/null ;;
+            *)
+                codesign --force --sign - --timestamp=none "$bin" 2>/dev/null ;;
+        esac
     done
     for lib in "${lib_dir}"/*.dylib; do
         [ -f "$lib" ] && codesign --force --sign - --timestamp=none "$lib" 2>/dev/null
@@ -442,8 +466,12 @@ build_darwin() {
     # ── Verify no Homebrew references in LC_LOAD_DYLIB entries ──
     # (LC_ID_DYLIB entries are allowed to point to the original brew path;
     # they have no effect on runtime loading — only LC_LOAD_DYLIB matters.)
-    # otool -L output: line 1 = file path, line 2 = LC_ID_DYLIB (self-identity),
-    # lines 3+ = LC_LOAD_DYLIB (dependent libraries used at runtime).
+    # otool -L output: line 1 = file path. For Mach-O EXECUTABLES (qemu-*),
+    # line 2 onward is all LC_LOAD_DYLIB (executables carry no LC_ID_DYLIB),
+    # so the leak scan uses `tail -n +2`; the old `+3` skipped the first
+    # linked library and let Homebrew paths leak undetected (H-38). For
+    # dylibs, line 2 is LC_ID_DYLIB (self-identity) and loads start at line
+    # 3, so they keep `tail -n +3`.
     local cellar=""
     [ -d "/opt/homebrew" ] && cellar="/opt/homebrew"
     [ -z "$cellar" ] && [ -d "/usr/local/Cellar" ] && cellar="/usr/local/Cellar"
@@ -451,7 +479,7 @@ build_darwin() {
     if [ -n "$cellar" ]; then
         for _bin in "${out_dir}"/qemu-system-* "${out_dir}/qemu-img"; do
             [ -f "$_bin" ] || continue
-            otool -L "$_bin" 2>/dev/null | tail -n +3 | grep -q "$cellar" && leak=1
+            otool -L "$_bin" 2>/dev/null | tail -n +2 | grep -q "$cellar" && leak=1
         done
         for lib in "${lib_dir}"/*.dylib; do
             [ -f "$lib" ] || continue
