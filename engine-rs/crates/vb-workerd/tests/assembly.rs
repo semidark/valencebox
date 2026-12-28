@@ -814,6 +814,82 @@ async fn stop_during_boot_breaks_the_wait_and_stops_cleanly() {
 }
 
 #[tokio::test]
+async fn stop_during_boot_force_stops_promptly_without_grace_wait() {
+    // M-12: a stop while the guest is still booting must terminate QEMU
+    // promptly. The pre-fix code still ran the graceful ladder — the
+    // (pointless) mux shutdown / QMP powerdown plus a wait of the full
+    // grace (here 60 s) — before killing. During boot there is no final
+    // unison flush to protect (the host dir is canonical; the initial
+    // pull only reads from the host) and microvm QMP powerdown is a
+    // no-op, so this port force-stops directly: a deliberate deviation
+    // from the oracle's doStop `!wasRunning` branch, documented at the
+    // stop ladder in assembly.rs.
+    let dirs = Dirs::new("m12boot");
+    let p = plan(&dirs, Duration::from_secs(30), Duration::from_secs(60));
+    let (mut asm, probe) = harness(&dirs, p, |f| {
+        f.login_after(Duration::from_secs(60)).poweroff_on_shutdown(false)
+    });
+
+    let stop = Arc::new(StopSignal::default());
+    {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.request();
+        });
+    }
+    let raced = tokio::time::timeout(
+        Duration::from_secs(5),
+        race_start_with_stop(asm.start(), &stop),
+    )
+    .await
+    .expect("race resolves far below the boot timeout");
+    assert!(
+        matches!(raced, StartRace::StopRequested),
+        "stop must break the boot wait promptly: {raced:?}"
+    );
+
+    // The M-12 contract: the stop resolves promptly instead of waiting
+    // out the 60 s grace (pre-fix: this times out).
+    let reason = tokio::time::timeout(Duration::from_secs(5), asm.stop())
+        .await
+        .expect("stop-during-boot must not wait out the grace period (M-12)");
+    assert_eq!(reason, StopReason::UserStop, "mid-boot stop is a user stop");
+
+    // No pointless shutdown dance during boot: the graceful ladder
+    // (mux shutdown stream / QMP powerdown) is skipped entirely.
+    assert!(
+        !probe.qmp_commands().iter().any(|c| c == "system_powerdown"),
+        "boot-mode stop must not send QMP powerdown: {:?}",
+        probe.qmp_commands()
+    );
+    assert!(
+        !probe.mux_targets().iter().any(|t| t == "shutdown"),
+        "boot-mode stop must not open the shutdown stream: {:?}",
+        probe.mux_targets()
+    );
+
+    // The child was force-killed: the SIGKILL exit is recorded (the fake
+    // synthesizes it on force_stop; the supervisor watch is set before
+    // `force_stop()` replies — deterministic, no socket polling).
+    let child = asm
+        .child_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("child was spawned");
+    assert_eq!(
+        child.exit(),
+        Some(ChildExit { code: None, signal: Some(9) }),
+        "boot-mode stop must force-kill the child"
+    );
+
+    let rec = read_last_exit(&dirs.vm());
+    assert_eq!(rec.get("kind").unwrap().as_str().unwrap(), "stopped");
+    assert_eq!(rec.get("reason").unwrap().as_str().unwrap(), "user-stop");
+}
+
+#[tokio::test]
 async fn timed_out_forward_open_records_mux_open_failed_condition() {
     // M7 + W2-F6: an open accepted while no tunnel is up is bounded by the
     // forward-open deadline (~30 s, oracle `openStream(target, 30_000)`)

@@ -783,37 +783,57 @@ impl VmAssembly {
         // the guest's systemd shutdown runs the final unison flush). QMP
         // powerdown ONLY as fallback — sending both races two shutdowns
         // (documented oracle defect).
-        if self.child_running() {
-            let mut shutdown_requested = false;
-            if *self.mux_ready.borrow() {
-                if let Some(bridge) = self.bridge.clone() {
-                    let opened =
-                        tokio::time::timeout(Duration::from_secs(3), bridge.open("shutdown")).await;
-                    if let Ok(Ok(mut stream)) = opened {
-                        // The guest powers out and the tunnel dies; the
-                        // stop path awaits the QEMU exit, it does not read
-                        // this stream. FIN (oracle `s.end()`), then drop.
-                        let _ = stream.shutdown().await;
-                        drop(stream);
-                        shutdown_requested = true;
+        if was_running {
+            if self.child_running() {
+                let mut shutdown_requested = false;
+                if *self.mux_ready.borrow() {
+                    if let Some(bridge) = self.bridge.clone() {
+                        let opened =
+                            tokio::time::timeout(Duration::from_secs(3), bridge.open("shutdown")).await;
+                        if let Ok(Ok(mut stream)) = opened {
+                            // The guest powers out and the tunnel dies; the
+                            // stop path awaits the QEMU exit, it does not
+                            // read this stream. FIN (oracle `s.end()`), then
+                            // drop.
+                            let _ = stream.shutdown().await;
+                            drop(stream);
+                            shutdown_requested = true;
+                        }
                     }
                 }
-            }
-            if !shutdown_requested {
-                if let Some(qmp) = &self.qmp {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        qmp.submit("system_powerdown", None, 2_000),
-                    )
-                    .await;
+                if !shutdown_requested {
+                    if let Some(qmp) = &self.qmp {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            qmp.submit("system_powerdown", None, 2_000),
+                        )
+                        .await;
+                    }
+                }
+                let child = self.child.clone().expect("child_running checked");
+                if child.wait_exit(grace).await.is_none() {
+                    killed = true;
+                    child.force_stop().await;
+                    child.wait_exit(Duration::from_secs(5)).await;
                 }
             }
+        } else if self.child_running() {
+            // M-12: stop-during-boot. The guest never booted: there is no
+            // final unison flush to protect (the host dir is canonical and
+            // the initial pull only reads from the host), microvm QMP
+            // powerdown is a no-op — and the finding demands prompt
+            // termination, not the full grace wait (up to 120 s of a
+            // pointless powerdown + wait). Force-stop the child and take
+            // the ladder tail directly.
+            //
+            // Deliberate oracle deviation: the oracle's doStop `!wasRunning`
+            // branch still sends the shutdown and waits out the grace;
+            // during boot that grace protects nothing and the user's stop
+            // is a direct command, so this port terminates promptly.
             let child = self.child.clone().expect("child_running checked");
-            if child.wait_exit(grace).await.is_none() {
-                killed = true;
-                child.force_stop().await;
-                child.wait_exit(Duration::from_secs(5)).await;
-            }
+            child.force_stop().await;
+            child.wait_exit(Duration::from_secs(5)).await;
+            killed = true;
         }
 
         // Ladder tail: forwards (2 s) → proxy (2 s) → share (2 s).
