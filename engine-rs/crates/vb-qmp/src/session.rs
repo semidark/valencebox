@@ -37,7 +37,22 @@
 //!   - Deadlines are checked when the caller calls `expire_timeouts`
 //!     (caller-driven clock), not by a runtime timer wheel.
 //!   - `str::trim` is used for line trimming; it differs from JS `String.trim`
-//!     only for exotic whitespace such as U+FEFF, which QMP never sends.
+//!     only for exotic whitespace such as U+FEFF, which QEMU never sends.
+//!   - **Capability negotiation (W4-1, deliberate deviation):** the TS client
+//!     gates `execute` on the socket only, so a command submitted before
+//!     `qmp_capabilities` was written to QEMU and silently rejected there.
+//!     This session instead refuses every command except
+//!     [`NEGOTIATION_COMMAND`] until the `qmp_capabilities` reply settles
+//!     successfully ([`SessionError::NotNegotiated`], [`QmpSession::negotiated`],
+//!     [`FeedOutcome::negotiated`]) — fail-closed at the submit boundary
+//!     instead of a rejection lost on the wire. Real QEMU enforces exactly
+//!     this rule pre-negotiation.
+//!   - **Line-length cap (M-11, deliberate deviation):** an unterminated
+//!     NDJSON line longer than [`MAX_LINE_LEN`] is a protocol violation: the
+//!     session drops its buffer, rejects everything outstanding with
+//!     [`SessionError::LineOverflow`] and disconnects (fail-closed) instead
+//!     of buffering without bound. The caller observes
+//!     [`FeedOutcome::violation`] and must tear the transport down.
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -46,13 +61,31 @@ use vb_model::json::{parse, Value};
 
 use crate::wire;
 
+/// The command that completes QMP capability negotiation. Real QEMU rejects
+/// every other command until it settles successfully (W4-1); the session
+/// enforces the same rule locally.
+pub const NEGOTIATION_COMMAND: &str = "qmp_capabilities";
+
+/// Maximum bytes the session buffers for a single unterminated NDJSON line
+/// (M-11). QMP messages are small (greeting, events, replies — a few KiB at
+/// most); a peer streaming more than this without a `\n` is a protocol
+/// violation, and the session fails closed instead of growing without bound.
+pub const MAX_LINE_LEN: usize = 1024 * 1024;
+
 /// Why a command, greeting or connection was rejected. Message text mirrors
-/// the TS `Error` messages verbatim (see [`SessionError::message`]).
+/// the TS `Error` messages verbatim (see [`SessionError::message`]) except for
+/// the two fail-closed gates added here ([`SessionError::NotNegotiated`],
+/// [`SessionError::LineOverflow`]), which have no TS counterpart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionError {
     /// [`submit`] called while the session is not connected (TS:
     /// "QMP not connected", `qmp.ts:108`).
     NotConnected,
+    /// A command other than [`NEGOTIATION_COMMAND`] was submitted before the
+    /// capability negotiation completed (W4-1): real QEMU rejects every
+    /// command pre-negotiation, so the session refuses it locally instead of
+    /// sending a command whose rejection would be silently dropped.
+    NotNegotiated,
     /// The transport went away or was replaced; carries the reason text the
     /// caller observed (TS: "QMP connection closed" from the socket `close`
     /// handler, "QMP connection replaced" from `tryConnect`, "QMP
@@ -76,19 +109,36 @@ pub enum SessionError {
         /// The `error.desc` field ("undefined" if the oracle would see one).
         desc: String,
     },
+    /// A single NDJSON line exceeded [`MAX_LINE_LEN`] without a terminator
+    /// (M-11): the session dropped its buffer and rejected everything
+    /// outstanding. The connection is a protocol violation; the caller must
+    /// tear the transport down.
+    LineOverflow {
+        /// Buffered bytes when the cap was crossed.
+        len: usize,
+        /// The cap ([`MAX_LINE_LEN`]).
+        cap: usize,
+    },
 }
 
 impl SessionError {
-    /// The message text, identical to the TS oracle's `Error.message`.
+    /// The message text, identical to the TS oracle's `Error.message` for the
+    /// TS-modeled variants.
     pub fn message(&self) -> String {
         match self {
             SessionError::NotConnected => "QMP not connected".to_string(),
+            SessionError::NotNegotiated => {
+                "QMP capabilities not negotiated (send qmp_capabilities first)".to_string()
+            }
             SessionError::Transport(m) => m.clone(),
             SessionError::GreetingTimeout => "QMP greeting timeout".to_string(),
             SessionError::CommandTimeout { cmd, timeout_ms } => {
                 alloc::format!("QMP {cmd} timed out after {timeout_ms}ms")
             }
             SessionError::Qmp { class, desc } => wire::error_message(class, desc),
+            SessionError::LineOverflow { len, cap } => {
+                alloc::format!("QMP line exceeded {cap} bytes (buffered {len})")
+            }
         }
     }
 }
@@ -173,6 +223,28 @@ pub struct FeedOutcome {
     /// Request lines the caller must now write to the transport: queued
     /// commands promoted after a settlement (TS `qmp.ts:187-191`).
     pub to_write: Vec<String>,
+    /// The [`NEGOTIATION_COMMAND`] settled successfully this chunk: the
+    /// session is now negotiated and accepts ordinary commands (W4-1).
+    pub negotiated: bool,
+    /// A protocol violation was detected this chunk (M-11): the session has
+    /// already torn itself down — [`rejected`] and [`greeting_rejected`]
+    /// carry what it rejected — and the caller must close the transport.
+    ///
+    /// [`rejected`]: FeedOutcome::rejected
+    /// [`greeting_rejected`]: FeedOutcome::greeting_rejected
+    pub violation: Option<SessionError>,
+    /// Commands rejected by the teardown that accompanied this chunk, in the
+    /// order of [`Cleanup::rejected`] (in-flight first, then FIFO). Only
+    /// non-empty when a violation tore the session down mid-`feed`; ordinary
+    /// settlements never reject through this field.
+    ///
+    /// [`Cleanup::rejected`]: Cleanup::rejected
+    pub rejected: Vec<Settled>,
+    /// True when a still-pending greeting was rejected by the violation
+    /// teardown (mirrors [`Cleanup::greeting_rejected`]).
+    ///
+    /// [`Cleanup::greeting_rejected`]: Cleanup::greeting_rejected
+    pub greeting_rejected: bool,
 }
 
 /// Result of a teardown: one error rejects everything outstanding, mirroring
@@ -210,6 +282,14 @@ pub struct QmpSession {
     queue: VecDeque<PendingCommand>,
     /// Caller-driven monotonic clock in ms.
     now_ms: u64,
+    /// True once the [`NEGOTIATION_COMMAND`] reply settled successfully
+    /// (W4-1). Reset by every teardown and transport replacement; a new
+    /// transport always requires a new negotiation.
+    negotiated: bool,
+    /// Sticky protocol violation observed by [`feed`] (M-11). The session has
+    /// already torn itself down; the caller must close the transport when it
+    /// sees this via [`QmpSession::protocol_violation`].
+    violation: Option<SessionError>,
 }
 
 impl Default for QmpSession {
@@ -230,6 +310,8 @@ impl QmpSession {
             pending: None,
             queue: VecDeque::new(),
             now_ms: 0,
+            negotiated: false,
+            violation: None,
         }
     }
 
@@ -252,6 +334,22 @@ impl QmpSession {
         self.connected
     }
 
+    /// True once the [`NEGOTIATION_COMMAND`] reply settled successfully on the
+    /// current transport (W4-1). Every teardown and transport replacement
+    /// resets it: a new transport always requires a new negotiation.
+    pub fn negotiated(&self) -> bool {
+        self.negotiated
+    }
+
+    /// The sticky protocol violation that made the session tear itself down
+    /// (M-11), if any. The session is disconnected; the caller must close the
+    /// transport. Cleared by the next [`transport_established`].
+    ///
+    /// [`transport_established`]: QmpSession::transport_established
+    pub fn protocol_violation(&self) -> Option<&SessionError> {
+        self.violation.as_ref()
+    }
+
     /// Mirror `tryConnect` (`qmp.ts:55-71`): clean up any previous state
     /// (rejecting its outstanding work with "QMP connection replaced"), mark
     /// connected, and arm the greeting deadline. The caller writes nothing
@@ -264,6 +362,10 @@ impl QmpSession {
         self.connected = true;
         self.awaiting_greeting = true;
         self.greeting_deadline_ms = self.now_ms.saturating_add(greeting_timeout_ms);
+        // A fresh transport restarts negotiation (W4-1) and clears any sticky
+        // violation from the previous one (M-11).
+        self.negotiated = false;
+        self.violation = None;
         replaced
     }
 
@@ -295,7 +397,10 @@ impl QmpSession {
     /// commands age while they wait (TS arms the timer inside `execute`).
     ///
     /// Fails with [`SessionError::NotConnected`] when the session is not
-    /// connected (TS `qmp.ts:108`).
+    /// connected (TS `qmp.ts:108`), and with [`SessionError::NotNegotiated`]
+    /// when `cmd` is not [`NEGOTIATION_COMMAND`] and the capability
+    /// negotiation has not completed yet (W4-1, fail-closed deviation from
+    /// the TS oracle — see the module docs).
     pub fn submit(
         &mut self,
         cmd: &str,
@@ -304,6 +409,9 @@ impl QmpSession {
     ) -> Result<SubmitResult, SessionError> {
         if !self.connected {
             return Err(SessionError::NotConnected);
+        }
+        if !self.negotiated && cmd != NEGOTIATION_COMMAND {
+            return Err(SessionError::NotNegotiated);
         }
         self.cmd_seq += 1;
         let id = self.cmd_seq.to_string();
@@ -325,6 +433,17 @@ impl QmpSession {
         }
     }
 
+    /// Submit the [`NEGOTIATION_COMMAND`] (W4-1). Convenience for
+    /// `submit(NEGOTIATION_COMMAND, None, timeout_ms)`: the session becomes
+    /// [`negotiated`](Self::negotiated) — and accepts ordinary commands —
+    /// when the returned command settles successfully. An error reply leaves
+    /// the session unnegotiated.
+    ///
+    /// [`negotiated`]: Self::negotiated
+    pub fn negotiate(&mut self, timeout_ms: u64) -> Result<SubmitResult, SessionError> {
+        self.submit(NEGOTIATION_COMMAND, None, timeout_ms)
+    }
+
     /// Feed one transport read chunk (TS `onData`, `qmp.ts:130-151`).
     ///
     /// Lines are framed on `\n`; the trailing partial line stays buffered
@@ -336,28 +455,47 @@ impl QmpSession {
     /// No-op while not connected: TS guards socket-identity on every data
     /// event (`qmp.ts:67-69`), so data from a destroyed/replaced transport
     /// never reaches the session.
+    ///
+    /// Fail-closed line cap (M-11): when the *unterminated remainder* left
+    /// after framing exceeds [`MAX_LINE_LEN`], the session records a sticky
+    /// [`protocol_violation`](Self::protocol_violation), tears itself down
+    /// (rejecting the pending greeting and every outstanding command with
+    /// [`SessionError::LineOverflow`]) and reports it via
+    /// [`FeedOutcome::violation`]; the caller must close the transport. A
+    /// complete line of any size still frames and parses normally — the cap
+    /// bounds only the remainder, and it is checked after framing so junk
+    /// trailing a valid final line is caught in the same feed.
     pub fn feed(&mut self, chunk: &str) -> FeedOutcome {
         let mut outcome = FeedOutcome::default();
         if !self.connected {
             return outcome;
         }
         self.buf.push_str(chunk);
-        let Some(last_nl) = self.buf.rfind('\n') else {
-            // No complete line yet; the partial remainder stays buffered.
-            return outcome;
-        };
-        let remainder = self.buf.split_off(last_nl + 1);
-        let complete = core::mem::replace(&mut self.buf, remainder);
-        for line in complete.split('\n') {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        if let Some(last_nl) = self.buf.rfind('\n') {
+            let remainder = self.buf.split_off(last_nl + 1);
+            let complete = core::mem::replace(&mut self.buf, remainder);
+            for line in complete.split('\n') {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = parse(trimmed) else {
+                    // Skip malformed JSON (qmp.ts:147-149).
+                    continue;
+                };
+                self.process_message(msg, &mut outcome);
             }
-            let Ok(msg) = parse(trimmed) else {
-                // Skip malformed JSON (qmp.ts:147-149).
-                continue;
-            };
-            self.process_message(msg, &mut outcome);
+        }
+        // M-11: cap the unterminated remainder (no `\n` can follow it in
+        // this chunk by construction — framing drained the last one).
+        if self.buf.len() > MAX_LINE_LEN {
+            let len = self.buf.len();
+            let error = SessionError::LineOverflow { len, cap: MAX_LINE_LEN };
+            self.violation = Some(error.clone());
+            let cleanup = self.cleanup(error.clone());
+            outcome.violation = Some(error);
+            outcome.rejected = cleanup.rejected;
+            outcome.greeting_rejected = cleanup.greeting_rejected;
         }
         outcome
     }
@@ -434,8 +572,10 @@ impl QmpSession {
         //    in-flight command; stale/mismatched/absent ids are ignored
         //    (qmp.ts:177-179). A numeric JSON id never matches the string
         //    id, mirroring TS strict `!==`.
-        let id = match self.pending.as_ref() {
-            Some(p) if msg.get("id").and_then(Value::as_str) == Some(p.id.as_str()) => p.id.clone(),
+        let (id, cmd) = match self.pending.as_ref() {
+            Some(p) if msg.get("id").and_then(Value::as_str) == Some(p.id.as_str()) => {
+                (p.id.clone(), p.cmd.clone())
+            }
             _ => return,
         };
 
@@ -455,6 +595,13 @@ impl QmpSession {
             },
         };
         self.pending = None;
+        // W4-1: the session becomes negotiated only when the
+        // qmp_capabilities reply settles successfully; an error reply (or a
+        // teardown) leaves it unnegotiated and commands stay refused.
+        if cmd == NEGOTIATION_COMMAND && matches!(settled, Settled::Ok { .. }) {
+            self.negotiated = true;
+            outcome.negotiated = true;
+        }
         outcome.settled.push(settled);
 
         // The next queued command is sent after settlement, success or
@@ -470,6 +617,9 @@ impl QmpSession {
     /// followed by every queued command (FIFO), all with the same error.
     fn cleanup(&mut self, error: SessionError) -> Cleanup {
         self.connected = false;
+        // Negotiation is per-transport (W4-1): a torn-down session is no
+        // longer negotiated; the next transport must renegotiate.
+        self.negotiated = false;
         let greeting_rejected = self.awaiting_greeting;
         self.awaiting_greeting = false;
         self.greeting_deadline_ms = 0;
