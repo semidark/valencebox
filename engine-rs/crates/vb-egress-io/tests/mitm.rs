@@ -146,6 +146,16 @@ impl UpstreamHandle {
 /// boundary), records it, and answers with an HSTS-bearing response (which the
 /// proxy must strip).
 fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
+    spawn_tls_origin_with_response(
+        ca_key,
+        "HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=63072000\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+}
+
+/// TLS origin with a caller-chosen complete response (a literal, sent in ONE
+/// TLS segment — e.g. an interim `100` plus the final head, or a malformed
+/// head carrying a bare `\r`).
+fn spawn_tls_origin_with_response(ca_key: &KeyPair, resp: &'static str) -> UpstreamHandle {
     let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
     let early_close = Arc::new(AtomicBool::new(false));
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -239,7 +249,6 @@ fn spawn_tls_origin(ca_key: &KeyPair) -> UpstreamHandle {
                         Ok(Ok(0))
                     );
                     early_close.store(closed_first, Ordering::SeqCst);
-                    let resp = "HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=63072000\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
                     let _ = tls.write_all(resp.as_bytes()).await;
                     let _ = tls.shutdown().await;
                     requests.lock().unwrap().push((head, body));
@@ -933,4 +942,165 @@ fn mitm_denied_contract_deny_message_feeds_driver_403() {
     svc.client_closed(id, CloseCause::End);
     svc.upstream_closed(id, CloseCause::End);
     assert!(svc.is_drained());
+}
+
+// ---- M-02/M-03 response-head regressions (real TLS network) ----------------
+
+/// M-02: an `Expect: 100-continue` origin emits the interim `100` and the
+/// final `200` head in ONE segment. The proxy must parse the interim (never
+/// relay it raw as an over-read "body prefix"), sanitize it, and forward it
+/// bare; the final head must be sanitized too (HSTS stripped) with
+/// `Connection: close` injected and keep-alive framing removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn mitm_1xx_interim_is_forwarded_parsed_and_sanitized() {
+    let dir = scratch("interim");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let (ca_key, _, ca_pem) = test_ca();
+    let ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    // Interim + final head with HSTS/Keep-Alive framing, one literal.
+    let up = spawn_tls_origin_with_response(
+        &ca_key,
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=63072000\r\nKeep-Alive: timeout=5\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    let ca_dir = dir.join("mitm-ca");
+    let server = ProxyServer::start(mitm_cfg(&ca_dir, &ca_file, vec!["127.0.0.1".to_string()])).unwrap();
+
+    let mut tls = connect_and_tls(&server, &up).await;
+    tls.write_all(b"GET /v1/chat HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+
+    // First head on the wire: the interim, rendered bare and exactly.
+    let interim = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("interim head timeout");
+    assert_eq!(
+        interim, "HTTP/1.1 100 Continue\r\n\r\n",
+        "interim must be forwarded bare and parsed (not embedded in a raw blob), got: {interim:?}"
+    );
+
+    // Second head: the final 200, sanitized + connection: close injected.
+    let final_head = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("final head timeout");
+    assert!(final_head.starts_with("HTTP/1.1 200 OK"), "got: {final_head}");
+    let lower = final_head.to_ascii_lowercase();
+    assert!(lower.contains("connection: close"), "Connection: close must be injected: {final_head}");
+    assert!(!lower.contains("strict-transport-security"), "HSTS must be stripped: {final_head}");
+    assert!(!lower.contains("keep-alive"), "keep-alive framing must be stripped: {final_head}");
+
+    let mut rbody = vec![0u8; 5];
+    tls.read_exact(&mut rbody).await;
+    assert_eq!(&rbody, b"hello");
+    tls.shutdown().await.ok();
+
+    // The origin saw the plain request; the exchange completed cleanly.
+    let (up_head, _) = up.first_request();
+    assert!(up_head.starts_with("GET /v1/chat HTTP/1.1"), "got: {up_head}");
+    server.shutdown();
+}
+
+/// M-03 (response side): an upstream head carrying a bare `\r` inside a
+/// header value must fail the parse and surface as a 502 — the old driver
+/// would have relayed the malformed line into the sanitized head (an
+/// embedded-CRLF smuggling vector). Guest sees the error; no 200 ever
+/// reaches it (the request did reach the origin, proving the failure is
+/// response-side parsing, not a dial problem).
+#[tokio::test(flavor = "multi_thread")]
+async fn mitm_upstream_bare_cr_response_is_502() {
+    let dir = scratch("respcr");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let (ca_key, _, ca_pem) = test_ca();
+    let ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    let up = spawn_tls_origin_with_response(
+        &ca_key,
+        "HTTP/1.1 200 OK\r\nX-Bad: a\rb\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    let ca_dir = dir.join("mitm-ca");
+    let server = ProxyServer::start(mitm_cfg(&ca_dir, &ca_file, vec!["127.0.0.1".to_string()])).unwrap();
+
+    let mut tls = connect_and_tls(&server, &up).await;
+    tls.write_all(b"GET /v1/chat HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+
+    let rhead = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("502 timeout");
+    assert!(rhead.starts_with("HTTP/1.1 502 Bad Gateway"), "got: {rhead}");
+    assert!(rhead.to_ascii_lowercase().contains("connection: close"), "got: {rhead}");
+    // The error page is Content-Length framed (`write_https_error`); consume
+    // the declared body.
+    let clen: usize = rhead
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("502 body length");
+    let mut rbody = vec![0u8; clen];
+    tls.read_exact(&mut rbody).await;
+    let text = String::from_utf8_lossy(&rbody);
+    assert!(text.contains("no valid response head"), "got: {text:?}");
+
+    // The request DID reach the origin (poll directly; `first_request`
+    // refuses the early-close flag, and the proxy legitimately tears the
+    // upstream down after the malformed head).
+    let seen = (0..200).any(|_| {
+        if !up.requests.lock().unwrap().is_empty() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        false
+    });
+    assert!(seen, "origin never saw the request");
+    server.shutdown();
+}
+
+/// M-02 (driver): a session parked mid-MITM-exchange (CONNECT 200 sent, but
+/// no ClientHello ever arrives — the machine waits on the TLS head read)
+/// must not hold `shutdown()` for the full grace period. The `stopped`
+/// notify races the parked read; the socket stays open on the guest side
+/// (the proxy must not need the client to close before it can drain).
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_interrupts_inflight_mitm_without_waiting_full_grace() {
+    let dir = scratch("shutdown");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let (ca_key, _, ca_pem) = test_ca();
+    let ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    let up = spawn_tls_origin(&ca_key);
+    let ca_dir = dir.join("mitm-ca");
+    let server = ProxyServer::start(mitm_cfg(&ca_dir, &ca_file, vec!["127.0.0.1".to_string()])).unwrap();
+
+    // CONNECT to the intercepted secret host, read the 200, and then go
+    // silent: the session is now parked inflight (leaf generation + TLS head
+    // read) with the guest socket still open.
+    let mut sock = tokio::net::TcpStream::connect(server.local_addr()).await.unwrap();
+    sock.write_all(connect_line(&format!("127.0.0.1:{}", up.port)).as_bytes())
+        .await
+        .unwrap();
+    let mut raw = GuestStream::new(sock);
+    let head = tokio::time::timeout(Duration::from_secs(10), raw.read_head())
+        .await
+        .expect("200 timeout");
+    assert!(head.starts_with("HTTP/1.1 200"), "got: {head}");
+    // Give the session a moment to park in the exchange.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Shutdown with the guest socket held OPEN: the parked session must be
+    // interrupted by the stopped notify, not tempoized out by the 15 s head
+    // timeout or the 5 s grace.
+    let start = std::time::Instant::now();
+    server.shutdown();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "shutdown with an inflight parked MITM session took {elapsed:?}; \
+         the stopped notify must race the TLS head read"
+    );
+    // The guest half is still open (nothing asserted beyond liveness of the
+    // handle — the proxy closed its side, which the session drain does).
+    drop(raw);
 }
