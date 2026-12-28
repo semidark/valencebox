@@ -956,11 +956,21 @@ async fn timed_out_forward_open_records_mux_open_failed_condition() {
         .find(|c| c.code == MUX_OPEN_FAILED)
         .expect("condition present");
     assert_eq!(condition.name, "port-forward");
+    // The tunnel was killed just before the open, so either failure path is
+    // legitimate: the bounded-open deadline wins (assembly.rs) or the killed
+    // channel's teardown beats it (the host-side mux service's `Closed` — an
+    // open waiting on a dead channel reports "mux channel closed before the
+    // open was confirmed"). What must never vary is the forward label.
+    let message_ok = ["open deadline exceeded", "mux channel closed before the open was confirmed"]
+        .iter()
+        .any(|tail| {
+            condition
+                .message
+                .contains(&format!("ssh→guest:22: stream open failed: {tail}"))
+        });
     assert!(
-        condition
-            .message
-            .contains("ssh→guest:22: stream open failed: open deadline exceeded"),
-        "message must name the forward (label) and the deadline: {}",
+        message_ok,
+        "message must name the forward and one of the two open-failure causes: {}",
         condition.message
     );
 }

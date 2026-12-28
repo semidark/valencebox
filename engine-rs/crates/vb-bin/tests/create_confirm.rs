@@ -16,6 +16,8 @@
 //! affirms) cannot be driven in-process — it needs a real TTY; the non-TTY
 //! legs below are the fail-closed half of the same gate.
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 
 use vb_bin::cli::Effects;
