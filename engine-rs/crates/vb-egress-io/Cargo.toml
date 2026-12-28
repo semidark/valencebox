@@ -39,6 +39,24 @@
 #     per-crate rationale and exact pins.
 #   - vb-hash — `sha256_hex` for the leaf-cert cache key (TS
 #     `crypto.createHash("sha256").update(normalizedHost)`).
+#   - fs2 "=0.4.3" — safe `flock(2)` / LockFileEx wrapper for the
+#     cross-process MITM-CA creation lock (H-06). Same rationale, pin and
+#     safe-wrapper style as the vb-workerd worker lock (H-18, merged P05):
+#     std has no flock, and calling it directly needs `unsafe` which
+#     `unsafe_code = "forbid"` (workspace lint, RS-07) forbids here. `fs2`
+#     is a minimal safe wrapper (`File::lock_exclusive`), MIT OR
+#     Apache-2.0, last released 2019 for a frozen ABI, and already in the
+#     lockfile via vb-workerd — zero new footprint beyond the crate itself.
+#   - x509-parser "=0.18.1" — RFC 5280 ASN.1: reads a persisted CA/leaf
+#     certificate's validity (`not_before`/`not_after`, H-07 cache-window
+#     check) and extracts the SPKI for the `.pem`/`.key` pair-consistency
+#     check (H-06 torn-write detection). Already in the lockfile as a
+#     transitive dependency of the pinned rcgen (rcgen's own optional
+#     `x509-parser` feature, which we also enable for its
+#     `SubjectPublicKeyInfo::from_der` key-comparison helper), so enabling
+#     it adds no new crates to the tree. The `verify`/`verify-aws` feature
+#     (signature verification backends) is intentionally NOT enabled — we
+#     only parse structure.
 [package]
 name = "vb-egress-io"
 version.workspace = true
@@ -55,9 +73,11 @@ vb-proxy = { path = "../vb-proxy" }
 vb-hash = { path = "../vb-hash" }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-rcgen = { workspace = true }
+rcgen = { workspace = true, features = ["x509-parser"] }
 rustls-pemfile = { workspace = true }
 rustls-native-certs = { workspace = true }
+fs2 = "=0.4.3"
+x509-parser = "=0.18.1"
 
 [lints]
 workspace = true

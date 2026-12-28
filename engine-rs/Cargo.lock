@@ -873,6 +873,7 @@ dependencies = [
 name = "vb-egress-io"
 version = "0.0.0"
 dependencies = [
+ "fs2",
  "rcgen",
  "rustls",
  "rustls-native-certs",
@@ -883,6 +884,7 @@ dependencies = [
  "vb-hash",
  "vb-model",
  "vb-proxy",
+ "x509-parser",
 ]
 
 [[package]]
