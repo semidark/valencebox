@@ -888,6 +888,64 @@ fn ssh_spawns_ssh_with_oracle_args_and_propagates_child_code() {
 }
 
 #[test]
+fn ssh_quotes_known_hosts_and_proxy_for_spaced_state_dir() {
+    // H-29: a state dir containing a space (macOS "Application Support",
+    // Windows user profiles) must not truncate the `UserKnownHostsFile`
+    // value at the first space when ssh re-parses the `-o` value, and the
+    // ProxyCommand must carry the spaced dirs shell-quoted.
+    let fx = Fix::new("ssh-spaced-state");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.mark_running("demo");
+    std::fs::write(fx.images_dir().join("vm-debug"), "fake-key").unwrap();
+    let spaced = fx.root.join("state dir");
+    std::fs::rename(fx.state_dir(), &spaced).unwrap();
+    let bin = fx.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.root.join("ssh-argv.log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        bin.join("ssh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut env = fx.env();
+    for (k, v) in env.vars.iter_mut() {
+        if k == "VALENCEBOX_STATE_DIR" {
+            *v = spaced.display().to_string();
+        }
+    }
+    env.vars.push(("PATH".to_string(), bin.display().to_string()));
+    let out = run_with(&env, &FakeSpawn::new("running"), &["ssh", "demo"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let logged = std::fs::read_to_string(&log).expect("fake ssh ran");
+    let args: Vec<&str> = logged.lines().collect();
+    let expected_kh = format!(
+        "UserKnownHostsFile=\"{}\"",
+        spaced.join("known_hosts").display()
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-o" && w[1] == expected_kh),
+        "known-hosts value must be quoted as one ssh_config token: {logged:?}"
+    );
+    let pc = args
+        .windows(2)
+        .find(|w| w[0] == "-o" && w[1].starts_with("ProxyCommand="))
+        .map(|w| w[1])
+        .expect("ProxyCommand arg missing");
+    assert!(
+        pc.contains(&format!("--state-dir '{}'", spaced.display())),
+        "spaced state dir must be single-quoted in the ProxyCommand: {pc}"
+    );
+}
+
+#[test]
 fn ssh_spawn_success_exits_zero() {
     let fx = Fix::new("ssh-ok");
     let ws = fx.root.join("ws").display().to_string();

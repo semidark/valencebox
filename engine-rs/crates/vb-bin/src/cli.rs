@@ -1045,14 +1045,22 @@ impl VmCommand for Cli<'_> {
             if cfg!(windows) { QuoteStyle::Win32 } else { QuoteStyle::Posix },
         );
         // Oracle `verbSsh` arg vector, in order; `--` passthrough last.
+        // `UserKnownHostsFile` is double-quoted (H-29): ssh parses `-o`
+        // values with its ssh_config tokenizer, which splits on whitespace,
+        // so a state dir containing a space (macOS `Application Support`,
+        // Windows user profiles) would otherwise truncate the value at the
+        // first space. The arg rides argv (no shell), so ssh-level quoting is
+        // the only layer; embedded quotes are backslash-escaped for its
+        // parser.
         let known_hosts = self.paths.state_dir().join("known_hosts");
+        let kh_value = known_hosts.display().to_string().replace('"', "\\\"");
         let mut ssh_args: Vec<String> = vec![
             "-o".to_string(),
             format!("ProxyCommand={proxy}"),
             "-o".to_string(),
             "StrictHostKeyChecking=accept-new".to_string(),
             "-o".to_string(),
-            format!("UserKnownHostsFile={}", known_hosts.display()),
+            format!("UserKnownHostsFile=\"{kh_value}\""),
             "-i".to_string(),
             key_path.display().to_string(),
             "-o".to_string(),
