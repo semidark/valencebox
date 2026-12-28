@@ -1023,21 +1023,27 @@ fn process_inbound(
     out: &mut OutQueue,
     saw_pong: &mut bool,
 ) -> Result<(), String> {
+    // M-30: advance a cursor over in_buf and compact ONCE at the end instead of
+    // draining the front on every frame. Per-frame `drain(..n)` is O(remaining),
+    // making a burst of N frames O(N^2); a single trailing drain is amortized.
+    let mut pos: usize = 0;
     loop {
-        if in_buf.len() < FRAME_HEADER_SIZE {
-            return Ok(());
+        if in_buf.len() - pos < FRAME_HEADER_SIZE {
+            break;
         }
-        let len = u32::from_be_bytes([in_buf[0], in_buf[1], in_buf[2], in_buf[3]]) as usize;
-        let typ = in_buf[4];
-        let id = u32::from_be_bytes([in_buf[5], in_buf[6], in_buf[7], in_buf[8]]);
+        let hdr = &in_buf[pos..pos + FRAME_HEADER_SIZE];
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let typ = hdr[4];
+        let id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]);
         if len > MAX_FRAME_PAYLOAD {
+            in_buf.drain(..pos);
             return Err(format!("mux frame too large: {len}"));
         }
-        if in_buf.len() < FRAME_HEADER_SIZE + len {
-            return Ok(());
+        if in_buf.len() - pos < FRAME_HEADER_SIZE + len {
+            break; // incomplete tail frame — wait for more bytes
         }
-        let payload = in_buf[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + len].to_vec();
-        in_buf.drain(..FRAME_HEADER_SIZE + len);
+        let payload = in_buf[pos + FRAME_HEADER_SIZE..pos + FRAME_HEADER_SIZE + len].to_vec();
+        pos += FRAME_HEADER_SIZE + len;
 
         match typ {
             MT_OPEN => {
@@ -1087,6 +1093,16 @@ fn process_inbound(
                         s.shutdown_write();
                     }
                 }
+                // M-30: if we already sent FIN and the host's data is drained,
+                // the exchange is complete. Drop the stream now so its socket fd
+                // is released even when no socket poll event ever wakes the loop
+                // (a fully half-closed stream is no longer polled).
+                if streams
+                    .get(&id)
+                    .is_some_and(|s| s.fin_from_host && s.fin_sent && s.out_buf.is_empty())
+                {
+                    streams.remove(&id);
+                }
             }
             MT_RESET => {
                 streams.remove(&id);
@@ -1114,6 +1130,11 @@ fn process_inbound(
             _ => {}
         }
     }
+    // Single amortized compaction (M-30): drop the frames consumed this pass.
+    if pos > 0 {
+        in_buf.drain(..pos);
+    }
+    Ok(())
 }
 
 fn handle_host_open(
@@ -1493,5 +1514,104 @@ mod tests {
         });
         assert!(!launched, "no mechanism launched");
         assert!(!armed.load(Ordering::SeqCst), "guard released so a later trigger may retry");
+    }
+
+    // ---- M-30: half-closed fd lifetime + in_buf cursor ----
+
+    fn frame(typ: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
+        v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        v.push(typ);
+        v.extend_from_slice(&id.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd").map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let a = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (b, _) = l.accept().expect("accept");
+        (a, b)
+    }
+
+    /// A stream that already sent FIN (we EOF'd first) and then receives the
+    /// host's FIN — followed by a stray CREDIT — must be dropped so its socket
+    /// fd is released. Repeated many times, a leak would grow the fd count.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fin_then_credit_leaves_no_fd_leak() {
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, RawFd> = HashMap::new();
+        let mut saw_pong = false;
+
+        let base = count_open_fds();
+        for i in 0..200u32 {
+            let id = 1000 + i;
+            let (sock, peer) = connected_pair();
+            let _ = sock.set_nonblocking(true);
+            streams.insert(
+                id,
+                Stream {
+                    sock,
+                    out_buf: Vec::new(),
+                    credit: MUX_WINDOW,
+                    unacked: 0,
+                    received: 0,
+                    awaiting_ok: false,
+                    fin_from_host: false,
+                    fin_sent: true, // we already EOF'd this stream
+                },
+            );
+            let _ = peer; // keep the peer end alive only for this iteration
+            let mut buf = frame(MT_FIN, id, &[]);
+            buf.extend_from_slice(&frame(MT_CREDIT, id, &64u32.to_be_bytes()));
+            let mut out = OutQueue::new();
+            process_inbound(&mut buf, &mut streams, &mut pending, &mut out, &mut saw_pong)
+                .expect("process");
+            assert!(!streams.contains_key(&id), "stream must close on FIN when fin_sent already set");
+        }
+        // Every stream was removed, so its socket fd was returned.
+        assert!(
+            count_open_fds() <= base,
+            "fd leak: base {base}, after {} open",
+            count_open_fds()
+        );
+    }
+
+    /// The cursor refactor must consume every complete frame in one buffer and
+    /// leave only the incomplete trailing frame for the next read.
+    #[test]
+    fn process_inbound_consumes_all_complete_frames_in_one_buffer() {
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, RawFd> = HashMap::new();
+        let mut out = OutQueue::new();
+        let mut saw_pong = false;
+
+        let mut buf = Vec::new();
+        for i in 0..1000u32 {
+            buf.extend_from_slice(&frame(MT_PING, i, &[]));
+        }
+        // Incomplete trailing frame: header claims 10 payload bytes, only 1 present.
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&10u32.to_be_bytes()); // len = 10
+        tail.push(MT_DATA);
+        tail.extend_from_slice(&7u32.to_be_bytes()); // id
+        tail.push(0xFF); // only 1 of the 10 claimed payload bytes
+        buf.extend_from_slice(&tail);
+
+        process_inbound(&mut buf, &mut streams, &mut pending, &mut out, &mut saw_pong)
+            .expect("process");
+
+        // 1000 PINGs -> 1000 PONG frames (9-byte header, empty payload each).
+        assert_eq!(out.buf.len(), 1000 * FRAME_HEADER_SIZE);
+        // Only the incomplete tail frame remains buffered.
+        assert_eq!(buf.len(), FRAME_HEADER_SIZE + 1);
     }
 }
