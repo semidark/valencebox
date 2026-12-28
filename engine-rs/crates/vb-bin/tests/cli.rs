@@ -71,8 +71,10 @@ impl Fix {
         self.runtime_dir().join(id)
     }
 
-    /// A registered VM: meta.json + boot marker "never" (plain `stopped`)
-    /// + the content-addressed base image so the start base-gate passes.
+    /// A registered VM: meta.json, boot marker "never" (plain `stopped`),
+    /// and a complete, attestable content-addressed base so the start
+    /// base-gate passes (H-30: the gate requires all three staged files
+    /// plus a self-attesting `base-manifest.json`).
     fn vm(&self, id: &str, workspace: &str, spec: &str) {
         let dir = self.vm_dir(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -90,6 +92,13 @@ impl Fix {
         let base = self.state_dir().join("bases").join(BASE_HASH);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("root.qcow2"), "fake-base").unwrap();
+        std::fs::write(base.join("vmlinuz.bin"), "fake-kernel").unwrap();
+        std::fs::write(base.join("initramfs.bin"), "fake-initramfs").unwrap();
+        std::fs::write(
+            base.join("base-manifest.json"),
+            format!("{{\"hash\":\"{BASE_HASH}\"}}"),
+        )
+        .unwrap();
     }
 
     /// Like [`Fix::vm`] but without the base image on disk (exit-2 fixture).
