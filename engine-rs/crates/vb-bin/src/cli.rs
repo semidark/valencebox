@@ -1179,6 +1179,18 @@ impl VmCommand for Cli<'_> {
         } else {
             format!("{which}.log")
         };
+        // M-21: the file argument must be a PLAIN name inside `logs/` —
+        // absolute paths and anything with directory components (`..`
+        // traversal, subdirs) are rejected before the join. The log set is
+        // a flat directory of `*.log` files.
+        let mut comps = Path::new(name.as_str()).components();
+        let plain = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+            && comps.next().is_none();
+        if !plain {
+            return Err(CliError::generic(format!(
+                "invalid log name '{which}' (expected a file name inside the VM's logs dir)"
+            )));
+        }
         let file = logs_dir.join(name);
         // Oracle order: existence gate first (`log not found`), then the
         // byte-exact `drain()` (raw bytes, truncation rewinds the position).

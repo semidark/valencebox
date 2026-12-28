@@ -1429,6 +1429,39 @@ fn logs_lists_and_reads_files() {
 }
 
 #[test]
+fn logs_refuses_path_traversal_and_absolute_names() {
+    // M-21: `vb logs <id> <file>` must never read outside the VM's `logs/`
+    // dir. A sibling file that WOULD leak via `../` proves the refusal.
+    let fx = Fix::new("logs-traversal");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.write("state/vms/demo/logs/boot.log", "hello boot\n");
+    fx.write("state/vms/demo/escape.log", "SECRET\n");
+    fx.write("state/secret.log", "SECRET\n");
+    for bad in [
+        "../escape",        // parent dir, suffix appended
+        "../escape.log",    // parent dir, explicit suffix
+        "../../secret.log", // two levels up
+        "/etc/passwd",      // absolute
+        "sub/boot.log",     // subdir (not a plain name)
+    ] {
+        let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo", bad]);
+        assert_eq!(out.code, 1, "`{bad}` must be refused: {out:?}");
+        assert!(
+            out.stderr.contains("invalid log name"),
+            "`{bad}`: stderr: {out:?}"
+        );
+        assert!(
+            !out.stdout.contains("SECRET"),
+            "`{bad}` leaked content: {out:?}"
+        );
+    }
+    // The legitimate read still works.
+    let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo", "boot"]);
+    assert_eq!(out.stdout, "hello boot\n");
+}
+
+#[test]
 fn logs_follow_drain_tracks_appends_and_truncation() {
     // The `-f` poll loop re-invokes `drain_log` every 500 ms (until the
     // default SIGINT disposition ends it); the position-tracking contract
