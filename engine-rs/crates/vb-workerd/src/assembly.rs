@@ -1238,8 +1238,16 @@ impl VmAssembly {
                 }
                 tokio::select! {
                     event = console.next_event() => match event {
-                        Some(ConsoleEvent::Serial(SerialEvent::Line { bytes, .. }))
-                        | Some(ConsoleEvent::Serial(SerialEvent::Data(bytes))) => {
+                        // H-17: forward ONLY `Data` to the fan-out.
+                        // `SerialChannel::feed` emits the `Data` chunk AND
+                        // the `Line`/`LineOverflow` outcomes of that same
+                        // chunk (the model contract: line-framing consumers
+                        // need `Line`); broadcasting both duplicated every
+                        // byte on `serial_tx` (each `vb attach` line twice).
+                        // The fan-out is the oracle's `serial:data` byte
+                        // stream — `Data` alone is the complete stream (`Line`
+                        // outcomes carry no bytes the `Data` chunk lacks).
+                        Some(ConsoleEvent::Serial(SerialEvent::Data(bytes))) => {
                             let _ = out_tx.send(bytes);
                         }
                         Some(_) => {}

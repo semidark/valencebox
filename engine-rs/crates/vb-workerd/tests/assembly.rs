@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use vb_egress::config::EgressConfigInput;
 use vb_egress::no_proxy::UpstreamNoProxySet;
 use vb_egress::upstream::parse_upstream_proxy;
@@ -646,6 +646,70 @@ async fn runtime_qemu_exit_is_watched_and_records_qemu_exit() {
     assert_eq!(rec.get("exitCode").unwrap().as_f64().unwrap(), 0.0);
     // The teardown tail ran: the share listener is retired.
     assert!(asm.share_addr().is_none(), "teardown must retire the share");
+}
+
+#[tokio::test]
+async fn serial_fanout_broadcasts_each_boot_byte_exactly_once() {
+    // H-17: `SerialChannel::feed` emits the `Data` chunk AND the
+    // `Line`/`LineOverflow` outcomes of that same chunk (the model
+    // contract — line-framing consumers need `Line`); the hub forwarded
+    // BOTH to `serial_tx`, duplicating every completed line on the
+    // fan-out (each `vb attach` line twice). The fan-out is the oracle's
+    // `serial:data` byte stream: `Data` only — every boot byte arrives
+    // exactly once, in order.
+    let dirs = Dirs::new("h17serial");
+    let p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+
+    // Subscribe BEFORE start: the hub begins broadcasting inside start(),
+    // so this subscriber sees the whole boot output.
+    let mut serial = asm.serial_events();
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    // The fake writes exactly the trail + the prompt (in that order) and
+    // nothing after the prompt: wait (bounded) for the prompt to land,
+    // then assert the concatenation byte-exact. The pre-fix hub
+    // broadcast the completed line twice (Data + Line), so the
+    // concatenation carried duplicates and failed this equality.
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !got.ends_with(b"sandbox login: ") {
+            match serial.recv().await {
+                Ok(bytes) => got.extend_from_slice(&bytes),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await
+    .expect("the full boot output arrives on the fan-out");
+    assert_eq!(
+        got,
+        b"\r\nUbuntu 24.04.1 LTS\r\n\r\nsandbox login: ".to_vec(),
+        "every boot byte must arrive exactly once, in order (H-17)"
+    );
+
+    // Quiet window: nothing else may be broadcast after the prompt (a
+    // late duplicate frame would fail here even if the concatenation
+    // above happened to line up).
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match serial.recv().await {
+                Ok(bytes) => panic!("unexpected extra serial bytes: {bytes:?}"),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_err(),
+        "the fan-out must stay quiet after the boot output"
+    );
+    asm.stop().await;
 }
 
 #[tokio::test]
