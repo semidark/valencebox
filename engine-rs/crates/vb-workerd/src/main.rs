@@ -159,6 +159,12 @@ async fn run(args: WorkerArgs) -> ! {
     );
     opts.stream_gate = Some(WorkerCore::stream_gate(&core));
     opts.on_stream = Some(WorkerCore::stream_handler(&core));
+    // H-22 consumer half (the vb-rpc-io side landed in P12): the teardown
+    // trail rolls the single-attach slot back when the transport ends a
+    // bridged stream — even if the attach bridge task never ran — so a
+    // connection that dies between the gate passing and the bridge being
+    // polled cannot wedge `vb attach` for the worker's lifetime.
+    opts.stream_done = Some(WorkerCore::stream_done(&core));
     opts.on_request = Some(std::sync::Arc::new(|method: &str, op: Option<&str>| {
         log_line(&format!("rpc{} {method}", op.map_or_else(String::new, |o| format!(" op={o}"))));
     }));
