@@ -498,6 +498,39 @@ fn utf16_len_counts_surrogate_pairs() {
     assert_eq!(crate::line::utf16_len("a𝄞é"), 4);
 }
 
+#[test]
+fn line_decoder_many_small_feeds_accumulate_exactly() {
+    // M-10 regression: the amortized bookkeeping (per-chunk UTF-16 units +
+    // newline watermark) must not drift from the oracle's accumulated
+    // measurement across many chunk edges.
+    let body = r#"{"id":42,"method":"vm.get","params":{"a":"x","b":[1,2,3]}}"#;
+    let mut d = LineDecoder::new();
+    for byte in body.bytes() {
+        assert_eq!(d.feed(&[byte]), Feed::Partial, "byte {byte:#04x}");
+    }
+    assert_eq!(d.feed(b"\n"), Feed::Line(body.to_string()));
+}
+
+#[test]
+fn line_decoder_codepoint_split_across_chunks_is_never_repaired() {
+    // M-10: units accumulate from the per-chunk lossy decode exactly like
+    // the oracle's JS string appends — a codepoint split across feeds is NOT
+    // retroactively re-measured when the continuation bytes arrive. The
+    // line itself still decodes fully because the newline latches the
+    // accumulated raw bytes.
+    let emoji = "😀".as_bytes(); // 4 UTF-8 bytes, 2 UTF-16 units
+    let mut split = LineDecoder::new();
+    assert_eq!(split.feed(&emoji[..3]), Feed::Partial);
+    assert_eq!(split.feed(&emoji[3..]), Feed::Partial);
+    assert_eq!(split.feed(b"\n"), Feed::Line("😀".to_string()));
+    // Sanity against the whole-buffer semantics contract: the *line* bytes
+    // are intact even though the unit bookkeeping followed chunk edges.
+    let mut whole = LineDecoder::new();
+    let mut batch = emoji.to_vec();
+    batch.push(b'\n');
+    assert_eq!(whole.feed(&batch), Feed::Line("😀".to_string()));
+}
+
 // ---- fwd target namespacing ----
 
 #[test]
