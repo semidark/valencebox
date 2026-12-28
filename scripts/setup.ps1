@@ -19,8 +19,8 @@
 #   pwsh scripts\setup.ps1 -Yes        # same, no prompts (CI-friendly)
 #   pwsh scripts\setup.ps1 -Fast       # skip both builds; assume binaries +
 #                                      #   staged artifacts are current
-#   pwsh scripts\setup.ps1 -Install    # full setup + symlink
-#                                      #   %USERPROFILE%\.local\bin\vb.cmd
+#   pwsh scripts\setup.ps1 -Install    # full setup + a vb.cmd stub in
+#                                      #   %USERPROFILE%\.local\bin
 #   pwsh scripts\setup.ps1 -Help
 #
 # Re-runs are cheap: each phase is a no-op when already current. This script
@@ -37,7 +37,7 @@ param(
     [switch]$Yes,         # no prompts (CI-friendly)
     [switch]$Fast,        # skip the rust + artifact builds
     [switch]$SkipBuilds,  # alias of -Fast (setup.sh --skip-builds parity)
-    [switch]$Install,     # also symlink %USERPROFILE%\.local\bin\vb.cmd
+    [switch]$Install,     # also drop a vb.cmd stub in %USERPROFILE%\.local\bin
     [switch]$Help
 )
 
@@ -53,8 +53,8 @@ Usage:
   pwsh scripts\setup.ps1 -Yes        same, no prompts (CI-friendly)
   pwsh scripts\setup.ps1 -Fast       skip both builds; assume binaries +
                                      staged artifacts are current
-  pwsh scripts\setup.ps1 -Install    full setup + symlink
-                                     %USERPROFILE%\.local\bin\vb.cmd
+  pwsh scripts\setup.ps1 -Install    full setup + a vb.cmd stub in
+                                     %USERPROFILE%\.local\bin
   pwsh scripts\setup.ps1 -Help       this text
 
 Re-runs are cheap: each phase is a no-op when already current. This script
@@ -278,16 +278,22 @@ if ($Install) {
     if (Test-Path -LiteralPath $link) {
         try { Remove-Item -LiteralPath $link -Force -ErrorAction Stop } catch { }
     }
-    try {
-        # Symlinks on Windows need Developer Mode or elevation. A COPY would
-        # break the launcher's %~dp0-relative repo root, so on failure fall
-        # back to instructions instead.
-        New-Item -ItemType SymbolicLink -Path $link -Target $target -ErrorAction Stop | Out-Null
-        Write-Say "symlinked $link (make sure that dir is on your PATH)"
-    } catch {
-        Write-Say "could not symlink $link - enable Developer Mode (or run once elevated) and re-run,"
-        Write-Say "  or add this dir to your PATH: $repoRoot\stage\bin"
-    }
+    # A stub that calls the real launcher, NOT a symlink: cmd.exe does not
+    # resolve symlinks for %~dp0, so a symlinked vb.cmd would see the link's
+    # directory and compute the wrong repo root. The stub hardcodes this
+    # install's absolute path; if the repo moves, re-run to refresh it.
+    # (A plain COPY of vb.cmd would break the same %~dp0 math.)
+    @"
+@echo off
+set "VB=$target"
+if not exist "%VB%" (
+    echo vb: launcher missing at %VB% - repo moved? re-run: pwsh scripts\setup.ps1 -Install >&2
+    exit /b 1
+)
+call "%VB%" %*
+exit /b %errorlevel%
+"@ | Set-Content -Path $link -Encoding ASCII
+    Write-Say "wrote launcher stub $link (make sure that dir is on your PATH)"
     if ($env:PATH -notlike "*$binDir*") {
         Write-Say "note: $binDir is not on your PATH yet"
     }
