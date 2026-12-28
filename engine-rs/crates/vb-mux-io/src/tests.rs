@@ -27,12 +27,14 @@ use crate::transport::{Retry, SessionEnd, Transport, TransportEvent, TransportOp
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Fast, test-friendly options: injected time advances 1 s every 5 ms of
-/// wall clock, reconnect budget covers a listener that appears late.
+/// wall clock (a deliberate `tick_step_ms` fast-forward; the production
+/// default tracks real time — see `default_tick_step_tracks_real_elapsed`),
+/// reconnect budget covers a listener that appears late.
 fn fast_opts() -> TransportOptions {
     TransportOptions {
         retry: Retry::new(10, Duration::from_millis(20)),
         tick_interval: Duration::from_millis(5),
-        tick_step_ms: 1_000,
+        tick_step_ms: Some(1_000),
         cmd_timeout: Duration::from_secs(5),
     }
 }
@@ -359,6 +361,26 @@ async fn guest_read_exact(g: &mut FakeGuest, id: u32, want: usize) -> Vec<u8> {
 }
 
 // -- tests -----------------------------------------------------------------
+
+#[test]
+fn default_tick_step_tracks_real_elapsed() {
+    // M-08: the default injected clock must track real time — one real
+    // 5000 ms tick advances the channel clock by 5000 ms. The pre-fix
+    // default advanced 1000 ms per 5000 ms tick (5x slow: PING every 50 s,
+    // PONG timeout 150 s, OPEN timeout 15 min of wall clock).
+    let opts = TransportOptions::default();
+    assert_eq!(opts.tick_step_ms, None);
+    assert_eq!(opts.step_for(Duration::from_millis(5_000)), 5_000);
+    assert_eq!(opts.step_for(Duration::from_millis(5_003)), 5_003);
+    assert_eq!(opts.step_for(Duration::ZERO), 0);
+    // A fixed override fast-forwards regardless of real elapsed time
+    // (what `fast_opts` relies on).
+    let fast = TransportOptions {
+        tick_step_ms: Some(1_000),
+        ..TransportOptions::default()
+    };
+    assert_eq!(fast.step_for(Duration::from_millis(5)), 1_000);
+}
 
 #[cfg(unix)]
 #[tokio::test]
