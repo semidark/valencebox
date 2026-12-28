@@ -28,7 +28,7 @@ use vb_model::dto::last_exit::parse_last_exit;
 use vb_mux_svc::MuxBridge;
 use vb_rpc::json::Value;
 use vb_rpc::{fwd_port, fwd_target, is_fwd_target, ATTACH_TARGET};
-use vb_rpc_io::{MethodRegistry, StreamGateFn, StreamHandle, StreamHandlerFn};
+use vb_rpc_io::{MethodRegistry, StreamDoneFn, StreamGateFn, StreamHandle, StreamHandlerFn};
 use vb_transform::state::{derive_state, StateInputs};
 
 use crate::assembly::{Milestones, StreamCountGuard};
@@ -361,6 +361,28 @@ impl WorkerCore {
             })
         })
     }
+
+    /// The stream teardown trail (H-22, consumer side): called by the
+    /// transport exactly once per accepted bridged stream — on `StreamDone`
+    /// or at connection teardown — even for a stream whose handler task
+    /// never ran. It rolls back the single-attach reservation made
+    /// synchronously in [`WorkerCore::stream_gate`], so a connection that
+    /// dies between the gate passing and the attach bridge task being
+    /// polled cannot wedge the slot for the worker's lifetime.
+    ///
+    /// Clearing is idempotent: when the attach bridge task did run and
+    /// already ended (its [`AttachGuard`] released the slot), the second
+    /// `store(false)` is a harmless no-op. `fwd:<port>` targets make no
+    /// gate reservation and are ignored.
+    #[must_use]
+    pub fn stream_done(core: &Arc<WorkerCore>) -> StreamDoneFn {
+        let core = Arc::clone(core);
+        Arc::new(move |_id: u32, target: &str| {
+            if target == ATTACH_TARGET {
+                core.attach_active.store(false, Ordering::SeqCst);
+            }
+        })
+    }
 }
 
 impl MethodRegistry for WorkerCore {
@@ -561,3 +583,4 @@ fn read_self_stats() -> (Option<u64>, Option<u64>) {
 fn read_self_stats() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
+
