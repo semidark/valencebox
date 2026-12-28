@@ -310,6 +310,7 @@ async fn run_server(
         active,
         stopping: Arc::clone(&stopping),
         drained: Notify::new(),
+        stopped: Notify::new(),
     });
     let _ = addr_tx.send(Ok(StartInfo {
         local_addr,
@@ -341,6 +342,9 @@ async fn run_server(
                     }
                     Control::Shutdown(reply) => {
                         shared.stopping.store(true, Ordering::SeqCst);
+                        // M-02: wake every driver wait (MITM TLS/handshake or
+                        // head reads, leaf waits) racing `shared.stopped`.
+                        shared.stopped.notify_waiters();
                         let _ = reply.send(());
                         if let Some(tx) = done_tx.take() {
                             let _ = tx.send(());
@@ -374,6 +378,17 @@ async fn run_server(
             let mut ticker = tokio::time::interval(HOUSEKEEPING);
             loop {
                 ticker.tick().await;
+                if shared.stopping.load(Ordering::SeqCst) {
+                    // M-02: keep re-notifying `stopped` on the housekeeping
+                    // beat while stopping: `Notify::notify_waiters` does not
+                    // store a permit, so a driver wait that registered its
+                    // `notified()` future AFTER the shutdown notify would
+                    // otherwise never wake (the `stopping` pre-check inside
+                    // `wait_or_stopped` covers stops already in progress;
+                    // the beat closes the register-after-notify race).
+                    shared.stopped.notify_waiters();
+                    continue;
+                }
                 let now = shared.now_ms();
                 let actions = {
                     let mut svc = shared.service.lock().await;
@@ -389,12 +404,13 @@ async fn run_server(
     };
 
     let _ = done_rx.await;
-    house.abort();
     {
         let mut svc = shared.service.lock().await;
         svc.stop();
     }
-    // Drain: wait for every session task to join (bounded).
+    // Drain: wait for every session task to join (bounded). The house task
+    // stays alive through the drain (re-notifying `stopped` on its beat) so
+    // late `notified()` registrations still wake; it is aborted after.
     if shared.active.load(Ordering::SeqCst) > 0 {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         loop {
@@ -408,5 +424,6 @@ async fn run_server(
             }
         }
     }
+    house.abort();
 }
 
