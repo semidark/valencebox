@@ -1,13 +1,50 @@
-//! §1 per-VM lock: pidfile guard → bind-first → stale reaping → pidfile
-//! publish. All decisions delegate to `vb_worker::ownership` (the tested
-//! typestate); this module only performs the real filesystem/socket effects.
+//! §1 per-VM lock: pidfile guard → **exclusive flock** → bind-first → stale
+//! reaping → pidfile publish. All decisions delegate to `vb_worker::ownership`
+//! (the tested typestate); this module only performs the real filesystem/socket
+//! effects.
 //!
 //! The bind of the control address IS the lock (bind-before-publication,
 //! OWN-02): nothing is announced before the bind succeeds.
 //!
-//! - POSIX: bind `<runtimeDir>/worker.sock` with a `UnixListener`;
-//!   EADDRINUSE probes liveness, unlinks a stale socket file and rebinds
-//!   once.
+//! ## The exclusive lock file (H-18)
+//!
+//! A bare bind-first + probe + unlink is NOT race-free: after a crash two
+//! workers can both observe `Probe::Stale` on the leftover `worker.sock`, and
+//! the slower one can `unlink` the socket the faster one has just bound, then
+//! bind its own — two live workers, two QEMU processes against one
+//! `overlay.qcow2`. The probe→unlink→bind sequence must therefore be
+//! serialised by a lock that is held across the whole sequence, not re-derived
+//! from the socket each time.
+//!
+//! That serialising lock is an advisory `flock(LOCK_EX | LOCK_NB)` on
+//! `<runtimeDir>/worker.lock`, taken via the safe `fs2` wrapper (no `unsafe`,
+//! RS-07 intact):
+//!
+//! - **Who holds it:** the worker process that wins `try_lock_exclusive`. The
+//!   `File` is parked in a process-global registry ([`HELD_LOCKS`]) so the
+//!   flock is held for the **worker's whole lifetime** — vb-workerd is one
+//!   process per VM, and `main.rs` destructures [`LockedWorker`] with `..`,
+//!   which would otherwise drop a `File` field and release the flock early.
+//! - **What it protects:** the pidfile guard, the liveness probe, any `unlink`
+//!   of a stale socket, and the bind all run under it. A rival worker that
+//!   cannot take the flock refuses immediately with
+//!   [`LockError::AlreadyRunning`] and never touches the socket — so the loser
+//!   can never steal the winner's freshly bound socket.
+//! - **On crash:** the kernel drops the flock when the holder's last fd closes
+//!   (process exit/kill), so a crashed worker leaves `worker.lock` behind but
+//!   *unlocked*; the next worker takes the now-free flock and the probe reaps
+//!   the stale socket under it. The lock file itself is never unlinked (a
+//!   create-then-unlink lock file would reintroduce a race between an opener
+//!   and a remover); only the flock matters.
+//! - **Windows:** no lock file is needed. `CreateNamedPipeW` with
+//!   `FILE_FLAG_FIRST_PIPE_INSTANCE` is itself an atomic, process-lifetime
+//!   exclusive claim on the pipe name (the handle closes on crash → the name is
+//!   released), and there is no stale-file `unlink` step to race — which is why
+//!   the review scopes H-18 to Linux/macOS. See `lock_win32.rs`.
+//!
+//! - POSIX: take the flock, then bind `<runtimeDir>/worker.sock` with a
+//!   `UnixListener`; EADDRINUSE probes liveness, unlinks a stale socket file
+//!   and rebinds once — all under the flock.
 //! - win32: bind `\\.\pipe\valencebox-<scope16>-worker` with
 //!   `FILE_FLAG_FIRST_PIPE_INSTANCE` — the first instance wins the name, so
 //!   a second bind fails the way EADDRINUSE does. There is **no stale file**
@@ -28,6 +65,63 @@ use vb_worker::ownership::{
     Probe,
 };
 use vb_worker::qemu::Platform;
+
+/// Process-global registry of held `worker.lock` files (POSIX). The flock is
+/// taken in [`acquire_lock`] and lives here — not in a [`LockedWorker`] field —
+/// so it is held for the worker's whole lifetime even though `main.rs`
+/// destructures [`LockedWorker`] with `..` (which would drop a `File` field and
+/// release the flock). vb-workerd is one process per VM, so a small keyed list
+/// is enough (and lets tests hold several VM locks in one process). Removing an
+/// entry drops its `File`, closing the fd and releasing the flock.
+#[cfg(unix)]
+static HELD_LOCKS: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Lock the `<runtimeDir>/worker.lock` file exclusively and non-blockingly
+/// (H-18). Returns the lock-file path on success; the flock is then held for
+/// the process lifetime via [`HELD_LOCKS`]. A rival that already holds it is
+/// reported as [`LockError::AlreadyRunning`] (pid unknown to the flock layer —
+/// the pidfile guard above supplies the pid when it can). Any other flock
+/// error is uncertain and refuses (OWN-02: never steal an uncertain lock).
+#[cfg(unix)]
+fn acquire_flock(runtime_dir: &Path) -> Result<PathBuf, LockError> {
+    use fs2::FileExt as _;
+    let lock_path = runtime_dir.join("worker.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            held.push((lock_path.clone(), file));
+            Ok(lock_path)
+        }
+        // EWOULDBLOCK: another live worker holds the flock. Refuse; do not
+        // touch the socket (that is exactly the H-18 steal this lock prevents).
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(LockError::AlreadyRunning { pid: 0 })
+        }
+        Err(e) => Err(LockError::Io(e)),
+    }
+}
+
+/// Release the process-lifetime flock for `lock_path` (POSIX), if held.
+/// Idempotent and best-effort: dropping the registered `File` closes the fd and
+/// the kernel releases the flock.
+#[cfg(unix)]
+fn release_flock(lock_path: &Path) {
+    let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = held.iter().position(|(p, _)| p == lock_path) {
+        held.remove(pos);
+    }
+}
 
 /// Platform probe for pid liveness: `/proc/<pid>` on Linux. Other platforms
 /// cannot tell without libc `kill(pid, 0)` (documented gap) and report
@@ -80,6 +174,11 @@ pub struct LockedWorker {
     /// lives on the pipe thread behind `pipe`.
     #[cfg(unix)]
     pub listener: UnixListener,
+    /// POSIX: the `worker.lock` file whose exclusive flock is held for this
+    /// worker's lifetime (H-18). The flock itself lives in [`HELD_LOCKS`]; this
+    /// path is what [`LockedWorker::release`] uses to drop it.
+    #[cfg(unix)]
+    pub lock_path: PathBuf,
     /// The control address the worker bound: `<runtimeDir>/worker.sock` on
     /// POSIX, `\\.\pipe\valencebox-<scope16>-worker` on win32.
     pub sock_path: PathBuf,
@@ -93,12 +192,18 @@ pub struct LockedWorker {
 
 impl LockedWorker {
     /// §1 exit cleanup, idempotent and best-effort: unlink pidfile +
-    /// socket; on win32 there is no socket file (named pipes vanish when
-    /// the instance handle closes) so the pipe thread is just stopped.
+    /// socket, then release the `worker.lock` flock. The lock file itself is
+    /// left on disk (only the flock matters; unlinking it would race a rival's
+    /// open). On win32 there is no socket file (named pipes vanish when the
+    /// instance handle closes) so the pipe thread is just stopped.
     pub fn release(&self) {
         let _ = std::fs::remove_file(&self.pidfile_path);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.sock_path);
+        // Release the flock LAST: a rival can only take it once our socket is
+        // already gone, so it never binds while our listener still exists.
+        #[cfg(unix)]
+        release_flock(&self.lock_path);
         #[cfg(windows)]
         self.pipe.stop();
     }
@@ -170,55 +275,83 @@ pub async fn acquire_lock(
         PidfileCheck::Absent => {}
     }
 
-    // 3. bind-first with the EADDRINUSE probe/rebind loop (the lock).
+    // 2b. exclusive flock on worker.lock (H-18). This serialises the whole
+    // probe → unlink → bind sequence below across racing workers, so a loser
+    // can never unlink the winner's freshly bound socket. Held for the process
+    // lifetime (HELD_LOCKS); released in LockedWorker::release or on exit.
+    // POSIX-only: win32's FILE_FLAG_FIRST_PIPE_INSTANCE bind is already an
+    // atomic process-lifetime claim with no stale-file unlink to race.
     #[cfg(unix)]
-    let listener = bind_unix(&sock_path).await?;
-    #[cfg(windows)]
-    let pipe = crate::lock_win32::acquire_pipe_lock(&pipe_name).await?;
+    let lock_path = acquire_flock(runtime_dir)?;
 
-    // 4. socket mode 0600 (POSIX only; win32 DACL is the boundary).
+    // 3-5. bind, chmod, publish the pidfile. If any step after the flock
+    // fails, release the flock so a failed acquire never strands the lock in
+    // this process (in production the caller exits and the kernel frees it,
+    // but tests reuse the process). `cleanup_path` is a clone so the flock can
+    // still be released after `lock_path` is moved into the `LockedWorker`.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let cleanup_path = lock_path.clone();
 
-    // 5. publish the pidfile (tmp+rename, like the TS writePidFile).
-    let pidfile = PidFile {
-        pid: std::process::id(),
-        nonce: nonce.to_string(),
-        started_at: now_iso8601(),
-        protocol_version,
-    };
-    let tmp = runtime_dir.join("worker.pid.tmp");
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        f.write_all(pidfile.format().as_bytes())?;
-        f.flush()?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &pidfile_path)?;
-
-    Ok(LockedWorker {
+    let result = async {
+        // 3. bind-first with the EADDRINUSE probe/rebind loop (the lock).
         #[cfg(unix)]
-        listener,
+        let listener = bind_unix(&sock_path).await?;
+        #[cfg(windows)]
+        let pipe = crate::lock_win32::acquire_pipe_lock(&pipe_name).await?;
+
+        // 4. socket mode 0600 (POSIX only; win32 DACL is the boundary).
         #[cfg(unix)]
-        sock_path,
-        #[cfg(windows)]
-        sock_path: PathBuf::from(pipe_name),
-        pidfile_path,
-        pidfile,
-        #[cfg(windows)]
-        pipe,
-    })
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        // 5. publish the pidfile (tmp+rename, like the TS writePidFile).
+        let pidfile = PidFile {
+            pid: std::process::id(),
+            nonce: nonce.to_string(),
+            started_at: now_iso8601(),
+            protocol_version,
+        };
+        let tmp = runtime_dir.join("worker.pid.tmp");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)?;
+            f.write_all(pidfile.format().as_bytes())?;
+            f.flush()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &pidfile_path)?;
+
+        Ok::<LockedWorker, LockError>(LockedWorker {
+            #[cfg(unix)]
+            listener,
+            #[cfg(unix)]
+            lock_path,
+            #[cfg(unix)]
+            sock_path,
+            #[cfg(windows)]
+            sock_path: PathBuf::from(pipe_name),
+            pidfile_path,
+            pidfile,
+            #[cfg(windows)]
+            pipe,
+        })
+    }
+    .await;
+
+    #[cfg(unix)]
+    if result.is_err() {
+        release_flock(&cleanup_path);
+    }
+    result
 }
 
 /// POSIX bind loop (oracle `worker-main.ts:250-281` with the win32 retry

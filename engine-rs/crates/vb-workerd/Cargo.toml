@@ -20,6 +20,24 @@ description = "ValenceBox native per-VM worker: lock, refusal gates, service ass
 
 [dependencies]
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+# H-18 (docs/REVIEW-2026-12-28-pre-merge.md): the POSIX stale-socket probe +
+# unlink + bind must run under a process-held exclusive lock (flock) so two
+# workers racing after a crash cannot both reap the same stale socket and
+# launch dual QEMU against one overlay.qcow2. `flock(2)` is not in std, and
+# calling it directly needs `unsafe` — which `unsafe_code = "forbid"`
+# (workspace lint, RS-07) forbids here. `fs2` is a minimal, safe wrapper that
+# exposes exactly `File::try_lock_exclusive()` == `flock(fd, LOCK_EX|LOCK_NB)`.
+#   * pin `=0.4.3` — the last release; matches the workspace's exact-pin style
+#     (tokio `=1.55.0`). The flock wrapper is ~40 lines of stable FFI that has
+#     not changed since 2019 (flock(2) is frozen ABI), so the crate's archived
+#     status carries no correctness risk for this one primitive.
+#   * license MIT OR Apache-2.0 — permissive, compatible with the workspace.
+#   * MSRV: fs2 declares no `rust-version`; it builds on the pinned 1.93.1
+#     toolchain (verified by `cargo build`). Its only unix dep is `libc`,
+#     already vendored in Cargo.lock (vb-qemu-proc), so the footprint is one
+#     crate. `fd-lock` was rejected: 4.x exposes only a self-referential
+#     `RwLock`/guard (awkward to hold for a process lifetime) and pulls `rustix`.
+fs2 = "=0.4.3"
 vb-model = { path = "../vb-model" }
 vb-hash = { path = "../vb-hash" }
 vb-cli = { path = "../vb-cli" }
