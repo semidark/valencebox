@@ -7,6 +7,8 @@
 //! through a live fake worker (the same `worker.sock` control protocol the
 //! production worker serves).
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

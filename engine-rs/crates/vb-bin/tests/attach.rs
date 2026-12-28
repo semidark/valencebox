@@ -1,7 +1,6 @@
 //! `vb attach <id>` end-to-end: the compiled `vb` binary run as a real
 //! child process (piped stdio) against an inline fake control-plane
 //! worker.
-//!
 //! The fake worker is the same fixture shape as `vb-workerd-testkit`'s
 //! `fake_worker` module, inlined here because vb-bin does not depend on
 //! the testkit (and its manifest is out of this test's ownership): one
@@ -30,6 +29,10 @@
 //!
 //! The not-running refusal is already covered by `tests/cli.rs`
 //! (`attach_refuses_when_not_running`) and is deliberately not duplicated.
+//!
+//! Unix-socket fixture (the `worker.sock` control plane via the real
+//! `vb-rpc-io` `ControlServer`); skipped on Windows.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -351,12 +354,19 @@ fn echo_stream_handler(
 
 // ---- the e2e harness ----
 
-/// Process-scoped disposable fixture roots (same pattern as the other
-/// integration suites).
+/// Process-scoped disposable fixture roots. The directory component stays
+/// short on purpose: the fixture mirrors the product layout
+/// `<runtime_dir>/<id>/worker.sock` under `std::env::temp_dir()`, and hosted
+/// macOS runners report a ~49-char temp root (`/var/folders/<x>/<h>/T/`)
+/// while a unix socket bind rejects paths that reach `SUN_LEN` (104 on
+/// macOS). `at-<pid>-<seq>-<tag>` stays ≤ 19 chars, keeping the full socket
+/// path ≤ ~95 bytes on those runners — the pre-fix `vb-bin-attach-e2e-*`
+/// component pushed the GH macOS path to 105 bytes and failed with "path
+/// must be shorter than SUN_LEN".
 fn tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "vb-bin-attach-e2e-{}-{}-{}",
+        "at-{}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed),
         tag

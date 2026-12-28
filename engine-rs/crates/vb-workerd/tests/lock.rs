@@ -1,4 +1,8 @@
 //! §1 lock tests: real Unix sockets + pidfiles in disposable temp dirs.
+//!
+//! Unix-socket control-plane lock (worker.sock + flock); skipped on Windows
+//! (the win32 lock is a named-pipe instance, covered in vb-workerd main.rs).
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 

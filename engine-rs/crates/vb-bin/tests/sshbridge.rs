@@ -7,6 +7,8 @@
 //! via `bridge_socket_with` (the same honest deviation as the L1a test in
 //! `cli.rs`, which pins the flush-per-chunk data path).
 
+#![cfg(unix)]
+
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;

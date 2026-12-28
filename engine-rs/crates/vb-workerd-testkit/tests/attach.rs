@@ -5,6 +5,8 @@
 //! the compiled CLI against the same fixture shape) lives in
 //! `vb-bin/tests/attach.rs`.
 
+#![cfg(unix)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -6,6 +6,8 @@
 //! the serial login prompt (`LOGIN_DETECTOR` = `/login:/`), the `shutdown`
 //! mux target powering the fake off, and `die_after` recording a qemu-exit.
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;

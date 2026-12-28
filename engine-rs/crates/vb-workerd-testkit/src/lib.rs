@@ -38,6 +38,10 @@
 //! supervisor, which aborts sessions and removes the socket files.
 
 #![forbid(unsafe_code)]
+// The whole kit is a Unix-socket fixture (QMP/mux/serial chardevs + the
+// `worker.sock` control plane); on Windows it compiles to an empty crate and
+// every consumer test is gated `#[cfg(unix)]` too.
+#![cfg(unix)]
 
 pub mod fake_worker;
 mod json;

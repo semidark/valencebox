@@ -5,6 +5,8 @@
 //! `tests/cli.rs` (Fix + fake worker serving the frozen control protocol
 //! in-process).
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
