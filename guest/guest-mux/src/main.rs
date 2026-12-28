@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -44,6 +44,14 @@ mod sys {
     pub const POLLRDHUP: i16 = 0x2000;
 
     pub const SHUT_WR: c_int = 1;
+
+    // Non-blocking connect + pending-connect completion (H-34).
+    pub const SOCK_STREAM: c_int = 1;
+    pub const SOCK_NONBLOCK: c_int = 0o4000; // Linux socket() flag bits
+    pub const SOCK_CLOEXEC: c_int = 0o2000000;
+    pub const EINPROGRESS: c_int = 115;
+    pub const SOL_SOCKET: c_int = 1;
+    pub const SO_ERROR: c_int = 4;
 
     // Linux netfilter original destination (include/uapi/linux/netfilter_ipv4.h)
     pub const SOL_IP: c_int = 0;
@@ -72,6 +80,13 @@ mod sys {
     unsafe extern "C" {
         pub fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
         pub fn shutdown(fd: c_int, how: c_int) -> c_int;
+        pub fn close(fd: c_int) -> c_int;
+        pub fn socket(domain: c_int, typ: c_int, protocol: c_int) -> c_int;
+        pub fn connect(
+            sockfd: c_int,
+            addr: *const SockAddrIn,
+            addrlen: c_uint,
+        ) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn getsockopt(
@@ -382,6 +397,72 @@ impl Stream {
     }
 }
 
+/// Begin a non-blocking connect to 127.0.0.1:`port` (H-34).
+///
+/// Returns `Ok((fd, pending))`: `pending == true` means `connect(2)` returned
+/// `EINPROGRESS` and the caller must watch the fd for `POLLOUT` then read
+/// `SO_ERROR` to learn the outcome; `pending == false` means the socket is
+/// already connected. On an immediate error the fd is closed and `Err` is
+/// returned. This never blocks, so a stalled or unreachable port-forward target
+/// cannot freeze the single-threaded poll loop (proxy/share/DNS/SSH and the
+/// PING/PONG liveness traffic keep flowing).
+fn start_connect_loopback(port: u16) -> io::Result<(RawFd, bool)> {
+    // SAFETY: plain socket(2); the returned fd is validated immediately below.
+    let fd = unsafe {
+        sys::socket(
+            sys::AF_INET as std::os::raw::c_int,
+            sys::SOCK_STREAM | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let addr = sys::SockAddrIn {
+        sin_family: sys::AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+        ..Default::default()
+    };
+    // SAFETY: fd is a valid socket; addr is a correctly-sized SockAddrIn.
+    let rc = unsafe {
+        sys::connect(fd, &addr, std::mem::size_of::<sys::SockAddrIn>() as std::os::raw::c_uint)
+    };
+    if rc == 0 {
+        return Ok((fd, false));
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(sys::EINPROGRESS) {
+        return Ok((fd, true));
+    }
+    // Immediate failure (e.g. ECONNREFUSED on loopback): close and report.
+    // SAFETY: fd is the socket we just opened and are now discarding.
+    unsafe { sys::close(fd) };
+    Err(e)
+}
+
+/// Read `SO_ERROR` on a socket (0 == success). Used to finalize a pending
+/// non-blocking connect once poll() reports POLLOUT (H-34).
+fn so_error(fd: RawFd) -> i32 {
+    let mut err: std::os::raw::c_int = 0;
+    let mut len = std::mem::size_of::<std::os::raw::c_int>() as std::os::raw::c_uint;
+    // SAFETY: fd is a valid socket; err/len are valid out-params of the right size.
+    let rc = unsafe {
+        sys::getsockopt(
+            fd,
+            sys::SOL_SOCKET,
+            sys::SO_ERROR,
+            (&mut err as *mut std::os::raw::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        // getsockopt itself failed — report its errno as a connect error.
+        return io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+    }
+    err
+}
+
 fn main() {
     let code = run();
     std::process::exit(code);
@@ -515,6 +596,9 @@ fn run() -> i32 {
     // Guest streams use even ids.
     let mut next_id: u32 = 2;
     let mut streams: HashMap<u32, Stream> = HashMap::new();
+    // H-34: stream id → fd of an in-flight non-blocking connect. Finalized on
+    // POLLOUT via SO_ERROR; never blocks the poll loop.
+    let mut pending: HashMap<u32, RawFd> = HashMap::new();
     // Listener fd → mux target opened on accept.
     let mut relay_targets: HashMap<RawFd, &'static str> = HashMap::new();
     relay_targets.insert(proxy_listener.as_raw_fd(), "proxy");
@@ -576,6 +660,14 @@ fn run() -> i32 {
             poll_stream_ids.push(*id);
         }
 
+        // H-34: watch in-flight connects for POLLOUT (connect completion).
+        let pending_poll_base = pollfds.len();
+        let mut poll_pending: Vec<(u32, RawFd)> = Vec::with_capacity(pending.len());
+        for (id, fd) in pending.iter() {
+            pollfds.push(sys::PollFd { fd: *fd, events: sys::POLLOUT, revents: 0 });
+            poll_pending.push((*id, *fd));
+        }
+
         // Bounded timeout: virtio_console's poll can miss wakeups after idle
         // 0-byte reads (the benchmark reader uses the same 100ms-capped wait),
         // so never sleep indefinitely on the mux fd.
@@ -626,7 +718,7 @@ fn run() -> i32 {
         }
         if !in_buf.is_empty() {
             let mut saw_pong = false;
-            if let Err(e) = process_inbound(&mut in_buf, &mut streams, &mut out, &mut saw_pong) {
+            if let Err(e) = process_inbound(&mut in_buf, &mut streams, &mut pending, &mut out, &mut saw_pong) {
                 eprintln!("valencebox-mux: {e} — exiting");
                 return 1;
             }
@@ -870,6 +962,56 @@ fn run() -> i32 {
         for id in dead {
             streams.remove(&id);
         }
+
+        // ---- H-34: finalize in-flight non-blocking connects ----
+        // A pending fd becomes writable when the connect completes (success or
+        // failure); SO_ERROR distinguishes them. Runs after the mux/stream
+        // handling so a stalled target never delays PING/PONG or other traffic.
+        for (i, (id, fd)) in poll_pending.iter().enumerate() {
+            let re = pollfds[pending_poll_base + i].revents;
+            if re == 0 {
+                continue;
+            }
+            // Take ownership so exactly one path closes/adopts the fd.
+            if pending.remove(id).is_none() {
+                continue; // RESET arrived this cycle and already closed it.
+            }
+            let err = so_error(*fd);
+            if err == 0 && re & sys::POLLOUT != 0 {
+                // Connected: adopt the fd into a Stream and ack the host.
+                let sock = unsafe { TcpStream::from_raw_fd(*fd) };
+                let _ = sock.set_nodelay(true);
+                out.push_frame(MT_OPEN_OK, *id, &[]);
+                streams.insert(
+                    *id,
+                    Stream {
+                        sock,
+                        out_buf: Vec::new(),
+                        credit: MUX_WINDOW,
+                        unacked: 0,
+                        received: 0,
+                        awaiting_ok: false,
+                        fin_from_host: false,
+                        fin_sent: false,
+                    },
+                );
+            } else {
+                let reason = if err != 0 {
+                    io::Error::from_raw_os_error(err).to_string()
+                } else {
+                    format!("connect poll event {re:#x}")
+                };
+                out.push_frame(MT_OPEN_FAIL, *id, format!("connect failed: {reason}").as_bytes());
+                // SAFETY: fd is the pending socket we just decided to discard.
+                unsafe { sys::close(*fd) };
+            }
+        }
+        if !out.is_empty() {
+            if let Err(e) = out.flush(mux_fd) {
+                eprintln!("valencebox-mux: mux write failed: {e} — exiting");
+                return 1;
+            }
+        }
     }
 }
 
@@ -877,6 +1019,7 @@ fn run() -> i32 {
 fn process_inbound(
     in_buf: &mut Vec<u8>,
     streams: &mut HashMap<u32, Stream>,
+    pending: &mut HashMap<u32, RawFd>,
     out: &mut OutQueue,
     saw_pong: &mut bool,
 ) -> Result<(), String> {
@@ -899,7 +1042,7 @@ fn process_inbound(
         match typ {
             MT_OPEN => {
                 let target = String::from_utf8_lossy(&payload).to_string();
-                handle_host_open(&target, id, streams, out);
+                handle_host_open(&target, id, streams, pending, out);
             }
             MT_OPEN_OK => {
                 if let Some(s) = streams.get_mut(&id) {
@@ -947,6 +1090,12 @@ fn process_inbound(
             }
             MT_RESET => {
                 streams.remove(&id);
+                // H-34: a RESET for a stream still mid-connect closes its
+                // in-flight socket so the fd is not orphaned in the table.
+                if let Some(fd) = pending.remove(&id) {
+                    // SAFETY: fd is the pending socket the host just abandoned.
+                    unsafe { sys::close(fd) };
+                }
             }
             MT_CREDIT => {
                 if payload.len() >= 4 {
@@ -971,6 +1120,7 @@ fn handle_host_open(
     target: &str,
     id: u32,
     streams: &mut HashMap<u32, Stream>,
+    pending: &mut HashMap<u32, RawFd>,
     out: &mut OutQueue,
 ) {
     // Control target: the host asks the guest to shut down gracefully. This is
@@ -993,34 +1143,35 @@ fn handle_host_open(
         out.push_frame(MT_OPEN_FAIL, id, format!("bad port in '{target}'").as_bytes());
         return;
     };
-    let sock = match TcpStream::connect(("127.0.0.1", port)) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            // Non-blocking listener? Not expected — treat as failure.
-            out.push_frame(MT_OPEN_FAIL, id, b"connect would block");
-            return;
+    // H-34: never block the poll loop on connect(2). Start the connect
+    // non-blocking; if it is still in flight, register the fd in the pending
+    // table and finalize it on POLLOUT/SO_ERROR in the main loop.
+    match start_connect_loopback(port) {
+        Ok((fd, false)) => {
+            let sock = unsafe { TcpStream::from_raw_fd(fd) };
+            let _ = sock.set_nodelay(true);
+            out.push_frame(MT_OPEN_OK, id, &[]);
+            streams.insert(
+                id,
+                Stream {
+                    sock,
+                    out_buf: Vec::new(),
+                    credit: MUX_WINDOW,
+                    unacked: 0,
+                    received: 0,
+                    awaiting_ok: false,
+                    fin_from_host: false,
+                    fin_sent: false,
+                },
+            );
+        }
+        Ok((fd, true)) => {
+            pending.insert(id, fd);
         }
         Err(e) => {
             out.push_frame(MT_OPEN_FAIL, id, format!("connect failed: {e}").as_bytes());
-            return;
         }
-    };
-    let _ = sock.set_nonblocking(true);
-    let _ = sock.set_nodelay(true);
-    out.push_frame(MT_OPEN_OK, id, &[]);
-    streams.insert(
-        id,
-        Stream {
-            sock,
-            out_buf: Vec::new(),
-            credit: MUX_WINDOW,
-            unacked: 0,
-            received: 0,
-            awaiting_ok: false,
-            fin_from_host: false,
-            fin_sent: false,
-        },
-    );
+    }
 }
 
 /// Grant credit back for bytes actually written into the destination socket,
@@ -1216,5 +1367,61 @@ mod tests {
         assert_eq!(&resp_aaaa[0..2], &[0x56, 0x78]);
         assert_eq!(resp_aaaa[3] & 0x0f, 0); // RCODE=0 (NOERROR)
         assert_eq!(u16::from_be_bytes([resp_aaaa[6], resp_aaaa[7]]), 0); // ANCOUNT=0
+    }
+
+    // ---- H-34: non-blocking connect regression tests ----
+
+    /// A connect to a live listener must complete without blocking the caller:
+    /// `start_connect_loopback` returns immediately (pending or done), and the
+    /// outcome is finalized via `so_error` after poll reports POLLOUT.
+    #[test]
+    fn start_connect_to_listener_completes_without_blocking() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let t0 = Instant::now();
+        let (fd, pending) = start_connect_loopback(port).expect("connect start");
+        // The call itself must never block (no SYN round-trip wait).
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+
+        if pending {
+            // Wait for POLLOUT, then read SO_ERROR — exactly the main loop path.
+            let mut pfd = sys::PollFd { fd, events: sys::POLLOUT, revents: 0 };
+            let n = unsafe { sys::poll(&mut pfd, 1, 1000) };
+            assert!(n > 0 && pfd.revents & sys::POLLOUT != 0, "connect never became writable");
+        }
+        assert_eq!(so_error(fd), 0, "SO_ERROR must be 0 for a successful connect");
+        // Drain the accepted side so the listener backlog is released.
+        let _ = listener.accept();
+        // SAFETY: fd is the socket we opened in this test and are discarding.
+        unsafe { sys::close(fd) };
+    }
+
+    /// A connect to a non-listening port must fail fast (ECONNREFUSED on
+    /// loopback) rather than stall the single-threaded poll loop. This is the
+    /// regression guard for the H-34 freeze: the old blocking `TcpStream::connect`
+    /// held the loop (and PING/PONG) hostage to the target's behavior.
+    #[test]
+    fn start_connect_to_closed_port_fails_fast_not_blocking() {
+        // Grab an ephemeral port then release it so nothing is listening.
+        let port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            l.local_addr().unwrap().port()
+        }; // dropped: port now closed
+
+        let t0 = Instant::now();
+        let res = start_connect_loopback(port);
+        let elapsed = t0.elapsed();
+        // Immediate ECONNREFUSED is the expected loopback path; an EINPROGRESS
+        // result must still surface a refusal via SO_ERROR, never a hang.
+        if let Ok((fd, pending)) = res {
+            if pending {
+                let mut pfd = sys::PollFd { fd, events: sys::POLLOUT, revents: 0 };
+                unsafe { sys::poll(&mut pfd, 1, 1000) };
+            }
+            assert_ne!(so_error(fd), 0, "closed port must report a connect error");
+            unsafe { sys::close(fd) };
+        }
+        assert!(elapsed < std::time::Duration::from_millis(500));
     }
 }
