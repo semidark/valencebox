@@ -1039,6 +1039,17 @@ mod tests {
             stream.read(&mut buf),
             Err(TransportError::NoResponse { .. })
         ));
+        // The first read above expired on the injected 80 ms budget and
+        // sent `CancelRead`. The retry must not inherit that tight budget:
+        // the pump gives the chunk to whichever read is parked when the
+        // frame drains, so the only thing under test is the CancelRead v.s.
+        // retry ordering, not the budget itself. With the 80 ms budget
+        // preserved for the retry, the payload (sent at park + 50 ms) left
+        // ~30 ms of scheduling slack against the pump — a loaded macOS
+        // runner lost that race and the retry expired to NoResponse before
+        // the chunk was dispatched (hosted CI flake). A generous retry
+        // budget makes the CancelRead ordering the decisive factor.
+        stream.set_read_deadline(Some(Duration::from_secs(5)));
         // Retry (as the RPC layer would after a deadline): the cancelled
         // parked read must not consume the next chunk.
         let sid = stream.id;
