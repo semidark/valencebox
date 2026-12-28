@@ -115,6 +115,7 @@ fn body_framing(fq: &ForwardReq<'_>, cfg: &ProxyConfig) -> Result<BodyFraming, F
 /// the response was relayed to the client queue (which the caller's write
 /// pump drains). Errors carry the status the client must see
 /// ([`ForwardError`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_plain<R>(
     service: &Mutex<EgressProxyService>,
     id: u64,
@@ -346,6 +347,7 @@ async fn write_pending_frame(
 /// chunked upstream (the guest's declared `Content-Length` describes the
 /// placeholder form, so it cannot be reused; chunked guest framing is
 /// de-framed incrementally). Mirrors the MITM driver's body pipeline.
+#[allow(clippy::too_many_arguments)]
 async fn send_rewritten_body<R: AsyncRead + Unpin>(
     service: &Mutex<EgressProxyService>,
     id: u64,
