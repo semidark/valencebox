@@ -56,6 +56,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -97,6 +99,11 @@ struct Shared {
     /// the wire layer serves any backend without becoming generic.
     fs: Arc<std::sync::Mutex<ShareFs<Box<dyn ShareStore + Send>>>>,
     idle_timeout: Duration,
+    /// H-33 regression observability (test-only): the accept loop publishes
+    /// its live `JoinSet` length here so a test can prove completed
+    /// connection tasks are reaped during the run, not only at shutdown.
+    #[cfg(test)]
+    tasks_gauge: Arc<AtomicUsize>,
 }
 
 /// The share HTTP server configuration + builder.
@@ -174,6 +181,8 @@ impl ShareHttp {
             config: self.config,
             fs: Arc::new(std::sync::Mutex::new(ShareFs::new(self.store))),
             idle_timeout: self.idle_timeout,
+            #[cfg(test)]
+            tasks_gauge: Arc::new(AtomicUsize::new(0)),
         });
         let join = tokio::spawn(run_listener(
             shared,
@@ -324,6 +333,8 @@ async fn run_listener(
                     let _permit = permit;
                     serve_connection(conn, stream, handle).await;
                 });
+                #[cfg(test)]
+                shared.tasks_gauge.store(tasks.len(), Ordering::SeqCst);
             }
             _ = shutdown.wait() => break,
         }
@@ -549,5 +560,58 @@ fn handle_request(shared: &Shared, req: &ParsedRequest, mode: ConnMode) -> Respo
             }
         }
         PolicyOutcome::Refused(err) => response::from_share_error(&err, mode),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H-33 regression: completed connection tasks must be reaped by the
+    /// accept loop while it runs, not only after shutdown. Pre-fix the
+    /// `JoinSet` accumulated every finished task (unbounded leak on a
+    /// long-lived share server); the gauge publishes `tasks.len()` so the
+    /// drain is observable. Red pre-fix: the gauge stays at the number of
+    /// served connections; green post-fix: it returns to 0.
+    #[tokio::test]
+    async fn accept_loop_reaps_completed_connection_tasks() {
+        let token = vb_share::config::ShareToken::parse("0123456789abcdef0123456789abcdef")
+            .expect("fixture token");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::new(Shared {
+            config: ShareConfig::new(0, token),
+            fs: Arc::new(std::sync::Mutex::new(ShareFs::new(Box::new(MemStore::new())))),
+            idle_timeout: Duration::from_secs(30),
+            tasks_gauge: Arc::clone(&gauge),
+        });
+        let shutdown = ShutdownHandle::new();
+        let loop_handle =
+            tokio::spawn(run_listener(Arc::clone(&shared), listener, shutdown.clone(), 64));
+
+        // 24 short-lived connections, each fully served and closed by the
+        // server (`Connection: close`).
+        for _ in 0..24 {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write");
+            let mut sink = [0u8; 128];
+            let _ = stream.read(&mut sink).await;
+        }
+
+        // Every connection task has finished (each socket was closed by the
+        // server); the accept loop must drain the finished ones: the gauge
+        // returns to 0 within a bounded time.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while gauge.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let leaked = gauge.load(Ordering::SeqCst);
+        shutdown.trigger();
+        let _ = loop_handle.await;
+        assert_eq!(leaked, 0, "completed connection tasks must be reaped in the accept loop");
     }
 }
