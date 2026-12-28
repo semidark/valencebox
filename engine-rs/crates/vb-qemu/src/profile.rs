@@ -7,6 +7,14 @@
 //! lives in the caller; nothing here touches the filesystem or spawns a
 //! process). The single invariant of the TS oracle is preserved verbatim:
 //! `tcg,thread=multi` is always appended **last** in the candidate list.
+//!
+//! C-18: the Windows WHPX probe now exists caller-side (the worker's
+//! `detect_hw_accel` ports the oracle's `checkWhpx` — staged QEMU +
+//! `-accel whpx -incoming defer`, parked at timeout = available), so a
+//! Windows host with the Windows Hypervisor Platform enabled resolves
+//! `Some(Accel::Whpx)` instead of being silently forced to TCG; a forced
+//! `"whpx"` config commits exactly when the probe detected it (this crate's
+//! `resolve_accels` rule, unchanged and golden-tested).
 
 use crate::alloc::vec;
 use crate::alloc::vec::Vec;

@@ -547,12 +547,16 @@ fn current_uid(home: &Path) -> Option<u32> {
     }
 }
 
-/// Hardware accelerator detection (oracle `detectAccelerators`): Linux
-/// probes `/dev/kvm` read+write; macOS assumes HVF; Windows WHPX is a
-/// documented gap (no probe without platform APIs).
-fn detect_hw_accel() -> Option<Accel> {
+/// Hardware accelerator detection (oracle `QemuProcess.checkAccel` +
+/// `checkWhpx`): Linux probes `/dev/kvm` read+write; macOS assumes HVF;
+/// Windows probes the staged QEMU binary itself (C-18 — oracle parity
+/// [`whpx_probe`]: `-accel whpx` + `-incoming defer`, parked at timeout =
+/// available). WHPX is x86-64-only (oracle rule), so aarch64 guests keep the
+/// TCG fallback; exotic-OS fallback is `None` (TCG).
+fn detect_hw_accel(qemu_arch: Arch, qemu_binary: &Path, firmware_dir: &Path) -> Option<Accel> {
     #[cfg(target_os = "linux")]
     {
+        let _ = (qemu_arch, qemu_binary, firmware_dir);
         std::fs::File::options()
             .read(true)
             .write(true)
@@ -562,11 +566,81 @@ fn detect_hw_accel() -> Option<Accel> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = (qemu_arch, qemu_binary, firmware_dir);
         Some(Accel::Hvf)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     {
+        // Oracle rule (qemu.ts checkAccel, win32 branch): WHPX is x86_64-only.
+        if !matches!(qemu_arch, Arch::X86_64) {
+            return None;
+        }
+        whpx_probe(qemu_binary, firmware_dir)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (qemu_arch, qemu_binary, firmware_dir);
         None
+    }
+}
+
+/// Oracle parity `QemuProcess.checkWhpx` (`sandbox/src/core/qemu.ts`, C-18):
+/// probe WHPX availability by briefly starting the staged QEMU with
+/// `-accel whpx` and `-incoming defer`. Do NOT probe with `-machine none`:
+/// the x86 target aborts on the X86_MACHINE cast (fail-fast, ~320-390 ms)
+/// without ever initializing the accelerator, so "still alive at N ms" there
+/// just measures process startup. A real machine held in prelaunch
+/// initializes the accelerator during machine creation: working WHPX parks
+/// QEMU indefinitely (only the timeout ends it — that IS the availability
+/// signal), while an unavailable accelerator exits non-zero in ~150 ms. The
+/// oracle's 1500 ms budget applies; stdio is nulled (the oracle's
+/// `windowsHide` equivalent — a detached worker has no console anyway).
+/// Spawn failure or fast exit → `None`: the TCG fallback candidate list takes
+/// over (oracle hint: "enable Windows Hypervisor Platform (Windows Features)
+/// or use -accel tcg").
+#[cfg(windows)]
+fn whpx_probe(qemu_binary: &Path, firmware_dir: &Path) -> Option<Accel> {
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+    const POLL_STEP: Duration = Duration::from_millis(25);
+    let fw_dir = firmware_dir.display().to_string();
+    let mut child = std::process::Command::new(qemu_binary)
+        .args([
+            "-accel",
+            "whpx",
+            "-machine",
+            "pc",
+            "-m",
+            "512",
+            "-display",
+            "none",
+            "-nodefaults",
+            "-L",
+            fw_dir.as_str(),
+            "-incoming",
+            "defer",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Bounded wait (std-only: the oracle's spawnSync blocks equivalently; no
+    // tokio `process` feature needed for a once-per-startup probe).
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    // Still parked: WHPX initialized. Reap and report.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(Accel::Whpx);
+                }
+                std::thread::sleep(POLL_STEP);
+            }
+            // Exited before the timeout: the accelerator refused the VM.
+            Ok(Some(_)) => return None,
+            Err(_) => return None,
+        }
     }
 }
 
@@ -814,7 +888,10 @@ async fn prepare(
         .get("accel")
         .and_then(Value::as_str)
         .or_else(|| host_cfg.get("accel").and_then(Value::as_str));
-    let accels = ProcessEnv::resolved_accels(accel_cfg, detect_hw_accel());
+    let accels = ProcessEnv::resolved_accels(
+        accel_cfg,
+        detect_hw_accel(qemu_arch, &binary, &firmware_dir),
+    );
     let machine = machine_for_resolved(qemu_arch, &accels);
     let seed_image = vm_dir.join("seed.img").exists().then(|| vm_dir.join("seed.img").display().to_string());
     let base_image = paths.bases_dir().join(&meta.base_hash).join("root.qcow2").display().to_string();
@@ -1161,5 +1238,37 @@ mod tests {
             "protocol: \"udp\" port forwards are not supported: strict network \
              containment has no UDP path (guestPort 22). Remove the rule."
         );
+    }
+
+    // C-18 regression (windows-gated): the WHPX probe fails closed — an
+    // unspawnable staged binary yields None and every accel path degrades to
+    // the TCG fallback; with Whpx detected (a real probe on a WHPX host),
+    // the forced "whpx" config commits and "auto" leads with it. Pre-fix
+    // detect_hw_accel() always returned None on Windows, so every Windows VM
+    // was silently forced to TCG even with "accel": "whpx".
+    #[cfg(windows)]
+    #[test]
+    fn c18_whpx_probe_and_resolution_contract() {
+        use vb_qemu::profile::{resolve_accels, Accel, Arch};
+        let missing = std::path::Path::new(r"C:\vb-c18-probe-missing\qemu-system-x86_64.exe");
+        let fw = std::path::Path::new(r"C:\vb-c18-probe-missing");
+        // Probe fail-closed: spawn failure → None (both guest arches — the
+        // aarch64 branch never even reaches the probe: WHPX is x86-64-only).
+        assert_eq!(super::detect_hw_accel(Arch::X86_64, missing, fw), None);
+        assert_eq!(super::detect_hw_accel(Arch::Aarch64, missing, fw), None);
+        // Consumer contract with Whpx detected (what a real probe returns on
+        // a WHPX host): forced "whpx" commits, "auto" leads with it, TCG last.
+        let detected = Some(Accel::Whpx);
+        assert_eq!(
+            resolve_accels(Some("whpx"), detected),
+            vec![Accel::Whpx, Accel::TcgThreaded]
+        );
+        assert_eq!(
+            resolve_accels(None, detected),
+            vec![Accel::Whpx, Accel::TcgThreaded]
+        );
+        // Without detection (probe None): every path degrades to the fallback.
+        assert_eq!(resolve_accels(Some("whpx"), None), vec![Accel::TcgThreaded]);
+        assert_eq!(resolve_accels(None, None), vec![Accel::TcgThreaded]);
     }
 }
