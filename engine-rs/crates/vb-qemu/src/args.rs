@@ -143,10 +143,24 @@ impl Default for QemuOptions {
     }
 }
 
+/// QEMU option-value escaping (H-19). Inside a comma-separated QEMU option
+/// value (`-blockdev`, `-fw_cfg`, `-chardev`, `-qmp`, `-serial`, …) a literal
+/// `,` must be **doubled** (`,,`) so the option parser treats it as one
+/// comma in the value instead of a key/value separator. Every interpolated
+/// *path* is run through this before being spliced into an option string, so
+/// a workspace/image path containing `,` cannot break the launch or inject
+/// extra options. Plain argv values that QEMU takes verbatim (`-kernel`,
+/// `-initrd`, `-L`, `-append`, `-machine`) are NOT option-parsed and are
+/// therefore left untouched.
+pub fn escape_option_value(value: &str) -> String {
+    value.replace(',', ",,")
+}
+
 /// fw_cfg entry value: `name=<opt/org.valencebox.*>,file=<path>` (TS pushes
-/// `-fw_cfg` followed by this string).
+/// `-fw_cfg` followed by this string). The `file` path is comma-escaped
+/// (H-19): fw_cfg values are comma-separated option strings.
 pub fn fw_cfg_entry(name: &str, file: &str) -> String {
-    format!("name={name},file={file}")
+    format!("name={name},file={}", escape_option_value(file))
 }
 
 /// Kernel cmdline assembly, mirroring the TS `-append` block:
@@ -267,7 +281,8 @@ pub fn build_qemu_args(
             // Explicit read-only base node under the writable overlay.
             args.push("-blockdev".into());
             args.push(format!(
-                "driver=file,node-name=vb-root-base,filename={base},read-only=on"
+                "driver=file,node-name=vb-root-base,filename={},read-only=on",
+                escape_option_value(base)
             ));
             args.push("-blockdev".into());
             args.push(
@@ -275,7 +290,10 @@ pub fn build_qemu_args(
             );
         }
         args.push("-blockdev".into());
-        args.push(format!("driver=file,node-name=vb-root-ovl,filename={root}"));
+        args.push(format!(
+            "driver=file,node-name=vb-root-ovl,filename={}",
+            escape_option_value(&root)
+        ));
         args.push("-blockdev".into());
         if opts.base_image.is_some() {
             args.push(
@@ -294,7 +312,10 @@ pub fn build_qemu_args(
         .or_else(|| profile.workspace_image.clone());
     if let Some(ws) = ws_img {
         args.push("-blockdev".into());
-        args.push(format!("driver=file,node-name=vb-ws-file,filename={ws}"));
+        args.push(format!(
+            "driver=file,node-name=vb-ws-file,filename={}",
+            escape_option_value(&ws)
+        ));
         args.push("-blockdev".into());
         args.push("driver=qcow2,node-name=vb-ws,file=vb-ws-file".into());
         args.push("-device".into());
@@ -305,7 +326,8 @@ pub fn build_qemu_args(
     if let Some(seed) = &opts.seed_image {
         args.push("-blockdev".into());
         args.push(format!(
-            "driver=file,node-name=vb-seed-file,filename={seed},read-only=on"
+            "driver=file,node-name=vb-seed-file,filename={},read-only=on",
+            escape_option_value(seed)
         ));
         args.push("-blockdev".into());
         args.push(
@@ -420,7 +442,9 @@ impl ProcessEnv {
         if let (Some(log), Transport::Unix { path }) = (&self.serial_logfile, &self.serial) {
             args.push("-chardev".into());
             args.push(format!(
-                "socket,id=serial0,path={path},server,nowait,logfile={log}"
+                "socket,id=serial0,path={},server,nowait,logfile={}",
+                escape_option_value(path),
+                escape_option_value(log)
             ));
             args.push("-serial".into());
             args.push("chardev:serial0".into());
