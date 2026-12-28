@@ -45,6 +45,14 @@ mod sys {
 
     pub const SHUT_WR: c_int = 1;
 
+    // Non-blocking connect + pending-connect completion (H-34).
+    pub const SOCK_STREAM: c_int = 1;
+    pub const SOCK_NONBLOCK: c_int = 0o4000; // Linux socket() flag bits
+    pub const SOCK_CLOEXEC: c_int = 0o2000000;
+    pub const EINPROGRESS: c_int = 115;
+    pub const SOL_SOCKET: c_int = 1;
+    pub const SO_ERROR: c_int = 4;
+
     // Linux netfilter original destination (include/uapi/linux/netfilter_ipv4.h)
     pub const SOL_IP: c_int = 0;
     pub const SO_ORIGINAL_DST: c_int = 80;
@@ -72,6 +80,15 @@ mod sys {
     unsafe extern "C" {
         pub fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
         pub fn shutdown(fd: c_int, how: c_int) -> c_int;
+        pub fn close(fd: c_int) -> c_int;
+        pub fn socket(domain: c_int, typ: c_int, protocol: c_int) -> c_int;
+        pub fn connect(
+            sockfd: c_int,
+            addr: *const SockAddrIn,
+            addrlen: c_uint,
+        ) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn getsockopt(
             sockfd: c_int,
             level: c_int,
@@ -320,20 +337,29 @@ impl OutQueue {
     }
 }
 
-/// write(2) on a raw fd (needed for the mux File fd mid-loop).
+/// write(2) on a raw fd (needed for the mux File fd mid-loop). Direct syscall
+/// so no `File` wrapper is constructed and dropped around the borrowed fd —
+/// the previous `ManuallyDrop<File>` + `mem::forget` dance tripped
+/// `clippy::forget_non_drop` (H-40) and was never actually needed.
 unsafe fn unsafe_write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
-    let f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let r = (&*f).write(buf);
-    std::mem::forget(f);
-    r
+    // SAFETY: fd is a valid open descriptor for the call; buf is a valid slice.
+    let n = unsafe { sys::write(fd, buf.as_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
 }
 
 /// read(2) on a raw fd.
 unsafe fn unsafe_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    let f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let r = (&*f).read(buf);
-    std::mem::forget(f);
-    r
+    // SAFETY: fd is a valid open descriptor for the call; buf is a valid slice.
+    let n = unsafe { sys::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
 }
 
 /// Holds the mux transport alive for the process lifetime (fd stays valid).
@@ -369,6 +395,72 @@ impl Stream {
             sys::shutdown(self.sock.as_raw_fd(), sys::SHUT_WR);
         }
     }
+}
+
+/// Begin a non-blocking connect to 127.0.0.1:`port` (H-34).
+///
+/// Returns `Ok((fd, pending))`: `pending == true` means `connect(2)` returned
+/// `EINPROGRESS` and the caller must watch the fd for `POLLOUT` then read
+/// `SO_ERROR` to learn the outcome; `pending == false` means the socket is
+/// already connected. On an immediate error the fd is closed and `Err` is
+/// returned. This never blocks, so a stalled or unreachable port-forward target
+/// cannot freeze the single-threaded poll loop (proxy/share/DNS/SSH and the
+/// PING/PONG liveness traffic keep flowing).
+fn start_connect_loopback(port: u16) -> io::Result<(RawFd, bool)> {
+    // SAFETY: plain socket(2); the returned fd is validated immediately below.
+    let fd = unsafe {
+        sys::socket(
+            sys::AF_INET as std::os::raw::c_int,
+            sys::SOCK_STREAM | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let addr = sys::SockAddrIn {
+        sin_family: sys::AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+        ..Default::default()
+    };
+    // SAFETY: fd is a valid socket; addr is a correctly-sized SockAddrIn.
+    let rc = unsafe {
+        sys::connect(fd, &addr, std::mem::size_of::<sys::SockAddrIn>() as std::os::raw::c_uint)
+    };
+    if rc == 0 {
+        return Ok((fd, false));
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(sys::EINPROGRESS) {
+        return Ok((fd, true));
+    }
+    // Immediate failure (e.g. ECONNREFUSED on loopback): close and report.
+    // SAFETY: fd is the socket we just opened and are now discarding.
+    unsafe { sys::close(fd) };
+    Err(e)
+}
+
+/// Read `SO_ERROR` on a socket (0 == success). Used to finalize a pending
+/// non-blocking connect once poll() reports POLLOUT (H-34).
+fn so_error(fd: RawFd) -> i32 {
+    let mut err: std::os::raw::c_int = 0;
+    let mut len = std::mem::size_of::<std::os::raw::c_int>() as std::os::raw::c_uint;
+    // SAFETY: fd is a valid socket; err/len are valid out-params of the right size.
+    let rc = unsafe {
+        sys::getsockopt(
+            fd,
+            sys::SOL_SOCKET,
+            sys::SO_ERROR,
+            (&mut err as *mut std::os::raw::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        // getsockopt itself failed — report its errno as a connect error.
+        return io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+    }
+    err
 }
 
 fn main() {
@@ -504,6 +596,9 @@ fn run() -> i32 {
     // Guest streams use even ids.
     let mut next_id: u32 = 2;
     let mut streams: HashMap<u32, Stream> = HashMap::new();
+    // H-34: stream id → fd of an in-flight non-blocking connect. Finalized on
+    // POLLOUT via SO_ERROR; never blocks the poll loop.
+    let mut pending: HashMap<u32, RawFd> = HashMap::new();
     // Listener fd → mux target opened on accept.
     let mut relay_targets: HashMap<RawFd, &'static str> = HashMap::new();
     relay_targets.insert(proxy_listener.as_raw_fd(), "proxy");
@@ -565,6 +660,14 @@ fn run() -> i32 {
             poll_stream_ids.push(*id);
         }
 
+        // H-34: watch in-flight connects for POLLOUT (connect completion).
+        let pending_poll_base = pollfds.len();
+        let mut poll_pending: Vec<(u32, RawFd)> = Vec::with_capacity(pending.len());
+        for (id, fd) in pending.iter() {
+            pollfds.push(sys::PollFd { fd: *fd, events: sys::POLLOUT, revents: 0 });
+            poll_pending.push((*id, *fd));
+        }
+
         // Bounded timeout: virtio_console's poll can miss wakeups after idle
         // 0-byte reads (the benchmark reader uses the same 100ms-capped wait),
         // so never sleep indefinitely on the mux fd.
@@ -615,7 +718,7 @@ fn run() -> i32 {
         }
         if !in_buf.is_empty() {
             let mut saw_pong = false;
-            if let Err(e) = process_inbound(&mut in_buf, &mut streams, &mut out, &mut saw_pong) {
+            if let Err(e) = process_inbound(&mut in_buf, &mut streams, &mut pending, &mut out, &mut saw_pong) {
                 eprintln!("valencebox-mux: {e} — exiting");
                 return 1;
             }
@@ -859,6 +962,56 @@ fn run() -> i32 {
         for id in dead {
             streams.remove(&id);
         }
+
+        // ---- H-34: finalize in-flight non-blocking connects ----
+        // A pending fd becomes writable when the connect completes (success or
+        // failure); SO_ERROR distinguishes them. Runs after the mux/stream
+        // handling so a stalled target never delays PING/PONG or other traffic.
+        for (i, (id, fd)) in poll_pending.iter().enumerate() {
+            let re = pollfds[pending_poll_base + i].revents;
+            if re == 0 {
+                continue;
+            }
+            // Take ownership so exactly one path closes/adopts the fd.
+            if pending.remove(id).is_none() {
+                continue; // RESET arrived this cycle and already closed it.
+            }
+            let err = so_error(*fd);
+            if err == 0 && re & sys::POLLOUT != 0 {
+                // Connected: adopt the fd into a Stream and ack the host.
+                let sock = unsafe { TcpStream::from_raw_fd(*fd) };
+                let _ = sock.set_nodelay(true);
+                out.push_frame(MT_OPEN_OK, *id, &[]);
+                streams.insert(
+                    *id,
+                    Stream {
+                        sock,
+                        out_buf: Vec::new(),
+                        credit: MUX_WINDOW,
+                        unacked: 0,
+                        received: 0,
+                        awaiting_ok: false,
+                        fin_from_host: false,
+                        fin_sent: false,
+                    },
+                );
+            } else {
+                let reason = if err != 0 {
+                    io::Error::from_raw_os_error(err).to_string()
+                } else {
+                    format!("connect poll event {re:#x}")
+                };
+                out.push_frame(MT_OPEN_FAIL, *id, format!("connect failed: {reason}").as_bytes());
+                // SAFETY: fd is the pending socket we just decided to discard.
+                unsafe { sys::close(*fd) };
+            }
+        }
+        if !out.is_empty() {
+            if let Err(e) = out.flush(mux_fd) {
+                eprintln!("valencebox-mux: mux write failed: {e} — exiting");
+                return 1;
+            }
+        }
     }
 }
 
@@ -866,29 +1019,36 @@ fn run() -> i32 {
 fn process_inbound(
     in_buf: &mut Vec<u8>,
     streams: &mut HashMap<u32, Stream>,
+    pending: &mut HashMap<u32, RawFd>,
     out: &mut OutQueue,
     saw_pong: &mut bool,
 ) -> Result<(), String> {
+    // M-30: advance a cursor over in_buf and compact ONCE at the end instead of
+    // draining the front on every frame. Per-frame `drain(..n)` is O(remaining),
+    // making a burst of N frames O(N^2); a single trailing drain is amortized.
+    let mut pos: usize = 0;
     loop {
-        if in_buf.len() < FRAME_HEADER_SIZE {
-            return Ok(());
+        if in_buf.len() - pos < FRAME_HEADER_SIZE {
+            break;
         }
-        let len = u32::from_be_bytes([in_buf[0], in_buf[1], in_buf[2], in_buf[3]]) as usize;
-        let typ = in_buf[4];
-        let id = u32::from_be_bytes([in_buf[5], in_buf[6], in_buf[7], in_buf[8]]);
+        let hdr = &in_buf[pos..pos + FRAME_HEADER_SIZE];
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let typ = hdr[4];
+        let id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]);
         if len > MAX_FRAME_PAYLOAD {
+            in_buf.drain(..pos);
             return Err(format!("mux frame too large: {len}"));
         }
-        if in_buf.len() < FRAME_HEADER_SIZE + len {
-            return Ok(());
+        if in_buf.len() - pos < FRAME_HEADER_SIZE + len {
+            break; // incomplete tail frame — wait for more bytes
         }
-        let payload = in_buf[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + len].to_vec();
-        in_buf.drain(..FRAME_HEADER_SIZE + len);
+        let payload = in_buf[pos + FRAME_HEADER_SIZE..pos + FRAME_HEADER_SIZE + len].to_vec();
+        pos += FRAME_HEADER_SIZE + len;
 
         match typ {
             MT_OPEN => {
                 let target = String::from_utf8_lossy(&payload).to_string();
-                handle_host_open(&target, id, streams, out);
+                handle_host_open(&target, id, streams, pending, out);
             }
             MT_OPEN_OK => {
                 if let Some(s) = streams.get_mut(&id) {
@@ -933,9 +1093,25 @@ fn process_inbound(
                         s.shutdown_write();
                     }
                 }
+                // M-30: if we already sent FIN and the host's data is drained,
+                // the exchange is complete. Drop the stream now so its socket fd
+                // is released even when no socket poll event ever wakes the loop
+                // (a fully half-closed stream is no longer polled).
+                if streams
+                    .get(&id)
+                    .is_some_and(|s| s.fin_from_host && s.fin_sent && s.out_buf.is_empty())
+                {
+                    streams.remove(&id);
+                }
             }
             MT_RESET => {
                 streams.remove(&id);
+                // H-34: a RESET for a stream still mid-connect closes its
+                // in-flight socket so the fd is not orphaned in the table.
+                if let Some(fd) = pending.remove(&id) {
+                    // SAFETY: fd is the pending socket the host just abandoned.
+                    unsafe { sys::close(fd) };
+                }
             }
             MT_CREDIT => {
                 if payload.len() >= 4 {
@@ -954,12 +1130,18 @@ fn process_inbound(
             _ => {}
         }
     }
+    // Single amortized compaction (M-30): drop the frames consumed this pass.
+    if pos > 0 {
+        in_buf.drain(..pos);
+    }
+    Ok(())
 }
 
 fn handle_host_open(
     target: &str,
     id: u32,
     streams: &mut HashMap<u32, Stream>,
+    pending: &mut HashMap<u32, RawFd>,
     out: &mut OutQueue,
 ) {
     // Control target: the host asks the guest to shut down gracefully. This is
@@ -982,34 +1164,35 @@ fn handle_host_open(
         out.push_frame(MT_OPEN_FAIL, id, format!("bad port in '{target}'").as_bytes());
         return;
     };
-    let sock = match TcpStream::connect(("127.0.0.1", port)) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            // Non-blocking listener? Not expected — treat as failure.
-            out.push_frame(MT_OPEN_FAIL, id, b"connect would block");
-            return;
+    // H-34: never block the poll loop on connect(2). Start the connect
+    // non-blocking; if it is still in flight, register the fd in the pending
+    // table and finalize it on POLLOUT/SO_ERROR in the main loop.
+    match start_connect_loopback(port) {
+        Ok((fd, false)) => {
+            let sock = unsafe { TcpStream::from_raw_fd(fd) };
+            let _ = sock.set_nodelay(true);
+            out.push_frame(MT_OPEN_OK, id, &[]);
+            streams.insert(
+                id,
+                Stream {
+                    sock,
+                    out_buf: Vec::new(),
+                    credit: MUX_WINDOW,
+                    unacked: 0,
+                    received: 0,
+                    awaiting_ok: false,
+                    fin_from_host: false,
+                    fin_sent: false,
+                },
+            );
+        }
+        Ok((fd, true)) => {
+            pending.insert(id, fd);
         }
         Err(e) => {
             out.push_frame(MT_OPEN_FAIL, id, format!("connect failed: {e}").as_bytes());
-            return;
         }
-    };
-    let _ = sock.set_nonblocking(true);
-    let _ = sock.set_nodelay(true);
-    out.push_frame(MT_OPEN_OK, id, &[]);
-    streams.insert(
-        id,
-        Stream {
-            sock,
-            out_buf: Vec::new(),
-            credit: MUX_WINDOW,
-            unacked: 0,
-            received: 0,
-            awaiting_ok: false,
-            fin_from_host: false,
-            fin_sent: false,
-        },
-    );
+    }
 }
 
 /// Grant credit back for bytes actually written into the destination socket,
@@ -1107,11 +1290,34 @@ static POWEROFF_ARMED: AtomicBool = AtomicBool::new(false);
 /// transient unit runs the poweroff independently of this service's lifecycle.
 /// `--no-block` returns immediately so nothing lingers to be reaped.
 fn poweroff_now() {
+    let launched = fire_once(&POWEROFF_ARMED, |prog, args| {
+        std::process::Command::new(prog).args(args).spawn().map(|_| ())
+    });
+    if !launched {
+        eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+    }
+}
+
+/// Fire the poweroff exactly once (M-31). Returns `true` if a mechanism was
+/// launched (the guard stays armed), `false` if every candidate failed (the
+/// guard is released so a later trigger may retry).
+///
+/// The guard is armed up front and is NOT released between candidates: falling
+/// back from `systemd-run` to `systemctl` must not re-open the duplicate-
+/// poweroff race, because the first caller is still actively trying to shut the
+/// guest down. Only when every candidate fails is the guard released.
+///
+/// `spawn` is injected so the fallback/exactly-once logic is unit-testable
+/// without invoking a real `systemctl`.
+fn fire_once(
+    armed: &AtomicBool,
+    mut spawn: impl FnMut(&str, &[&str]) -> io::Result<()>,
+) -> bool {
     // Fire exactly once: a second concurrent trigger would race the first on
     // the shared transient unit and break the shutdown transaction.
-    if POWEROFF_ARMED.swap(true, Ordering::SeqCst) {
+    if armed.swap(true, Ordering::SeqCst) {
         eprintln!("valencebox-mux: poweroff already initiated — ignoring duplicate trigger");
-        return;
+        return true;
     }
     let candidates: [(&str, &[&str]); 2] = [
         (
@@ -1121,17 +1327,14 @@ fn poweroff_now() {
         ("/usr/bin/systemctl", &["--no-block", "poweroff"]),
     ];
     for (prog, args) in candidates {
-        match std::process::Command::new(prog).args(args).spawn() {
-            Ok(_) => return,
-            Err(_) => {
-                // The chosen mechanism is unavailable; allow a later trigger to
-                // retry rather than leaving the guard armed with no poweroff.
-                POWEROFF_ARMED.store(false, Ordering::SeqCst);
-                continue;
-            }
+        if spawn(prog, args).is_ok() {
+            return true;
         }
+        // This mechanism is unavailable; stay armed and try the next one.
     }
-    eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+    // Nothing launched — release the guard so a later trigger can retry.
+    armed.store(false, Ordering::SeqCst);
+    false
 }
 
 /// Tunnel-loss action (item 30). v1: "poweroff" runs the host's shutdown
@@ -1205,5 +1408,210 @@ mod tests {
         assert_eq!(&resp_aaaa[0..2], &[0x56, 0x78]);
         assert_eq!(resp_aaaa[3] & 0x0f, 0); // RCODE=0 (NOERROR)
         assert_eq!(u16::from_be_bytes([resp_aaaa[6], resp_aaaa[7]]), 0); // ANCOUNT=0
+    }
+
+    // ---- H-34: non-blocking connect regression tests ----
+
+    /// A connect to a live listener must complete without blocking the caller:
+    /// `start_connect_loopback` returns immediately (pending or done), and the
+    /// outcome is finalized via `so_error` after poll reports POLLOUT.
+    #[test]
+    fn start_connect_to_listener_completes_without_blocking() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let t0 = Instant::now();
+        let (fd, pending) = start_connect_loopback(port).expect("connect start");
+        // The call itself must never block (no SYN round-trip wait).
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+
+        if pending {
+            // Wait for POLLOUT, then read SO_ERROR — exactly the main loop path.
+            let mut pfd = sys::PollFd { fd, events: sys::POLLOUT, revents: 0 };
+            let n = unsafe { sys::poll(&mut pfd, 1, 1000) };
+            assert!(n > 0 && pfd.revents & sys::POLLOUT != 0, "connect never became writable");
+        }
+        assert_eq!(so_error(fd), 0, "SO_ERROR must be 0 for a successful connect");
+        // Drain the accepted side so the listener backlog is released.
+        let _ = listener.accept();
+        // SAFETY: fd is the socket we opened in this test and are discarding.
+        unsafe { sys::close(fd) };
+    }
+
+    /// A connect to a non-listening port must fail fast (ECONNREFUSED on
+    /// loopback) rather than stall the single-threaded poll loop. This is the
+    /// regression guard for the H-34 freeze: the old blocking `TcpStream::connect`
+    /// held the loop (and PING/PONG) hostage to the target's behavior.
+    #[test]
+    fn start_connect_to_closed_port_fails_fast_not_blocking() {
+        // Grab an ephemeral port then release it so nothing is listening.
+        let port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            l.local_addr().unwrap().port()
+        }; // dropped: port now closed
+
+        let t0 = Instant::now();
+        let res = start_connect_loopback(port);
+        let elapsed = t0.elapsed();
+        // Immediate ECONNREFUSED is the expected loopback path; an EINPROGRESS
+        // result must still surface a refusal via SO_ERROR, never a hang.
+        if let Ok((fd, pending)) = res {
+            if pending {
+                let mut pfd = sys::PollFd { fd, events: sys::POLLOUT, revents: 0 };
+                unsafe { sys::poll(&mut pfd, 1, 1000) };
+            }
+            assert_ne!(so_error(fd), 0, "closed port must report a connect error");
+            unsafe { sys::close(fd) };
+        }
+        assert!(elapsed < std::time::Duration::from_millis(500));
+    }
+
+    // ---- M-31: poweroff exactly-once across the fallback ----
+
+    /// When `systemd-run` is unavailable and the code falls back to `systemctl`,
+    /// the guard must stay armed (so a concurrent duplicate trigger is still
+    /// suppressed) and the poweroff must fire exactly once. The old code released
+    /// the guard on the first failed candidate, re-opening the duplicate-poweroff
+    /// race.
+    #[test]
+    fn poweroff_fallback_keeps_armed_and_fires_once() {
+        let armed = AtomicBool::new(false);
+        let mut attempts: Vec<String> = Vec::new();
+        // First candidate fails, second succeeds — the fallback path.
+        let launched = fire_once(&armed, |prog, _args| {
+            attempts.push(prog.to_string());
+            if prog.contains("systemd-run") {
+                Err(io::Error::from_raw_os_error(2)) // ENOENT-style
+            } else {
+                Ok(())
+            }
+        });
+        assert!(launched, "fallback to systemctl must launch the poweroff");
+        assert_eq!(
+            attempts,
+            vec!["/usr/bin/systemd-run".to_string(), "/usr/bin/systemctl".to_string()],
+            "must try systemd-run then fall back to systemctl"
+        );
+        assert!(armed.load(Ordering::SeqCst), "guard stays armed across the fallback");
+
+        // A second trigger is a no-op: it must not spawn anything again.
+        let mut second: Vec<String> = Vec::new();
+        let launched2 = fire_once(&armed, |prog, _args| {
+            second.push(prog.to_string());
+            Ok(())
+        });
+        assert!(launched2, "duplicate trigger reports already-initiated");
+        assert!(second.is_empty(), "duplicate trigger must not spawn a second poweroff");
+    }
+
+    /// If every candidate fails, the guard is released so a later trigger can
+    /// retry (rather than being permanently stuck armed with no poweroff).
+    #[test]
+    fn poweroff_releases_guard_when_all_candidates_fail() {
+        let armed = AtomicBool::new(false);
+        let launched = fire_once(&armed, |_prog, _args| {
+            Err(io::Error::from_raw_os_error(2))
+        });
+        assert!(!launched, "no mechanism launched");
+        assert!(!armed.load(Ordering::SeqCst), "guard released so a later trigger may retry");
+    }
+
+    // ---- M-30: half-closed fd lifetime + in_buf cursor ----
+
+    fn frame(typ: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
+        v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        v.push(typ);
+        v.extend_from_slice(&id.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd").map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let a = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (b, _) = l.accept().expect("accept");
+        (a, b)
+    }
+
+    /// A stream that already sent FIN (we EOF'd first) and then receives the
+    /// host's FIN — followed by a stray CREDIT — must be dropped so its socket
+    /// fd is released. Repeated many times, a leak would grow the fd count.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fin_then_credit_leaves_no_fd_leak() {
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, RawFd> = HashMap::new();
+        let mut saw_pong = false;
+
+        let base = count_open_fds();
+        for i in 0..200u32 {
+            let id = 1000 + i;
+            let (sock, peer) = connected_pair();
+            let _ = sock.set_nonblocking(true);
+            streams.insert(
+                id,
+                Stream {
+                    sock,
+                    out_buf: Vec::new(),
+                    credit: MUX_WINDOW,
+                    unacked: 0,
+                    received: 0,
+                    awaiting_ok: false,
+                    fin_from_host: false,
+                    fin_sent: true, // we already EOF'd this stream
+                },
+            );
+            let _ = peer; // keep the peer end alive only for this iteration
+            let mut buf = frame(MT_FIN, id, &[]);
+            buf.extend_from_slice(&frame(MT_CREDIT, id, &64u32.to_be_bytes()));
+            let mut out = OutQueue::new();
+            process_inbound(&mut buf, &mut streams, &mut pending, &mut out, &mut saw_pong)
+                .expect("process");
+            assert!(!streams.contains_key(&id), "stream must close on FIN when fin_sent already set");
+        }
+        // Every stream was removed, so its socket fd was returned.
+        assert!(
+            count_open_fds() <= base,
+            "fd leak: base {base}, after {} open",
+            count_open_fds()
+        );
+    }
+
+    /// The cursor refactor must consume every complete frame in one buffer and
+    /// leave only the incomplete trailing frame for the next read.
+    #[test]
+    fn process_inbound_consumes_all_complete_frames_in_one_buffer() {
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, RawFd> = HashMap::new();
+        let mut out = OutQueue::new();
+        let mut saw_pong = false;
+
+        let mut buf = Vec::new();
+        for i in 0..1000u32 {
+            buf.extend_from_slice(&frame(MT_PING, i, &[]));
+        }
+        // Incomplete trailing frame: header claims 10 payload bytes, only 1 present.
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&10u32.to_be_bytes()); // len = 10
+        tail.push(MT_DATA);
+        tail.extend_from_slice(&7u32.to_be_bytes()); // id
+        tail.push(0xFF); // only 1 of the 10 claimed payload bytes
+        buf.extend_from_slice(&tail);
+
+        process_inbound(&mut buf, &mut streams, &mut pending, &mut out, &mut saw_pong)
+            .expect("process");
+
+        // 1000 PINGs -> 1000 PONG frames (9-byte header, empty payload each).
+        assert_eq!(out.buf.len(), 1000 * FRAME_HEADER_SIZE);
+        // Only the incomplete tail frame remains buffered.
+        assert_eq!(buf.len(), FRAME_HEADER_SIZE + 1);
     }
 }
