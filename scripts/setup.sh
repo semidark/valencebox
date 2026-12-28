@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # setup.sh — ValenceBox Rust product: one command to build/refresh the
 # binaries + staged artifacts and make `vb` available on PATH.
 #
@@ -15,23 +15,27 @@
 #   bash scripts/setup.sh --install       # full setup + symlink ~/.local/bin/vb
 #   source scripts/setup.sh               # session-only: export VALENCEBOX_*
 #                                         #   + prepend stage/bin to PATH
+#                                         #   (no build — run this script to build)
 #   bash scripts/setup.sh --help
 #
 # Re-runs are cheap: each phase is a no-op when already current. This script
 # is the "update" path — run it again after pulling to refresh.
 #
+# This is a bash script (H-36): the shebang is bash, and the self-location
+# block below deliberately avoids bash-array syntax in the parsed code path
+# so it also survives `sh scripts/setup.sh` parsing on dash systems.
+#
 # Exit codes: 0 ok, 1 error, 2 missing prerequisite.
 
-set -u
-
 # ---- locate the repo root (works when executed AND when sourced) ------------
-# Bash: ${BASH_SOURCE[0]}; zsh: ${(%):-%N}; plain sh executed: $0.
-if [ -n "${BASH_SOURCE[0]:-}" ]; then
-    SELF="${BASH_SOURCE[0]}"
-elif [ -n "${ZSH_VERSION:-}" ]; then
-    SELF="${(%):-%N}"
+# zsh: ${(%):-%N} kept inside eval so non-zsh shells never parse it.
+# bash: ${BASH_SOURCE} without a subscript expands to element 0 (the script
+# path when sourced, the script name when executed) — no array syntax.
+# plain sh: $0.
+if [ -n "${ZSH_VERSION:-}" ]; then
+    eval 'SELF="${(%):-%N}"'
 else
-    SELF="$0"
+    SELF="${BASH_SOURCE:-$0}"
 fi
 ROOT="$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd -P)" || {
     echo "setup: cannot resolve repo root" >&2; exit 1
@@ -43,15 +47,35 @@ case "$0" in
     *) EXECUTED=0 ;;
 esac
 
+# ---- sourced mode: session exports ONLY (M-34) -------------------------------
+# Sourcing must never mutate the caller beyond the documented session vars:
+# no `set -u` (applied below, only on the executed path), no `exit` (killing
+# an interactive shell — macOS zsh terminals died on this), no builds. The
+# heavy phases are the `bash scripts/setup.sh` job.
+if [ "$EXECUTED" = 0 ]; then
+    export VALENCEBOX_RESOURCES_ROOT="${VALENCEBOX_RESOURCES_ROOT:-$ROOT/stage/resources}"
+    export VALENCEBOX_IMAGES_ROOT="${VALENCEBOX_IMAGES_ROOT:-$ROOT/stage/images}"
+    [ -n "${VALENCEBOX_STATE_DIR:-}" ] && export VALENCEBOX_STATE_DIR="$VALENCEBOX_STATE_DIR"
+    case ":$PATH:" in
+        *":$ROOT/stage/bin:"*) ;;
+        *) export PATH="$ROOT/stage/bin:$PATH" ;;
+    esac
+    if [ ! -e "$ROOT/stage/bin/vb" ]; then
+        echo "setup: session wired, but no launcher yet — run: bash scripts/setup.sh"
+    else
+        echo "setup: session ready: vb = $ROOT/stage/bin/vb (try: vb ls)"
+    fi
+    return 0 2>/dev/null || exit 0
+fi
+
+set -u
+
 # ---- configuration ----------------------------------------------------------
 VB_RELEASE="$ROOT/engine-rs/target/release/vb-bin"
 VB_DEBUG="$ROOT/engine-rs/target/debug/vb-bin"
 STAGE_RESOURCES="$ROOT/stage/resources"
 STAGE_IMAGES="$ROOT/stage/images"
 LAUNCHER="$ROOT/stage/bin/vb"
-ENV_STATE="${VALENCEBOX_STATE_DIR:-}"
-ENV_RESOURCES="${VALENCEBOX_RESOURCES_ROOT:-}"
-ENV_IMAGES="${VALENCEBOX_IMAGES_ROOT:-}"
 PLATFORM="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo unknown)"
 
 YES=0 FAST=0 INSTALL=0
@@ -61,7 +85,7 @@ for a in "$@"; do
         --fast) FAST=1 ;;
         --install) INSTALL=1 ;;
         --help|-h)
-            sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
+            sed -n '2,28p' "$SELF" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         --skip-builds) FAST=1 ;;
         *) echo "setup: unknown option: $a" >&2; exit 1 ;;
@@ -194,19 +218,6 @@ if [ "$INSTALL" = 1 ]; then
     else
         say "could not symlink ~/.local/bin/vb — add $ROOT/stage/bin to your PATH"
     fi
-fi
-
-# ---- sourced mode: session exports (no rc edits) ----------------------------
-if [ "$EXECUTED" = 0 ]; then
-    export VALENCEBOX_RESOURCES_ROOT="${ENV_RESOURCES:-$STAGE_RESOURCES}"
-    export VALENCEBOX_IMAGES_ROOT="${ENV_IMAGES:-$STAGE_IMAGES}"
-    [ -n "$ENV_STATE" ] && export VALENCEBOX_STATE_DIR="$ENV_STATE"
-    case ":$PATH:" in
-        *":$ROOT/stage/bin:"*) ;;
-        *) export PATH="$ROOT/stage/bin:$PATH" ;;
-    esac
-    say "session ready: vb = $(command -v "$LAUNCHER") (try: vb ls)"
-    return 0 2>/dev/null || true
 fi
 
 # ---- executed mode: final status --------------------------------------------
