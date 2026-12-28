@@ -577,6 +577,41 @@ impl VmAssembly {
         *self.mux_ready.borrow()
     }
 
+    /// C-07: watch the child's death at runtime (oracle: the
+    /// `qemuProcess.on("exit")` handler fires `fail(failureFor(qemuExit))`
+    /// when no stop/kill was requested). The returned future owns a cloned
+    /// [`ChildHandle`] — it borrows nothing from `self`, so the worker can
+    /// race it against the stop latch and still take `&mut self` for the
+    /// stop ladder afterwards.
+    ///
+    /// Waits in 30 s [`ChildHandle::wait_exit`] slices: a runtime watch must
+    /// not carry an overall deadline (a VM may legitimately run for days),
+    /// the slice only bounds a single wait. No child ever spawned → wait
+    /// forever (the worker calls this only after a successful boot;
+    /// fail-closed beats fabricating an exit).
+    ///
+    /// (No `#[must_use]`: the *future* is the value — dropping it cancels
+    /// the watch, and `clippy::double_must_use` rejects the attribute on
+    /// an `impl Future` return.)
+    pub fn wait_child_exit(&self) -> impl std::future::Future<Output = ChildExit> + Send + 'static {
+        let child = self.child.clone();
+        async move {
+            if let Some(child) = child {
+                loop {
+                    if let Some(exit) = child.wait_exit(Duration::from_secs(30)).await {
+                        return exit;
+                    }
+                    // Slice deadline: the child is still alive; keep
+                    // watching (each iteration re-checks the published
+                    // exit first, so a death mid-slice is never missed).
+                }
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
+    }
+
     /// §3 boot sequence. Every throw before the child spawn is a
     /// config-error; after spawn, failures classify like the oracle.
     pub async fn start(&mut self) -> Result<(), BootFailure> {
@@ -1245,6 +1280,26 @@ impl VmAssembly {
         let _ = write_last_exit(&self.plan.vm_dir, &record);
         self.fast_teardown().await;
         Err(BootFailure { record, message })
+    }
+
+    /// C-07 runtime classification: an unrequested child death after a
+    /// successful boot (crash, OOM kill — or the guest's `poweroff`, for
+    /// which the oracle's `StopReason` has no variant: every unrequested
+    /// exit takes the `fail()` path). Records the honest last-exit
+    /// (`failed`/`qemu-exit` with the exit code), runs the teardown tail
+    /// (forwards, QMP, proxy, share — the child already exited, so the
+    /// force-stop there is a no-op) and returns the same [`BootFailure`]
+    /// shape `start()` returns, so the worker's runtime-fail arm records
+    /// the condition identically to a boot failure.
+    pub async fn fail_runtime(&mut self, exit: ChildExit) -> BootFailure {
+        let message = format!(
+            "qemu exited unexpectedly (code {}, signal {})",
+            exit.code.map_or("?".into(), |c| c.to_string()),
+            exit.signal.map_or("none".into(), |s| s.to_string()),
+        );
+        // `fail_boot` always returns `Err` (it IS the failure path): the
+        // record and the message ride back out through the error.
+        self.fail_boot(message).await.expect_err("fail_boot always fails")
     }
 
     async fn fast_teardown(&mut self) {

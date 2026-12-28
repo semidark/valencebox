@@ -590,6 +590,65 @@ async fn max_connections_from_plan_enforces_the_admission_limit() {
 }
 
 #[tokio::test]
+async fn runtime_qemu_exit_is_watched_and_records_qemu_exit() {
+    // C-07: after a successful boot the worker must watch the child's
+    // death. An unrequested QEMU exit (crash, OOM kill — or the guest's
+    // `poweroff`, which the oracle's StopReason has no variant for: every
+    // unrequested exit takes the `fail()` path) must produce the honest
+    // `failed/qemu-exit` last-exit, the teardown tail and a worker exit —
+    // instead of a zombie holding worker.sock, forward sockets, proxy,
+    // share and pidfile.
+    //
+    // Deterministic trigger: QMP `quit` (the fake records the exit and the
+    // supervisor watch fires — no `die_after` timing race against boot).
+    let dirs = Dirs::new("c07rt");
+    let p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+    assert_eq!(asm.phase_name(), "running");
+
+    // The runtime watch resolves on the child's death…
+    let watch = Box::pin(asm.wait_child_exit());
+    // …triggered by a guest-side QMP quit: an UNREQUESTED exit (the worker
+    // never asked to stop; the guest powers off on its own).
+    let qmp = asm.qmp_io().expect("qmp connected");
+    let _ = qmp.submit("quit", None, 2_000).await;
+    let exit = tokio::time::timeout(Duration::from_secs(10), watch)
+        .await
+        .expect("wait_child_exit resolves on the unrequested exit");
+    assert_eq!(exit, ChildExit { code: Some(0), signal: None });
+
+    // Runtime classification mirrors the oracle's fail(): qemu-exit + the
+    // exit code, oracle-worded message, failed phase, honest last-exit.
+    let failure = asm.fail_runtime(exit).await;
+    assert_eq!(
+        failure.message,
+        "qemu exited unexpectedly (code 0, signal none)"
+    );
+    match &failure.record {
+        LastExit::Failed {
+            failure: kind,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(*kind, FailureKind::QemuExit);
+            assert_eq!(*exit_code, Some(0.0));
+        }
+        other => panic!("expected a failed record, got {other:?}"),
+    }
+    assert_eq!(asm.phase_name(), "failed");
+    let rec = read_last_exit(&dirs.vm());
+    assert_eq!(rec.get("kind").unwrap().as_str().unwrap(), "failed");
+    assert_eq!(rec.get("failure").unwrap().as_str().unwrap(), "qemu-exit");
+    assert_eq!(rec.get("exitCode").unwrap().as_f64().unwrap(), 0.0);
+    // The teardown tail ran: the share listener is retired.
+    assert!(asm.share_addr().is_none(), "teardown must retire the share");
+}
+
+#[tokio::test]
 async fn stop_during_boot_breaks_the_wait_and_stops_cleanly() {
     // W4-4: a stop request races the boot future; it must win immediately
     // (login is deferred 60 s — the old code deferred the stop that long),

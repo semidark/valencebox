@@ -282,10 +282,34 @@ async fn run(args: WorkerArgs) -> ! {
                     None => log_line("balloon: QMP not connected — controller not started"),
                 }
             }
-            if !stop.requested() {
-                stop.wait().await;
+            // C-07: watch the child's death while running. An unrequested
+            // QEMU exit (crash, OOM kill — or the guest's `poweroff`) must
+            // fail the worker: classify + record `qemu-exit`, tear the
+            // assembly down, exit 1 — instead of lingering as a zombie
+            // holding worker.sock, forward sockets, proxy, share and
+            // pidfile. The oracle's exit handler checks
+            // `stopInProgress`/`killRequested` first, so a stop that wins
+            // (or ties) the race keeps the graceful path below.
+            let runtime_exit = if stop.requested() {
+                None
+            } else {
+                let child_watch = assembly.wait_child_exit();
+                tokio::pin!(child_watch);
+                tokio::select! {
+                    _ = stop.wait() => None,
+                    exit = &mut child_watch => Some(exit),
+                }
+            };
+            match runtime_exit {
+                Some(exit) if !stop.requested() => {
+                    let failure = assembly.fail_runtime(exit).await;
+                    core.record_condition("runtime", "QEMU_EXIT", &failure.message);
+                    core.set_phase(WorkerPhase::Failed);
+                    log_line(&format!("vm failed ({}) — worker exiting", failure.message));
+                    1
+                }
+                _ => graceful_stop(&mut assembly, &core).await,
             }
-            graceful_stop(&mut assembly, &core).await
         }
         StartRace::Finished(Err(failure)) => {
             // The assembly already recorded the honest last-exit; surface
