@@ -149,6 +149,11 @@ fn plan(dirs: &Dirs, boot: Duration, grace: Duration) -> WorkerPlan {
             secrets: vec![],
             upstream_proxy: None,
             upstream_no_proxy: None,
+            // H-08 test-literal fix (P15 handoff): None = key absent; the
+            // spec.ts defaults (256/0) are applied downstream. Production
+            // ProxyConfig wiring stays P10/P11's.
+            max_connections: None,
+            rate_limit_per_min: None,
         },
         guest_ca_file: None,
         mitm_ca_dir: None,

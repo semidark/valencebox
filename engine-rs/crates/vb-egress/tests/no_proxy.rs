@@ -4,7 +4,7 @@
 use vb_egress::ip::{ip_in_cidr, parse_ip, parse_ipv4, parse_ipv6, IpFamily};
 use vb_egress::no_proxy::{
     matches_upstream_no_proxy, parse_upstream_no_proxy, parse_upstream_no_proxy_entries,
-    parse_upstream_no_proxy_with_loopback, route_for, NoProxyError, UpstreamRoute,
+    parse_upstream_no_proxy_with_loopback, route_for, NoProxyError, UpstreamNoProxySet, UpstreamRoute,
 };
 use vb_egress::upstream::parse_upstream_proxy;
 
@@ -186,4 +186,112 @@ fn route_for_decides_direct_vs_proxy() {
     assert_eq!(route_for("api.openai.com", Some(&upstream), &no_proxy), UpstreamRoute::ViaProxy);
     // No upstream configured ⇒ always direct, no_proxy irrelevant.
     assert_eq!(route_for("anything", None, &no_proxy), UpstreamRoute::Direct);
+}
+
+// ---- M-06 (REVIEW-2026-12-28): oracle-faithful regressions ----
+
+#[test]
+fn m06_empty_entries_are_skipped() {
+    // Oracle: `if (!entry) continue` — whitespace-only/empty entries (both
+    // forms) are skipped, never errors. The pre-M-06 parser failed the
+    // array form with InvalidHost.
+    let set = parse_upstream_no_proxy(" , , ").unwrap();
+    assert_eq!(set, UpstreamNoProxySet::default());
+    let entries: Vec<String> = ["", "   ", "a.example"].iter().map(|s| s.to_string()).collect();
+    let set = parse_upstream_no_proxy_entries(&entries).unwrap();
+    assert_eq!(set.domains, vec!["a.example".to_string()]);
+    // A string spec that is ONLY separators collapses to the empty set.
+    assert_eq!(parse_upstream_no_proxy(",").unwrap(), UpstreamNoProxySet::default());
+}
+
+#[test]
+fn m06_cidr_bits_use_js_number_coercion() {
+    // Number("0x10") === 16 → valid /16 (the pre-M-06 parser rejected hex).
+    let set = parse_upstream_no_proxy("10.0.0.0/0x10").unwrap();
+    assert_eq!(set.cidrs[0].bits, 16);
+    // Number("") === 0 → "10.0.0.0/" is a valid /0 CIDR (oracle quirk; the
+    // pre-M-06 parser rejected the empty bits segment).
+    let set = parse_upstream_no_proxy("10.0.0.0/").unwrap();
+    assert_eq!(set.cidrs[0].bits, 0);
+    // Number("8.0") === 8 → valid (the pre-M-06 parser required plain digits).
+    let set = parse_upstream_no_proxy("10.0.0.0/8.0").unwrap();
+    assert_eq!(set.cidrs[0].bits, 8);
+    // The bits segment ends at the NEXT '/': "a/b/c" → bits "b" (JS
+    // split destructuring; the pre-M-06 parser rejected extra segments).
+    let set = parse_upstream_no_proxy("10.0.0.0/8/8").unwrap();
+    assert_eq!(set.cidrs[0].bits, 8);
+    // Number("Infinity") is not an integer → invalid CIDR.
+    assert!(matches!(
+        parse_upstream_no_proxy("10.0.0.0/Infinity"),
+        Err(NoProxyError::InvalidCidr { .. })
+    ));
+    // Negative bits stay invalid (oracle: `bits < 0` → invalid CIDR).
+    assert!(matches!(
+        parse_upstream_no_proxy("10.0.0.0/-1"),
+        Err(NoProxyError::InvalidCidr { .. })
+    ));
+}
+
+#[test]
+fn m06_node_gated_ip_recognition() {
+    // Leading-zero IPv4 is NOT an IP to the oracle (net.isIPv4 rejects
+    // leading zeros) — "01.2.3.4/8" is an invalid CIDR (the pre-M-06
+    // parser's permissive converter accepted it).
+    assert!(matches!(
+        parse_upstream_no_proxy("01.2.3.4/8"),
+        Err(NoProxyError::InvalidCidr { .. })
+    ));
+    // A bare "01.2.3.4" entry falls through to the hostname branch
+    // (all-numeric labels pass HOSTNAME_RE) — it is a DOMAIN, never an IP.
+    let set = parse_upstream_no_proxy("01.2.3.4").unwrap();
+    assert!(set.ips.is_empty());
+    assert_eq!(set.domains, vec!["01.2.3.4".to_string()]);
+    // Match-time gate: host "01.2.3.4" must NOT match 1.0.0.0/8 (the
+    // pre-M-06 parser's ungated match-time parse_ip accepted it).
+    let set = parse_upstream_no_proxy("1.0.0.0/8").unwrap();
+    assert!(!matches_upstream_no_proxy("01.2.3.4", &set));
+    // Canonical IPs still match.
+    assert!(matches_upstream_no_proxy("1.2.3.4", &set));
+    // Bracketed IPv6 entry strips brackets (oracle replace(/^\[/,"")...),
+    // and the match-time host gate is node-gated too.
+    let set = parse_upstream_no_proxy("[::1]").unwrap();
+    assert_eq!(set.ips, vec!["::1".to_string()]);
+    assert!(matches_upstream_no_proxy("[::1]:443", &set));
+}
+
+#[test]
+fn m06_error_texts_quote_trimmed_entry_with_family() {
+    // Oracle: `exceeds /${maxBits} for IPv${family}` → "IPv4"/"IPv6".
+    let err = parse_upstream_no_proxy("10.0.0.0/64").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "egress.upstreamNoProxy: CIDR '10.0.0.0/64' exceeds /32 for IPv4"
+    );
+    let err = parse_upstream_no_proxy("fe80::/129").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "egress.upstreamNoProxy: CIDR 'fe80::/129' exceeds /128 for IPv6"
+    );
+    // The CidrPrefixTooWide variant carries the family explicitly.
+    assert!(matches!(
+        parse_upstream_no_proxy("fe80::/129"),
+        Err(NoProxyError::CidrPrefixTooWide { max_bits: 128, family: IpFamily::V6, .. })
+    ));
+    // Error quotes use `entryRaw.trim()` (original case preserved,
+    // surrounding whitespace stripped).
+    let err = parse_upstream_no_proxy("  10.0.0.0/99  ").unwrap_err();
+    assert!(err.to_string().contains("'10.0.0.0/99'"), "{err}");
+}
+
+#[test]
+fn m06_loopback_join_then_split() {
+    // The oracle EgressProxy constructor joins [LOOPBACK, ...entries] with
+    // "," and re-splits the ONE string — entries containing separators are
+    // split too.
+    let set = parse_upstream_no_proxy_with_loopback(&["a.example,b.example".to_string()]).unwrap();
+    assert!(set.domains.contains(&"a.example".to_string()));
+    assert!(set.domains.contains(&"b.example".to_string()));
+    // Loopback entries remain additive and unmatched targets stay proxied.
+    assert!(matches_upstream_no_proxy("127.0.0.1", &set));
+    assert!(!matches_upstream_no_proxy("example.com", &set));
 }

@@ -19,6 +19,14 @@
 //!     config files); non-ASCII inputs before the error may differ.
 //!   - The error *detail text* comes from `vb_model::json::Error` (mapped to
 //!     messages in `load.rs`), not V8's wording.
+//!   - M-05 (REVIEW-2026-12-28): container nesting beyond
+//!     [`vb_model::json::MAX_DEPTH`] is a violation (the scanner is itself
+//!     recursive — without the cap a hostile config would stack-overflow it
+//!     too); the reported position is the offending container's opening
+//!     byte. `vb-model`'s parser rejects the same input, so the two always
+//!     agree.
+
+use vb_model::json::MAX_DEPTH;
 
 /// Walk `input` with the `vb-model` JSON grammar and return the byte offset of
 /// the first violation, or `None` if the whole document is grammatical (in
@@ -26,7 +34,7 @@
 /// as "no position known").
 pub fn json_error_offset(input: &str) -> Option<usize> {
     let b = input.as_bytes();
-    let mut p = Scanner { b, i: 0 };
+    let mut p = Scanner { b, i: 0, depth: 0 };
     match p.value() {
         Ok(()) => {
             p.ws();
@@ -44,6 +52,9 @@ pub fn json_error_offset(input: &str) -> Option<usize> {
 struct Scanner<'a> {
     b: &'a [u8],
     i: usize,
+    /// Current container nesting depth (M-05 recursion guard; capped at
+    /// [`MAX_DEPTH`], same as the `vb-model` parser).
+    depth: usize,
 }
 
 impl<'a> Scanner<'a> {
@@ -85,10 +96,18 @@ impl<'a> Scanner<'a> {
     }
 
     fn object(&mut self) -> Result<(), usize> {
+        // M-05: the reported position is the offending container's opening
+        // byte (the first bracket past MAX_DEPTH).
+        let open = self.i;
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(open);
+        }
         self.i += 1; // consume '{'
         self.ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
+            self.depth -= 1;
             return Ok(());
         }
         loop {
@@ -108,6 +127,7 @@ impl<'a> Scanner<'a> {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 _ => return Err(self.i),
@@ -116,10 +136,17 @@ impl<'a> Scanner<'a> {
     }
 
     fn array(&mut self) -> Result<(), usize> {
+        // M-05: see object().
+        let open = self.i;
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(open);
+        }
         self.i += 1; // consume '['
         self.ws();
         if self.peek() == Some(b']') {
             self.i += 1;
+            self.depth -= 1;
             return Ok(());
         }
         loop {
@@ -129,6 +156,7 @@ impl<'a> Scanner<'a> {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 _ => return Err(self.i),
@@ -224,6 +252,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn number(&mut self) -> Result<(), usize> {
+        let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
         }
@@ -257,7 +286,14 @@ impl<'a> Scanner<'a> {
                 self.i += 1;
             }
         }
-        Ok(())
+        // M-05: mirror vb-model — a grammar-valid magnitude that does not
+        // represent a finite f64 (e.g. "1e999", which saturates to
+        // ±Infinity) is a violation; report the token's start offset.
+        let text = core::str::from_utf8(&self.b[start..self.i]).map_err(|_| start)?;
+        match text.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(()),
+            _ => Err(start),
+        }
     }
 }
 
@@ -317,5 +353,37 @@ mod tests {
         assert!(json_error_offset("\"\\uD83D\"").is_some());
         assert_eq!(json_error_offset("\"\\uD83D\""), Some(7));
         assert!(json_error_offset("\"\\uDE00\"").is_some());
+    }
+
+    #[test]
+    fn nesting_depth_cap_agrees_with_vb_model() {
+        // M-05 (REVIEW-2026-12-28): MAX_DEPTH container levels are fine;
+        // the (MAX_DEPTH+1)-th bracket is the violation and its offset is
+        // reported. A hostile depth must be refused, not overflow the
+        // scanner's own recursion.
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert_eq!(json_error_offset(&deep(vb_model::json::MAX_DEPTH)), None);
+        assert_eq!(json_error_offset(&deep(vb_model::json::MAX_DEPTH + 1)), Some(128));
+        assert_eq!(json_error_offset(&deep(10_000)), Some(128));
+        // Objects too: each `{"a":` is 5 bytes, so the 129th object opens
+        // at 128 * 5 = 640.
+        let obj_deep = |n: usize| format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
+        assert_eq!(json_error_offset(&obj_deep(vb_model::json::MAX_DEPTH)), None);
+        assert_eq!(json_error_offset(&obj_deep(vb_model::json::MAX_DEPTH + 1)), Some(640));
+    }
+
+    #[test]
+    fn nonfinite_number_positions() {
+        // M-05: a grammar-valid number that does not represent a finite f64
+        // (e.g. 1e999) is a violation — vb-model rejects it and the scanner
+        // reports the token's start offset so the loader can include it.
+        assert_eq!(json_error_offset("{\"a\": 1e999}"), Some(6));
+        assert_eq!(json_error_offset("[1e400]"), Some(1));
+        // Trailing garbage after a complete value: the trailing-input
+        // position wins (the scanner never reaches the number).
+        assert_eq!(json_error_offset("{} 1e999"), Some(3));
+        // Finite numbers (including extremes) stay grammatical.
+        assert_eq!(json_error_offset("{\"a\": 1e-999}"), None);
+        assert_eq!(json_error_offset("{\"a\": 1.7976931348623157e308}"), None);
     }
 }

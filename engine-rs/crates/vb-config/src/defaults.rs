@@ -187,7 +187,7 @@ mod tests {
         );
         // Rejected: out of range, non-integer, wrong type.
         for bad in [
-            "0", "999", "600001", "1500.5", "-1", "\"x\"", "null", "true", "{}", "[]", "1e400",
+            "0", "999", "600001", "1500.5", "-1", "\"x\"", "null", "true", "{}", "[]",
         ] {
             let cfg = parse(&format!(r#"{{"stopGraceMs":{bad}}}"#)).unwrap();
             let err = resolve_stop_grace_ms(&cfg).unwrap_err();
@@ -198,6 +198,10 @@ mod tests {
                 err.message()
             );
         }
+        // M-05 (REVIEW-2026-12-28): non-finite literals like 1e400 are
+        // rejected at PARSE time now (Rust's f64 parse saturates them to
+        // ±Infinity), so the loader fails before resolution ever sees them.
+        assert!(parse(r#"{"stopGraceMs":1e400}"#).is_err());
         // JSON.stringify rendering in the message (exact oracle text).
         let cfg = parse(r#"{"stopGraceMs":"x"}"#).unwrap();
         assert!(resolve_stop_grace_ms(&cfg).unwrap_err().message().ends_with("got \"x\""));

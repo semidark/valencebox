@@ -23,6 +23,15 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+/// Maximum container nesting depth (objects + arrays) the parser accepts.
+///
+/// M-05 (REVIEW-2026-12-28): the recursive-descent parser below would
+/// stack-overflow on deeply nested input; no real config is anywhere near
+/// this deep (the vb-webdav XML parser uses the same cap,
+/// `xml/parse.rs` `MAX_NESTING`). Shared with the `vb-config` position
+/// scanner (`jsonpos.rs`) so both stop at the same depth.
+pub const MAX_DEPTH: usize = 128;
+
 /// A parsed JSON value. Numbers are kept as `f64` (matching how the TS oracle
 /// surface sees them via `JSON.parse`; see CD-06 for why exit codes may be
 /// fractional and are not restricted to integers).
@@ -87,7 +96,16 @@ pub enum Error {
     ExpectedColon,
     ExpectedComma,
     /// A number did not match the JSON grammar or was not representable.
+    ///
+    /// M-05: numbers whose magnitude overflows `f64` (e.g. `1e999`, which
+    /// Rust's float parse saturates to ±Infinity) are rejected here — a
+    /// non-finite `Value` serializes as invalid JSON (`"inf"`) and poisons
+    /// integer checks. Documented divergence: V8's `JSON.parse` accepts
+    /// `1e999` as `Infinity`.
     InvalidNumber,
+    /// Container nesting exceeded [`MAX_DEPTH`] (M-05: unbounded-recursion
+    /// guard — the recursive-descent parser would stack-overflow).
+    NestingTooDeep,
     /// A string escape was invalid.
     InvalidEscape,
     /// A `\uXXXX` escape was not a valid Unicode scalar (e.g. lone surrogate).
@@ -105,7 +123,7 @@ pub enum Error {
 /// object key order is preserved, duplicate keys resolve to the last value,
 /// and extra/noise fields are simply ignored by downstream readers.
 pub fn parse(input: &str) -> Result<Value, Error> {
-    let mut p = Parser { b: input.as_bytes(), i: 0 };
+    let mut p = Parser { b: input.as_bytes(), i: 0, depth: 0 };
     let v = p.value()?;
     p.ws();
     if p.i != p.b.len() {
@@ -148,12 +166,17 @@ pub fn json_number(n: f64) -> String {
         // JSON.stringify(-0.0) === "0".
         return String::from("0");
     }
-    if n.is_finite() {
-        let i = n as i64;
-        // Only integer-valued magnitudes within signed-64 round-trip cleanly.
-        if i as f64 == n && n.abs() < 9_007_199_254_740_992.0 {
-            return i.to_string();
-        }
+    if !n.is_finite() {
+        // M-05 (REVIEW-2026-12-28): JSON.stringify(Infinity | -Infinity |
+        // NaN) === "null" — never the invalid JSON `"inf"`/`"NaN"`. The
+        // parser rejects non-finite literals outright now; this is defense
+        // in depth for programmatically constructed values.
+        return String::from("null");
+    }
+    let i = n as i64;
+    // Only integer-valued magnitudes within signed-64 round-trip cleanly.
+    if i as f64 == n && n.abs() < 9_007_199_254_740_992.0 {
+        return i.to_string();
     }
     n.to_string()
 }
@@ -161,11 +184,26 @@ pub fn json_number(n: f64) -> String {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    /// Current container nesting depth (M-05 recursion guard).
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.b.get(self.i).copied()
+    }
+
+    /// M-05 recursion guard: enters one container level, failing when
+    /// [`MAX_DEPTH`] is exceeded. Callers pair this with a decrement on the
+    /// success path; error paths abort the whole parse, so no decrement is
+    /// needed there.
+    fn enter_container(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            Err(Error::NestingTooDeep)
+        } else {
+            Ok(())
+        }
     }
 
     fn ws(&mut self) {
@@ -199,10 +237,12 @@ impl<'a> Parser<'a> {
     }
 
     fn object(&mut self) -> Result<Value, Error> {
+        self.enter_container()?;
         self.i += 1; // consume '{'
         self.ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
+            self.depth -= 1;
             return Ok(Value::Obj(Vec::new()));
         }
         let mut fields = Vec::new();
@@ -229,14 +269,17 @@ impl<'a> Parser<'a> {
                 _ => return Err(Error::ExpectedComma),
             }
         }
+        self.depth -= 1;
         Ok(Value::Obj(fields))
     }
 
     fn array(&mut self) -> Result<Value, Error> {
+        self.enter_container()?;
         self.i += 1; // consume '['
         self.ws();
         if self.peek() == Some(b']') {
             self.i += 1;
+            self.depth -= 1;
             return Ok(Value::Arr(Vec::new()));
         }
         let mut items = Vec::new();
@@ -252,6 +295,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(Error::ExpectedComma),
             }
         }
+        self.depth -= 1;
         Ok(Value::Arr(items))
     }
 
@@ -439,6 +483,14 @@ impl<'a> Parser<'a> {
         }
         let sub = core::str::from_utf8(&self.b[start..self.i]).map_err(|_| Error::InvalidNumber)?;
         let n: f64 = sub.parse().map_err(|_| Error::InvalidNumber)?;
+        if !n.is_finite() {
+            // M-05 (REVIEW-2026-12-28): Rust's float parse saturates
+            // "1e999" to ±Infinity (V8's JSON.parse keeps Infinity); a
+            // non-finite Value would serialize as invalid JSON ("inf") and
+            // poison integer checks, so fail closed instead. Documented
+            // divergence — see Error::InvalidNumber.
+            return Err(Error::InvalidNumber);
+        }
         Ok(Value::Number(n))
     }
 }

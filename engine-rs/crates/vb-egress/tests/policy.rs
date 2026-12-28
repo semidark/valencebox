@@ -77,12 +77,30 @@ fn allowlist_mode_denies_unlisted() {
     assert!(!host_allowed("evil.example", EgressPolicy::Allowlist, &allow, &[]));
     // Empty allowlist in allowlist mode denies everything.
     assert!(!host_allowed("anything", EgressPolicy::Allowlist, &[], &[]));
-    // Host is normalized before matching (lowercase, port stripped). Note the
-    // oracle quirk: the trailing dot is stripped BEFORE the port, so
-    // "PyPI.ORG.:443" → "pypi.org." (dot kept) and does NOT match.
+    // Host is normalized before matching (lowercase, port stripped). H-05
+    // (REVIEW-2026-12-28): the TS one-dot quirk ("PyPI.ORG.:443" →
+    // "pypi.org.", dot kept, no match) is FIXED here — every trailing dot
+    // is stripped, so the host now matches the allowlist.
     assert!(host_allowed("PyPI.ORG:443", EgressPolicy::Allowlist, &allow, &[]));
     assert!(host_allowed("PyPI.ORG.", EgressPolicy::Allowlist, &allow, &[]));
-    assert!(!host_allowed("PyPI.ORG.:443", EgressPolicy::Allowlist, &allow, &[]));
+    assert!(host_allowed("PyPI.ORG.:443", EgressPolicy::Allowlist, &allow, &[]));
+    assert!(host_allowed("pypi.org..", EgressPolicy::Allowlist, &allow, &[]));
+}
+
+#[test]
+fn denylist_bypass_via_trailing_dots_fixed_h05() {
+    // H-05 (REVIEW-2026-12-28): `evil.com..` normalized to `evil.com.` and
+    // missed `denyHosts: ["evil.com"]` while still resolving as the valid
+    // FQDN `evil.com.`. The denied host must be denied in every dot/port
+    // spelling.
+    let deny = hosts(&["evil.com"]);
+    assert!(!host_allowed("evil.com..", EgressPolicy::Denylist, &[], &deny));
+    assert!(!host_allowed("evil.com...", EgressPolicy::Denylist, &[], &deny));
+    assert!(!host_allowed("evil.com..:443", EgressPolicy::Denylist, &[], &deny));
+    assert!(!host_allowed("EVIL.COM..:443", EgressPolicy::Denylist, &[], &deny));
+    // Sanity: the denylist still denies the plain host.
+    assert!(!host_allowed("evil.com", EgressPolicy::Denylist, &[], &deny));
+    assert!(host_allowed("evil.com.evil.com", EgressPolicy::Denylist, &[], &deny));
 }
 
 // ---- port policy ----

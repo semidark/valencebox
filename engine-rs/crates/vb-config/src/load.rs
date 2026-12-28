@@ -97,6 +97,7 @@ fn parse_error_detail(e: vb_model::json::Error) -> &'static str {
         Error::ExpectedColon => "Expected ':' after property key in JSON",
         Error::ExpectedComma => "Expected ',' or ']' or '}' in JSON",
         Error::InvalidNumber => "Bad number in JSON",
+        Error::NestingTooDeep => "JSON nesting too deep",
         Error::InvalidEscape => "Bad escape sequence in JSON string",
         Error::InvalidUnicode => "Invalid Unicode escape in JSON string",
         Error::Utf8 => "Invalid UTF-8 in JSON string",
@@ -189,6 +190,26 @@ mod tests {
         }
         // Empty input is invalid JSON too.
         assert!(load(Some("")).unwrap_err().message().contains("invalid JSON"));
+    }
+
+    #[test]
+    fn m05_depth_cap_and_nonfinite_via_loader() {
+        // M-05 (REVIEW-2026-12-28): 129 nested objects — the parser caps at
+        // MAX_DEPTH (128) and the loader reports the position of the
+        // offending (129th) `{` plus the detail text.
+        let raw = format!("{}1{}", "{\"a\":".repeat(129), "}".repeat(129));
+        let err = load(Some(&raw)).unwrap_err();
+        assert!(err.message().contains(": invalid JSON"), "{}", err.message());
+        assert!(err.message().contains("position 640"), "{}", err.message());
+        assert!(err.message().contains("JSON nesting too deep"), "{}", err.message());
+        // 128 deep is fine (top level is an object here).
+        let ok = format!("{}1{}", "{\"a\":".repeat(128), "}".repeat(128));
+        assert!(load(Some(&ok)).is_ok());
+        // Non-finite numbers are rejected with a position too
+        // (`1e999` starts at byte 16).
+        let err = load(Some("{\"stopGraceMs\": 1e999}")).unwrap_err();
+        assert!(err.message().contains("position 16"), "{}", err.message());
+        assert!(err.message().contains("Bad number in JSON"), "{}", err.message());
     }
 
     // ---- cfg-nonobject ----
