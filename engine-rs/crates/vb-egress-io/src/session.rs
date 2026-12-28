@@ -34,7 +34,9 @@ use vb_proxy::{
 use crate::config::ProxyConfig;
 use crate::dial::{dial_target, ConnectSlot, DialResult, PendingDial};
 use crate::forward::{forward_plain, ForwardReq};
-use crate::mitm::{run_mitm, LeafResult, LeafSlot, MitmHandoff, PendingLeaf};
+use crate::mitm::{
+    wait_or_stopped, run_mitm, LeafResult, LeafSlot, MitmHandoff, PendingLeaf, Wait,
+};
 use crate::stream::{spawn_upstream_read_pump, spawn_write_pump, StreamCmd, TokioDuplex, UpEvent};
 
 /// Request-head size cap (fail-closed; TS relies on the HTTP parser limits).
@@ -74,6 +76,11 @@ pub(crate) struct Shared {
     pub(crate) active: Arc<AtomicUsize>,
     pub(crate) stopping: Arc<AtomicBool>,
     pub(crate) drained: Notify,
+    /// Woken while `stopping` is set (on the shutdown control path and on
+    /// every housekeeping beat): long driver waits — MITM TLS/handshake and
+    /// head reads, leaf waits — race this so `ProxyServer::shutdown()` is
+    /// not stalled by in-flight sessions (M-02).
+    pub(crate) stopped: Notify,
 }
 
 impl Shared {
@@ -182,12 +189,24 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 /// Parse a complete request head from `buf`; `None` until `\r\n\r\n` arrives.
+/// Fail-closed on malformed line framing (M-03): a bare `\r` inside a
+/// request or header line — anywhere but as the final byte of a CRLF line —
+/// is rejected exactly like Node's HTTP parser rejects it.
 pub(crate) fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
     let end = find_header_end(buf)?;
     let head = &buf[..end - 4];
-    let mut lines = head
+    let lines = head
         .split(|b| *b == b'\n')
-        .map(|line| if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line });
+        .map(|line| {
+            if let Some(pos) = line.iter().position(|b| *b == b'\r') {
+                if pos != line.len() - 1 {
+                    return None;
+                }
+            }
+            Some(if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut lines = lines.into_iter();
     let request_line = lines.next()?;
     let mut parts = request_line.split(|b| *b == b' ');
     let method = String::from_utf8_lossy(parts.next()?).trim().to_string();
@@ -231,40 +250,80 @@ fn header<'a>(head: &'a ReqHead, name: &str) -> Option<&'a str> {
     head.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
 }
 
-pub(crate) fn content_len(head: &ReqHead) -> Option<u64> {
-    header(head, "content-length").and_then(|v| v.trim().parse().ok())
+/// Parse the request's declared Content-Length. `Ok(None)` when absent;
+/// `Ok(Some(n))` when every `content-length` header agrees on a well-formed
+/// decimal value. `Err` on an unparseable value or on conflicting
+/// duplicates (M-03: the old code silently forwarded invalid or conflicting
+/// lengths with `has_body = false` — fail closed with 400 instead).
+pub(crate) fn content_len(head: &ReqHead) -> Result<Option<u64>, String> {
+    let mut value: Option<u64> = None;
+    for (name, v) in &head.headers {
+        if name != "content-length" {
+            continue;
+        }
+        let n = v
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid content-length: {v:?}"))?;
+        match value {
+            Some(p) if p != n => {
+                return Err(format!("conflicting content-length: {p} and {n}"));
+            }
+            _ => value = Some(n),
+        }
+    }
+    Ok(value)
 }
 
 /// Split `host[:port]` (bracketed IPv6 allowed); default port when absent.
-fn split_hostport(raw: &str, default_port: u16) -> (String, u16) {
+/// `Err` on a port that is not a well-formed decimal or overflows `u16`
+/// (M-03: `:99999` or `:abc` must be 400, not silently coerced to the
+/// default port like Node's HTTP parser rejects them).
+fn split_hostport(raw: &str, default_port: u16) -> Result<(String, u16), ()> {
     let raw = raw.trim();
     if let Some(rest) = raw.strip_prefix('[') {
         if let Some(close) = rest.find(']') {
             let host = format!("[{}]", &rest[..close]);
-            let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok());
-            return (host, port.unwrap_or(default_port));
+            let port = match rest[close + 1..].strip_prefix(':') {
+                None => default_port,
+                Some(p) => p.parse::<u16>().map_err(|_| ())?,
+            };
+            return Ok((host, port));
         }
     }
     match raw.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            (h.to_string(), p.parse().unwrap_or(default_port))
+            Ok((h.to_string(), p.parse::<u16>().map_err(|_| ())?))
         }
-        _ => (raw.to_string(), default_port),
+        // An explicit but malformed port (non-numeric, or overflowing u16)
+        // fails closed instead of being treated as part of the hostname.
+        Some((_h, p)) if !p.is_empty() => Err(()),
+        _ => Ok((raw.to_string(), default_port)),
     }
 }
 
 /// `authority-and-path` (after `http://`) → (authority, origin-form path).
+/// C-09: the path preserves the `?query` (a `GET http://host/search?q=1`
+/// must forward `q=1`, matching the oracle's `pathname + search`); only the
+/// `#fragment` is truncated.
 fn split_abs_url(rest: &str) -> (String, String) {
     let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = rest[..cut].to_string();
     let tail = &rest[cut..];
-    let path = if tail.is_empty() {
-        "/".to_string()
-    } else {
-        let end = tail.find(['?', '#']).unwrap_or(tail.len());
-        tail[..end].to_string()
-    };
-    (authority, path)
+    if tail.is_empty() {
+        return (authority, "/".to_string());
+    }
+    if tail.starts_with('?') {
+        // Query-only target (`http://host?q=1`): the origin-form path is
+        // `/?q=1`, never an empty path.
+        return (authority, format!("/{tail}"));
+    }
+    if tail.starts_with('#') {
+        return (authority, "/".to_string());
+    }
+    // Starts with '/': keep the query, truncate at the fragment.
+    let end = tail.find('#').unwrap_or(tail.len());
+    (authority, tail[..end].to_string())
 }
 
 /// Origin-form/absolute-form request target → origin-form path for forwarding.
@@ -283,6 +342,7 @@ pub(crate) fn request_path(target: &str) -> String {
 
 // ---- Explicit pipeline ----------------------------------------------------
 
+#[derive(Debug)]
 enum Classified {
     Connect { host: String, port: u16 },
     Forward { host: String, port: u16, path: String },
@@ -298,7 +358,14 @@ fn classify_explicit(head: &ReqHead) -> Classified {
     }
     if let Some(rest) = head.target.strip_prefix("http://") {
         let (authority, path) = split_abs_url(rest);
-        let (host, port) = split_hostport(&authority, 80);
+        let (host, port) = match split_hostport(&authority, 80) {
+            Ok(v) => v,
+            // M-03: a port that overflows u16 must be 400, not silently
+            // coerced to the default port.
+            Err(()) => {
+                return Classified::Bad { status: 400, body: "invalid port in request target\n".to_string() }
+            }
+        };
         let host = normalize_host(&host);
         if host.is_empty() {
             return Classified::Bad { status: 400, body: "invalid request target\n".to_string() };
@@ -314,7 +381,12 @@ fn classify_explicit(head: &ReqHead) -> Classified {
         let Some(host_hdr) = header(head, "host") else {
             return Classified::Bad { status: 403, body: "Egress denied: no host header\n".to_string() };
         };
-        let (host, port) = split_hostport(host_hdr, 80);
+        let (host, port) = match split_hostport(host_hdr, 80) {
+            Ok(v) => v,
+            Err(()) => {
+                return Classified::Bad { status: 400, body: "invalid port in host header\n".to_string() }
+            }
+        };
         let host = normalize_host(&host);
         if host.is_empty() {
             return Classified::Bad { status: 403, body: "Egress denied: no host header\n".to_string() };
@@ -333,10 +405,19 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
     let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-    spawn_write_pump(wh, rx);
+    // M-04: the client write pump's drain signal — the relay stalls upstream
+    // consumption while this pump's queue is saturated and wakes on it.
+    let client_drained = Arc::new(Notify::new());
+    spawn_write_pump(wh, rx, Arc::clone(&client_drained));
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
     let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
+    // M-04: the upstream write pump's queue + drain signal. The channel is
+    // created here so the relay can inspect `up_write_tx.capacity()` before
+    // the dial lands; the receiver is moved into the pump when the dial
+    // outcome arrives.
+    let (up_write_tx, up_write_rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
+    let up_drained = Arc::new(Notify::new());
     let duplex = TokioDuplex::new(tx.clone());
     let id: SessionId = {
         let mut svc = shared.service.lock().await;
@@ -425,25 +506,48 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     match outcome {
         SubmitOutcome::Allowed { action } => match action {
             Action::Forward { target, .. } => {
+                // M-03: invalid or conflicting Content-Length headers are
+                // fail-closed 400 before any upstream byte (the old driver
+                // forwarded them verbatim with `has_body = false`).
+                let content_len = match content_len(&head) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let _ = tx
+                            .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))))
+                            .await;
+                        let _ = tx.send(StreamCmd::End).await;
+                        let mut svc = shared.service.lock().await;
+                        svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
+                        return;
+                    }
+                };
                 let fq = ForwardReq {
                     method: &head.method,
                     path: &forward_path,
                     headers: head.headers.clone(),
-                    content_len: content_len(&head),
+                    content_len,
                 };
+                // C-08: the body bytes that arrived with the head (`rest`)
+                // are re-spliced into the upstream body stream.
                 let result = forward_plain(
                     &shared.service,
                     id,
                     &target,
                     &fq,
+                    head.rest,
                     &mut rr,
                     &tx,
                     &shared.cfg,
                 )
                 .await;
-                if let Err(msg) = result {
+                if let Err(err) = result {
                     let _ = tx
-                        .send(StreamCmd::Data(raw_response(502, "Bad Gateway", &format!("{msg}\n"))))
+                        .send(StreamCmd::Data(raw_response(
+                            err.status,
+                            err.reason,
+                            &format!("{}\n", err.message),
+                        )))
                         .await;
                     let _ = tx.send(StreamCmd::End).await;
                 }
@@ -484,7 +588,20 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                         let mut svc = shared.service.lock().await;
                         svc.push_client_bytes(id, &head.rest);
                     }
-                    tunnel_relay(&shared, id, rr, outcome_rx, up_rx, up_tx).await;
+                    tunnel_relay(
+                        &shared,
+                        id,
+                        rr,
+                        outcome_rx,
+                        up_rx,
+                        up_tx,
+                        up_write_tx,
+                        Some(up_write_rx),
+                        client_drained,
+                        up_drained,
+                        tx.clone(),
+                    )
+                    .await;
                 }
             }
         },
@@ -510,9 +627,13 @@ async fn await_leaf_and_run(
     host: &str,
     port: u16,
 ) {
-    let material = match tokio::time::timeout(LEAF_TIMEOUT, leaf_rx).await {
-        Ok(Ok(Ok(material))) => material,
-        Ok(Ok(Err(msg))) => {
+    // M-02: race the leaf wait against proxy shutdown (a blocked/slow leaf
+    // thread must not stall `ProxyServer::shutdown()`; the `stopping`
+    // pre-check inside `wait_or_stopped` plus the housekeeping re-notify
+    // close the register-after-notify race).
+    let material = match wait_or_stopped(shared, LEAF_TIMEOUT, leaf_rx).await {
+        Wait::Value(Ok(Ok(material))) => material,
+        Wait::Value(Ok(Err(msg))) => {
             // Fail-closed: the machine writes 502 (explicit) or destroys
             // (transparent); join both sides.
             let mut svc = shared.service.lock().await;
@@ -521,9 +642,17 @@ async fn await_leaf_and_run(
             svc.upstream_closed(id, CloseCause::End);
             return;
         }
-        Ok(Err(_)) | Err(_) => {
+        Wait::Value(Err(_)) | Wait::Timeout => {
             let mut svc = shared.service.lock().await;
             svc.leaf_outcome(id, Err("leaf generation timed out".to_string()));
+            svc.client_closed(id, CloseCause::End);
+            svc.upstream_closed(id, CloseCause::End);
+            return;
+        }
+        Wait::Stopped => {
+            // Shutdown: nothing to answer; join the parked session.
+            let mut svc = shared.service.lock().await;
+            svc.leaf_outcome(id, Err("proxy stopping".to_string()));
             svc.client_closed(id, CloseCause::End);
             svc.upstream_closed(id, CloseCause::End);
             return;
@@ -556,6 +685,19 @@ async fn await_leaf_and_run(
 /// Relay loop for an approved tunnel with a dial in flight: client bytes go
 /// through the machine to the upstream duplex, upstream events through the
 /// machine back to the client duplex; either side's close ends the session.
+///
+/// M-04 backpressure: a write pump whose queue saturates
+/// (`capacity() == 0`) now parks bytes in detached awaited sends instead of
+/// destroying the tunnel (`stream.rs`), so this relay adds the SOURCE-side
+/// throttle that bound memory: while the upstream pump queue is saturated
+/// it stops reading the client (`stall_upstream`, waking on `up_drained`),
+/// and while the client pump queue is saturated it stops consuming upstream
+/// events (`stall_client`, waking on `client_drained`). The pump notifies
+/// after every command and on exit; a stall set at saturation (64 queued
+/// commands) therefore always sees further drain notifies, and the flags
+/// flip back as the queue empties. Both directions keep flowing; neither
+/// ever aborts on momentary backpressure.
+#[allow(clippy::too_many_arguments)]
 async fn tunnel_relay(
     shared: &Rc<Shared>,
     id: SessionId,
@@ -563,9 +705,19 @@ async fn tunnel_relay(
     mut outcome_rx: mpsc::Receiver<DialResult>,
     mut up_rx: mpsc::Receiver<UpEvent>,
     up_tx: mpsc::Sender<UpEvent>,
+    up_write_tx: mpsc::Sender<StreamCmd>,
+    // `Option` so the outcome arm can move it into the pump once (a
+    // `select!` arm body may be recompiled across loop iterations).
+    mut up_write_rx: Option<mpsc::Receiver<StreamCmd>>,
+    client_drained: Arc<Notify>,
+    up_drained: Arc<Notify>,
+    client_tx: mpsc::Sender<StreamCmd>,
 ) {
     let mut outcome_pending = true;
     let mut up_open = true;
+    // M-04: per-direction stall flags ("the X pump queue is saturated").
+    let mut stall_client = false;
+    let mut stall_upstream = false;
     let mut buf = vec![0u8; shared.cfg.copy_chunk];
     loop {
         tokio::select! {
@@ -574,13 +726,15 @@ async fn tunnel_relay(
                 match outcome {
                     Some(Ok((stream, prefill))) => {
                         // Owned halves: the write pump takes `OwnedWriteHalf`
-                        // (concrete now that FlushTake hands it back).
+                        // (concrete now that FlushTake hands it back). The
+                        // upstream pump consumes the pre-made `up_write_rx`
+                        // and carries this session's `up_drained` signal.
                         let (ur, uw) = stream.into_split();
-                        let (utx, urx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-                        spawn_write_pump(uw, urx);
+                        let urx = up_write_rx.take().expect("dial outcome arrives once");
+                        spawn_write_pump(uw, urx, Arc::clone(&up_drained));
                         spawn_upstream_read_pump(ur, up_tx.clone(), shared.cfg.copy_chunk);
                         let mut svc = shared.service.lock().await;
-                        svc.dial_outcome(id, Ok(Box::new(TokioDuplex::new(utx))));
+                        svc.dial_outcome(id, Ok(Box::new(TokioDuplex::new(up_write_tx.clone()))));
                         if !prefill.is_empty() {
                             svc.push_upstream_bytes(id, &prefill);
                         }
@@ -593,7 +747,7 @@ async fn tunnel_relay(
                     None => return,
                 }
             }
-            n = rr.read(&mut buf) => {
+            n = rr.read(&mut buf), if !stall_upstream => {
                 match n {
                     Ok(0) | Err(_) => {
                         let mut svc = shared.service.lock().await;
@@ -603,15 +757,28 @@ async fn tunnel_relay(
                     Ok(n) => {
                         let mut svc = shared.service.lock().await;
                         svc.push_client_bytes(id, &buf[..n]);
+                        // M-04: upstream write pump saturated — throttle the
+                        // client read until `up_drained` fires.
+                        if up_write_tx.capacity() == 0 {
+                            stall_upstream = true;
+                        }
                     }
                 }
             }
-            ev = up_rx.recv(), if up_open => {
+            _ = up_drained.notified(), if stall_upstream => {
+                stall_upstream = false;
+            }
+            ev = up_rx.recv(), if up_open && !stall_client => {
                 up_open = matches!(ev, Some(UpEvent::Bytes(_)));
                 match ev {
                     Some(UpEvent::Bytes(b)) => {
                         let mut svc = shared.service.lock().await;
                         svc.push_upstream_bytes(id, &b);
+                        // M-04: client write pump saturated — throttle the
+                        // upstream consumption until `client_drained` fires.
+                        if client_tx.capacity() == 0 {
+                            stall_client = true;
+                        }
                     }
                     Some(UpEvent::Closed) | None => {
                         // TS: upstream close destroys the client socket too.
@@ -620,6 +787,9 @@ async fn tunnel_relay(
                         return;
                     }
                 }
+            }
+            _ = client_drained.notified(), if stall_client => {
+                stall_client = false;
             }
         }
     }
@@ -649,10 +819,19 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
     let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-    spawn_write_pump(wh, rx);
+    // M-04: the client write pump's drain signal — the relay stalls upstream
+    // consumption while this pump's queue is saturated and wakes on it.
+    let client_drained = Arc::new(Notify::new());
+    spawn_write_pump(wh, rx, Arc::clone(&client_drained));
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
     let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
+    // M-04: the upstream write pump's queue + drain signal. The channel is
+    // created here so the relay can inspect `up_write_tx.capacity()` before
+    // the dial lands; the receiver is moved into the pump when the dial
+    // outcome arrives.
+    let (up_write_tx, up_write_rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
+    let up_drained = Arc::new(Notify::new());
     let duplex = TokioDuplex::new(tx.clone());
     let id: SessionId = {
         let mut svc = shared.service.lock().await;
@@ -782,25 +961,48 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                 }
             }
             let path = request_path(&head.target);
+            // M-03: invalid or conflicting Content-Length headers are
+            // fail-closed 400 before any upstream byte (the old driver
+            // forwarded them verbatim with `has_body = false`).
+            let content_len = match content_len(&head) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = tx
+                        .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))))
+                        .await;
+                    let _ = tx.send(StreamCmd::End).await;
+                    let mut svc = shared.service.lock().await;
+                    svc.client_closed(id, CloseCause::End);
+                    svc.upstream_closed(id, CloseCause::End);
+                    return;
+                }
+            };
             let fq = ForwardReq {
                 method: &head.method,
                 path: &path,
                 headers: head.headers.clone(),
-                content_len: content_len(&head),
+                content_len,
             };
+            // C-08: the peek/head-read body bytes (`rest`) are re-spliced
+            // into the upstream body stream.
             let result = forward_plain(
                 &shared.service,
                 id,
                 &target,
                 &fq,
+                head.rest,
                 &mut rr,
                 &tx,
                 &shared.cfg,
             )
             .await;
-            if let Err(msg) = result {
+            if let Err(err) = result {
                 let _ = tx
-                    .send(StreamCmd::Data(raw_response(502, "Bad Gateway", &format!("{msg}\n"))))
+                    .send(StreamCmd::Data(raw_response(
+                        err.status,
+                        err.reason,
+                        &format!("{}\n", err.message),
+                    )))
                     .await;
                 let _ = tx.send(StreamCmd::End).await;
             }
@@ -823,8 +1025,128 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
             } else {
                 // Raw tunnel (or dial pending): the peeked head is already
                 // buffered by the machine's peek dispatch.
-                tunnel_relay(&shared, id, rr, outcome_rx, up_rx, up_tx).await;
+                tunnel_relay(
+                    &shared,
+                    id,
+                    rr,
+                    outcome_rx,
+                    up_rx,
+                    up_tx,
+                    up_write_tx,
+                    Some(up_write_rx),
+                    client_drained,
+                    up_drained,
+                    tx.clone(),
+                )
+                .await;
             }
+        }
+    }
+}
+
+// ---- parsing unit tests (M-03 / C-09) --------------------------------------
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    fn parse_one(wire: &str) -> ReqHead {
+        let (h, _) = parse_head(wire.as_bytes()).expect("head parses");
+        h
+    }
+
+    #[test]
+    fn parse_head_keeps_body_bytes_in_rest() {
+        let head = parse_one(
+            "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nBODY12",
+        );
+        assert_eq!(head.method, "POST");
+        assert_eq!(head.target, "/p");
+        assert_eq!(head.rest, b"BODY12");
+    }
+
+    /// M-03: a bare `\r` inside a request or header line (anywhere but as the
+    /// final byte of a CRLF line) must fail the parse — the old parser kept
+    /// it in the header value and could forward an embedded-CRLF request
+    /// (request smuggling).
+    #[test]
+    fn parse_head_rejects_bare_cr_mid_line() {
+        let cases = [
+            "GET /p HTTP/1.1\r\nHost: a\rb\r\n\r\n",        // \r in a header value
+            "GET /p H\rTTP/1.1\r\nHost: x\r\n\r\n",         // \r in the request line
+            "GET /p HTTP/1.1\r\r\nHost: x\r\n\r\n",         // bare \r before \n
+            "GET /p HTTP/1.1\nHost: x\r\n\r\n",             // LF-only still fine (classic)...
+        ];
+        for (i, wire) in cases.iter().enumerate() {
+            // ...but the LF-only case remains parseable (HTTP allows bare LF
+            // lines on the proxy from the TS parser's perspective).
+            if *wire == "GET /p HTTP/1.1\nHost: x\r\n\r\n" {
+                assert!(parse_head(wire.as_bytes()).is_some(), "case {i} must parse");
+                continue;
+            }
+            assert!(parse_head(wire.as_bytes()).is_none(), "case {i} must fail: {wire:?}");
+        }
+    }
+
+    #[test]
+    fn content_length_agrees_or_fails_closed() {
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(content_len(&h).unwrap(), None);
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\n\r\n");
+        assert_eq!(content_len(&h).unwrap(), Some(42));
+        // Duplicates that agree are tolerated (RFC 7230 §3.3.3).
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n");
+        assert_eq!(content_len(&h).unwrap(), Some(7));
+        // M-03: unparseable and conflicting duplicates fail closed.
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\n\r\n");
+        assert!(content_len(&h).is_err());
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\n");
+        assert!(content_len(&h).is_err());
+    }
+
+    #[test]
+    fn split_hostport_defaults_and_rejects_overflow() {
+        assert_eq!(split_hostport("h", 80).unwrap(), ("h".to_string(), 80));
+        assert_eq!(split_hostport("h:8080", 80).unwrap(), ("h".to_string(), 8080));
+        assert_eq!(split_hostport("[::1]:8443", 80).unwrap(), ("[::1]".to_string(), 8443));
+        assert_eq!(split_hostport("[::1]", 80).unwrap(), ("[::1]".to_string(), 80));
+        // M-03: a port that overflows u16 must be an error, not silently
+        // coerced to the default port.
+        assert!(split_hostport("h:99999", 80).is_err());
+        assert!(split_hostport("h:abc", 80).is_err());
+    }
+
+    /// C-09: the query must survive; only the `#fragment` is truncated, and
+    /// query-only / fragment-only targets gain a `/` origin-form path.
+    #[test]
+    fn split_abs_url_preserves_query_and_drops_fragment() {
+        assert_eq!(split_abs_url("h/p?q=1#frag").0, "h");
+        assert_eq!(split_abs_url("h/p?q=1#frag").1, "/p?q=1");
+        assert_eq!(split_abs_url("h/p").1, "/p");
+        assert_eq!(split_abs_url("h").1, "/");
+        assert_eq!(split_abs_url("h?q=1").1, "/?q=1");
+        assert_eq!(split_abs_url("h#frag").1, "/");
+    }
+
+    #[test]
+    fn classify_port_overflow_is_400() {
+        // URL authority port overflow.
+        match classify_explicit(&parse_one("GET http://h:99999/x HTTP/1.1\r\nHost: h\r\n\r\n")) {
+            Classified::Bad { status: 400, .. } => {}
+            other => panic!("expected Bad 400, got: {other:?}"),
+        }
+        // Host header port overflow.
+        match classify_explicit(&parse_one("GET /x HTTP/1.1\r\nHost: h:99999\r\n\r\n")) {
+            Classified::Bad { status: 400, .. } => {}
+            other => panic!("expected Bad 400, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_https_target_is_501() {
+        match classify_explicit(&parse_one("GET https://h/x HTTP/1.1\r\nHost: h\r\n\r\n")) {
+            Classified::Bad { status: 501, .. } => {}
+            other => panic!("expected Bad 501, got: {other:?}"),
         }
     }
 }
