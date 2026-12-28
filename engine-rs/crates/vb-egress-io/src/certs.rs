@@ -26,29 +26,54 @@
 //! trust/interop only, not MITM security posture (unaudited;
 //! sandbox/HARDENING.md).
 //!
-//! Persistence mirrors the oracle exactly:
+//! Persistence mirrors the oracle exactly, hardened per the pre-merge
+//! review (H-06/H-07, docs/REVIEW-2026-12-28-pre-merge.md):
 //! - `<caDir>/mitm-ca-cert.pem` (0644) + `<caDir>/mitm-ca-key.pem` (0600),
-//!   dir 0755; both present ⇒ reload (reuse across restarts), else generate
-//!   once;
+//!   dir 0700; both present AND a mutually consistent pair ⇒ reload (reuse
+//!   across restarts), else generate once under an exclusive flock;
 //! - `<caDir>/certs/<sha256(normalizedHost)>.pem` (0644) + `.key` (0600),
-//!   dir 0755; both present ⇒ reload (the stable-CA leaf cache).
+//!   dir 0700; both present, pair-consistent AND inside the current leaf
+//!   validity window ⇒ reload (the stable-CA leaf cache), else regenerate
+//!   (in-flight deduplicated per host).
+//!
+//! All writes are atomic: content lands in a unique temp file in the same
+//! directory, created with `create_new` and the final permission bits at
+//! open (no default-umask window), fsynced, then renamed into place
+//! (atomic on POSIX). CA creation is additionally serialised across
+//! processes with an exclusive flock on `<caDir>/.ca.lock` (the same safe
+//! `fs2` pattern as the vb-workerd worker lock, H-18). A parseable but
+//! mismatched `.pem`/`.key` pair — the torn-write failure mode of the
+//! pre-fix `fs::write` path — is detected and regenerated, never reused.
 //!
 //! Load failures on existing files are hard errors (fail-closed: silently
-//! regenerating a CA would invalidate every previously issued leaf).
+//! regenerating a CA would invalidate every previously issued leaf); only
+//! an *inconsistent or out-of-window cache entry* is regenerated (a leaf
+//! is rebuildable, a broken pair is unusable either way).
 
+use std::collections::HashMap;
 use std::io::{self, BufReader};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType, PKCS_ECDSA_P256_SHA256,
+    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, PKCS_ECDSA_P256_SHA256,
 };
 use vb_egress::host::normalize_host;
 
 /// CA validity length, days since not-before (TS `3650 * 24 * 60 * 60 * 1000`).
 const MITM_CA_VALIDITY_DAYS: i64 = 3650;
+
+/// Leaf validity window (H-07): `not_before = now − 1 day`,
+/// `not_after = now + 365 days` — inside the CA/B Forum 398-day ceiling,
+/// comfortably inside 32-bit `time_t`, and day-granular (UTC midnight
+/// bounds, like the CA window). Cached leaves outside the window
+/// regenerate instead of being reused.
+const LEAF_NOT_BEFORE_SKEW_DAYS: i64 = 1;
+const LEAF_VALIDITY_DAYS: i64 = 365;
+const DAY_SECS: i64 = 86_400;
 
 /// A loaded/generated MITM CA, ready for leaf issuance. The key pair is
 /// shared through an `Arc` (rcgen `KeyPair` is not `Clone`; concurrent leaf
@@ -69,69 +94,215 @@ pub(crate) struct LeafMaterial {
 }
 
 /// Load, or generate on first run, the per-proxy MITM CA under `ca_dir`.
-/// Mirrors `ensureMitmCa`: reuse when both files exist, otherwise generate
-/// once and persist.
+/// Mirrors `ensureMitmCa`: reuse when both files exist and form a
+/// consistent pair, otherwise generate once and persist. H-06: creation is
+/// serialised in-process (per-dir lock) and cross-process (exclusive flock
+/// on `<ca_dir>/.ca.lock`), writes are atomic temp+rename, and a
+/// parseable-but-mismatched pair is regenerated, never reused.
 pub(crate) fn ensure_ca(ca_dir: &Path) -> io::Result<MitmCa> {
     std::fs::create_dir_all(ca_dir)?;
-    chmod(ca_dir, 0o755)?;
+    chmod(ca_dir, 0o700)?;
     let cert_path = ca_dir.join("mitm-ca-cert.pem");
     let key_path = ca_dir.join("mitm-ca-key.pem");
-    if cert_path.is_file() && key_path.is_file() {
-        let key_pair = load_key_pair(&key_path)?;
-        return Ok(MitmCa { key_pair: Arc::new(key_pair) });
+    let lock_key = format!("ca:{}", ca_dir.display());
+    run_generated(lock_key, || {
+        // Cross-process serialisation: only one creator may run the
+        // generate + persist + reload sequence. Pre-fix, two racing
+        // workers interleaved `fs::write` calls and permanently mismatched
+        // the .pem/.key pair. The flock is taken INSIDE the process lock:
+        // two fds for the same file conflict under flock(2), so a second
+        // thread in this process would otherwise deadlock on itself.
+        let _flock = dir_flock(ca_dir, "ca")?;
+        // Double-checked load: the flock owner may have finished while we
+        // waited. `try_load_ca` returns `Ok(None)` only for a parseable
+        // but inconsistent pair (torn write) — which is regenerated below.
+        if cert_path.is_file() && key_path.is_file() {
+            if let Some(ca) = try_load_ca(&cert_path, &key_path)? {
+                return Ok(ca);
+            }
+        }
+        // Parameter seam: the CA key is ECDSA P-256, pinned explicitly for
+        // determinism across rcgen upgrades (the CA persists across restarts;
+        // spike-trusted by the frozen guest — docs/spike-mitm-ca-trust/RESULTS.md).
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(io_error)?;
+        let mut params = ca_dn_params();
+        let ((nb_y, nb_mo, nb_d), (na_y, na_mo, na_d)) = ca_validity();
+        params.not_before = date_time_ymd(nb_y, nb_mo, nb_d);
+        params.not_after = date_time_ymd(na_y, na_mo, na_d);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cert = params.self_signed(&key_pair).map_err(io_error)?;
+        // Key first, cert second: if the process dies between the two
+        // renames, the next load's pair check detects the mismatch and
+        // regenerates under the flock (self-heal, H-06).
+        write_private(&key_path, key_pair.serialize_pem().as_bytes())?;
+        write_public(&cert_path, cert.pem().as_bytes())?;
+        // Reload the persisted pair instead of returning the in-memory
+        // one: the returned CA is exactly what is on disk, and the pair
+        // check runs once more as the final guard.
+        try_load_ca(&cert_path, &key_path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "freshly written CA failed the pair check",
+            )
+        })
+    })
+}
+
+/// Load the CA pair when it is present AND consistent: both halves parse
+/// and the certificate's embedded public key equals the private key's
+/// public half (torn-write detection, H-06). `Ok(None)` = files exist but
+/// the pair does not match — the caller regenerates under the creation
+/// lock. `Err` = unreadable/corrupt files (fail-closed hard error).
+fn try_load_ca(cert_path: &Path, key_path: &Path) -> io::Result<Option<MitmCa>> {
+    let key_pair = load_key_pair(key_path)?;
+    let cert_der = load_cert_der(cert_path)?;
+    if !cert_matches_key(&cert_der, &key_pair) {
+        return Ok(None);
     }
-    // Parameter seam: the CA key is ECDSA P-256, pinned explicitly for
-    // determinism across rcgen upgrades (the CA persists across restarts;
-    // spike-trusted by the frozen guest — docs/spike-mitm-ca-trust/RESULTS.md).
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(io_error)?;
-    let mut params = ca_dn_params();
-    let ((nb_y, nb_mo, nb_d), (na_y, na_mo, na_d)) = ca_validity();
-    params.not_before = date_time_ymd(nb_y, nb_mo, nb_d);
-    params.not_after = date_time_ymd(na_y, na_mo, na_d);
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let cert = params.self_signed(&key_pair).map_err(io_error)?;
-    write_private(&key_path, key_pair.serialize_pem().as_bytes())?;
-    write_public(&cert_path, cert.pem().as_bytes())?;
-    Ok(MitmCa { key_pair: Arc::new(key_pair) })
+    Ok(Some(MitmCa { key_pair: Arc::new(key_pair) }))
+}
+
+/// First certificate in a PEM file as DER; `InvalidData` when none.
+fn load_cert_der(cert_path: &Path) -> io::Result<Vec<u8>> {
+    let pem = std::fs::read_to_string(cert_path)?;
+    let mut cursor = BufReader::new(pem.as_bytes());
+    let der = rustls_pemfile::certs(&mut cursor)
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PEM contains no certificate"))??;
+    Ok(der.as_ref().to_vec())
+}
+
+/// Does the certificate's embedded public key equal the key pair's public
+/// half? (SPKI subject-key byte comparison; ECDSA P-256 point encodings
+/// are canonical, so byte equality is key equality.) The pair check that
+/// turns a torn `.pem`/`.key` write into a regeneration instead of a
+/// silently broken CA/leaf (H-06).
+fn cert_matches_key(cert_der: &[u8], key_pair: &KeyPair) -> bool {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return false;
+    };
+    let Ok(spki) = rcgen::SubjectPublicKeyInfo::from_der(cert.public_key().raw) else {
+        return false;
+    };
+    spki.der_bytes() == key_pair.public_key_raw()
 }
 
 /// Load-or-generate the leaf for `host`, cached under `certs/` keyed by
 /// `sha256(normalizeHost(host))`. Mirrors `ensureLeafCertificate`.
+///
+/// H-06: in-flight dedup — concurrent callers for the same host share one
+/// generation and one on-disk write (the per-host process lock below); the
+/// losers reload the winner's files, so every caller receives identical
+/// material. H-07: the leaf's validity window is `[now − 1d, now + 365d]`
+/// and a cached entry outside the current window (expired, future-dated,
+/// or a pre-fix 1975→4096 leaf) regenerates instead of being reused.
 pub(crate) fn generate_leaf(host: &str, ca: &MitmCa, cache_dir: &Path) -> io::Result<LeafMaterial> {
     std::fs::create_dir_all(cache_dir)?;
-    chmod(cache_dir, 0o755)?;
+    chmod(cache_dir, 0o700)?;
     let normalized = normalize_host(host);
     let hash = vb_hash::sha256_hex(normalized.as_bytes());
     let cert_path = cache_dir.join(format!("{hash}.pem"));
     let key_path = cache_dir.join(format!("{hash}.key"));
-    if cert_path.is_file() && key_path.is_file() {
-        return load_leaf(&cert_path, &key_path);
+    // Per-host in-flight dedup: parallel HTTPS connections for the same
+    // host (each a std::thread ahead of a key generation) serialize here;
+    // the losers re-check the on-disk cache and reload instead of racing a
+    // second generation + write.
+    let lock_key = format!("leaf:{hash}");
+    run_generated(lock_key, || {
+        if cert_path.is_file() && key_path.is_file() {
+            // `try_load_leaf` returns `Ok(None)` for an out-of-window or
+            // inconsistent cache entry — regenerate it below.
+            if let Some(material) = try_load_leaf(&cert_path, &key_path)? {
+                return Ok(material);
+            }
+        }
+        let (key_pair, cert) = issue_leaf(&normalized, ca, leaf_validity())?;
+        write_private(&key_path, key_pair.serialize_pem().as_bytes())?;
+        write_public(&cert_path, cert.pem().as_bytes())?;
+        // Reload: the returned material is the persisted pair (the single
+        // source of truth; on-disk wins over in-memory), and the window +
+        // pair checks run once more as the final guard.
+        try_load_leaf(&cert_path, &key_path)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "freshly written leaf failed the cache check")
+        })
+    })
+}
+
+/// Load a cached leaf entry ONLY when it is reusable (H-06/H-07): it must
+/// parse, the certificate's validity window must be inside the current
+/// `[now − 1d, now + 365d]` cache window, and the key must match the cert.
+/// `Ok(None)` = entry present but stale or inconsistent — the caller
+/// regenerates.
+fn try_load_leaf(cert_path: &Path, key_path: &Path) -> io::Result<Option<LeafMaterial>> {
+    let cert_pem = std::fs::read_to_string(cert_path)?;
+    let key_pem = std::fs::read_to_string(key_path)?;
+    let mut cursor = BufReader::new(cert_pem.as_bytes());
+    let cert_der = rustls_pemfile::certs(&mut cursor)
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "leaf PEM contains no certificate"))??;
+    let key_pair = KeyPair::from_pem(&key_pem).map_err(io_error)?;
+    if !leaf_in_cache_window(&cert_der) || !cert_matches_key(&cert_der, &key_pair) {
+        return Ok(None);
     }
+    Ok(Some(LeafMaterial {
+        cert_der: cert_der.as_ref().to_vec(),
+        key_der: key_pair.serialize_der(),
+    }))
+}
+
+/// Is the certificate currently inside the issued-leaf window
+/// `[now − 1d, now + 365d]`? Reuse requires BOTH bounds inside the current
+/// window, with one day of slack for the UTC-midnight day-granular bounds
+/// (a leaf minted today has `not_before` at yesterday's midnight, up to
+/// ~2 days before `now`). An expired leaf, a future-dated leaf, or a
+/// pre-fix unlimited leaf (1975→4096) all regenerate (H-07).
+fn leaf_in_cache_window(cert_der: &[u8]) -> bool {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return false;
+    };
+    let validity = cert.validity();
+    let now = now_secs();
+    let nb = validity.not_before.timestamp();
+    let na = validity.not_after.timestamp();
+    nb <= now
+        && now <= na
+        && now - nb <= (LEAF_NOT_BEFORE_SKEW_DAYS + 1) * DAY_SECS
+        && na - now <= (LEAF_VALIDITY_DAYS + 1) * DAY_SECS
+}
+
+/// Generate (not yet persisted) a leaf for `normalized` signed by `ca`
+/// with the given validity bounds. Parameter seam — validity is supplied
+/// for testability; production passes [`leaf_validity`], the tests pass
+/// expired / pre-fix windows.
+#[allow(clippy::type_complexity)]
+fn issue_leaf(
+    normalized: &str,
+    ca: &MitmCa,
+    ((nb_y, nb_mo, nb_d), (na_y, na_mo, na_d)): ((i32, u8, u8), (i32, u8, u8)),
+) -> io::Result<(KeyPair, rcgen::Certificate)> {
     // Parameter seam (leaf): ECDSA P-256, same pinned algorithm as the CA.
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(io_error)?;
     let mut params = CertificateParams::new(Vec::new()).map_err(io_error)?;
-    params.distinguished_name.push(DnType::CommonName, &normalized);
+    params.distinguished_name.push(DnType::CommonName, normalized);
+    params.not_before = date_time_ymd(nb_y, nb_mo, nb_d);
+    params.not_after = date_time_ymd(na_y, na_mo, na_d);
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
     ];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.subject_alt_names = if let Some(ip) = ip_literal(&normalized) {
+    params.subject_alt_names = if let Some(ip) = ip_literal(normalized) {
         vec![SanType::IpAddress(ip)]
     } else {
-        let dns = rcgen::string::Ia5String::try_from(normalized.clone()).map_err(io_error)?;
+        let dns = rcgen::string::Ia5String::try_from(normalized.to_string()).map_err(io_error)?;
         vec![SanType::DnsName(dns)]
     };
-    let issuer = Issuer::new(ca_dn_params(), ca.key_pair.as_ref());
-    let cert = params.signed_by(&key_pair, &issuer).map_err(io_error)?;
-    write_private(&key_path, key_pair.serialize_pem().as_bytes())?;
-    write_public(&cert_path, cert.pem().as_bytes())?;
-    Ok(LeafMaterial {
-        cert_der: cert.der().as_ref().to_vec(),
-        key_der: key_pair.serialize_der(),
-    })
+    let cert = params
+        .signed_by(&key_pair, &Issuer::new(ca_dn_params(), ca.key_pair.as_ref()))
+        .map_err(io_error)?;
+    Ok((key_pair, cert))
 }
 
 /// Rebuild the CA subject DN as a fresh param set for `Issuer` (the issuer
@@ -152,13 +323,31 @@ fn ca_dn_params() -> CertificateParams {
 /// (rcgen defaults of 1975→4096 would diverge from the oracle). Returns
 /// Y/M/D triples; the callers wrap them with rcgen's `date_time_ymd`.
 fn ca_validity() -> ((i32, u8, u8), (i32, u8, u8)) {
-    let days = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64 / 86_400)
-        .unwrap_or(0);
+    let days = now_days();
     let (y, mo, d) = civil_from_days(days);
     let (y2, mo2, d2) = civil_from_days(days + MITM_CA_VALIDITY_DAYS);
     ((y as i32, mo as u8, d as u8), (y2 as i32, mo2 as u8, d2 as u8))
+}
+
+/// Parameter seam: leaf validity window = [now − 1 day, now + 365 days]
+/// (H-07). Same midnight-UTC day granularity as the CA window.
+fn leaf_validity() -> ((i32, u8, u8), (i32, u8, u8)) {
+    let days = now_days();
+    let (y, mo, d) = civil_from_days(days - LEAF_NOT_BEFORE_SKEW_DAYS);
+    let (y2, mo2, d2) = civil_from_days(days + LEAF_VALIDITY_DAYS);
+    ((y as i32, mo as u8, d as u8), (y2 as i32, mo2 as u8, d2 as u8))
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Days since the Unix epoch (UTC).
+fn now_days() -> i64 {
+    now_secs() / 86_400
 }
 
 /// Bracketed/bare IP literal → `Some(IpAddr)` (TS `isIpAddress`, brackets
@@ -176,28 +365,156 @@ fn load_key_pair(key_path: &Path) -> io::Result<KeyPair> {
     KeyPair::from_pem(&pem).map_err(io_error)
 }
 
-fn load_leaf(cert_path: &Path, key_path: &Path) -> io::Result<LeafMaterial> {
-    let cert_pem = std::fs::read_to_string(cert_path)?;
-    let key_pem = std::fs::read_to_string(key_path)?;
-    let mut cursor = BufReader::new(cert_pem.as_bytes());
-    let cert_der = rustls_pemfile::certs(&mut cursor)
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "leaf PEM contains no certificate"))??;
-    let key_pair = KeyPair::from_pem(&key_pem).map_err(io_error)?;
-    Ok(LeafMaterial {
-        cert_der: cert_der.as_ref().to_vec(),
-        key_der: key_pair.serialize_der(),
-    })
-}
-
+/// Write private material (keys/tokens): content is created 0600 from the
+/// very first open (no default-umask window, H-06) and installed via an
+/// atomic temp+rename. See [`atomic_write`].
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    std::fs::write(path, bytes)?;
-    chmod(path, 0o600)
+    atomic_write(path, bytes, 0o600)
 }
 
+/// Write public material (certificates): same atomic temp+rename as
+/// [`write_private`], with the 0644 mode the oracle pins (inside the 0700
+/// store dirs the bits are only cosmetic, but parity is kept).
 fn write_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    std::fs::write(path, bytes)?;
-    chmod(path, 0o644)
+    atomic_write(path, bytes, 0o644)
+}
+
+/// Atomically replace `path` with `bytes` (H-06): the content goes to a
+/// unique temp file in the SAME directory — created with `create_new` and
+/// the final permission bits applied at open — is fsynced, then renamed
+/// over the target (atomic on POSIX). A concurrent or crashed writer can
+/// never leave a torn or partially written target; at worst an inert temp
+/// survives a kill. On Windows `rename` over an existing file is refused
+/// (std uses MoveFileExW without REPLACE_EXISTING), so the target is
+/// removed first on that platform only — the create_new temp + unique
+/// name still guarantee every complete file is one writer's full output.
+fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent dir for atomic write"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name for atomic write"))?
+        .to_string_lossy()
+        .into_owned();
+    let (tmp, mut file) = create_temp(dir, &name, mode)?;
+    let outcome = (|| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        rename_over(&tmp, path)
+    })();
+    drop(file);
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// `rename(tmp, path)`, tolerating a pre-existing target on Windows
+/// (POSIX rename replaces the target atomically and never takes this
+/// branch).
+fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            std::fs::rename(tmp, path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Per-process unique temp-name sequence (pid + counter).
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Open a unique `.name.tmp<pid>-<seq>` file next to `dir` with
+/// `create_new` and the final mode applied at creation (unix:
+/// `OpenOptionsExt::mode`; the umask can only remove bits, and 0600 has
+/// none to spare — then re-applied by [`chmod`] before any content is
+/// written, so the file is never observable with umask-derived
+/// permissions, H-06). `create_new` also makes concurrent writers in one
+/// directory collide on nothing — each gets its own temp; the first
+/// rename wins and later identical writes converge on the same content.
+fn create_temp(dir: &Path, name: &str, mode: u32) -> io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.tmp{}-{seq}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                chmod(&candidate, mode)?;
+                return Ok((candidate, f));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file name",
+    ))
+}
+
+/// In-process serialisation for CA creation and per-host leaf generation
+/// (H-06 in-flight dedup): one mutex per CA dir / per host hash, so
+/// concurrent threads in this process share one creation and one disk
+/// write. Entries are removed when the holder's guard is dropped (see
+/// [`run_generated`]); a panicked holder is recovered through into_inner,
+/// same as the vb-workerd lock registry.
+static GEN_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Run `f` under the per-key in-process lock, removing the lock entry
+/// when the guard drops (keeps [`GEN_LOCKS`] bounded by live concurrency).
+fn run_generated<T>(key: String, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let lock = GEN_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let result = f();
+    drop(guard);
+    let mut map = GEN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    // Only prune when nobody else is waiting on this lock.
+    let active = Arc::strong_count(&lock);
+    if active <= 2 {
+        map.retain(|_, v| !Arc::ptr_eq(v, &lock));
+    }
+    result
+}
+
+/// Take an exclusive advisory lock on `<dir>/.<name>.lock` (H-06): the
+/// cross-process CA-creation lock — POSIX flock / Windows LockFileEx via
+/// the safe `fs2` wrapper (same approach as the vb-workerd worker lock,
+/// H-18). The lock file is never unlinked (create-then-unlink would
+/// reintroduce a race; the lock dies with its fd). DO NOT take a second
+/// flock in the same process on the same file — flock(2) treats the fds
+/// as independent holders; the per-process [`GEN_LOCKS`] guard above is
+/// what prevents self-deadlock.
+fn dir_flock(dir: &Path, name: &str) -> io::Result<std::fs::File> {
+    let lock_path = dir.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
 }
 
 fn chmod(path: &Path, mode: u32) -> io::Result<()> {
@@ -235,7 +552,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::PublicKeyData as _;
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
