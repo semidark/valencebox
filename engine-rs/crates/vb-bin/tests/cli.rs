@@ -541,6 +541,31 @@ fn create_workspace_conflict_exits_4() {
     assert!(out.stderr.contains("workspace"), "stderr: {out:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn create_workspace_conflict_through_symlink_exits_4() {
+    // H-24: uniqueness must canonicalize like the oracle (realpath of the
+    // deepest existing ancestor + re-append the missing tail). A symlinked
+    // workspace root with a nested subdir is an equal/nested conflict even
+    // though the raw strings share no prefix.
+    let fx = Fix::new("exit4-symlink");
+    let real = fx.root.join("real-ws");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = fx.root.join("link-ws");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let ws = real.display().to_string();
+    fx.vm("demo", &ws, "null");
+    let nested = link.join("sub").display().to_string();
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(
+        &fx.env(),
+        &spawn,
+        &["create", "other", "--workspace", &nested, "--yes"],
+    );
+    assert_eq!(out.code, 4, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("workspace"), "stderr: {out:?}");
+}
+
 #[test]
 fn start_already_running_exits_5() {
     let fx = Fix::new("exit5");

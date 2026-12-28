@@ -562,26 +562,18 @@ impl VmCommand for Cli<'_> {
         // outcome and messages are identical; documented deviation.) The VM
         // being created is excluded from the check (oracle `runArbitration`
         // passes `vmId`), so a duplicate id falls through to the registry's
-        // `already exists` refusal instead of a self-conflict.
-        for entry in self.registry().list().map_err(registry_err)? {
-            if entry.id == id {
-                continue;
-            }
-            let Some(other) = entry.meta.as_ref().map(|m| m.workspace_dir.clone()) else {
-                continue;
-            };
-            if let Some(kind) = vb_cli::validate::workspace_conflict_kind_any(
-                &canonical(&workspace),
-                &canonical(&other),
-            ) {
-                return Err(messages::refuse_workspace_conflict(
-                    &workspace,
-                    &entry.id,
-                    &other,
-                    kind,
-                ));
-            }
-        }
+        // `already exists` refusal instead of a self-conflict. H-24: the
+        // shared `vb-arbitrate` check is the single implementation — it
+        // canonicalizes like the oracle (deepest-existing-ancestor realpath +
+        // case-insensitive lowercasing), so a symlinked workspace root is
+        // caught as the equal/nested conflict it is.
+        vb_arbitrate::check_workspace_uniqueness(
+            &self.registry(),
+            id,
+            Path::new(&workspace),
+            self.paths.platform(),
+        )
+        .map_err(arbitrate_err)?;
         // Workspace confirmation gate (oracle `gateWorkspaceDir` via
         // `runArbitration`, `arbitration.ts:173-191` + `:226`): confirmation
         // is required ONLY when the workspace falls outside the default
@@ -1436,15 +1428,6 @@ fn expand_home(path: &str) -> String {
         };
     }
     path.to_string()
-}
-
-/// Best-effort canonicalization for workspace-conflict comparison (paths that
-/// do not exist yet compare raw).
-fn canonical(path: &str) -> String {
-    match std::fs::canonicalize(path) {
-        Ok(p) => p.display().to_string(),
-        Err(_) => path.to_string(),
-    }
 }
 
 fn create_dir_0700(path: &Path) -> Result<(), CliError> {
