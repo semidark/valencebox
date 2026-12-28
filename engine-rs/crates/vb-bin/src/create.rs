@@ -349,6 +349,8 @@ pub(crate) fn write_seed_0600(path: &Path, seed: &crate::seed::SeedImage) -> Res
 /// `fs.mkdirSync(dir, { mode: 0o700 })` (non-recursive, like the oracle's
 /// `logs`/`state` dirs).
 pub(crate) fn mkdir_0700_plain(path: &Path) -> Result<(), String> {
+    // win32: the `mode()` call below is unix-only, so `mut` is unused there.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
