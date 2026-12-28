@@ -12,11 +12,14 @@
 //! - UTF-8 input only (BOM tolerated, NUL rejected), optional XML
 //!   declaration / PIs / comments before and inside the root;
 //! - one root element; elements may be nested or self-closing;
-//! - attributes with `"` or `'` quoting; `xmlns`/`xmlns:p` declarations with
-//!   full prefix-tracking (multiple prefixes bound to `DAV:` — davfs2 uses
-//!   both `D:` and `ns0:` — resolve to the same [`crate::QName`]);
+//! - attributes with `"` or `'` quoting (whitespace around `=` allowed, per
+//!   the spec); `xmlns`/`xmlns:p` declarations with full prefix-tracking
+//!   (multiple prefixes bound to `DAV:` — davfs2 uses both `D:` and `ns0:` —
+//!   resolve to the same [`crate::QName`]); a name with more than one `:` is
+//!   not a valid prefix:local pair and is preserved verbatim (round-trip
+//!   stable, never serialized as a corrupted `<a:b/>`);
 //! - text with entity references (`&lt; &gt; &amp; &quot; &apos;`, decimal
-//!   and hex character references);
+//!   and hex character references; a `&#0;` NUL reference is rejected);
 //! - `<![CDATA[…]]>`; comments and PIs are skipped;
 //! - explicit failure (typed `WebdavCodecError`) on DTDs, unbound prefixes,
 //!   unterminated constructs, mismatched close tags, over-deep nesting,

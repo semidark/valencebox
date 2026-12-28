@@ -15,16 +15,17 @@ const MAX_NESTING: usize = 128;
 
 /// Parse a full XML document (prologue + one root element + trailing
 /// whitespace/comments only).
+///
+/// The cursor walks the input `str` by byte index (M-29): nothing
+/// proportional to the input size is materialized up front — the old
+/// `Vec<char>` copy cost 4 bytes per input byte (256 MiB for a 64 MiB body).
 pub fn parse_document(input: &[u8]) -> Result<Document, WebdavCodecError> {
     let text = std::str::from_utf8(input).map_err(|_| WebdavCodecError::malformed("not valid UTF-8"))?;
     if text.contains('\0') {
         return Err(WebdavCodecError::malformed("NUL byte in XML input"));
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    if chars.first() == Some(&'\u{feff}') {
-        chars.remove(0); // strip BOM
-    }
-    let mut parser = Parser { chars: &chars, pos: 0 };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text); // strip BOM
+    let mut parser = Parser { text, pos: 0 };
     let mut namespaces = Namespaces::new();
     parser.skip_junk()?;
     let root = parser.parse_element(0, &mut namespaces)?;
@@ -80,6 +81,15 @@ impl Namespaces {
 /// (xml2js would keep it unnamespaced; refusing is the strict choice).
 fn resolve_name(raw: &str, namespaces: &Namespaces) -> Result<QName, WebdavCodecError> {
     if let Some((prefix, local)) = raw.split_once(':') {
+        if local.contains(':') {
+            // M-29(2): more than one ':' is not a valid prefix:local pair
+            // (XML Names carry at most one ':'). Keep the raw name intact —
+            // the textual prefix is preserved and the serializer round-trips
+            // the name — instead of resolving to a local `a:b` that would
+            // serialize as a corrupted `<a:b/>`. The namespace resolves via
+            // the default binding.
+            return Ok(name_via_default(raw, namespaces));
+        }
         match namespaces.lookup(prefix) {
             Some("") => Ok(QName {
                 namespace: None,
@@ -92,20 +102,22 @@ fn resolve_name(raw: &str, namespaces: &Namespaces) -> Result<QName, WebdavCodec
             None => Err(WebdavCodecError::malformed("unbound namespace prefix")),
         }
     } else {
-        match namespaces.lookup("") {
-            Some("") => Ok(QName {
-                namespace: None,
-                local: raw.to_string(),
-            }),
-            Some(uri) => Ok(QName {
-                namespace: Some(uri.to_string()),
-                local: raw.to_string(),
-            }),
-            None => Ok(QName {
-                namespace: None,
-                local: raw.to_string(),
-            }),
-        }
+        Ok(name_via_default(raw, namespaces))
+    }
+}
+
+/// Resolve an unprefixed name against the in-scope default binding
+/// (`None`/`""` → no namespace).
+fn name_via_default(raw: &str, namespaces: &Namespaces) -> QName {
+    match namespaces.lookup("") {
+        Some("") | None => QName {
+            namespace: None,
+            local: raw.to_string(),
+        },
+        Some(uri) => QName {
+            namespace: Some(uri.to_string()),
+            local: raw.to_string(),
+        },
     }
 }
 
@@ -118,28 +130,35 @@ fn push_text(children: &mut Vec<Node>, buffer: &mut String) {
 }
 
 struct Parser<'a> {
-    chars: &'a [char],
+    text: &'a str,
+    /// Byte index into `text`; always sits on a `char` boundary because
+    /// every advance goes through [`Self::bump`]/[`Self::expect`] or skips
+    /// an ASCII token matched by [`Self::starts_with`].
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.pos..]
+    }
+
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.rest().chars().next()
     }
 
     fn starts_with(&self, token: &str) -> bool {
-        self.chars[self.pos..].starts_with(&token.chars().collect::<Vec<_>>())
+        self.rest().starts_with(token)
     }
 
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
-        self.pos += 1;
+        self.pos += c.len_utf8();
         Some(c)
     }
 
     fn expect(&mut self, c: char) -> Result<(), WebdavCodecError> {
         if self.peek() == Some(c) {
-            self.pos += 1;
+            self.pos += c.len_utf8();
             Ok(())
         } else {
             Err(WebdavCodecError::malformed("unexpected character"))
@@ -152,7 +171,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 Some(c) if c.is_whitespace() => {
-                    self.pos += 1;
+                    self.bump();
                 }
                 Some('<') if self.starts_with("<!--") => self.consume_comment()?,
                 Some('<') if self.starts_with("<?") => self.consume_pi()?,
@@ -168,43 +187,40 @@ impl<'a> Parser<'a> {
         // `<!--` … `-->`; well-formedness of `--` inside is not enforced for
         // the subset (the oracle/xml2js also reads tolerant).
         let start = self.pos;
-        self.pos += 4;
-        while self.pos < self.chars.len() && !self.starts_with("-->") {
-            self.pos += 1;
+        self.pos += 4; // "<!--" is ASCII
+        while !self.starts_with("-->") {
+            if self.bump().is_none() {
+                return Err(misplace("unterminated comment", start));
+            }
         }
-        if self.pos >= self.chars.len() {
-            return Err(misplace("unterminated comment", start));
-        }
-        self.pos += 3;
+        self.pos += 3; // "-->" is ASCII
         Ok(())
     }
 
     fn consume_pi(&mut self) -> Result<(), WebdavCodecError> {
         // `<?name …?>` — the XML declaration and processing instructions.
         let start = self.pos;
-        self.pos += 2;
-        while self.pos < self.chars.len() && !self.starts_with("?>") {
-            self.pos += 1;
+        self.pos += 2; // "<?" is ASCII
+        while !self.starts_with("?>") {
+            if self.bump().is_none() {
+                return Err(misplace("unterminated processing instruction", start));
+            }
         }
-        if self.pos >= self.chars.len() {
-            return Err(misplace("unterminated processing instruction", start));
-        }
-        self.pos += 2;
+        self.pos += 2; // "?>" is ASCII
         Ok(())
     }
 
     fn consume_cdata(&mut self, text: &mut String) -> Result<(), WebdavCodecError> {
         // `<![CDATA[` … `]]>` — the content is literal character data.
         let start = self.pos;
-        self.pos += 9;
-        while self.pos < self.chars.len() && !self.starts_with("]]>") {
-            text.push(self.chars[self.pos]);
-            self.pos += 1;
+        self.pos += 9; // "<![CDATA[" is ASCII
+        while !self.starts_with("]]>") {
+            let Some(c) = self.bump() else {
+                return Err(misplace("unterminated CDATA section", start));
+            };
+            text.push(c);
         }
-        if self.pos >= self.chars.len() {
-            return Err(misplace("unterminated CDATA section", start));
-        }
-        self.pos += 3;
+        self.pos += 3; // "]]>" is ASCII
         Ok(())
     }
 
@@ -234,6 +250,9 @@ impl<'a> Parser<'a> {
             let attr = self.parse_name()?.ok_or_else(|| WebdavCodecError::malformed("expected attribute name"))?;
             self.skip_ws();
             self.expect('=')?;
+            // M-29(4): the spec allows whitespace around '=' (`Name S? '='
+            // S? Quote …`), not just before it.
+            self.skip_ws();
             let value = self.parse_attr_value()?;
             attributes.push((attr, value));
         }
@@ -336,7 +355,7 @@ impl<'a> Parser<'a> {
                 Some('<') => return Err(WebdavCodecError::malformed("`<` inside attribute value")),
                 Some(c) => {
                     out.push(c);
-                    self.pos += 1;
+                    self.bump();
                 }
             }
         }
@@ -347,7 +366,7 @@ impl<'a> Parser<'a> {
         while let Some(c) = self.peek() {
             if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == ':' {
                 out.push(c);
-                self.pos += 1;
+                self.bump();
             } else {
                 break;
             }
@@ -356,8 +375,12 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
-            self.pos += 1;
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() {
+                self.bump();
+            } else {
+                break;
+            }
         }
     }
 
@@ -382,6 +405,12 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let scalar = u32::from_str_radix(&digits, radix).map_err(|_| misplace("invalid character reference", start))?;
+            if scalar == 0 {
+                // M-29(3): a NUL character reference would inject a NUL into
+                // text or attribute values, bypassing the raw-input NUL
+                // rejection in `parse_document`. XML forbids `&#0;` anyway.
+                return Err(misplace("invalid character reference", start));
+            }
             let c = char::from_u32(scalar).ok_or_else(|| misplace("invalid character reference", start))?;
             Ok(c.to_string())
         } else {
@@ -406,7 +435,7 @@ impl<'a> Parser<'a> {
         while let Some(c) = self.peek() {
             if predicate(c) {
                 out.push(c);
-                self.pos += 1;
+                self.bump();
             } else {
                 break;
             }
@@ -527,6 +556,100 @@ mod tests {
     fn bom_tolerated() {
         let el = root("\u{feff}<a/>").unwrap();
         assert_eq!(el.name.local, "a");
+    }
+
+    #[test]
+    fn multi_colon_name_preserves_prefix() {
+        // M-29(2): `<D:a:b/>` is not a valid prefix:local pair (XML Names
+        // carry at most one ':'). The parser keeps the raw name intact — the
+        // textual prefix is preserved and serialization round-trips —
+        // instead of resolving to a local `a:b` that the serializer emits
+        // as a corrupted `<a:b/>`.
+        let el = root(r#"<D:a:b xmlns:D="DAV:"/>"#).unwrap();
+        assert_eq!(el.name.local, "D:a:b");
+        // The multi-colon name is not a pair, so the namespace resolves via
+        // the default binding (here: none declared → no namespace).
+        assert_eq!(el.name.namespace, None);
+        // A default xmlns still applies to the preserved name.
+        let el = root(r#"<D:a:b xmlns="urn:other"/>"#).unwrap();
+        assert_eq!(el.name, QName::in_ns("urn:other", "D:a:b"));
+    }
+
+    #[test]
+    fn nul_character_references_rejected() {
+        // M-29(3): `&#0;`/`&#x0;` would inject a NUL into text or attribute
+        // values, bypassing the raw-input NUL rejection.
+        for input in ["<a>&#0;</a>", "<a>&#x0;</a>", "<a>&#X000;</a>", r#"<a x="&#0;"/>"#] {
+            let err = parse(input).unwrap_err();
+            assert_eq!(err.message(), "invalid character reference", "input {input:?}");
+        }
+        // Non-zero references still decode (boundary: U+0001 is the lowest).
+        assert_eq!(root("<a>&#1;</a>").unwrap().text_content(), "\u{1}");
+    }
+
+    #[test]
+    fn whitespace_around_equals_accepted() {
+        // M-29(4): the XML spec allows whitespace around '=' in attributes
+        // (`Name S? '=' S? Quote Value S? Quote`); the parser rejected it
+        // after '='.
+        let el = root("<a x = \"1\" y= \"2\" z =\"3\" w\t=\t\"4\"/>").unwrap();
+        assert_eq!(
+            el.attributes,
+            vec![
+                ("x".to_string(), "1".to_string()),
+                ("y".to_string(), "2".to_string()),
+                ("z".to_string(), "3".to_string()),
+                ("w".to_string(), "4".to_string()),
+            ]
+        );
+        // Still fail-closed when the value is not quoted, whitespace or not.
+        assert_eq!(parse("<a x = 1/>").unwrap_err().message(), "expected quoted attribute value");
+    }
+
+    /// Peak RSS (VmHWM) of this process in KiB, from /proc (Linux only).
+    #[cfg(target_os = "linux")]
+    fn vm_hwm_kib() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                return rest.trim().trim_end_matches("kB").trim().parse().expect("parse VmHWM");
+            }
+        }
+        panic!("VmHWM not found in /proc/self/status");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_body_does_not_preallocate_char_vector() {
+        // M-29(1): the old parser materialized the whole input as a
+        // `Vec<char>` (4 bytes/char: a 64 MiB body cost a 256 MiB up-front
+        // allocation). The byte-cursor parser must stay within a small
+        // multiple of the input size — asserted via the process peak-RSS
+        // high-water mark (a memory assertion, not measurement-by-timing).
+        const BODY: usize = 8 * 1024 * 1024;
+        let input = format!("<a>{}</a>", "x".repeat(BODY));
+        let doc = parse(&input).expect("parses");
+        match &doc.root.children[..] {
+            [Node::Text(t)] => assert_eq!(t.len(), BODY),
+            other => panic!("expected one text child, got {other:?}"),
+        }
+        drop(doc);
+        drop(input);
+        let hwm_kib = vm_hwm_kib();
+        let budget_kib = 5 * BODY / 1024; // 5x the input size
+        assert!(
+            hwm_kib < budget_kib,
+            "peak RSS {hwm_kib} KiB exceeds the {budget_kib} KiB budget for a {} KiB input",
+            BODY / 1024
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn large_body_does_not_preallocate_char_vector() {
+        // Documented skip (RS-12): the peak-RSS assertion reads Linux's
+        // /proc/self/status; on macOS/Windows this gate cannot run.
+        eprintln!("SKIP: peak-RSS assertion requires Linux /proc/self/status");
     }
 
     // ---- fail-closed cases ----
