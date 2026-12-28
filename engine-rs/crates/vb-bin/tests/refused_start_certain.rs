@@ -17,6 +17,10 @@
 //! with the WORKER'S OWN `record_config_error` (the exact file the native
 //! workerd writes before `exit 1`) → destructive verb. A genuine post-boot
 //! failure (`failed/qemu-exit`) must still refuse.
+//!
+//! The fixtures drive the real CLI against a shell-script fake `qemu-img`
+//! (needs `/bin/sh`, same convention as `tests/rebuild.rs`).
+#![cfg(unix)]
 
 use std::path::PathBuf;
 
@@ -26,6 +30,7 @@ use vb_bin::envio::{MapEnv, SystemClock};
 use vb_bin::mux_transport::MuxConnector;
 use vb_bin::{run, RunOutput};
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
+use vb_paths::Platform;
 
 /// Synthetic base trio (same convention as `tests/rebuild.rs`).
 const BASE_BYTES_V1: &[u8] = b"rebuild-root-v1";
@@ -152,9 +157,19 @@ impl Fix {
         }
     }
 
-    /// Install the fake `qemu-img` at the staged path the CLI resolves.
+    /// Install the fake `qemu-img` at the staged path the CLI resolves
+    /// (`resources/qemu/<platform>/`; the win32 name is unreachable — this
+    /// suite is `#![cfg(unix)]`).
     fn install_fake_qemu_img(&self) {
-        let dir = self.root.join("resources/qemu/linux");
+        let platform = if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else {
+            Platform::Linux
+        };
+        let dir = self
+            .root
+            .join("resources/qemu/")
+            .join(platform.qemu_dir_name());
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("qemu-img");
         std::fs::write(&bin, FAKE_QEMU_IMG_SH).unwrap();
