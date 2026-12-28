@@ -50,13 +50,18 @@ fi
 # ---- MITM CA certificate (if provided via fw_cfg) ----
 modprobe qemu_fw_cfg 2>/dev/null || true
 
-FW_CFG_BASE="/sys/firmware/qemu_fw_cfg/by_name"
+# Test-only overrides (guest/tests drives this script + the generated profile
+# without a guest rootfs or live fw_cfg); defaults are the production paths.
+# Same convention as VB_EGRESS_READY_TIMEOUT in valencebox-egress-ready.sh.
+FW_CFG_BASE="${VALENCEBOX_FW_CFG_BASE:-/sys/firmware/qemu_fw_cfg/by_name}"
+MITM_CA_CERT="${VALENCEBOX_MITM_CA_CERT:-/usr/local/share/ca-certificates/valencebox-mitm.crt}"
+
 mitm_ca_path="${FW_CFG_BASE}/opt/org.valencebox.mitm-ca/raw"
 if [ -f "$mitm_ca_path" ]; then
   CA_CERT=$(cat "$mitm_ca_path")
   if [ -n "$CA_CERT" ]; then
-    echo "$CA_CERT" > /usr/local/share/ca-certificates/valencebox-mitm.crt
-    chmod 0644 /usr/local/share/ca-certificates/valencebox-mitm.crt
+    echo "$CA_CERT" > "$MITM_CA_CERT"
+    chmod 0644 "$MITM_CA_CERT"
     # Fail closed: a supplied CA that silently fails to install would break
     # TLS verification for every guest client while pretending to work. The
     # old mount-share.sh swallowed the failure and still logged "Installed".
@@ -80,17 +85,23 @@ http_proxy="$HTTP_PROXY"
 https_proxy="$HTTPS_PROXY"
 NO_PROXY="127.0.0.1,localhost,::1"
 no_proxy="$NO_PROXY"
-NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/valencebox-mitm.crt
+# M-32: NODE_EXTRA_CA_CERTS is exported only when the MITM CA was actually
+# delivered via fw_cfg (the file exists). An unconditional export to a
+# nonexistent file made every `node` run warn on stderr.
+if [ -f "MITM_CA_CERT_PATH" ]; then
+  NODE_EXTRA_CA_CERTS="MITM_CA_CERT_PATH"
+  export NODE_EXTRA_CA_CERTS
+fi
 # Python (requests/httpx/uv/litellm) and Rust/Go tools that ignore the system
 # trust store read these instead of /etc/ssl/certs. Point them at the merged
 # bundle so the MITM CA installed via update-ca-certificates is honored.
 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-export HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy NODE_EXTRA_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE
+export HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE REQUESTS_CA_BUNDLE
 PROXYEOF
 
   # Substitute actual values sed -i is portable across Linux distros.
-  sed -i "s/PROXY_TOKEN/${proxy_token}/g; s/PROXY_PORT/${proxy_port}/g; s/PROXY_HOST/${PROXY_HOST}/g" /etc/profile.d/valencebox-proxy.sh
+  sed -i "s/PROXY_TOKEN/${proxy_token}/g; s/PROXY_PORT/${proxy_port}/g; s/PROXY_HOST/${PROXY_HOST}/g; s|MITM_CA_CERT_PATH|${MITM_CA_CERT}|g" /etc/profile.d/valencebox-proxy.sh
   chmod 0644 /etc/profile.d/valencebox-proxy.sh
 fi
 
