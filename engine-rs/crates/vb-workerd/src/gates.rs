@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use vb_hash::base::{
-    upgrade_hint_text, verify_base_image_decision, HintSide, ManifestProbe,
+    upgrade_hint_text, verify_base_image_decision, Arch, HintSide, ManifestProbe,
 };
 use vb_model::dto::last_exit::{format_last_exit, LastExit};
 use vb_model::json::Value;
@@ -40,9 +40,20 @@ pub fn load_meta(vm_dir: &Path, vm_id: &str) -> Result<VmMeta, GateError> {
     Ok(meta)
 }
 
-/// Read the `hash` (+ optional `version`) field of a `base-manifest.json`.
-fn read_manifest(dir: &Path) -> Option<(String, Option<String>)> {
-    let text = std::fs::read_to_string(dir.join("base-manifest.json")).ok()?;
+/// Read the `hash` (+ optional `version`) field of a `base-manifest*.json`.
+/// The per-arch name `build-guest.sh` stages (`base-manifest-arm64.json`
+/// for aarch64 guests) wins; the suffix-free `base-manifest.json` stays as
+/// fallback for hand-assembled dirs (same precedence as the CLI's
+/// `read_base_manifest`).
+fn read_manifest(dir: &Path, arch: Arch) -> Option<(String, Option<String>)> {
+    let mut text = None;
+    for name in [arch.manifest_name(), "base-manifest.json"] {
+        if let Ok(t) = std::fs::read_to_string(dir.join(name)) {
+            text = Some(t);
+            break;
+        }
+    }
+    let text = text?;
     let value = vb_model::json::parse(&text).ok()?;
     let hash = value.get("hash")?.as_str()?.to_string();
     let version = value.get("version").and_then(|v| v.as_str()).map(String::from);
@@ -51,18 +62,20 @@ fn read_manifest(dir: &Path) -> Option<(String, Option<String>)> {
 
 /// Base-image refusal gate (design item 22): `verifyBaseImage` on the
 /// registered base plus the `baseUpgradeHint` comparison against the current
-/// images dir. Returns `Ok(warning)` when the gates fail but
-/// `allow_override` is set (the worker logs the warning and proceeds),
-/// `Err(message)` when the boot must be refused.
+/// images dir. `arch` selects the per-arch images manifest name. Returns
+/// `Ok(warning)` when the gates fail but `allow_override` is set (the worker
+/// logs the warning and proceeds), `Err(message)` when the boot must be
+/// refused.
 pub fn base_gate(
     bases_dir: &Path,
     images_dir: &Path,
     base_hash: &str,
     allow_override: bool,
+    arch: Arch,
 ) -> Result<Option<String>, GateError> {
     let dir = bases_dir.join(base_hash);
     let root_exists = dir.join("root.qcow2").exists();
-    let manifest = match read_manifest(&dir) {
+    let manifest = match read_manifest(&dir, arch) {
         Some((h, _)) => ManifestProbe::Present(h),
         None => ManifestProbe::Unreadable {
             detail: "base-manifest.json missing or unreadable".into(),
@@ -72,11 +85,11 @@ pub fn base_gate(
 
     // baseUpgradeHint: current images manifest hash vs the registered base.
     let upgrade: Option<String> = (|| {
-        let (cur_hash, cur_version) = read_manifest(images_dir)?;
+        let (cur_hash, cur_version) = read_manifest(images_dir, arch)?;
         if cur_hash == base_hash {
             return None;
         }
-        let (prev_hash, prev_version) = match read_manifest(&dir) {
+        let (prev_hash, prev_version) = match read_manifest(&dir, arch) {
             Some(pair) => pair,
             None => (base_hash.to_string(), None),
         };

@@ -73,11 +73,21 @@ fn arbitrate_err(err: vb_arbitrate::ArbitrationError) -> CliError {
     CliError::with_code(err.exit_code, err.message)
 }
 
-/// Read the `hash` (+ optional `version`) member of a `base-manifest.json`.
-/// `None` when the file is missing, unparsable, or has no string `hash`
-/// member — the same contract as the worker gate's `read_manifest`.
-fn read_base_manifest(dir: &Path) -> Option<(String, Option<String>)> {
-    let text = std::fs::read_to_string(dir.join("base-manifest.json")).ok()?;
+/// Read the `hash` (+ optional `version`) member of a `base-manifest*.json`.
+/// The per-arch name `build-guest.sh` stages (`base-manifest-arm64.json`
+/// for aarch64 guests) wins; the suffix-free `base-manifest.json` stays as
+/// fallback for hand-assembled dirs. `None` when no candidate file is
+/// present, unparsable, or has no string `hash` member — the same contract
+/// as the worker gate's `read_manifest`.
+fn read_base_manifest(dir: &Path, arch: vb_hash::Arch) -> Option<(String, Option<String>)> {
+    let mut text = None;
+    for name in [arch.manifest_name(), "base-manifest.json"] {
+        if let Ok(t) = std::fs::read_to_string(dir.join(name)) {
+            text = Some(t);
+            break;
+        }
+    }
+    let text = text?;
     let value = vb_model::json::parse(&text).ok()?;
     let hash = value.get("hash")?.as_str()?.to_string();
     let version = value
@@ -94,12 +104,17 @@ fn read_base_manifest(dir: &Path) -> Option<(String, Option<String>)> {
 /// `hash` member, or the hashes match). The description renders
 /// `<prev.version ?? hash12> → <cur.version ?? hash12>` via the shared
 /// `vb-hash` helpers, mirroring the worker gate.
-fn base_upgrade_hint(images_dir: &Path, bases_dir: &Path, base_hash: &str) -> Option<String> {
-    let (cur_hash, cur_version) = read_base_manifest(images_dir)?;
+fn base_upgrade_hint(
+    images_dir: &Path,
+    bases_dir: &Path,
+    base_hash: &str,
+    arch: vb_hash::Arch,
+) -> Option<String> {
+    let (cur_hash, cur_version) = read_base_manifest(images_dir, arch)?;
     if cur_hash == base_hash {
         return None;
     }
-    let (prev_hash, prev_version) = match read_base_manifest(&bases_dir.join(base_hash)) {
+    let (prev_hash, prev_version) = match read_base_manifest(&bases_dir.join(base_hash), arch) {
         Some(pair) => pair,
         None => (base_hash.to_string(), None),
     };
@@ -744,13 +759,13 @@ impl VmCommand for Cli<'_> {
         };
         // Base-image gate (exit 2): the existence/attestation half runs
         // through the store; the upgrade hint is manifest-based only — the
-        // CLI reads the `hash`/`version` members of
-        // `<images-dir>/base-manifest.json` and NEVER re-hashes the multi-GB
-        // image files (the oracle's digest short-circuit + full rehash stay
-        // in the worker gate, which still runs as defense in depth). A
-        // missing, unparsable or hash-less images manifest, or a manifest
-        // whose hash equals the registered base, yields no hint — exactly
-        // like the worker gate's `read_manifest`.
+        // CLI reads the `hash`/`version` members of the per-arch
+        // `<images-dir>/base-manifest[-arm64].json` and NEVER re-hashes the
+        // multi-GB image files (the oracle's digest short-circuit + full
+        // rehash stay in the worker gate, which still runs as defense in
+        // depth). A missing, unparsable or hash-less images manifest, or a
+        // manifest whose hash equals the registered base, yields no hint —
+        // exactly like the worker gate's `read_manifest`.
         let mut extra_args: Vec<String> = Vec::new();
         if let Err(reason) = self.store.base_image_ok(&meta.base_hash) {
             if !cmd.allow_base_mismatch {
@@ -762,6 +777,7 @@ impl VmCommand for Cli<'_> {
             self.paths.images_dir(),
             &self.paths.bases_dir(),
             &meta.base_hash,
+            hash_arch(meta.guest),
         ) {
             if !cmd.allow_base_mismatch {
                 return Err(messages::refuse_base_upgrade(

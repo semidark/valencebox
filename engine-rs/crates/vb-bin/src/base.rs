@@ -192,14 +192,10 @@ fn import_into(
     // build-guest.sh may ship its own manifest (item 29); its digest fields
     // must agree with what we computed over the actual bytes. A per-arch
     // manifest wins over the suffix-free fallback (hand-assembled dirs).
-    let candidates: Vec<PathBuf> = if arch == Arch::Aarch64 {
-        vec![
-            source_dir.join("base-manifest-arm64.json"),
-            source_dir.join("base-manifest.json"),
-        ]
-    } else {
-        vec![source_dir.join("base-manifest.json")]
-    };
+    let mut candidates = vec![source_dir.join(arch.manifest_name())];
+    if arch.manifest_name() != "base-manifest.json" {
+        candidates.push(source_dir.join("base-manifest.json"));
+    }
     let src_manifest = candidates.into_iter().find(|p| p.exists());
     let files_value = vb_model::json::Value::Obj(
         files

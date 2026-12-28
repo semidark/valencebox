@@ -55,6 +55,17 @@ impl Arch {
         }
     }
 
+    /// Per-arch `base-manifest` file name in the images dir: `build-guest.sh`
+    /// stages `base-manifest-arm64.json` for arm64 and the suffix-free name
+    /// for amd64. Readers keep the suffix-free `base-manifest.json` as a
+    /// fallback for hand-assembled dirs (same precedence as `import_into`).
+    pub fn manifest_name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "base-manifest.json",
+            Arch::Aarch64 => "base-manifest-arm64.json",
+        }
+    }
+
     /// Parse from the TS `GuestArch` spellings.
     pub fn parse(s: &str) -> Option<Arch> {
         match s {

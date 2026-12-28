@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use vb_hash::Arch;
 use vb_model::dto::last_exit::parse_last_exit;
 use vb_workerd::gates::{base_gate, load_meta, record_config_error, write_boot_generation};
 
@@ -67,7 +68,10 @@ fn base_gate_passes_on_attested_matching_base() {
         format!("{{\"hash\":\"{HASH}\"}}"),
     )
     .unwrap();
-    assert_eq!(base_gate(&bases, &images, HASH, false).unwrap(), None);
+    assert_eq!(
+        base_gate(&bases, &images, HASH, false, Arch::X86_64).unwrap(),
+        None
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -78,10 +82,12 @@ fn base_gate_refuses_missing_base_and_override_warns() {
     let images = dir.join("images");
     std::fs::create_dir_all(&images).unwrap();
     std::fs::write(images.join("base-manifest.json"), format!("{{\"hash\":\"{HASH}\"}}")).unwrap();
-    let err = base_gate(&bases, &images, HASH, false).unwrap_err();
+    let err = base_gate(&bases, &images, HASH, false, Arch::X86_64).unwrap_err();
     assert!(err.to_string().contains("root.qcow2 missing"), "{err}");
     assert!(err.to_string().contains("--allow-base-mismatch"), "{err}");
-    let warn = base_gate(&bases, &images, HASH, true).unwrap().unwrap();
+    let warn = base_gate(&bases, &images, HASH, true, Arch::X86_64)
+        .unwrap()
+        .unwrap();
     assert!(warn.starts_with("WARNING:"), "{warn}");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -99,9 +105,50 @@ fn base_gate_refuses_upgrade_available() {
         format!("{{\"hash\":\"{new_hash}\",\"version\":\"2.0\"}}"),
     )
     .unwrap();
-    let err = base_gate(&bases, &images, HASH, false).unwrap_err();
+    let err = base_gate(&bases, &images, HASH, false, Arch::X86_64).unwrap_err();
     assert!(err.to_string().contains("upgrade available"), "{err}");
     assert!(err.to_string().contains("1.0 → 2.0"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn base_gate_refuses_upgrade_available_arm64_suffixed_manifest() {
+    // build-guest.sh stages `base-manifest-arm64.json` for arm64 images;
+    // the gate must read the per-arch name (it was silently dead on
+    // arm64 staging when only the suffix-free name was read).
+    let dir = temp_dir("base-upgrade-arm");
+    let bases = dir.join("bases");
+    let images = dir.join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    stage_base(&bases, HASH);
+    let new_hash = "c".repeat(64);
+    std::fs::write(
+        images.join("base-manifest-arm64.json"),
+        format!("{{\"hash\":\"{new_hash}\",\"version\":\"2.0\"}}"),
+    )
+    .unwrap();
+    let err = base_gate(&bases, &images, HASH, false, Arch::Aarch64).unwrap_err();
+    assert!(err.to_string().contains("upgrade available"), "{err}");
+    assert!(err.to_string().contains("1.0 → 2.0"), "{err}");
+    // The suffix-free name stays as fallback for hand-assembled dirs.
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn base_gate_arm64_falls_back_to_suffix_free_manifest() {
+    let dir = temp_dir("base-upgrade-arm-fallback");
+    let bases = dir.join("bases");
+    let images = dir.join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    stage_base(&bases, HASH);
+    let new_hash = "d".repeat(64);
+    std::fs::write(
+        images.join("base-manifest.json"),
+        format!("{{\"hash\":\"{new_hash}\",\"version\":\"2.0\"}}"),
+    )
+    .unwrap();
+    let err = base_gate(&bases, &images, HASH, false, Arch::Aarch64).unwrap_err();
+    assert!(err.to_string().contains("upgrade available"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -1,8 +1,9 @@
 //! CLI-side base-upgrade-available gate (CUJ 4, exit 2): `vb start` refuses
-//! when `<images-dir>/base-manifest.json` names a different base hash than
-//! the VM's registered one, mirroring the worker gate's manifest reads (no
-//! image re-hash). Harness pattern copied from `tests/cli.rs` (Fix + fake
-//! worker serving the frozen control protocol in-process).
+//! when the per-arch `<images-dir>/base-manifest[-arm64].json` names a
+//! different base hash than the VM's registered one, mirroring the worker
+//! gate's manifest reads (no image re-hash). Harness pattern copied from
+//! `tests/cli.rs` (Fix + fake worker serving the frozen control protocol
+//! in-process).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -70,6 +71,12 @@ impl Fix {
     /// attestation half of the start gate passes; only the upgrade hint can
     /// refuse).
     fn vm(&self, id: &str, workspace: &str) {
+        self.vm_guest(id, workspace, "x86_64");
+    }
+
+    /// [`Self::vm`] with an explicit `guest` arch (drives which images-dir
+    /// manifest name the start gate reads).
+    fn vm_guest(&self, id: &str, workspace: &str, guest: &str) {
         let dir = self.vm_dir(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -77,7 +84,7 @@ impl Fix {
             format!(
                 "{{\"schemaVersion\":1,\"id\":\"{id}\",\"name\":\"{id}\",\
                  \"created\":\"2026-01-01T00:00:00Z\",\"baseHash\":\"{BASE_HASH}\",\
-                 \"guest\":\"x86_64\",\"workspaceDir\":\"{workspace}\",\
+                 \"guest\":\"{guest}\",\"workspaceDir\":\"{workspace}\",\
                  \"generation\":\"gen-1\",\"workspaceMb\":1024,\"spec\":null}}"
             ),
         )
@@ -90,8 +97,13 @@ impl Fix {
 
     /// Write `<dir>/base-manifest.json` with the given raw JSON body.
     fn manifest(&self, dir: &Path, body: &str) {
+        self.manifest_named(dir, "base-manifest.json", body);
+    }
+
+    /// [`Self::manifest`] with an explicit file name (per-arch manifests).
+    fn manifest_named(&self, dir: &Path, name: &str, body: &str) {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("base-manifest.json"), body).unwrap();
+        std::fs::write(dir.join(name), body).unwrap();
     }
 
     fn env(&self) -> MapEnv {
@@ -301,6 +313,51 @@ fn start_base_upgrade_available_exits_2() {
         out.stderr.contains("--allow-base-mismatch"),
         "stderr: {out:?}",
     );
+    assert!(spawn.calls().is_empty(), "must not spawn on refusal");
+}
+
+#[test]
+fn start_base_upgrade_available_arm64_suffixed_manifest_exits_2() {
+    // build-guest.sh stages `base-manifest-arm64.json` for arm64 images;
+    // the gate must read the per-arch name (it was silently dead on arm64
+    // staging when only the suffix-free name was read).
+    let fx = Fix::new("upgradearm");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm_guest("demo", &ws, "aarch64");
+    fx.manifest(
+        &fx.bases_dir().join(BASE_HASH),
+        &format!("{{\"hash\":\"{BASE_HASH}\",\"version\":\"ubuntu24.04-2026.12.25\"}}"),
+    );
+    fx.manifest_named(
+        &fx.images_dir(),
+        "base-manifest-arm64.json",
+        &format!("{{\"hash\":\"{NEW_HASH}\",\"version\":\"ubuntu24.04-2026.12.26\"}}"),
+    );
+    let spawn = FakeSpawn::new();
+    let out = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(out.code, 2, "stderr: {out:?}");
+    assert!(
+        out.stderr.contains(
+            "base upgrade available (ubuntu24.04-2026.12.25 → ubuntu24.04-2026.12.26)"
+        ),
+        "stderr: {out:?}",
+    );
+    assert!(spawn.calls().is_empty(), "must not spawn on refusal");
+}
+
+#[test]
+fn start_arm64_suffix_free_manifest_still_refuses() {
+    // The suffix-free name stays as fallback for hand-assembled images dirs.
+    let fx = Fix::new("upgradearmfallback");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm_guest("demo", &ws, "aarch64");
+    fx.manifest(
+        &fx.images_dir(),
+        &format!("{{\"hash\":\"{NEW_HASH}\"}}"),
+    );
+    let spawn = FakeSpawn::new();
+    let out = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(out.code, 2, "stderr: {out:?}");
     assert!(spawn.calls().is_empty(), "must not spawn on refusal");
 }
 

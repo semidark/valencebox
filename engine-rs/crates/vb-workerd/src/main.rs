@@ -578,10 +578,21 @@ async fn prepare(
     .map_err(|e| e.to_string())?;
 
     // Base-hash refusal (design item 22), override = --allow-base-mismatch.
+    // The gate reads the per-arch images manifest name (build-guest.sh
+    // stages `base-manifest-arm64.json` for arm64).
+    let hash_arch = match meta.guest {
+        vb_registry::GuestArch::X86_64 => vb_hash::Arch::X86_64,
+        vb_registry::GuestArch::Aarch64 => vb_hash::Arch::Aarch64,
+    };
     let mut gate_warnings: Vec<(String, String)> = Vec::new();
-    if let Some(warning) =
-        base_gate(&paths.bases_dir(), paths.images_dir(), &meta.base_hash, args.allow_base_mismatch)
-            .map_err(|e| e.to_string())?
+    if let Some(warning) = base_gate(
+        &paths.bases_dir(),
+        paths.images_dir(),
+        &meta.base_hash,
+        args.allow_base_mismatch,
+        hash_arch,
+    )
+    .map_err(|e| e.to_string())?
     {
         log_line(&warning);
         gate_warnings.push(("BASE_MISMATCH".to_string(), warning));
