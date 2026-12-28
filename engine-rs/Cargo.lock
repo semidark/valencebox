@@ -923,6 +923,7 @@ dependencies = [
 name = "vb-registry-fs"
 version = "0.0.0"
 dependencies = [
+ "vb-hash",
  "vb-model",
  "vb-registry",
 ]
@@ -1018,6 +1019,7 @@ name = "vb-workerd"
 version = "0.0.0"
 dependencies = [
  "fs2",
+ "getrandom 0.4.4",
  "tokio",
  "vb-arbitrate",
  "vb-balloon",

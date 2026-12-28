@@ -9,10 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vb_arbitrate::{
-    canonical_workspace, check_free_disk, check_memory_commitment, check_workspace_uniqueness,
-    default_workspace_dir, gate_workspace_dir, run_arbitration, ArbitrationError, ArbitrationInput,
-    DiskCheckInput, GateInput, HostProbe, MemSpec, SystemProbe, FREE_DISK_FLOOR_BYTES,
+    check_free_disk, check_memory_commitment, check_workspace_uniqueness, default_workspace_dir,
+    gate_workspace_dir, run_arbitration, ArbitrationError, ArbitrationInput, DiskCheckInput,
+    GateInput, HostProbe, MemSpec, SystemProbe, FREE_DISK_FLOOR_BYTES,
 };
+// Unix-only: the symlink-canonicalization test below is the sole consumer
+// (win32 has no unprivileged symlinks), so the import is dead there.
+#[cfg(unix)]
+use vb_arbitrate::canonical_workspace;
 use vb_cli::exit::ExitCode;
 use vb_paths::{EnvContext, Exists, Paths, PathsOptions, Platform};
 use vb_registry::{MemoryStore, Registry};
@@ -265,6 +269,16 @@ fn default_probe_answers_free_bytes() {
     let tmp = TempDir::new("disk");
     // The real probe (df stand-in) must at least answer (TS `statvfs` check).
     assert!(SystemProbe.free_bytes(tmp.path()) > 0, "real statvfs stand-in answers");
+    // C-16 regression: `vb create` arbitrates BEFORE the state dir exists —
+    // a missing tail must walk up to the nearest existing ancestor instead
+    // of failing closed with 0 (the fresh-install exit-3 blocker). On win32
+    // the CIM probe resolves by drive letter and never needed the walk.
+    let missing = tmp.path().join("not-yet").join("created");
+    assert!(!missing.exists(), "precondition: tail missing");
+    assert!(
+        SystemProbe.free_bytes(&missing) > 0,
+        "missing path probes its nearest existing ancestor"
+    );
 }
 
 // ---- memory commitment (TS lines 119-128) -----------------------------------

@@ -7,10 +7,14 @@
 //!   - `<runtime>/<id>/worker.pid` (JSON `{pid, nonce}`), `worker.sock`
 //!   - `<state>/bases/<hash>/root.qcow2` (content-addressed bases)
 //!
-//! Deliberate adapter limits (README "Gaps"): QEMU process enumeration is
-//! the Linux `/proc` walker only (macOS `ps` / Windows enumeration remain
-//! gaps), and pid liveness uses `/proc` on Linux; elsewhere the
-//! `worker.sock` probe carries liveness (the derivation ORs the two).
+//! Platform liveness and enumeration (C-15,
+//! `docs/REVIEW-2026-12-28-pre-merge.md`): pid liveness probes per OS
+//! (Linux `/proc`, macOS/BSD `kill -0` ESRCH-vs-EPERM, win32 `tasklist`),
+//! QEMU enumeration per OS (Linux `/proc` walker, macOS/BSD
+//! `ps -axo pid=,uid=,command=`, win32 WMI `Win32_Process` command lines),
+//! worker liveness on the POSIX `worker.sock` connect / win32 scoped
+//! named-pipe open (`ERROR_PIPE_BUSY` = reachable), and the full
+//! TERM→wait→KILL escalation ladder in `kill_worker` on every host OS.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -38,7 +42,10 @@ const BASE_FILES: [&str; 3] = ["root.qcow2", "vmlinuz.bin", "initramfs.bin"];
 /// so this nested name is never swept.
 static LAST_EXIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// `worker.sock` connect probe (fail-closed: any error means unreachable).
+/// POSIX `worker.sock` connect probe (fail-closed: any error means
+/// unreachable). The win32 twin is [`pipe_connects`] — win32 workers answer
+/// on a scoped named pipe, not a filesystem socket (C-15).
+#[cfg(not(windows))]
 fn socket_connects(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -48,6 +55,35 @@ fn socket_connects(path: &Path) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+/// win32 ADDR-01 control-pipe name for one VM's worker
+/// (`\\.\pipe\valencebox-<scope16>-worker`), `<scope16>` = first 16 hex
+/// chars of SHA-256 of the **lowercased** runtime dir (oracle `sock.ts`).
+/// Mirror of the worker's private `vb-workerd/src/lock.rs::pipe_scope_hex16`
+/// — the source of truth, whose ADDR-01 vectors the unit tests below pin
+/// (`vb-bin/tests/sshbridge_win32.rs` pins the forward-pipe twin). Compiled
+/// on every platform (pure string math) so the vector tests run on the host
+/// gate (C-15).
+#[cfg(any(test, windows))]
+fn worker_pipe_name(runtime_dir: &Path) -> String {
+    let digest = vb_hash::sha256_hex(runtime_dir.display().to_string().to_lowercase().as_bytes());
+    format!(r"\\.\pipe\valencebox-{}-worker", &digest[..16])
+}
+
+/// win32 pipe liveness probe (C-15): synchronous CreateFileW via std's
+/// `OpenOptions` — the std-only twin of `vb-rpc-io`'s tokio pipe probe, with
+/// the same bounded block (an armed instance answers immediately, a dead
+/// name fails immediately, an all-instances-busy pipe waits the pipe's
+/// default timeout ~50 ms). `ERROR_PIPE_BUSY` (231) means the pipe exists
+/// with every instance busy — something LIVE owns the name (reachable). Any
+/// other error is unreachable (fail-closed).
+#[cfg(windows)]
+fn pipe_connects(pipe_name: &str) -> bool {
+    match std::fs::OpenOptions::new().read(true).open(pipe_name) {
+        Ok(_) => true,
+        Err(e) => e.raw_os_error() == Some(231), // ERROR_PIPE_BUSY
     }
 }
 
@@ -124,20 +160,170 @@ fn enumerate_qemu() -> Vec<QemuProcess> {
     out
 }
 
-/// darwin/win32: the `ps`/Toolhelp enumeration is not ported (gap).
-#[cfg(not(target_os = "linux"))]
+/// darwin/BSD (C-15): `ps -axo pid=,uid=,command=` — one line per process,
+/// numeric uid, full command line (macOS has no `/proc`). `ps` gives no
+/// NUL-separated argv, so argv is whitespace-split: a staged path with
+/// spaces degrades the staged-binary guard fail-closed to `NotStagedBinary`
+/// (orphan not reaped), never a false reap.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn enumerate_qemu() -> Vec<QemuProcess> {
+    let Ok(out) = Command::new("ps").args(["-axo", "pid=,uid=,command="]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_ps_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// win32 (C-15): WMI `Win32_Process` via PowerShell — the only safe surface
+/// that carries command lines (`tasklist` does not). One `pid|commandline`
+/// line per process whose exe name looks like `qemu-system-*`; the parser
+/// re-filters on the oracle's argv match. Processes with no readable command
+/// line (other users' processes) are filtered PowerShell-side: identity
+/// unverifiable → fail-closed (never reported, never reaped).
+///
+/// The script uses only single-quoted literals and core cmdlets (works under
+/// Constrained Language Mode); `-NoProfile -NonInteractive` keeps it fast.
+/// Residual: redirected stdout rides the console code page, so non-ASCII
+/// command lines can mangle — a mangled row fails the argv match (no reap),
+/// never a false one.
+#[cfg(windows)]
+fn enumerate_qemu() -> Vec<QemuProcess> {
+    const SCRIPT: &str = "Get-CimInstance Win32_Process \
+        | Where-Object { $_.Name -like 'qemu-system-*' -and $_.CommandLine } \
+        | ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }";
+    let Ok(out) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_win_enum_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Exotic targets without a ported enumerator: empty (fail-closed — the
+/// derivation then carries liveness on the socket-probe half).
+#[cfg(not(any(target_os = "linux", all(unix, not(target_os = "linux")), windows)))]
 fn enumerate_qemu() -> Vec<QemuProcess> {
     Vec::new()
 }
 
-/// Home directory (HOME on unix, USERPROFILE on Windows; `/` fallback so
-/// the uid probe never panics on a bare environment).
+/// Parse `ps -axo pid=,uid=,command=` output: `<pid> <uid> <command...>`
+/// lines (columns right-aligned; the command is everything after the second
+/// column, original spacing preserved). Pure — compiled and unit-tested on
+/// every platform (C-15), used only on macOS/BSD.
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+fn parse_ps_output(text: &str) -> Vec<QemuProcess> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(ws) = trimmed.find(|c: char| c.is_whitespace()) else {
+            continue;
+        };
+        let Ok(pid) = trimmed[..ws].parse::<i64>() else {
+            continue;
+        };
+        let rest = trimmed[ws..].trim_start();
+        let Some(ws2) = rest.find(|c: char| c.is_whitespace()) else {
+            continue;
+        };
+        let Ok(uid) = rest[..ws2].parse::<u32>() else {
+            continue;
+        };
+        let cmd = rest[ws2..].trim_start();
+        if cmd.is_empty() {
+            continue;
+        }
+        let args: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+        if !args.iter().any(|a| is_qemu_arg(a)) {
+            continue;
+        }
+        out.push(QemuProcess {
+            pid,
+            uid: Some(uid),
+            cmdline: cmd.to_string(),
+            args,
+        });
+    }
+    out
+}
+
+/// Split a WMI command line into argv tokens honouring double-quoted spans
+/// (the `CommandLineToArgvW` rule this crate needs: argv elements with spaces
+/// arrive quoted, e.g. `"C:\Program Files\vb\qemu-system-x86_64.exe"`). Pure
+/// — unit-tested on every platform (C-15).
+#[cfg(any(test, windows))]
+fn split_win_command_line(cmd: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+    for ch in cmd.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if started {
+                    tokens.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Parse the win32 enumerator's `pid|commandline` output (one line per
+/// matching process — the shape the PowerShell script emits). Pure —
+/// compiled and unit-tested on every platform (C-15). argv is
+/// quote-aware-tokenized (paths with spaces survive) and re-filtered on the
+/// oracle's `QEMU_ARG_RE` argv match; `uid` stays `None` (WMI carries no
+/// owner uid without a per-process `GetOwner` invocation — the uid guard
+/// then sees two unknown sides, which is not "foreign").
+#[cfg(any(test, windows))]
+fn parse_win_enum_output(text: &str) -> Vec<QemuProcess> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((pid_s, cmd)) = line.split_once('|') else {
+            continue;
+        };
+        let Ok(pid) = pid_s.trim().parse::<i64>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let args = split_win_command_line(cmd);
+        if !args.iter().any(|a| is_qemu_arg(a)) {
+            continue;
+        }
+        out.push(QemuProcess {
+            pid,
+            uid: None,
+            cmdline: cmd.to_string(),
+            args,
+        });
+    }
+    out
+}
+
+/// Home directory (`HOME`, `/` fallback so the uid probe never panics on a
+/// bare environment). Unix-only: its sole consumer is the unix leg of
+/// `current_uid` (win32 has no uid to probe — `current_uid` returns `None`
+/// there, so the helper would be dead code on win32).
+#[cfg(unix)]
 fn home_dir() -> PathBuf {
-    #[cfg(windows)]
-    let key = "USERPROFILE";
-    #[cfg(not(windows))]
-    let key = "HOME";
-    std::env::var_os(key)
+    std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
@@ -195,28 +381,51 @@ impl FsRegistryStore {
     }
 }
 
-/// `process.kill(pid, 0)` without libc: on Linux a pid is alive iff
-/// `/proc/<pid>` exists. Other platforms report `false` and rely on the
-/// socket probe half of the derivation (documented gap).
+/// `process.kill(pid, 0)` without libc (C-15): Linux `/proc/<pid>` exists;
+/// macOS/BSD `kill -0` (ESRCH vs EPERM); win32 `tasklist` PID filter.
+/// Platforms without a probe report `false` (fail-closed).
 fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
-        return false;
+    pid_liveness(pid).unwrap_or(false)
+}
+
+/// macOS/BSD `kill -0 <pid>` liveness: exit 0 = alive; EPERM ("Operation not
+/// permitted") = the pid exists but belongs to another user = alive; ESRCH
+/// ("No such process") = dead. (C-15: macOS had no probe — `pid_alive`
+/// returned `false` for every live worker, so `vb doctor --repair` deleted
+/// live `.tmp-<pid>-*` staging dirs and reconcile never saw the orphan.)
+#[cfg(all(unix, not(target_os = "linux")))]
+fn kill_zero_alive(pid: i64) -> bool {
+    match Command::new("kill").args(["-0", &pid.to_string()]).output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => is_eperm_text(&out.stderr),
+        Err(_) => false,
     }
-    #[cfg(target_os = "linux")]
+}
+
+/// win32 `tasklist /FI "PID eq <pid>"` liveness: exit 0 with a CSV row = the
+/// pid exists; exit 128 ("INFO: No tasks are running which match the
+/// specified criteria") = gone. (C-15: win32 had no probe — every running VM
+/// derived `Stopped(WorkerCrash)`/`HostShutdown`, `vb start` spawned
+/// duplicate workers and `vb rm` touched live files.) No safe
+/// `OpenProcess` exists in std; the tool is the safe surface (same pattern as
+/// `taskkill` in [`signal`]).
+#[cfg(windows)]
+fn tasklist_alive(pid: i64) -> bool {
+    match Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
     {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
+        Ok(out) => out.status.success(),
+        Err(_) => false,
     }
 }
 
 /// PID liveness with an "unknown" state: `Some(false)` = definitely dead,
-/// `Some(true)` = alive, `None` = no probe on this platform (non-Linux —
-/// documented gap: liveness there relies on the `worker.sock` probe half of
-/// the state derivation). `kill_worker` treats `None` as alive-so-signal
-/// without attempting the wait/escalation it cannot observe.
+/// `Some(true)` = alive, `None` = no probe on this platform (exotic targets
+/// only — Linux, macOS/BSD and win32 all probe since C-15).
+/// `kill_worker` treats `None` as alive-but-unobservable: the ladder's TERM
+/// leg still fires and the wait sees `pid_alive == false` immediately (the
+/// old fire-and-forget behaviour).
 fn pid_liveness(pid: i64) -> Option<bool> {
     if pid <= 0 {
         return Some(false);
@@ -225,7 +434,15 @@ fn pid_liveness(pid: i64) -> Option<bool> {
     {
         Some(Path::new(&format!("/proc/{pid}")).exists())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Some(kill_zero_alive(pid))
+    }
+    #[cfg(windows)]
+    {
+        Some(tasklist_alive(pid))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         None
     }
@@ -294,6 +511,15 @@ fn is_esrch_text(stderr: &[u8]) -> bool {
     String::from_utf8_lossy(stderr).contains("No such process")
 }
 
+/// True when the platform `kill` tool's stderr is the EPERM errno text
+/// ("Operation not permitted" — the fixed errno(3) message of the Linux and
+/// macOS `kill` tools). EPERM from `kill -0` proves the pid EXISTS (owned by
+/// another user), so liveness is true (C-15).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_eperm_text(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("Operation not permitted")
+}
+
 /// Write `json` to `tmp`, fsync it, then atomically rename onto `final_path`
 /// (oracle `writeFileAtomic`). M-23: the fsync before the publish means a
 /// crash cannot leave a zero-length or partial `last-exit`; the parent-dir
@@ -310,6 +536,11 @@ fn write_tmp_and_publish(state: &Path, final_path: &Path, tmp: &Path, json: &str
     if let Ok(dir) = std::fs::File::open(state) {
         let _ = dir.sync_all();
     }
+    // The directory-fsync leg is unix-only (win32 cannot open a directory
+    // for fsync), so `state` is only read there — sink it explicitly on
+    // win32 instead of renaming the parameter.
+    #[cfg(not(unix))]
+    let _ = state;
     Ok(())
 }
 
@@ -444,16 +675,28 @@ impl RegistryStore for FsRegistryStore {
     }
 
     fn socket_reachable(&self, id: &str) -> bool {
-        socket_connects(&self.worker_sock(id))
+        #[cfg(windows)]
+        {
+            // C-15: win32 workers answer on the scoped named pipe
+            // (`\\.\pipe\valencebox-<scope16>-worker`), not a filesystem
+            // socket — the name is re-derived from this store's runtime root
+            // (ADDR-01, the same string the worker's lock hashes).
+            pipe_connects(&worker_pipe_name(&self.vm_runtime_dir(id)))
+        }
+        #[cfg(not(windows))]
+        {
+            socket_connects(&self.worker_sock(id))
+        }
     }
 
     fn socket_file_exists(&self, id: &str) -> bool {
         self.worker_sock(id).exists()
     }
 
-    /// Linux: the `/proc` walker (oracle `enumerateQemuLinux`). macOS
-    /// (`ps -axo`) and Windows enumeration remain documented gaps —
-    /// reconcile then classifies liveness from the `worker.sock` probe only.
+    /// Per-OS QEMU enumeration (oracle `enumerateQemu*`): Linux `/proc`
+    /// walker, macOS/BSD `ps -axo pid=,uid=,command=`, win32 WMI
+    /// `Win32_Process` command lines (C-15 — all three host OSes; the pure
+    /// decision layer in `vb-worker` stays injection-only).
     fn qemu_processes(&self) -> Result<Vec<QemuProcess>, StoreError> {
         Ok(enumerate_qemu())
     }
@@ -502,9 +745,15 @@ impl RegistryStore for FsRegistryStore {
     /// (≤ 15 s, 100 ms polls) → SIGKILL, then succeed or fail. The caller
     /// (`Registry::destroy --force`) deletes the VM dir only when this
     /// returns `Ok`, so a worker that survives escalation is never unlinked
-    /// under. A `None` pid falls back to re-reading the pidfile (oracle:
-    /// `killWorker` re-reads `worker.pid` when the snapshot carried no pid);
-    /// no pid anywhere → nothing to do (success).
+    /// under. C-15: the full ladder now runs on every host OS — macOS and
+    /// win32 used to deliver SIGTERM (`taskkill /F` on win32) and return
+    /// without waiting or escalating, so `vb rm --force` deleted the VM dir
+    /// while QEMU was still writing `overlay.qcow2`. A platform without a
+    /// liveness probe degrades gracefully: the TERM leg fires, the wait sees
+    /// `pid_alive == false` immediately, and the outcome matches the old
+    /// fire-and-forget behaviour. A `None` pid falls back to re-reading the
+    /// pidfile (oracle: `killWorker` re-reads `worker.pid` when the snapshot
+    /// carried no pid); no pid anywhere → nothing to do (success).
     fn kill_worker(&self, id: &str, pid: Option<i64>) -> Result<(), StoreError> {
         let mut pid = pid;
         if pid.is_none() {
@@ -518,24 +767,17 @@ impl RegistryStore for FsRegistryStore {
         if pid_liveness(pid) == Some(false) {
             return Ok(());
         }
-        if cfg!(target_os = "linux") {
-            let mut alive = || pid_alive(pid);
-            let mut sleep = std::thread::sleep;
-            let _ = escalate_worker(
-                pid,
-                &|sig| signal(pid, sig),
-                &mut alive,
-                &mut sleep,
-                KILL_TERM_BUDGET,
-                KILL_GRACE,
-            )?;
-            Ok(())
-        } else {
-            // No liveness probe on this platform (documented gap): deliver
-            // SIGTERM (`taskkill /F` on win32 — the only portable stop) and
-            // return; the wait/escalation leg needs an observable pid.
-            signal(pid, "TERM")
-        }
+        let mut alive = || pid_alive(pid);
+        let mut sleep = std::thread::sleep;
+        let _ = escalate_worker(
+            pid,
+            &|sig| signal(pid, sig),
+            &mut alive,
+            &mut sleep,
+            KILL_TERM_BUDGET,
+            KILL_GRACE,
+        )?;
+        Ok(())
     }
 
     /// Orphan reap: SIGKILL directly, like the oracle (`registry.ts:842`
@@ -691,7 +933,9 @@ mod tests {
     /// Spawn a real detached sleeper that is reparented to init (shell
     /// double-fork), so when it dies there is no unreaped zombie left in this
     /// process — exactly how a detached worker behaves in production. Returns
-    /// the sleeper's pid.
+    /// the sleeper's pid. Unix-only (`/bin/sh` + `nohup`): the win32 ladder
+    /// test spawns its child directly instead.
+    #[cfg(unix)]
     fn spawn_detached_sleeper() -> i64 {
         let script = "nohup /bin/sleep 30 >/dev/null 2>&1 </dev/null & echo $!";
         let output = std::process::Command::new("/bin/sh")
@@ -786,6 +1030,133 @@ mod tests {
         assert!(!pid_alive(pid), "sleeper must be reaped");
         // Already gone: this is the ESRCH race — success, not abort.
         signal(pid, "KILL").expect("already-exited pid must be Ok");
+    }
+
+    // ---- C-15: win32 pipe naming + enumeration parsers (pure, host-tested) ----
+
+    #[test]
+    fn win32_worker_pipe_name_matches_the_addr01_vectors() {
+        // Mirror of the worker lock's ADDR-01 vectors (vb-workerd lock.rs,
+        // the source of truth): the registry re-derives the SAME scoped pipe
+        // name from its own runtime root, so `socket_reachable` probes the
+        // pipe the worker actually created. `Path::display()` keeps the
+        // backslashes verbatim on every host, so the vector is stable.
+        assert_eq!(
+            worker_pipe_name(std::path::Path::new(r"c:\state\runtime\vm-1")),
+            r"\\.\pipe\valencebox-81a601f9fea1bd72-worker"
+        );
+        // The digest lowercases the runtime dir first (Windows paths are
+        // case-insensitive): mixed case must hash identically.
+        assert_eq!(
+            worker_pipe_name(std::path::Path::new(r"C:\State\Runtime\Vm-1")),
+            r"\\.\pipe\valencebox-81a601f9fea1bd72-worker"
+        );
+    }
+
+    #[test]
+    fn ps_output_parser_filters_qemu_rows() {
+        // macOS/BSD `ps -axo pid=,uid=,command=` sample: right-aligned
+        // numeric columns, a kernel row, a foreign-user GUI row and one QEMU
+        // row. Only the QEMU row survives the oracle's argv match.
+        let text = "    1     0 /sbin/launchd\n\
+                    501   501 /Applications/Foo.app/Contents/MacOS/Foo\n\
+                     42     0 qemu-system-x86_64 -machine microvm -nic none\n\
+                     99     1 /usr/libexec/x\n";
+        let procs = parse_ps_output(text);
+        assert_eq!(procs.len(), 1, "only the qemu row survives: {procs:?}");
+        assert_eq!(procs[0].pid, 42);
+        assert_eq!(procs[0].uid, Some(0));
+        assert_eq!(procs[0].cmdline, "qemu-system-x86_64 -machine microvm -nic none");
+        assert_eq!(
+            procs[0].args,
+            vec!["qemu-system-x86_64", "-machine", "microvm", "-nic", "none"]
+        );
+    }
+
+    #[test]
+    fn win_command_line_tokenizer_handles_quoted_spans() {
+        // WMI command lines quote argv elements containing spaces; the
+        // staged path with spaces must survive as ONE token (a plain
+        // whitespace split would shred it and fail the staged guard).
+        let toks = split_win_command_line(
+            r#""C:\Program Files\vb\qemu-system-x86_64.exe" -machine microvm -nic none"#,
+        );
+        assert_eq!(toks[0], r"C:\Program Files\vb\qemu-system-x86_64.exe");
+        assert_eq!(toks.len(), 5);
+        // Unquoted spans split on whitespace; empty/blank input → no tokens.
+        assert!(split_win_command_line("   ").is_empty());
+        assert!(split_win_command_line("").is_empty());
+    }
+
+    #[test]
+    fn win_enum_output_parser_filters_and_keeps_uid_none() {
+        // The win32 enumerator emits `pid|commandline` rows; the parser
+        // re-filters on the oracle's argv match, rejects junk pids, and
+        // keeps uid None (WMI carries no owner without GetOwner — the uid
+        // guard then sees two unknowns, which is not "foreign").
+        let text = "1234|qemu-system-x86_64 -machine microvm\n\
+                    5678|C:\\Windows\\System32\\cmd.exe\n\
+                    junk|qemu-system-x86_64\n\
+                    0|qemu-system-x86_64\n";
+        let procs = parse_win_enum_output(text);
+        assert_eq!(procs.len(), 1, "only the qemu row survives: {procs:?}");
+        assert_eq!(procs[0].pid, 1234);
+        assert_eq!(procs[0].uid, None);
+        assert_eq!(procs[0].args, vec!["qemu-system-x86_64", "-machine", "microvm"]);
+    }
+
+    // ---- C-15: real-child ladder probes per platform ----
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn kill_worker_ladder_on_a_real_bsd_child() {
+        // C-15 regression: macOS had no liveness probe — `pid_alive` was
+        // false for every live worker, so `vb doctor --repair` deleted live
+        // `.tmp-<pid>-*` staging dirs and `kill_worker` fire-and-forgot. The
+        // full TERM→wait→KILL ladder now runs via `kill -0` (EPERM counts
+        // as alive; a dead pid is ESRCH).
+        let pid = spawn_detached_sleeper();
+        assert!(pid_alive(pid), "precondition: sleeper alive (kill -0)");
+        let store = FsRegistryStore::new("/tmp", "/tmp", None, None);
+        store.kill_worker("vm", Some(pid)).expect("kill_worker ok");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid), "TERM must reap the child");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_worker_ladder_on_a_real_windows_child() {
+        // C-15 regression: win32 used to deliver `taskkill /F` and return
+        // without waiting or escalating, so `vb rm --force` deleted the VM
+        // dir while QEMU was still writing. The ladder now runs on win32
+        // too: tasklist liveness + taskkill, TERM→wait→KILL.
+        let child = std::process::Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .spawn()
+            .expect("spawn ping child");
+        let pid = child.id() as i64;
+        assert!(pid_alive(pid), "precondition: child alive (tasklist)");
+        let store = FsRegistryStore::new("/tmp", "/tmp", None, None);
+        store.kill_worker("vm", Some(pid)).expect("kill_worker ok");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!pid_alive(pid), "ladder must reap the child");
+        drop(child);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_connects_refuses_a_dead_pipe_name() {
+        // Fail-closed: a scoped name nobody listens on must report
+        // unreachable (ERROR_FILE_NOT_FOUND, not PIPE_BUSY 231). The
+        // positive path (a live worker's pipe answers) is exercised by the
+        // live Windows boot gate.
+        assert!(!pipe_connects(r"\\.\pipe\valencebox-0000000000000000-nobody"));
     }
 
     #[test]
