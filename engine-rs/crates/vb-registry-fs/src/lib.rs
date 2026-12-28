@@ -25,6 +25,11 @@ const KILL_TERM_BUDGET: Duration = Duration::from_secs(15);
 const KILL_POLL: Duration = Duration::from_millis(100);
 const KILL_GRACE: Duration = Duration::from_millis(500);
 
+/// The three normalized base files (oracle `baseFiles`, mirrored by
+/// `vb-hash::base::BASE_FILES` / `vb-bin`'s `base_files`): a content-addressed
+/// base dir is only attestable with all three plus `base-manifest.json`.
+const BASE_FILES: [&str; 3] = ["root.qcow2", "vmlinuz.bin", "initramfs.bin"];
+
 /// `worker.sock` connect probe (fail-closed: any error means unreachable).
 fn socket_connects(path: &Path) -> bool {
     #[cfg(unix)]
@@ -334,12 +339,36 @@ impl RegistryStore for FsRegistryStore {
     }
 
     fn base_image_ok(&self, hash: &str) -> Result<(), String> {
-        let root = self.state_dir.join("bases").join(hash).join("root.qcow2");
-        if root.exists() {
-            Ok(())
-        } else {
-            Err(format!("base image {} missing", root.display()))
+        let dir = self.state_dir.join("bases").join(hash);
+        // H-30: the old gate only probed `root.qcow2.exists()` — a partial or
+        // tampered base (missing kernel/initramfs, no manifest) passed. Verify
+        // every staged file exists as a regular file AND is readable, then
+        // require the manifest to self-attest the requested hash (oracle
+        // `verifyBaseImage`: `manifest.hash !== hash` refuses).
+        for name in BASE_FILES {
+            let path = dir.join(name);
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("base image {} missing ({name}): {e}", dir.display()))?;
+            if !meta.is_file() {
+                return Err(format!("base image {} is not a regular file ({name})", dir.display()));
+            }
+            std::fs::File::open(&path)
+                .map_err(|e| format!("base image {} unreadable ({name}): {e}", dir.display()))?;
         }
+        let manifest = dir.join("base-manifest.json");
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("base manifest unreadable in {}: {e}", dir.display()))?;
+        let attested = vb_model::json::parse(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("hash")
+                    .and_then(vb_model::json::Value::as_str)
+                    .map(str::to_string)
+            });
+        if attested.as_deref() != Some(hash) {
+            return Err(format!("base manifest hash mismatch in {}", dir.display()));
+        }
+        Ok(())
     }
 
     fn pid_alive(&self, pid: i64) -> bool {
@@ -386,11 +415,19 @@ impl RegistryStore for FsRegistryStore {
         let Ok(arg_abs) = std::fs::canonicalize(arg) else {
             return false;
         };
-        let name = match arg_abs.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => return false,
+        let Some(name) = arg_abs.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            return false;
         };
-        arg_abs == Path::new(staged_dir).join(name)
+        // H-30: canonicalize the staged dir too. The arg arrives from a live
+        // process's argv and is canonicalized here, so a staged dir given
+        // through a symlink (`/var` → `/private/var` on macOS) or a verbatim
+        // Windows path (`\\?\`) would never equal the canonicalized arg. Both
+        // sides must be canonical before the join (oracle compares
+        // realpath(argv[0]) to the realpath'd staged dir).
+        let Ok(staged_abs) = std::fs::canonicalize(staged_dir) else {
+            return false;
+        };
+        arg_abs == staged_abs.join(name)
     }
 
     /// Oracle `killWorker` (`registry.ts:996-1016`): SIGTERM → bounded wait
@@ -657,6 +694,80 @@ mod tests {
             "pidfile fallback must reap the child"
         );
         let _ = std::fs::remove_dir_all(&runtime_root);
+    }
+
+    #[test]
+    fn base_image_ok_requires_all_files_and_manifest() {
+        // H-30 regression: the attestation gate must reject a base that is
+        // missing ANY of the three staged files, the manifest, or whose
+        // manifest does not self-attest the requested hash.
+        let root = std::env::temp_dir().join(format!("vb-fs-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hash = "a".repeat(64);
+        let dir = root.join("bases").join(&hash);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in BASE_FILES {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(dir.join("base-manifest.json"), format!(r#"{{"hash":"{hash}"}}"#)).unwrap();
+        let store = FsRegistryStore::new(&root, &root, None, None);
+        assert!(
+            store.base_image_ok(&hash).is_ok(),
+            "complete base must attest: {:?}",
+            store.base_image_ok(&hash)
+        );
+
+        // Manifest missing (the regression): must fail attestation.
+        std::fs::remove_file(dir.join("base-manifest.json")).unwrap();
+        assert!(
+            store.base_image_ok(&hash).is_err(),
+            "manifest-missing base must fail attestation"
+        );
+        std::fs::write(dir.join("base-manifest.json"), format!(r#"{{"hash":"{hash}"}}"#)).unwrap();
+
+        // One of the three base files missing: must fail.
+        std::fs::remove_file(dir.join("vmlinuz.bin")).unwrap();
+        assert!(
+            store.base_image_ok(&hash).is_err(),
+            "file-missing base must fail attestation"
+        );
+        std::fs::write(dir.join("vmlinuz.bin"), b"x").unwrap();
+
+        // Manifest that does not self-attest the requested hash: must fail.
+        std::fs::write(dir.join("base-manifest.json"), r#"{"hash":"deadbeef"}"#).unwrap();
+        assert!(
+            store.base_image_ok(&hash).is_err(),
+            "hash-mismatch manifest must fail attestation"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_qemu_arg_matches_through_symlink() {
+        // H-30 regression: the arg (a live process's argv) is canonicalized
+        // here; the staged dir given through a symlink must canonicalize to
+        // the same real path (the macOS `/var` → `/private/var` shape).
+        let root = std::env::temp_dir().join(format!("vb-fs-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real-staged");
+        let sym = root.join("sym-staged");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        std::fs::write(real.join("qemu-system-x86_64"), b"x").unwrap();
+        let store = FsRegistryStore::new(&root, &root, None, None);
+        let arg = format!("{}/qemu-system-x86_64", sym.display());
+        let staged = sym.display().to_string();
+        assert!(
+            store.arg_is_staged_qemu(&arg, &staged),
+            "canonicalized staged dir must match the canonicalized arg"
+        );
+        // A foreign absolute path is still refused.
+        let foreign = std::env::temp_dir().join("vb-fs-staged-foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        assert!(!store.arg_is_staged_qemu("/bin/ls", &staged));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&foreign);
     }
 
     #[test]

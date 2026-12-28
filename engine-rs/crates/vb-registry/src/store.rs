@@ -70,14 +70,18 @@ pub trait RegistryStore {
     /// The VM directory path for `id` (adapter decides separators).
     fn vm_dir(&self, id: &str) -> String;
 
-    /// `vm_dir(id)` + the path separator: the prefix a QEMU cmdline must
-    /// contain to match this VM (TS: `p.cmdline.includes(vmDir + sep)`).
+    /// `vm_dir(id)` + the platform's NATIVE path separator (the oracle's
+    /// `path.sep`): the prefix a QEMU cmdline must contain to match this VM
+    /// (TS: `p.cmdline.includes(vmDir + sep)`). A hardcoded `/` never appears
+    /// in a canonical Windows `\` path, so the separator must be native
+    /// (H-30).
     fn vm_dir_prefix(&self, id: &str) -> String {
         let dir = self.vm_dir(id);
-        if dir.ends_with('/') || dir.ends_with('\\') {
+        if dir.ends_with(['/', '\\']) {
             dir
         } else {
-            alloc::format!("{dir}/")
+            let sep = if cfg!(windows) { '\\' } else { '/' };
+            alloc::format!("{dir}{sep}")
         }
     }
 
@@ -100,8 +104,10 @@ pub trait RegistryStore {
 
     // ---- base-image gate (create-time; TS verifyBaseImage) ----
 
-    /// `Ok(())` when the content-addressed base exists and its manifest
-    /// self-attests `hash`; `Err(reason)` otherwise (TS `BaseCheck.reason`).
+    /// `Ok(())` when the content-addressed base dir exists with all three
+    /// staged files (`root.qcow2`, `vmlinuz.bin`, `initramfs.bin`) and its
+    /// `base-manifest.json` self-attests `hash`; `Err(reason)` otherwise
+    /// (TS `BaseCheck.reason`).
     fn base_image_ok(&self, hash: &str) -> Result<(), String>;
 
     // ---- probes ----
@@ -373,5 +379,22 @@ impl RegistryStore for MemoryStore {
             .borrow_mut()
             .push((root, name.to_string()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_dir_prefix_appends_the_native_separator() {
+        // H-30 regression: the reconcile identity match
+        // (`proc.cmdline.contains(vm_dir_prefix(id))`) compares against the
+        // platform's native paths — a hardcoded `/` never appears in a
+        // canonical Windows `\` path, so the separator must be native.
+        let store = MemoryStore::new();
+        let prefix = store.vm_dir_prefix("vm-1");
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        assert_eq!(prefix, alloc::format!("/memstate/vms/vm-1{sep}"));
     }
 }
