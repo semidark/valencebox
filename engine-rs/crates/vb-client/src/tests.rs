@@ -302,7 +302,7 @@ fn sanitize_strips_exact_denies_and_keeps_the_rest() {
         ("HOME", "/h"),
         ("PATH", "/usr/bin"),
     ]);
-    assert_eq!(sanitize_worker_env(&input), env(&[("HOME", "/h"), ("PATH", "/usr/bin")]));
+    assert_eq!(sanitize_worker_env(&input, false), env(&[("HOME", "/h"), ("PATH", "/usr/bin")]));
     // The deny list is the frozen exact-name set.
     assert_eq!(
         WORKER_ENV_DENY,
@@ -322,7 +322,7 @@ fn sanitize_denies_credential_words_at_boundaries() {
         ("X_API_KEY", "k"),
         ("KEEP", "v"),
     ]);
-    assert_eq!(sanitize_worker_env(&input), env(&[("KEEP", "v")]));
+    assert_eq!(sanitize_worker_env(&input, false), env(&[("KEEP", "v")]));
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn sanitize_denies_provider_key_prefixes() {
         ("DIGITALOCEAN_TOKEN", "t"),
         ("KEEP", "v"),
     ]);
-    assert_eq!(sanitize_worker_env(&input), env(&[("KEEP", "v")]));
+    assert_eq!(sanitize_worker_env(&input, false), env(&[("KEEP", "v")]));
 }
 
 #[test]
@@ -356,16 +356,40 @@ fn sanitize_characterization_over_matching_passes() {
         ("AWSKEY", "v"),
         ("lower_token", "v"),
     ]);
-    assert_eq!(sanitize_worker_env(&input), input);
+    assert_eq!(sanitize_worker_env(&input, false), input);
 }
 
 #[test]
 fn sanitize_preserves_order_and_values() {
     let input = env(&[("B", "2"), ("MY_TOKEN", "x"), ("A", "1")]);
     assert_eq!(
-        sanitize_worker_env(&input),
+        sanitize_worker_env(&input, false),
         env(&[("B", "2"), ("A", "1")])
     );
+}
+
+#[test]
+fn sanitize_windows_matches_case_insensitively() {
+    // M-22: Windows env names are case-insensitive at the OS level — a
+    // mixed-case credential var IS its uppercase form and must not leak
+    // into the worker. The POSIX (false) pass keeps the frozen
+    // case-sensitive semantics (characterization pinned above).
+    let input = env(&[
+        ("Aws_Secret_Access_Key", "k"),
+        ("Openai_Api_Key", "k"),
+        ("lower_token", "v"),
+        ("Workspace_Dir", "w"),
+        ("Node_Tls_Reject_Unauthorized", "0"),
+        ("Electron_Run_As_Node", "1"),
+        ("KEEP", "v"),
+        ("MY_TOKENS", "v"),
+    ]);
+    assert_eq!(
+        sanitize_worker_env(&input, true),
+        env(&[("KEEP", "v"), ("MY_TOKENS", "v")])
+    );
+    // POSIX: case-sensitive — none of the mixed-case forms is denied.
+    assert_eq!(sanitize_worker_env(&input, false), input);
 }
 
 // ---- Node binary resolution ------------------------------------------------
