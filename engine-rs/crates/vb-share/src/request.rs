@@ -33,7 +33,10 @@
 //!   future server layer.
 //!
 //! Pipelining: after a request is yielded, remaining buffered bytes are the
-//! next request — [`RequestParser::try_parse`] simply parses again.
+//! next request — [`RequestParser::try_parse`] simply parses again. A parsed
+//! head is carried across `feed` calls until its body completes (no
+//! per-chunk head re-parse), and the read buffer releases body-sized
+//! capacity back to a head-sized warm buffer after every request.
 use std::fmt;
 
 use crate::method::WebDavMethod;
@@ -203,10 +206,43 @@ impl fmt::Display for RequestParseError {
 impl std::error::Error for RequestParseError {}
 
 /// Incremental request parser over an owned byte buffer.
+///
+/// Head state is carried across [`Self::feed`] calls (M-28): once a head is
+/// parsed it is kept in [`Self::head`] until its body completes, so chunked
+/// bodies never re-parse the head; and after a request is yielded the read
+/// buffer's retained capacity is released back to a head-sized warm buffer
+/// (M-28), so an idle keep-alive connection does not hold a body-sized
+/// allocation for its whole lifetime.
 #[derive(Clone, Debug, Default)]
 pub struct RequestParser {
     buf: Vec<u8>,
+    /// Byte index into `buf` where the next `\r\n\r\n` search resumes;
+    /// positions below it were already checked and held no match. Reset to 0
+    /// whenever a request is consumed.
+    scan_from: usize,
+    /// Parsed head awaiting its body bytes (see [`Self::try_parse`]).
+    head: Option<PendingHead>,
 }
+
+/// A fully parsed head whose body has not arrived (or not fully) yet.
+#[derive(Clone, Debug)]
+struct PendingHead {
+    /// Byte index just past the head's terminating blank line.
+    head_end: usize,
+    /// Validated `Content-Length` (0 when absent).
+    body_len: usize,
+    method: WebDavMethod,
+    target: String,
+    http_version: HttpVersion,
+    headers: Headers,
+}
+
+/// Idle-retention cap for the read buffer between requests on a keep-alive
+/// connection (M-28): after a request is yielded, capacity above this is
+/// released (any pipelined remainder is copied into the fresh buffer). The
+/// warm size equals the head cap — enough to buffer the next request line +
+/// headers without a realloc, far below a body-sized retention.
+const KEEPALIVE_RETENTION_BYTES: usize = MAX_HEADER_BLOCK_BYTES;
 
 impl RequestParser {
     #[must_use]
@@ -237,57 +273,91 @@ impl RequestParser {
     ///   must treat the connection/stream as broken afterwards (the source
     ///   stack answers 400 and does not keep parsing).
     pub fn try_parse(&mut self) -> Result<Option<ParsedRequest>, RequestParseError> {
-        // Locate the blank line terminating the head.
-        let Some(blank) = find_double_crlf(&self.buf) else {
-            // Cap-check while waiting: node refuses heads over maxHeaderSize.
-            if self.buf.len() > MAX_HEADER_BLOCK_BYTES {
-                return Err(RequestParseError::HeadersTooLarge);
-            }
-            return Ok(None);
-        };
-        let head_end = blank + 4; // through the blank line's CRLF
-        if head_end > MAX_HEADER_BLOCK_BYTES {
-            return Err(RequestParseError::HeadersTooLarge);
-        }
-
-        let head = &self.buf[..head_end];
-        let (method, target, http_version, headers) = parse_head(head)?;
-
-        // Transfer-Encoding: any value → typed rejection (see module docs).
-        if headers.contains("transfer-encoding") {
-            return Err(RequestParseError::TransferEncodingUnsupported);
-        }
-
-        // Content-Length: duplicates must agree; values must be plain decimals.
-        let lengths: Vec<&str> = headers.get_all("content-length");
-        let mut body_len: Option<usize> = None;
-        for value in &lengths {
-            let parsed = parse_content_length(value)?;
-            match body_len {
-                None => body_len = Some(parsed),
-                Some(existing) if existing != parsed => {
-                    return Err(RequestParseError::ConflictingContentLength);
+        // Reuse the head parsed on an earlier call; only parse a fresh one
+        // when no head is pending (M-28: no per-chunk re-parse).
+        let pending = match self.head.take() {
+            Some(pending) => pending,
+            None => {
+                // Locate the blank line terminating the head, resuming where
+                // the previous search left off (minus the 3-byte window
+                // overlap a chunk boundary could complete).
+                let Some(blank) = find_double_crlf_from(&self.buf, self.scan_from) else {
+                    // Positions < buf.len()-3 were checked and found no match.
+                    self.scan_from = self.buf.len().saturating_sub(3);
+                    // Cap-check while waiting: node refuses heads over maxHeaderSize.
+                    if self.buf.len() > MAX_HEADER_BLOCK_BYTES {
+                        return Err(RequestParseError::HeadersTooLarge);
+                    }
+                    return Ok(None);
+                };
+                let head_end = blank + 4; // through the blank line's CRLF
+                if head_end > MAX_HEADER_BLOCK_BYTES {
+                    return Err(RequestParseError::HeadersTooLarge);
                 }
-                Some(_) => {} // identical duplicate: tolerated (node behaviour)
-            }
-        }
-        let body_len = body_len.unwrap_or(0);
 
-        // Body cap: a declared body above MAX_BODY_BYTES is refused before
-        // a single body byte is buffered (H3; the parser only ever holds
-        // at most the cap + one head in memory).
-        if body_len > MAX_BODY_BYTES {
-            return Err(RequestParseError::BodyTooLarge);
-        }
+                let head = &self.buf[..head_end];
+                let (method, target, http_version, headers) = parse_head(head)?;
+
+                // Transfer-Encoding: any value → typed rejection (see module docs).
+                if headers.contains("transfer-encoding") {
+                    return Err(RequestParseError::TransferEncodingUnsupported);
+                }
+
+                // Content-Length: duplicates must agree; values must be plain decimals.
+                let lengths: Vec<&str> = headers.get_all("content-length");
+                let mut body_len: Option<usize> = None;
+                for value in &lengths {
+                    let parsed = parse_content_length(value)?;
+                    match body_len {
+                        None => body_len = Some(parsed),
+                        Some(existing) if existing != parsed => {
+                            return Err(RequestParseError::ConflictingContentLength);
+                        }
+                        Some(_) => {} // identical duplicate: tolerated (node behaviour)
+                    }
+                }
+                let body_len = body_len.unwrap_or(0);
+
+                // Body cap: a declared body above MAX_BODY_BYTES is refused before
+                // a single body byte is buffered (H3; the parser only ever holds
+                // at most the cap + one head in memory).
+                if body_len > MAX_BODY_BYTES {
+                    return Err(RequestParseError::BodyTooLarge);
+                }
+
+                PendingHead { head_end, body_len, method, target, http_version, headers }
+            }
+        };
 
         // Wait for the full body.
-        let total = head_end + body_len;
+        let total = pending.head_end + pending.body_len;
         if self.buf.len() < total {
+            self.head = Some(pending);
             return Ok(None);
         }
-        let body = self.buf[head_end..total].to_vec();
+        let body = self.buf[pending.head_end..total].to_vec();
         self.buf.drain(..total);
-        Ok(Some(ParsedRequest { method, target, http_version, headers, body }))
+        self.head = None;
+        self.scan_from = 0;
+        self.release_retained_capacity();
+        Ok(Some(ParsedRequest {
+            method: pending.method,
+            target: pending.target,
+            http_version: pending.http_version,
+            headers: pending.headers,
+            body,
+        }))
+    }
+
+    /// M-28: drop body-sized buffer capacity once a request has been
+    /// yielded, keeping at most a head-sized warm buffer (plus any
+    /// pipelined remainder) for the rest of the connection's life.
+    fn release_retained_capacity(&mut self) {
+        if self.buf.capacity() > KEEPALIVE_RETENTION_BYTES {
+            let mut next = Vec::with_capacity(self.buf.len().max(KEEPALIVE_RETENTION_BYTES));
+            next.extend_from_slice(&self.buf);
+            self.buf = next;
+        }
     }
 }
 
@@ -300,11 +370,32 @@ pub fn parse_request(input: &[u8]) -> Result<ParsedRequest, RequestParseError> {
     parser.try_parse()?.ok_or(RequestParseError::Incomplete)
 }
 
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+fn find_double_crlf_from(buf: &[u8], from: usize) -> Option<usize> {
+    let from = from.min(buf.len());
+    buf[from..].windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + from)
+}
+
+// Test hook (M-28): counts `parse_head` invocations on the current thread
+// so tests can assert the head is parsed once per request, not once per
+// fed chunk. Thread-local: parallel test threads never observe each other.
+#[cfg(test)]
+thread_local! {
+    static HEAD_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn head_parse_count() -> usize {
+    HEAD_PARSE_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_head_parse_count() {
+    HEAD_PARSE_COUNT.with(|c| c.set(0));
 }
 
 fn parse_head(head: &[u8]) -> Result<(WebDavMethod, String, HttpVersion, Headers), RequestParseError> {
+    #[cfg(test)]
+    HEAD_PARSE_COUNT.with(|c| c.set(c.get() + 1));
     let head_str = std::str::from_utf8(head).map_err(|_| RequestParseError::InvalidHeadEncoding)?;
     // head includes the terminating blank line; the last split element is "".
     let mut lines = head_str.split('\n');
@@ -626,6 +717,66 @@ mod tests {
         assert_eq!(req.body.len(), TOTAL);
         assert!(req.body.iter().all(|b| *b == b'a'));
         assert_eq!(parser.buffered(), 0, "nothing left after the body");
+    }
+
+    #[test]
+    fn head_is_parsed_once_across_chunked_body() {
+        // M-28: `try_parse` must carry head state across chunk reads
+        // instead of re-parsing the head from scratch on every call (the
+        // pre-fix parser re-parsed it ~8,000x per 64 MiB PUT arriving in
+        // 8 KiB chunks). The test hook counts `parse_head` invocations.
+        let mut parser = RequestParser::new();
+        reset_head_parse_count();
+        parser.feed(b"PUT /f HTTP/1.1\r\nContent-Length: 65536\r\n\r\n");
+        assert_eq!(parser.try_parse().expect("ok"), None, "head consumed, body pending");
+        let chunk = vec![0u8; 1024];
+        for i in 1..=64 {
+            parser.feed(&chunk);
+            let done = parser.try_parse().expect("ok").is_some();
+            assert_eq!(done, i == 64, "request must complete exactly at the declared end");
+        }
+        assert_eq!(head_parse_count(), 1, "head must be parsed once, not once per chunk");
+    }
+
+    #[test]
+    fn pipelined_requests_parse_each_head_once_in_order() {
+        // M-28 companion: with carried head state, pipelined requests still
+        // parse in order, each head exactly once.
+        let mut parser = RequestParser::new();
+        reset_head_parse_count();
+        parser.feed(b"GET /one HTTP/1.1\r\nContent-Length: 3\r\n\r\naaaGET /two HTTP/1.1\r\n\r\n");
+        let first = parser.try_parse().expect("ok").expect("first");
+        assert_eq!(first.target, "/one");
+        assert_eq!(first.body, b"aaa");
+        let second = parser.try_parse().expect("ok").expect("second");
+        assert_eq!(second.target, "/two");
+        assert_eq!(parser.try_parse().expect("ok"), None);
+        assert_eq!(head_parse_count(), 2, "one head parse per pipelined request");
+    }
+
+    #[test]
+    fn idle_keep_alive_connection_releases_large_body_buffer() {
+        // M-28: after a request is yielded, the parser must not retain the
+        // body-sized buffer for the (possibly long-idle) keep-alive
+        // connection — 64 connections x 64 MiB was multi-GiB idle retention.
+        // Struct inspection (not timing): the retained capacity is capped at
+        // the head-size warm buffer once the request is out.
+        let body = vec![b'x'; 4 * 1024 * 1024];
+        let mut input = format!("PUT /f HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        input.extend_from_slice(&body);
+        let mut parser = RequestParser::new();
+        parser.feed(&input);
+        let req = parser.try_parse().expect("ok").expect("complete");
+        assert_eq!(req.body.len(), body.len());
+        assert!(
+            parser.buf.capacity() <= MAX_HEADER_BLOCK_BYTES,
+            "idle parser retained {} bytes of buffer capacity",
+            parser.buf.capacity()
+        );
+        // The connection stays usable: the next request parses normally.
+        parser.feed(b"GET /next HTTP/1.1\r\n\r\n");
+        let next = parser.try_parse().expect("ok").expect("complete");
+        assert_eq!(next.target, "/next");
     }
 
     #[test]
