@@ -32,7 +32,7 @@ use tokio::net::TcpStream;
 // Windows; `\\.\pipe\valencebox-<scope16>-<name>`, first-instance-free so
 // multiple server instances may wait for clients like libuv's `net.Server`).
 #[cfg(not(unix))]
-use tokio::net::windows::named_pipe::ServerOptions;
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use vb_egress::config::EgressConfigInput;
@@ -47,7 +47,7 @@ use vb_model::domain::{FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
 use vb_mux::{MuxChannel, Role};
 use vb_mux_svc::MuxBridge;
-use vb_qmp_io::{IoConfig, IoEvent, QmpEndpoint, QmpIo, Settled};
+use vb_qmp_io::{IoConfig, IoEvent, QmpEndpoint, QmpIo};
 use vb_serial::SerialEvent;
 use vb_serial_io::{Address as SerialAddress, Console, ConsoleEvent, ConsoleOptions, Retry};
 use vb_share::config::{ShareConfig, ShareToken};
@@ -347,6 +347,12 @@ impl ForwardBridges {
 /// `openStream(target, 30_000)`).
 const FORWARD_OPEN_DEADLINE: Duration = Duration::from_secs(30);
 
+/// M-13 condition code: a win32 forward named pipe stopped listening for a
+/// FATAL reason (the accept loop surfaces the error instead of spinning on
+/// it silently; boot-time failures go through `fail_boot` instead).
+#[cfg(not(unix))]
+const FORWARD_PIPE_FAILED: &str = "PIPE_LISTEN_FAILED";
+
 /// RAII increment on a successfully opened **worker-side** mux stream
 /// (M7 `selfStats.muxStreams`; the oracle's `mux.streamCount()` counts live
 /// streams). Released when the stream is dropped.
@@ -577,6 +583,41 @@ impl VmAssembly {
         *self.mux_ready.borrow()
     }
 
+    /// C-07: watch the child's death at runtime (oracle: the
+    /// `qemuProcess.on("exit")` handler fires `fail(failureFor(qemuExit))`
+    /// when no stop/kill was requested). The returned future owns a cloned
+    /// [`ChildHandle`] — it borrows nothing from `self`, so the worker can
+    /// race it against the stop latch and still take `&mut self` for the
+    /// stop ladder afterwards.
+    ///
+    /// Waits in 30 s [`ChildHandle::wait_exit`] slices: a runtime watch must
+    /// not carry an overall deadline (a VM may legitimately run for days),
+    /// the slice only bounds a single wait. No child ever spawned → wait
+    /// forever (the worker calls this only after a successful boot;
+    /// fail-closed beats fabricating an exit).
+    ///
+    /// (No `#[must_use]`: the *future* is the value — dropping it cancels
+    /// the watch, and `clippy::double_must_use` rejects the attribute on
+    /// an `impl Future` return.)
+    pub fn wait_child_exit(&self) -> impl std::future::Future<Output = ChildExit> + Send + 'static {
+        let child = self.child.clone();
+        async move {
+            if let Some(child) = child {
+                loop {
+                    if let Some(exit) = child.wait_exit(Duration::from_secs(30)).await {
+                        return exit;
+                    }
+                    // Slice deadline: the child is still alive; keep
+                    // watching (each iteration re-checks the published
+                    // exit first, so a death mid-slice is never missed).
+                }
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
+    }
+
     /// §3 boot sequence. Every throw before the child spawn is a
     /// config-error; after spawn, failures classify like the oracle.
     pub async fn start(&mut self) -> Result<(), BootFailure> {
@@ -748,37 +789,57 @@ impl VmAssembly {
         // the guest's systemd shutdown runs the final unison flush). QMP
         // powerdown ONLY as fallback — sending both races two shutdowns
         // (documented oracle defect).
-        if self.child_running() {
-            let mut shutdown_requested = false;
-            if *self.mux_ready.borrow() {
-                if let Some(bridge) = self.bridge.clone() {
-                    let opened =
-                        tokio::time::timeout(Duration::from_secs(3), bridge.open("shutdown")).await;
-                    if let Ok(Ok(mut stream)) = opened {
-                        // The guest powers out and the tunnel dies; the
-                        // stop path awaits the QEMU exit, it does not read
-                        // this stream. FIN (oracle `s.end()`), then drop.
-                        let _ = stream.shutdown().await;
-                        drop(stream);
-                        shutdown_requested = true;
+        if was_running {
+            if self.child_running() {
+                let mut shutdown_requested = false;
+                if *self.mux_ready.borrow() {
+                    if let Some(bridge) = self.bridge.clone() {
+                        let opened =
+                            tokio::time::timeout(Duration::from_secs(3), bridge.open("shutdown")).await;
+                        if let Ok(Ok(mut stream)) = opened {
+                            // The guest powers out and the tunnel dies; the
+                            // stop path awaits the QEMU exit, it does not
+                            // read this stream. FIN (oracle `s.end()`), then
+                            // drop.
+                            let _ = stream.shutdown().await;
+                            drop(stream);
+                            shutdown_requested = true;
+                        }
                     }
                 }
-            }
-            if !shutdown_requested {
-                if let Some(qmp) = &self.qmp {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        qmp.submit("system_powerdown", None, 2_000),
-                    )
-                    .await;
+                if !shutdown_requested {
+                    if let Some(qmp) = &self.qmp {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            qmp.submit("system_powerdown", None, 2_000),
+                        )
+                        .await;
+                    }
+                }
+                let child = self.child.clone().expect("child_running checked");
+                if child.wait_exit(grace).await.is_none() {
+                    killed = true;
+                    child.force_stop().await;
+                    child.wait_exit(Duration::from_secs(5)).await;
                 }
             }
+        } else if self.child_running() {
+            // M-12: stop-during-boot. The guest never booted: there is no
+            // final unison flush to protect (the host dir is canonical and
+            // the initial pull only reads from the host), microvm QMP
+            // powerdown is a no-op — and the finding demands prompt
+            // termination, not the full grace wait (up to 120 s of a
+            // pointless powerdown + wait). Force-stop the child and take
+            // the ladder tail directly.
+            //
+            // Deliberate oracle deviation: the oracle's doStop `!wasRunning`
+            // branch still sends the shutdown and waits out the grace;
+            // during boot that grace protects nothing and the user's stop
+            // is a direct command, so this port terminates promptly.
             let child = self.child.clone().expect("child_running checked");
-            if child.wait_exit(grace).await.is_none() {
-                killed = true;
-                child.force_stop().await;
-                child.wait_exit(Duration::from_secs(5)).await;
-            }
+            child.force_stop().await;
+            child.wait_exit(Duration::from_secs(5)).await;
+            killed = true;
         }
 
         // Ladder tail: forwards (2 s) → proxy (2 s) → share (2 s).
@@ -876,6 +937,13 @@ impl VmAssembly {
             secrets,
             mitm_ca_dir: plan.mitm_ca_dir.clone(),
             upstream_ca_file: plan.upstream_ca_file.clone(),
+            // H-08: wire the validated `maxConnections`/`rateLimitPerMin`
+            // knobs (P06 stores them as `Option`; absent key = the spec.ts
+            // `buildProxyConfig` defaults 256 / 0 — NOT
+            // `ProxyConfig::default()`'s 128, whose vb-egress-io default is
+            // deliberately left untouched by this wiring).
+            max_connections: plan.egress.max_connections.unwrap_or(256),
+            rate_limit_per_min: plan.egress.rate_limit_per_min.unwrap_or(0),
             ..Default::default()
         };
         let proxy = ProxyServer::start(proxy_cfg).map_err(StartError)?;
@@ -952,42 +1020,14 @@ impl VmAssembly {
                 None => return Err("qmp event stream ended".into()),
             }
         }
-        // H4 (review W4-1): negotiate before any command. Real QEMU rejects
-        // every command except `qmp_capabilities` pre-negotiation, so the
-        // balloon command and the stop-path powerdown fallback would have
-        // been silently rejected (submit is ack-only, rejections dropped by
-        // the drain). Submit, then await this command's settle — nothing
-        // else is in flight, so the first settlement is its reply.
-        let submit = tokio::time::timeout(
-            Duration::from_secs(5),
-            qmp.submit("qmp_capabilities", None, 5_000),
-        )
-        .await;
-        match submit {
-            Err(_) => return Err("qmp: qmp_capabilities submit timed out".into()),
+        // H4 (review W4-1): negotiate before any command. The session now
+        // enforces real QEMU's rule locally (every command except
+        // qmp_capabilities is refused pre-negotiation), and negotiate() is
+        // settled: it resolves when QEMU's reply lands.
+        match tokio::time::timeout(Duration::from_secs(5), qmp.negotiate(5_000)).await {
+            Err(_) => return Err("qmp: qmp_capabilities negotiate timed out".into()),
+            Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(format!("qmp: {e}")),
-            Ok(Ok(())) => {}
-        }
-        let settle = async {
-            loop {
-                match events.next_async().await {
-                    Some(IoEvent::Settled(Settled::Ok { .. })) => return Ok(()),
-                    Some(IoEvent::Settled(Settled::Err { .. })) | Some(IoEvent::Rejected(_)) => {
-                        return Err("qmp: qmp_capabilities rejected".to_string())
-                    }
-                    Some(IoEvent::Disconnected) => return Err("qmp disconnected".to_string()),
-                    Some(IoEvent::ConnectFailed(_)) | Some(IoEvent::GreetingRejected(_)) => {
-                        return Err("qmp connect failed".to_string())
-                    }
-                    Some(_) => continue, // e.g. a QMP event; skip
-                    None => return Err("qmp event stream ended".to_string()),
-                }
-            }
-        };
-        match tokio::time::timeout(Duration::from_secs(5), settle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(message)) => return Err(message),
-            Err(_) => return Err("qmp: qmp_capabilities settle timed out".into()),
         }
         // Drain QMP events (SHUTDOWN etc.) so the bounded queue never
         // stalls the pump; the oracle only logs them. W3-F3 note: this
@@ -1128,10 +1168,18 @@ impl VmAssembly {
         // `net.Server.listen(pipe)` instance churn in miniature. The TS
         // oracle's `close()` unlinks are no-ops on win32; dropping the
         // instance handles here closes the pipes.
+        //
+        // M-13: the FIRST waiting instance is created synchronously here —
+        // a fatal error (bad name, access denied) fails the boot like the
+        // unix branch's `UnixListener::bind?`, instead of hiding inside a
+        // spawned task's silent retry loop. In-task recreation retries
+        // ONLY ERROR_PIPE_BUSY, bounded, and records + stops on any other
+        // error (`create_waiting_pipe`).
         #[cfg(not(unix))]
         for fwd in &self.plan.forwards {
             let scope = forward_scope_hex16(&self.plan.runtime_dir);
             let name = forward_named_pipe_name(&scope, fwd);
+            let first = ServerOptions::new().create(&name)?;
             let target = fwd_target(fwd.guest_port);
             let ready = self.mux_ready.clone();
             let accept_bridge = bridge.clone();
@@ -1139,44 +1187,46 @@ impl VmAssembly {
             let conditions = Arc::clone(&self.conditions);
             let streams = Arc::clone(&self.mux_streams);
             tasks.push(tokio::spawn(async move {
+                let mut waiting = first;
                 loop {
-                    // Keep one waiting instance per forward; a create error
-                    // here is transient (ERROR_PIPE_BUSY while a client is
-                    // mid-connect) — retry, don't record (the name is only
-                    // ever served by this worker, which holds the lock).
-                    let client = match ServerOptions::new().create(&name) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                    };
-                    match client.connect().await {
+                    match waiting.connect().await {
                         Ok(()) => {
-                            let accept_bridge = accept_bridge.clone();
-                            let target = target.clone();
-                            let ready = ready.clone();
-                            let label = label.clone();
-                            let conditions = Arc::clone(&conditions);
-                            let streams = Arc::clone(&streams);
-                            tokio::spawn(async move {
-                                bridge_forward_client(
-                                    client,
-                                    accept_bridge,
-                                    target,
-                                    ready,
-                                    label,
-                                    conditions,
-                                    streams,
-                                )
-                                .await
-                            });
-                            // loop: create the next waiting instance while
-                            // the accepted one is bridged.
+                            // M-13: re-create the next waiting instance
+                            // BEFORE spawning the bridge for the accepted
+                            // client — the name must not sit without a
+                            // listener while this task handles the client
+                            // (the pre-fix loop's zero-listener window
+                            // made a concurrent dialer see
+                            // ERROR_FILE_NOT_FOUND). A residual
+                            // microsecond gap between `connect()`
+                            // consuming the instance and `create()`
+                            // returning is inherent to the tokio API.
+                            let next = create_waiting_pipe(&name, &conditions).await;
+                            spawn_forward_bridge(
+                                waiting,
+                                accept_bridge.clone(),
+                                target.clone(),
+                                ready.clone(),
+                                label.clone(),
+                                Arc::clone(&conditions),
+                                Arc::clone(&streams),
+                            );
+                            match next {
+                                Some(next) => waiting = next,
+                                // Fatal: the condition is recorded inside
+                                // the helper. The accepted client above is
+                                // still bridged; stop listening.
+                                None => break,
+                            }
                         }
                         Err(_) => {
-                            // Client dropped before the session pumped; the
-                            // instance is discarded with this task.
+                            // Client dropped before the session pumped;
+                            // the instance is discarded — recreate and
+                            // keep listening (or stop on a fatal error).
+                            match create_waiting_pipe(&name, &conditions).await {
+                                Some(next) => waiting = next,
+                                None => break,
+                            }
                         }
                     }
                 }
@@ -1224,8 +1274,16 @@ impl VmAssembly {
                 }
                 tokio::select! {
                     event = console.next_event() => match event {
-                        Some(ConsoleEvent::Serial(SerialEvent::Line { bytes, .. }))
-                        | Some(ConsoleEvent::Serial(SerialEvent::Data(bytes))) => {
+                        // H-17: forward ONLY `Data` to the fan-out.
+                        // `SerialChannel::feed` emits the `Data` chunk AND
+                        // the `Line`/`LineOverflow` outcomes of that same
+                        // chunk (the model contract: line-framing consumers
+                        // need `Line`); broadcasting both duplicated every
+                        // byte on `serial_tx` (each `vb attach` line twice).
+                        // The fan-out is the oracle's `serial:data` byte
+                        // stream — `Data` alone is the complete stream (`Line`
+                        // outcomes carry no bytes the `Data` chunk lacks).
+                        Some(ConsoleEvent::Serial(SerialEvent::Data(bytes))) => {
                             let _ = out_tx.send(bytes);
                         }
                         Some(_) => {}
@@ -1266,6 +1324,26 @@ impl VmAssembly {
         let _ = write_last_exit(&self.plan.vm_dir, &record);
         self.fast_teardown().await;
         Err(BootFailure { record, message })
+    }
+
+    /// C-07 runtime classification: an unrequested child death after a
+    /// successful boot (crash, OOM kill — or the guest's `poweroff`, for
+    /// which the oracle's `StopReason` has no variant: every unrequested
+    /// exit takes the `fail()` path). Records the honest last-exit
+    /// (`failed`/`qemu-exit` with the exit code), runs the teardown tail
+    /// (forwards, QMP, proxy, share — the child already exited, so the
+    /// force-stop there is a no-op) and returns the same [`BootFailure`]
+    /// shape `start()` returns, so the worker's runtime-fail arm records
+    /// the condition identically to a boot failure.
+    pub async fn fail_runtime(&mut self, exit: ChildExit) -> BootFailure {
+        let message = format!(
+            "qemu exited unexpectedly (code {}, signal {})",
+            exit.code.map_or("?".into(), |c| c.to_string()),
+            exit.signal.map_or("none".into(), |s| s.to_string()),
+        );
+        // `fail_boot` always returns `Err` (it IS the failure path): the
+        // record and the message ride back out through the error.
+        self.fail_boot(message).await.expect_err("fail_boot always fails")
     }
 
     async fn fast_teardown(&mut self) {
@@ -1390,6 +1468,88 @@ fn chmod(path: &Path, mode: u32) -> io::Result<()> {
     }
     let _ = (path, mode);
     Ok(())
+}
+
+/// M-13: classify a win32 forward-pipe create error for the accept loop.
+/// `ERROR_PIPE_BUSY` (231 — the pipe manager is saturated or another
+/// instance is mid-connect) is TRANSIENT: retry within the bounded budget.
+/// Every other error (bad name, access denied, …) is FATAL: record the
+/// condition and stop listening instead of spinning silently forever on an
+/// error that will never clear. Pure — the unit tests below exercise it on
+/// every platform (the `lock.rs::classify_pipe_error` precedent).
+#[cfg(any(test, not(unix)))]
+#[derive(Debug, PartialEq, Eq)]
+enum PipeCreateOutcome {
+    /// Transient: retry within the bounded busy budget.
+    Busy,
+    /// Fatal: record the condition and stop listening.
+    Fatal,
+}
+
+/// M-13 error classification (see [`PipeCreateOutcome`]).
+#[cfg(any(test, not(unix)))]
+fn classify_pipe_create_error(e: &std::io::Error) -> PipeCreateOutcome {
+    match e.raw_os_error() {
+        Some(231) => PipeCreateOutcome::Busy,
+        _ => PipeCreateOutcome::Fatal,
+    }
+}
+
+/// M-13: create the next waiting pipe instance for `name` (win32 forward
+/// accept loop).
+///
+/// `ERROR_PIPE_BUSY` (231) is transient: retry with 100 ms sleeps up to a
+/// BOUNDED budget (~5 s). Every other error is fatal: record the
+/// `port-forward` condition and return `None` so the accept loop stops
+/// instead of spinning silently forever.
+#[cfg(not(unix))]
+async fn create_waiting_pipe(name: &str, conditions: &ConditionSink) -> Option<NamedPipeServer> {
+    /// Bounded busy-retry budget: 50 tries × 100 ms ≈ 5 s.
+    const MAX_BUSY_TRIES: u32 = 50;
+
+    for _ in 0..MAX_BUSY_TRIES {
+        match ServerOptions::new().create(name) {
+            Ok(pipe) => return Some(pipe),
+            Err(e) => match classify_pipe_create_error(&e) {
+                PipeCreateOutcome::Busy => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                PipeCreateOutcome::Fatal => {
+                    conditions.record(
+                        "port-forward",
+                        FORWARD_PIPE_FAILED,
+                        format!("named pipe '{name}' listen failed: {e}"),
+                    );
+                    return None;
+                }
+            },
+        }
+    }
+    conditions.record(
+        "port-forward",
+        FORWARD_PIPE_FAILED,
+        format!("named pipe '{name}' stayed busy for {MAX_BUSY_TRIES} attempts"),
+    );
+    None
+}
+
+/// Spawn one accepted forward client's bridge task (win32 accept loop;
+/// mirrors the unix branch's per-accept spawn).
+#[cfg(not(unix))]
+fn spawn_forward_bridge<C>(
+    client: C,
+    bridge: MuxBridge,
+    target: String,
+    ready: watch::Receiver<bool>,
+    label: String,
+    conditions: Arc<ConditionSink>,
+    streams: Arc<AtomicUsize>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        bridge_forward_client(client, bridge, target, ready, label, conditions, streams).await;
+    });
 }
 
 /// win32 forward-pipe scope (`sock.ts:23-24`, ADDR-01): the first 16 hex
@@ -1585,5 +1745,35 @@ mod tests {
     fn resolve_secrets_requires_a_source() {
         let err = resolve_secrets(&cfg_with(vec![secret_spec("A", None)])).unwrap_err();
         assert!(err.contains("must specify 'value', 'fromFile', or 'fromEnv'"), "got: {err}");
+    }
+
+    #[test]
+    fn win32_pipe_create_error_retries_only_busy() {
+        // M-13: the win32 forward accept loop must retry ONLY
+        // ERROR_PIPE_BUSY (231 — bounded) and surface every other error as
+        // fatal (record + stop listening). The pre-fix loop retried ALL
+        // errors silently forever — a 100 ms spin with no condition, on
+        // errors that will never clear. Pure classification table, run on
+        // every platform (the lock.rs precedent).
+        // Transient: pipe manager saturated / another instance mid-connect.
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::from_raw_os_error(231)),
+            PipeCreateOutcome::Busy
+        );
+        // Fatal: name held by another process (ERROR_ACCESS_DENIED).
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::from_raw_os_error(5)),
+            PipeCreateOutcome::Fatal
+        );
+        // Fatal: path not found (ERROR_FILE_NOT_FOUND).
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::from_raw_os_error(2)),
+            PipeCreateOutcome::Fatal
+        );
+        // Fatal: any non-Win32 error (no raw OS code at all).
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::other("x")),
+            PipeCreateOutcome::Fatal
+        );
     }
 }
