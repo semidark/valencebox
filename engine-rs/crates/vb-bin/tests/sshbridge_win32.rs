@@ -3,8 +3,9 @@
 //! worker's private `forward_scope_hex16` (`vb-workerd/src/assembly.rs`)
 //! and its lock twin (`vb-workerd/src/lock.rs::pipe_scope_hex16`). Both
 //! worker copies are private (and the worker crate is not a lib-importable
-//! surface for this), so the worker's unit-test vectors are copied here
-//! verbatim to pin the agreement (ADDR-01). The pipe-name composition
+//! surface for this), so the worker's unit-test vectors are pinned here to
+//! keep the crates in lockstep (ADDR-01; one vector re-derived with a
+//! neutral path — see the test). The pipe-name composition
 //! mirrors `vb_forwards::name::forward_named_pipe_name` (not a vb-bin
 //! dependency) and is pinned against its documented shape.
 //!
@@ -18,7 +19,7 @@ use vb_bin::transport::{forward_pipe_address, forward_scope_hex16};
 
 #[test]
 fn addr01_scope_digest_matches_worker_vectors() {
-    // Vectors copied verbatim from `vb-workerd/src/lock.rs::tests`
+    // Vectors 1-2 copied verbatim from `vb-workerd/src/lock.rs::tests`
     // (pinned there against
     // `python3 -c 'import hashlib;
     //  print(hashlib.sha256(s.lower().encode()).hexdigest()[:16])'`).
@@ -32,6 +33,8 @@ fn addr01_scope_digest_matches_worker_vectors() {
         forward_scope_hex16(Path::new(r"C:\State\Runtime\Vm-1")),
         "81a601f9fea1bd72"
     );
+    // Vector 3: same derivation, neutral path (in lockstep with the
+    // worker twin at `vb-workerd/src/lock.rs`, neutralized there by P21).
     assert_eq!(
         forward_scope_hex16(Path::new(
             r"c:\users\tester\appdata\roaming\valencebox\runtime\vm-42"
