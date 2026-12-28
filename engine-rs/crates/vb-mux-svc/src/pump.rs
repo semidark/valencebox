@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 use vb_egress_io::ProxyServer;
 use vb_mux::{Event, MuxChannel, PING_INTERVAL_MS};
@@ -55,6 +55,10 @@ const QUEUE_SLOTS: usize = 4;
 /// Cap on outbound bytes waiting for send credit before the handler queue
 /// stops being drained (backpressure to the handler).
 const MAX_PENDING: usize = 4 * CHUNK;
+/// How long the transparent-injection seam waits for its own loopback
+/// connection (H-16). The connect is same-process loopback, so anything
+/// slower than this is a wedged stack, not a slow peer.
+const SEAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pump-side state of one routed stream.
 struct StreamState {
@@ -341,35 +345,73 @@ async fn pump_to_tcp(mut stream: MuxStream, addr: SocketAddr) {
 /// Gap seam: `ProxyServer::inject_transparent` takes a `std::net::TcpStream`
 /// (vb-egress-io has no abstract-duplex injection entry), so the mux stream
 /// is bridged through an ephemeral loopback socket pair: the server end is
-/// injected, the client end pumps the mux bytes. The blocking loopback
-/// pair setup is microsecond-cheap (same process, no dial out); it is kept
-/// inline rather than on `spawn_blocking`.
+/// injected, the client end pumps the mux bytes. The whole seam is async
+/// (H-16): nothing here blocks the single-threaded mux runtime, and the
+/// accepted peer is verified to be our own client end before the VM's
+/// transparent egress stream (potentially carrying MITM-injected secrets)
+/// reaches the proxy — a foreign local process racing the ephemeral port is
+/// dropped, never adopted.
+///
+/// P15 handoff: when vb-egress-io grows an abstract-duplex injection entry
+/// (`tokio::io::duplex`-shaped), this loopback pair disappears entirely; the
+/// worker wiring in `vb-workerd/src/assembly.rs` needs no change (the seam
+/// is private to this crate).
 async fn inject_transparent(mut stream: MuxStream, proxy: &ProxyServer, target: &str) {
-    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
         return;
     };
     let Ok(addr) = listener.local_addr() else { return };
-    let Ok(client) = std::net::TcpStream::connect(addr) else {
+    let Ok(mut client) = TcpStream::connect(addr).await else {
         return;
     };
-    let Ok((server, _)) = listener.accept() else { return };
+    let Ok(expected) = client.local_addr() else { return };
+    let Some(server) = verified_accept(&listener, expected, SEAM_ACCEPT_TIMEOUT).await else {
+        return;
+    };
     // Close the seam's listener immediately: it has served its one connection,
     // and keeping it alive for the stream's lifetime leaves an anonymous
     // loopback listener that still completes the TCP handshake but has no
     // acceptor — anything that dials it (a curious operator, a port scanner)
     // hangs forever with zero bytes and looks exactly like a wedged proxy.
     drop(listener);
-    if proxy.inject_transparent(server, target).is_err() {
+    // The proxy adopts a std socket (it switches it to non-blocking on its
+    // own thread); the client end stays async for the mux pump.
+    let Ok(std_server) = server.into_std() else {
+        return;
+    };
+    if proxy.inject_transparent(std_server, target).is_err() {
         // Stopping or bad target: drop -> RESET toward the guest.
         return;
     }
-    if client.set_nonblocking(true).is_err() {
-        return;
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut client).await;
+}
+
+/// Accept exactly the connection from `expected` on `listener` (H-16).
+/// Any other local process that raced the ephemeral port is dropped (its
+/// dialer sees EOF) and the wait continues until `timeout` expires; `None`
+/// means the seam never saw its own client end.
+async fn verified_accept(
+    listener: &TcpListener,
+    expected: SocketAddr,
+    timeout: Duration,
+) -> Option<TcpStream> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, listener.accept()).await {
+            Ok(Ok((sock, peer))) => {
+                if peer == expected {
+                    return Some(sock);
+                }
+                // Foreign connection on the seam port: reject it and keep
+                // waiting for our own client end.
+            }
+            Ok(Err(_)) | Err(_) => return None,
+        }
     }
-    let Ok(mut tcp) = TcpStream::from_std(client) else {
-        return;
-    };
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
 }
 
 /// Move bytes for every live stream. Called once per loop iteration; all
@@ -477,4 +519,47 @@ fn teardown(streams: &mut HashMap<u32, StreamState>) {
         st.out.mark_closed();
     }
     streams.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verified_accept_adopts_the_own_client_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let expected = client.local_addr().unwrap();
+        let mut server = verified_accept(&listener, expected, Duration::from_secs(2))
+            .await
+            .expect("own connection adopted");
+        // The adopted pair is the real duplex: bytes flow both ways.
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+    }
+
+    #[tokio::test]
+    async fn verified_accept_rejects_a_foreign_peer_and_times_out() {
+        // H-16 hijack shape: some other local process dials the ephemeral
+        // seam port before (or instead of) the pump's own client end. It
+        // must be rejected — the seam only ever adopts `expected`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hijack = TcpStream::connect(addr).await.unwrap();
+        let expected: SocketAddr = "127.0.0.1:1".parse().unwrap(); // never dials in
+        let started = tokio::time::Instant::now();
+        let got = verified_accept(&listener, expected, Duration::from_millis(150)).await;
+        assert!(got.is_none(), "foreign connection must not be adopted");
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        // The rejected hijacker sees EOF, not the VM's egress stream.
+        let mut buf = [0u8; 1];
+        let mut hijack = hijack;
+        assert_eq!(hijack.read(&mut buf).await.unwrap(), 0);
+    }
 }

@@ -39,8 +39,11 @@
 //! - **`tproxy` injection takes a `std::net::TcpStream`.**
 //!   `ProxyServer::inject_transparent` is TCP-shaped, so each transparent
 //!   stream is bridged through an ephemeral loopback socket pair (server
-//!   end injected, client end pumped). An abstract-duplex injection entry
-//!   in vb-egress-io would remove the pair.
+//!   end injected, client end pumped). The pair is set up fully async and
+//!   the accepted peer is verified to be the pump's own client end (H-16),
+//!   so no local process can race the ephemeral port into the VM's
+//!   transparent egress stream. An abstract-duplex injection entry in
+//!   vb-egress-io would remove the pair.
 //!
 //! [`ShutdownNotifier`]: crate::ShutdownNotifier
 //! [`FwdHandler`]: crate::FwdHandler
