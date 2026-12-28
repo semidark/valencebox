@@ -19,7 +19,7 @@
 //!    ([`StreamingBodyRewriter`]) — re-framed as chunked upstream because
 //!    rewriting changes the length the guest's `Content-Length` declared —
 //!    and the request is re-encrypted to the routed upstream (verification
-//!    ON: system trust bundle + `egress.caCertFile`). Chunked guest bodies
+//!    ON: OS-native trust bundle + `egress.caCertFile`). Chunked guest bodies
 //!    are de-framed incrementally ([`ChunkedBodyParser`], bounded windows,
 //!    trailers dropped) and ride the same re-framing; unparseable framing
 //!    fails closed (501/502, see step 10).
@@ -29,9 +29,11 @@
 //!
 //! Deliberate gaps (see the crate report / sandbox/HARDENING.md):
 //! - one decrypted request per upstream TLS connection (`Connection: close`),
-//! - upstream trust is fail-closed: empty roots means every upstream
-//!   validation fails (Windows has no system bundle; `caCertFile` is the
-//!   anchor there),
+//! - upstream trust is fail-closed: a store that ends up empty (no OS roots
+//!   discovered, no readable `egress.caCertFile`) means every upstream
+//!   validation fails; the OS-native loader is best-effort, and
+//!   machine-scoped Windows roots stay out of reach (`caCertFile` anchors
+//!   those),
 //! - MITM response bodies are relayed byte-for-byte (no secret rewriting of
 //!   responses, matching the oracle).
 
@@ -218,22 +220,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Unshift<S> {
     }
 }
 
-/// Upstream-re-encryption trust: best-effort system bundle + mandatory-read
-/// `egress.caCertFile` (a read failure is a hard error — fail-closed, like
-/// the TS `readFileSync`). Verification stays ON; empty roots simply mean
-/// every upstream validation fails.
+/// Upstream-re-encryption trust: best-effort OS-native root bundle (C-14:
+/// `SSL_CERT_FILE`/`SSL_CERT_DIR` override, the platform store otherwise) +
+/// mandatory-read `egress.caCertFile` (a read failure is a hard error —
+/// fail-closed, like the TS `readFileSync`). Verification stays ON; empty
+/// roots simply mean every upstream validation fails.
 pub(crate) fn build_client_config(upstream_ca_file: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    for path in system_bundle_paths() {
-        if let Ok(pem) = std::fs::read(path) {
-            load_roots(&mut roots, &pem);
-        }
-    }
-    if let Some(path) = upstream_ca_file {
-        let pem =
-            std::fs::read(path).map_err(|e| format!("egress.caCertFile read failed ({}): {e}", path.display()))?;
-        load_roots(&mut roots, &pem);
-    }
+    let roots = build_upstream_root_store(upstream_ca_file)?;
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -242,6 +235,22 @@ pub(crate) fn build_client_config(upstream_ca_file: Option<&Path>) -> Result<Arc
     .with_root_certificates(roots)
     .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+/// Assemble the upstream trust store (C-14): OS-native roots first
+/// (best effort — see [`load_native_roots`]), then the explicit
+/// `egress.caCertFile` additive on top (a read failure is a hard error).
+/// Split out from [`build_client_config`] so the trust assembly is directly
+/// testable without building a full TLS config.
+pub(crate) fn build_upstream_root_store(upstream_ca_file: Option<&Path>) -> Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    load_native_roots(&mut roots);
+    if let Some(path) = upstream_ca_file {
+        let pem =
+            std::fs::read(path).map_err(|e| format!("egress.caCertFile read failed ({}): {e}", path.display()))?;
+        load_roots(&mut roots, &pem);
+    }
+    Ok(roots)
 }
 
 /// Server-side TLS config for the generated leaf.
@@ -261,22 +270,28 @@ pub(crate) fn build_server_config(leaf: &LeafMaterial) -> Result<Arc<rustls::Ser
     .map_err(|e| format!("server TLS config: {e}"))
 }
 
-fn system_bundle_paths() -> Vec<&'static str> {
-    #[cfg(target_os = "linux")]
-    {
-        vec!["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"]
-    }
-    #[cfg(target_os = "macos")]
-    {
-        vec!["/etc/ssl/cert.pem"]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Vec::new()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Vec::new()
+/// Best-effort load of the OS-native trust roots into `roots` (C-14).
+///
+/// [`rustls_native_certs::load_native_certs`] resolves the trust source in
+/// OpenSSL order: `SSL_CERT_DIR` (plus `SSL_CERT_FILE` when also set) wins
+/// when either env var is set; otherwise the platform store is read —
+/// Unix: openssl-probe-discovered bundles (`/etc/ssl/certs`, the RHEL/Fedora
+/// `/etc/pki/tls/certs`, the `openssl.cnf` OPENSSLDIR); macOS: Keychain
+/// trust settings across the User/Admin/System domains (corporate roots
+/// included); Windows: the current-user ROOT store via schannel.
+///
+/// Best-effort is the existing contract (the pre-C-14 fixed-path loop
+/// silently skipped unreadable bundles): per-file and per-store errors
+/// accumulate in the result and are dropped here, partial results still
+/// load, and a store that ends up empty keeps upstream verification
+/// fail-closed (every upstream TLS validation fails — the driver's 502
+/// class). The explicit `egress.caCertFile` stays additive on top.
+fn load_native_roots(roots: &mut rustls::RootCertStore) {
+    let result = rustls_native_certs::load_native_certs();
+    for cert in result.certs {
+        // A certificate rustls refuses after loading must not abort the
+        // rest of the bundle.
+        let _ = roots.add(cert);
     }
 }
 
@@ -1351,6 +1366,261 @@ mod leaf_cache_tests {
 
     fn cache_key(host: &str) -> String {
         vb_hash::sha256_hex(normalize_host(host).as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    //! C-14 regressions for the upstream trust store: the OS-native loader
+    //! must honour a set `SSL_CERT_FILE` (the pre-fix fixed-path list ignored
+    //! it entirely), `egress.caCertFile` must stay additive with the native
+    //! bundle, and the combined store must verify a fixture-issued chain
+    //! against a real TLS origin. The rcgen fixture PKI mirrors the
+    //! `tests/mitm.rs` upstream-origin machinery (no new test deps).
+
+    use super::*;
+    use rcgen::{
+        date_time_ymd, BasicConstraints, Certificate, CertificateParams, DnType,
+        ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+        PKCS_ECDSA_P256_SHA256,
+    };
+    use std::ffi::OsString;
+
+    /// The env-var-mutating tests serialize on this (the process env is
+    /// global; `cargo test` runs tests in threads).
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    /// Normalizes BOTH `SSL_CERT_FILE` and `SSL_CERT_DIR` for one test and
+    /// restores their previous values on drop. `SSL_CERT_DIR` must be
+    /// removed even when a test only cares about `SSL_CERT_FILE`: the
+    /// loader's env dispatch prefers the directory branch when it is set,
+    /// and an ambient dir (some dev hosts inject one) would otherwise leak
+    /// unrelated roots into the assertions.
+    struct TrustEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_file: Option<OsString>,
+        prev_dir: Option<OsString>,
+    }
+
+    impl TrustEnvGuard {
+        /// `SSL_CERT_FILE` = `path`, `SSL_CERT_DIR` removed.
+        fn with_file(path: &Path) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = TrustEnvGuard {
+                _lock: lock,
+                prev_file: std::env::var_os("SSL_CERT_FILE"),
+                prev_dir: std::env::var_os("SSL_CERT_DIR"),
+            };
+            std::env::set_var("SSL_CERT_FILE", path);
+            std::env::remove_var("SSL_CERT_DIR");
+            guard
+        }
+
+        /// Both removed — tests that need the platform-store path regardless
+        /// of the ambient environment.
+        fn cleared() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = TrustEnvGuard {
+                _lock: lock,
+                prev_file: std::env::var_os("SSL_CERT_FILE"),
+                prev_dir: std::env::var_os("SSL_CERT_DIR"),
+            };
+            std::env::remove_var("SSL_CERT_FILE");
+            std::env::remove_var("SSL_CERT_DIR");
+            guard
+        }
+    }
+
+    impl Drop for TrustEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_file {
+                Some(v) => std::env::set_var("SSL_CERT_FILE", v),
+                None => std::env::remove_var("SSL_CERT_FILE"),
+            }
+            match &self.prev_dir {
+                Some(v) => std::env::set_var("SSL_CERT_DIR", v),
+                None => std::env::remove_var("SSL_CERT_DIR"),
+            }
+        }
+    }
+
+    /// Write `bytes` to a unique temp `.pem` and return the path (callers
+    /// remove it after the assertion).
+    fn scratch_pem(tag: &str, bytes: &[u8]) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "vb-egress-io-c14-{tag}-{}-{nanos}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).expect("write fixture pem");
+        path
+    }
+
+    /// Fixture upstream CA (mirrors `tests/mitm.rs::test_ca`; ECDSA P-256
+    /// like the pinned production seam): (key, cert, PEM bytes).
+    fn fixture_ca() -> (KeyPair, Certificate, Vec<u8>) {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("fixture CA key");
+        let cert = ca_params().self_signed(&key).expect("fixture CA self-sign");
+        let pem = cert.pem().into_bytes();
+        (key, cert, pem)
+    }
+
+    fn ca_params() -> CertificateParams {
+        let mut params = CertificateParams::new(Vec::new()).expect("empty SAN params");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "ValenceBox C-14 Test CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.not_before = date_time_ymd(2026, 1, 1);
+        params.not_after = date_time_ymd(2036, 1, 1);
+        params
+    }
+
+    /// Origin leaf for 127.0.0.1 signed by the fixture CA (IP SAN — the
+    /// upstream path verifies the literal, C-01 routing included).
+    fn fixture_leaf(ca_key: &KeyPair) -> (KeyPair, Certificate) {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("fixture leaf key");
+        let mut params = CertificateParams::new(Vec::new()).expect("empty SAN params");
+        params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().expect("ip"))];
+        params.not_before = date_time_ymd(2026, 1, 1);
+        params.not_after = date_time_ymd(2036, 1, 1);
+        let issuer = Issuer::new(ca_params(), ca_key);
+        let cert = params.signed_by(&key, &issuer).expect("fixture leaf sign");
+        (key, cert)
+    }
+
+    fn leaf_material(leaf_key: &KeyPair, leaf_cert: &Certificate) -> LeafMaterial {
+        LeafMaterial {
+            cert_der: leaf_cert.der().as_ref().to_vec(),
+            key_der: leaf_key.serialize_der(),
+        }
+    }
+
+    /// One-shot TLS origin serving the fixture leaf (accepts one connection,
+    /// answers one request, closes). Returns the bound address.
+    async fn spawn_fixture_origin(material: &LeafMaterial) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind fixture origin");
+        let addr = listener.local_addr().expect("fixture origin addr");
+        let material = material.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let Ok(config) = build_server_config(&material) else { return };
+            let Ok(mut tls) = TlsAcceptor::from(config).accept(stream).await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = tls.read(&mut buf).await; // consume the request head
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+            let _ = tls.shutdown().await;
+        });
+        addr
+    }
+
+    /// Connect to `addr` with the client config, verify the fixture chain,
+    /// and exchange one request/response. Every step is bounded; a trust
+    /// failure surfaces as a failed `.expect` (the driver's 502 class).
+    async fn handshake_verifies_chain(client_tls: &Arc<rustls::ClientConfig>, addr: std::net::SocketAddr) {
+        let connector = TlsConnector::from(client_tls.clone());
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1".to_string()).expect("server name");
+        let stream = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("tcp connect timeout")
+            .expect("tcp connect");
+        let mut tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
+            .await
+            .expect("TLS handshake timeout")
+            .expect("upstream TLS must verify the fixture-issued chain");
+        tls.write_all(b"GET / HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut resp))
+            .await
+            .expect("response read timeout")
+            .expect("response read");
+        assert!(resp.starts_with(b"HTTP/1.1 200"), "response: {}", String::from_utf8_lossy(&resp));
+    }
+
+    /// C-14 core regression: a set `SSL_CERT_FILE` pointing at a fixture
+    /// bundle must populate the upstream trust store. Pre-fix the fixed-path
+    /// loader ignored the env var entirely (the store held only the two
+    /// hard-coded bundles, never the fixture). With the env override the
+    /// platform store is not consulted, so exactly one root must load.
+    #[test]
+    fn ssl_cert_file_fixture_populates_store() {
+        let (_ca_key, _ca_cert, ca_pem) = fixture_ca();
+        let bundle = scratch_pem("bundle-store", &ca_pem);
+        let _guard = TrustEnvGuard::with_file(&bundle);
+        let roots = build_upstream_root_store(None).expect("root store");
+        assert_eq!(roots.len(), 1, "SSL_CERT_FILE fixture must be the only root (OpenSSL override semantics)");
+        let _ = std::fs::remove_file(&bundle);
+    }
+
+    /// `egress.caCertFile` stays additive with the native bundle: with
+    /// `SSL_CERT_FILE` carrying a first fixture and `caCertFile` a second,
+    /// the store must hold both (2 distinct CAs).
+    #[test]
+    fn ca_cert_file_is_additive_with_native_bundle() {
+        let (_key_a, _cert_a, pem_a) = fixture_ca();
+        let (_key_b, _cert_b, pem_b) = fixture_ca();
+        let bundle = scratch_pem("bundle-additive", &pem_b);
+        let _guard = TrustEnvGuard::with_file(&bundle);
+        let ca_file = scratch_pem("cacert-additive", &pem_a);
+        let roots = build_upstream_root_store(Some(&ca_file)).expect("root store");
+        assert_eq!(roots.len(), 2, "caCertFile must add to the SSL_CERT_FILE bundle");
+        let _ = std::fs::remove_file(&bundle);
+        let _ = std::fs::remove_file(&ca_file);
+    }
+
+    /// The fail-closed read contract: an unreadable `egress.caCertFile` is a
+    /// hard error (unchanged by C-14; the explicit anchor must never be
+    /// silently dropped).
+    #[test]
+    fn missing_ca_cert_file_is_a_hard_error() {
+        let _guard = TrustEnvGuard::cleared();
+        let err = build_upstream_root_store(Some(Path::new("/nonexistent/vb-c14-missing-ca.pem"))).unwrap_err();
+        assert!(err.contains("egress.caCertFile read failed"), "unexpected error: {err}");
+    }
+
+    /// End-to-end red/green: the `SSL_CERT_FILE`-loaded store verifies a
+    /// fixture-issued chain against a real TLS origin. Pre-fix this fails at
+    /// the handshake (the env bundle was ignored; the fixture CA was never
+    /// trusted — the driver's 502 class).
+    #[tokio::test]
+    async fn ssl_cert_file_bundle_verifies_fixture_chain() {
+        let (ca_key, _ca_cert, ca_pem) = fixture_ca();
+        let (leaf_key, leaf_cert) = fixture_leaf(&ca_key);
+        let material = leaf_material(&leaf_key, &leaf_cert);
+        let bundle = scratch_pem("bundle-e2e", &ca_pem);
+        let _guard = TrustEnvGuard::with_file(&bundle);
+        let addr = spawn_fixture_origin(&material).await;
+        let client_tls = build_client_config(None).expect("client config");
+        handshake_verifies_chain(&client_tls, addr).await;
+        let _ = std::fs::remove_file(&bundle);
+    }
+
+    /// End-to-end guard: the explicit `caCertFile` path (no env override)
+    /// verifies the same fixture chain — the documented corporate-root
+    /// anchor keeps working alongside the native loader.
+    #[tokio::test]
+    async fn ca_cert_file_verifies_fixture_chain() {
+        let (ca_key, _ca_cert, ca_pem) = fixture_ca();
+        let (leaf_key, leaf_cert) = fixture_leaf(&ca_key);
+        let material = leaf_material(&leaf_key, &leaf_cert);
+        let ca_file = scratch_pem("cacert-e2e", &ca_pem);
+        let _guard = TrustEnvGuard::cleared();
+        let addr = spawn_fixture_origin(&material).await;
+        let client_tls = build_client_config(Some(&ca_file)).expect("client config");
+        handshake_verifies_chain(&client_tls, addr).await;
+        let _ = std::fs::remove_file(&ca_file);
     }
 }
 
