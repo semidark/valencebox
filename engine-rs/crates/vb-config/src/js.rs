@@ -362,8 +362,11 @@ mod tests {
         );
         // String escaping.
         assert_eq!(stringify(&parse("\"a\\\"b\"").unwrap()), "\"a\\\"b\"");
-        // Non-finite numbers stringify as null (JS behavior).
-        assert_eq!(stringify(&parse("1e400").unwrap()), "null");
+        // Non-finite numbers stringify as null (JS behavior). M-05: the
+        // parser rejects non-finite literals outright now, so construct the
+        // value directly.
+        assert_eq!(stringify(&Value::Number(f64::INFINITY)), "null");
+        assert_eq!(stringify(&Value::Number(f64::NAN)), "null");
     }
 
     #[test]
