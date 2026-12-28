@@ -239,8 +239,19 @@ impl MuxChannel {
     }
 
     /// Deliver data to a stream's receive buffer; returns `false` if the
-    /// stream is unknown or finished.
+    /// stream is unknown or finished. A peer that pushes past the hard
+    /// receive cap ([`crate::stream::MAX_RECV_BUFFER`]) has violated credit
+    /// accounting: the stream is torn down with RESET instead of growing the
+    /// buffer without bound (H-21). The channel itself stays alive — other
+    /// streams are unaffected.
     pub fn stream_data(&mut self, id: u32, payload: &[u8]) -> bool {
+        let overflow = self.registry.get(id).is_some_and(|s| {
+            !s.fin_received() && !s.is_reset() && s.recv_overflows(payload.len())
+        });
+        if overflow {
+            self.stream_reset(id);
+            return false;
+        }
         match self.registry.get_mut(id) {
             Some(s) => s.push_received(payload),
             None => false,
@@ -249,6 +260,9 @@ impl MuxChannel {
 
     /// Drain bytes for the consumer of a stream; emits a CREDIT frame when
     /// the drained amount reaches the batch size (backpressure release).
+    /// Re-evaluates stream release after a non-empty drain: a `DATA`+`FIN`
+    /// batch that arrived after the local FIN defers its `StreamDone` until
+    /// the final bytes have been delivered here (C-06).
     pub fn stream_read(&mut self, id: u32, max: usize) -> Vec<u8> {
         let Some(s) = self.registry.get_mut(id) else {
             return Vec::new();
@@ -265,6 +279,10 @@ impl MuxChannel {
                 s.record_grant(n);
                 self.emit(frame);
             }
+            // C-06: the final buffered bytes were just delivered; the release
+            // deferred by `stream_fin`/`handle_fin` is decided here, so
+            // `StreamDone` never precedes the bytes it would strand.
+            self.maybe_release(id);
         }
         drained
     }
@@ -408,6 +426,20 @@ impl MuxChannel {
 
     fn handle_open(&mut self, frame: Frame) {
         let id = frame.stream_id;
+        // M-16: id 0 is reserved for PING/PONG and each direction owns one
+        // id parity (host allocates odd, guest even — so the peer may only
+        // open the opposite parity). A zero or wrong-parity id comes from a
+        // broken or hostile peer that would collide with our own future
+        // allocations: fail the OPEN without registering anything.
+        let own_parity = u32::from(self.registry.is_host());
+        if id == 0 || id % 2 == own_parity {
+            self.emit(Frame::new(
+                FrameType::OpenFail.value(),
+                id,
+                b"invalid stream id".to_vec(),
+            ));
+            return;
+        }
         if self.registry.contains(id) {
             // Duplicate id for a live stream: refuse with RESET.
             self.emit(Frame::control(FrameType::Reset.value(), id));
@@ -508,8 +540,10 @@ impl MuxChannel {
         // Short CREDIT payloads are ignored (oracle: payload.length >= 4).
     }
 
-    /// Release a stream when the exchange is complete (both FINs) or it was
-    /// reset; emit StreamDone and drop it from the registry.
+    /// Release a stream when the exchange is complete (both FINs and every
+    /// received byte drained — C-06) or it was reset; emit StreamDone and
+    /// drop it from the registry. A release deferred by buffered bytes is
+    /// re-evaluated by [`MuxChannel::stream_read`] after each drain.
     fn maybe_release(&mut self, id: u32) {
         let done = self
             .registry
@@ -568,7 +602,7 @@ impl MuxChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::MUX_CREDIT_BATCH;
+    use crate::stream::{MUX_CREDIT_BATCH, MAX_RECV_BUFFER};
     use crate::MAX_FRAME_PAYLOAD;
 
     fn host() -> MuxChannel {
@@ -820,6 +854,142 @@ mod tests {
         let events = h.drain_out();
         assert!(events.iter().any(|e| matches!(e, Event::ProtocolError(_))));
         assert!(h.closed());
+    }
+
+    #[test]
+    fn data_fin_batch_delivers_final_bytes_before_stream_done() {
+        // C-06 regression: the peer answers our FIN with DATA+FIN in one
+        // read batch. The final bytes must be delivered via stream_read
+        // BEFORE StreamDone, and the stream must not be released while
+        // bytes are still buffered.
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.drain_out();
+        let id = h.open_stream("proxy").unwrap();
+        h.feed(&Frame::control(FrameType::OpenOk.value(), id).to_bytes());
+        h.drain_out();
+        // We half-close first.
+        h.stream_fin(id);
+        h.drain_out();
+        // Peer answers DATA + FIN in a single feed batch.
+        let mut batch = Vec::new();
+        batch.extend_from_slice(
+            &Frame::new(FrameType::Data.value(), id, b"final-bytes".to_vec()).to_bytes(),
+        );
+        batch.extend_from_slice(&Frame::control(FrameType::Fin.value(), id).to_bytes());
+        h.feed(&batch);
+        // Both FINs are in, but bytes are buffered: no release yet.
+        let events = h.drain_out();
+        assert!(!events.contains(&Event::StreamDone { id }));
+        assert_eq!(h.stream_count(), 1);
+        // Partial drain: still no release while buffered() > 0.
+        let part = h.stream_read(id, 5);
+        assert_eq!(part, b"final");
+        let events = h.drain_out();
+        assert!(!events.contains(&Event::StreamDone { id }));
+        assert_eq!(h.stream_count(), 1);
+        // The remaining bytes arrive, and only then StreamDone.
+        let rest = h.stream_read(id, 64);
+        assert_eq!(rest, b"-bytes");
+        let events = h.drain_out();
+        assert!(events.contains(&Event::StreamDone { id }));
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn local_fin_defers_release_until_buffer_drained() {
+        // C-06, other order: peer DATA+FIN arrive first, our local FIN
+        // comes while the bytes are still buffered.
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.set_open_handler(|_| None);
+        h.feed(&Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
+        h.drain_out();
+        h.feed(&Frame::new(FrameType::Data.value(), 2, b"tail".to_vec()).to_bytes());
+        h.feed(&Frame::control(FrameType::Fin.value(), 2).to_bytes());
+        h.stream_fin(2);
+        let events = h.drain_out();
+        assert!(!events.contains(&Event::StreamDone { id: 2 }));
+        assert_eq!(h.stream_count(), 1);
+        assert_eq!(h.stream_read(2, 64), b"tail");
+        let events = h.drain_out();
+        assert!(events.contains(&Event::StreamDone { id: 2 }));
+        assert_eq!(h.stream_count(), 0);
+    }
+
+    #[test]
+    fn oversized_receive_resets_stream_not_channel() {
+        // H-21: a peer ignoring credit accounting cannot grow the receive
+        // buffer without bound: at MAX_RECV_BUFFER + 1 the stream is RESET
+        // and torn down while the channel stays alive.
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.set_open_handler(|_| None);
+        h.feed(&Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
+        h.drain_out();
+        let max = MAX_FRAME_PAYLOAD as usize;
+        h.feed(&Frame::new(FrameType::Data.value(), 2, vec![0u8; max]).to_bytes());
+        h.feed(&Frame::new(FrameType::Data.value(), 2, vec![0u8; max]).to_bytes());
+        assert_eq!(h.registry().get(2).unwrap().buffered(), MAX_RECV_BUFFER);
+        h.feed(&Frame::new(FrameType::Data.value(), 2, vec![0u8; 1]).to_bytes());
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::Reset.value() && f.stream_id == 2)));
+        assert!(events.contains(&Event::StreamDone { id: 2 }));
+        assert_eq!(h.stream_count(), 0);
+        assert!(!h.closed());
+    }
+
+    #[test]
+    fn open_with_reserved_or_wrong_parity_id_is_refused() {
+        // M-16: id 0 is reserved for PING/PONG and the peer may only open
+        // the opposite parity (host role: even ids).
+        let mut h = host();
+        h.feed(&Frame::control(FrameType::Hello.value(), 0).to_bytes());
+        h.set_open_handler(|_| None);
+        h.drain_out();
+        // Reserved control id -> OPEN_FAIL, nothing registered.
+        h.feed(&Frame::new(FrameType::Open.value(), 0, b"share".to_vec()).to_bytes());
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::OpenFail.value() && f.stream_id == 0)));
+        assert!(!events.iter().any(|e| matches!(e, Event::StreamIncoming { .. })));
+        assert_eq!(h.stream_count(), 0);
+        // Host-parity (odd) id from the peer -> OPEN_FAIL.
+        h.feed(&Frame::new(FrameType::Open.value(), 7, b"share".to_vec()).to_bytes());
+        let events = h.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::OpenFail.value()
+                && f.stream_id == 7
+                && f.payload == b"invalid stream id")));
+        assert_eq!(h.stream_count(), 0);
+        // Correct parity is still accepted.
+        h.feed(&Frame::new(FrameType::Open.value(), 2, b"share".to_vec()).to_bytes());
+        let events = h.drain_out();
+        assert!(events.contains(&Event::StreamIncoming {
+            id: 2,
+            target: "share".to_owned()
+        }));
+        assert_eq!(h.stream_count(), 1);
+    }
+
+    #[test]
+    fn guest_refuses_even_open_ids_keeps_odd() {
+        // M-16, guest role: host opens odd ids; even ids are foreign.
+        let mut g = guest();
+        g.drain_out(); // HELLO
+        g.set_open_handler(|_| None);
+        g.feed(&Frame::new(FrameType::Open.value(), 4, b"fwd:22".to_vec()).to_bytes());
+        let events = g.drain_out();
+        assert!(events.iter().any(|e| matches!(e, Event::Frame(f)
+            if f.frame_type == FrameType::OpenFail.value() && f.stream_id == 4)));
+        assert_eq!(g.stream_count(), 0);
+        g.feed(&Frame::new(FrameType::Open.value(), 3, b"fwd:22".to_vec()).to_bytes());
+        let events = g.drain_out();
+        assert!(events.contains(&Event::StreamIncoming {
+            id: 3,
+            target: "fwd:22".to_owned()
+        }));
     }
 
     #[test]

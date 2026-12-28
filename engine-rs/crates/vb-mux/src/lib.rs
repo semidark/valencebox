@@ -36,4 +36,4 @@ pub use frame::{
     Frame, FrameDecoder, FrameError, FrameType, FRAME_HEADER_SIZE, MAX_ACCUM,
     MAX_FRAME_PAYLOAD,
 };
-pub use stream::{Stream, StreamRegistry, MUX_CREDIT_BATCH, MUX_WINDOW};
+pub use stream::{Stream, StreamRegistry, MUX_CREDIT_BATCH, MUX_WINDOW, MAX_RECV_BUFFER};
