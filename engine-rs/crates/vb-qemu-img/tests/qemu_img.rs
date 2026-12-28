@@ -15,7 +15,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+// Used only by the `cfg(unix)` fixture/timeout tests; gated so the Windows
+// cross-check stays warning-free.
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use vb_qemu_img::{CheckOutcome, QemuImg, QemuImgError};
 
@@ -88,9 +92,21 @@ fn make_qcow2(bin: &Path, path: &Path, size: &str) {
 
 #[cfg(unix)]
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake script");
+    // Write + fsync + close BEFORE the file is ever execve'd. Under parallel
+    // test load a freshly written script can still be in ext4 writeback when
+    // execve runs, which fails with ETXTBSY ("Text file busy") — reproduced
+    // ~3/8 full-suite runs before this settle step. The sibling vb-qemu-proc
+    // tests dodge the same race by execve'ing a stable /bin/sh and passing the
+    // script as an argument; QemuImg execve's the injected binary directly, so
+    // we settle the file here instead.
+    let mut file = std::fs::File::create(&path).expect("create fake script");
+    file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .expect("write fake script");
+    file.sync_all().expect("fsync fake script");
+    drop(file);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
         .expect("chmod fake script");
     path
@@ -282,24 +298,65 @@ async fn missing_binary_is_typed_error() {
 #[cfg(unix)]
 #[tokio::test]
 async fn timeout_kills_hanging_child() {
-    // A fake "binary" that sleeps far past the deadline: the call must
-    // return Timeout promptly and the child must be killed (no 30 s wait).
+    // A fake "binary" that signals readiness, then sleeps far past the
+    // deadline: the call must return Timeout promptly and the child must be
+    // killed (no 30 s wait).
+    //
+    // Determinism (was flaky under parallel load):
+    //  - the deadline is knobbed to a generous 2 s so spawn/exec latency under
+    //    load never eats the budget (the old 250 ms deadline raced process
+    //    startup);
+    //  - the readyfile is a barrier proving the child actually started before
+    //    the deadline fired, so a vacuous instant-timeout cannot pass;
+    //  - `write_script` fsyncs the script so execve cannot hit ETXTBSY;
+    //  - a bounded ETXTBSY retry absorbs the residual fresh-execve race
+    //    (observed rarely even with fsync under heavy parallel load).
     let dir = temp_dir("timeout");
     let _guard = Guard(dir.clone());
-    let script = write_script(&dir, "hang.sh", "sleep 30");
+    let readyfile = dir.join("ready");
+    let script = write_script(
+        &dir,
+        "hang.sh",
+        &format!("echo ok > {}\nsleep 30", readyfile.display()),
+    );
 
+    let deadline = Duration::from_secs(2);
     let start = Instant::now();
-    let err = QemuImg::with_timeout(&script, Duration::from_millis(250))
-        .info(&dir.join("whatever.qcow2"))
-        .await
-        .expect_err("must time out");
+    // Bounded ETXTBSY retry: an execve of the freshly written fixture can
+    // still race ext4 writeback (errno 26, "Text file busy") under heavy
+    // parallel load. ETXTBSY spawn failures return *immediately*, so retries
+    // are cheap; the 5 s wall-clock budget caps the total. This does not
+    // weaken the timeout property: a broken kill path returns a non-Spawn
+    // result on the first call (the child blocks ~30 s and the elapsed
+    // bound below catches it), so the retry loop only ever re-attempts the
+    // fast-failing ETXTBSY case.
+    let retry_budget = Duration::from_secs(5);
+    let result = loop {
+        match QemuImg::with_timeout(&script, deadline)
+            .info(&dir.join("whatever.qcow2"))
+            .await
+        {
+            Err(QemuImgError::Spawn { source, .. })
+                if source.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && start.elapsed() < retry_budget =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => break other,
+        }
+    };
+    let err = result.expect_err("must time out");
     let elapsed = start.elapsed();
     assert!(
-        matches!(err, QemuImgError::Timeout { timeout, .. } if timeout == Duration::from_millis(250)),
+        matches!(err, QemuImgError::Timeout { timeout, .. } if timeout == deadline),
         "expected Timeout, got {err:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        readyfile.exists(),
+        "child never signalled readiness; the timeout did not exercise a live child"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
         "timeout path must not wait for the child (elapsed {elapsed:?})"
     );
 }
@@ -307,13 +364,14 @@ async fn timeout_kills_hanging_child() {
 #[cfg(unix)]
 #[tokio::test]
 async fn malformed_json_is_typed_error() {
-    // Fake "binary" printing non-JSON with exit 0: info must fail as
-    // Malformed (fail-closed), not default to zeros.
+    // A STABLE binary (never freshly written, so execve cannot hit the
+    // ETXTBSY "Text file busy" race a fresh fixture script does under
+    // parallel load): /bin/echo prints its argv verbatim, which is
+    // non-JSON. info() must fail as Malformed (fail-closed), not default to
+    // zeros.
     let dir = temp_dir("malformed");
     let _guard = Guard(dir.clone());
-    let script = write_script(&dir, "badjson.sh", "printf 'not json\\n'\nexit 0");
-
-    let err = QemuImg::new(&script)
+    let err = QemuImg::new("/bin/echo")
         .info(&dir.join("whatever.qcow2"))
         .await
         .expect_err("must reject malformed JSON");
