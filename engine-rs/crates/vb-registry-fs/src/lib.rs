@@ -685,10 +685,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("qemu-system-fake");
         std::fs::copy("/bin/sleep", &fake).unwrap();
-        let mut child = std::process::Command::new(&fake)
-            .arg("30")
-            .spawn()
-            .expect("spawn fake qemu");
+        // Freshly written binaries can transiently exec with ETXTBSY: close()
+        // defers the final fput, and the inode keeps a write reference until
+        // the writeback worker drops it (visible under parallel-test load).
+        // Bounded: a persistent ETXTBSY is a real failure, not a wait.
+        let mut child = None;
+        for attempt in 0..50 {
+            match std::process::Command::new(&fake).arg("30").spawn() {
+                Ok(c) => {
+                    child = Some(c);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(26) /* ETXTBSY */ && attempt < 49 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("spawn fake qemu: {e}"),
+            }
+        }
+        let mut child = child.expect("spawn retried within budget");
         let procs = enumerate_qemu();
         let found = procs.iter().find(|p| p.pid == i64::from(child.id()));
         assert!(found.is_some(), "walker missed pid {}", child.id());

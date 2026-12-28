@@ -27,19 +27,36 @@ Exit codes (the runner's contract): `0` no FAIL/BLOCKED · `1` any FAIL ·
 
 ## Operator state the manifest assumes
 
-The manifest is authored for the reference host (Ubuntu 24.04, x86-64,
-`/home/semidark/Projects/valencebox-plan-rust-rewrite`). Another host must
-adjust, at minimum:
+The manifest is authored for the reference host (Ubuntu 24.04, x86-64).
+Checkout-relative paths are **placeholders**, not absolute paths (see below),
+so the manifest travels with any checkout. Another host must adjust, at
+minimum:
 
 | Field | Must be true on the run host |
 | --- | --- |
-| `cwd` / `cd` targets | `engine-rs/` exists at the declared absolute path |
+| `cwd` / `cd` targets | none to adjust — `{engineRs}`/`{repoRoot}` expand from the manifest's own location |
 | `env.PATH` | resolves `cargo`, `rustc`, `ssh`, `awk`, `sed`, `tr`, `sha256sum` |
 | `env.HOME` / `env.USER` | the cargo home that holds the pinned toolchain |
 | `engineDigest` | digest of the engine entry actually under test |
 | `toolVersions` | the versions the run really used |
 | `baseline` | the commit/dirty state really measured |
-| live-gate `env.VB_ACCEPT_*` | staged QEMU, images, and the native binaries |
+| live-gate `env.VB_ACCEPT_*` | staged QEMU, images, and the native binaries (declared via `{engineRs}`/`{repoRoot}`) |
+
+### Path placeholders
+
+Two tokens expand at load time, anchored to the manifest file's own location
+(`<repoRoot>/engine-rs/gates/<name>.json`):
+
+- `{engineRs}` → the `engine-rs/` workspace under test
+- `{repoRoot}` → the repository root (parent of `engine-rs/`, holds `stage/`)
+
+Expansion replaces the exact tokens in every string value before the strict
+structural validation; shell bodies (`${VAR:?…}`, awk `{f=1}`) keep their
+braces. A manifest outside the `engine-rs/gates/` layout has no anchor, and an
+unexpanded placeholder is a hard manifest error (exit 3) — the runner never
+executes a command containing a literal placeholder. Identity fields
+(`engineDigest`, `toolVersions`, `baseline`) stay operator-declared: they
+describe the run, not the checkout, and are never invented.
 
 The runner **clears the child environment** (`env_clear()` + exactly the
 manifest's `env`), so every gate declares the `PATH`/`HOME` it needs and every

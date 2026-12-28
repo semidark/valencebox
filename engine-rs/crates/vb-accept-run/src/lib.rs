@@ -57,7 +57,10 @@ pub mod report_json;
 pub mod runner;
 pub mod spec;
 
-pub use manifest::{parse_manifest_file, parse_manifest_str, ManifestError, RunPlan};
+pub use manifest::{
+    parse_manifest_file, parse_manifest_str, parse_manifest_str_with_roots, ManifestError,
+    ManifestRoots, RunPlan, PLACEHOLDER_ENGINE_RS, PLACEHOLDER_REPO_ROOT,
+};
 pub use report_json::{report_to_json, summary_to_json};
 pub use runner::{run_all, run_gate, GateRun, RunSummary, RunnerError};
 pub use spec::{

@@ -316,9 +316,10 @@ fn predict_next_id(submit_seq: &mut u64) -> Option<String> {
 }
 
 /// A handle to a running QMP run loop. Cloning is cheap (channel sender);
-/// every clone talks to the same loop. Dropping all clones does *not* stop
-/// the loop — call [`shutdown`](Self::shutdown) (or drop [`IoEvents`], whose
-/// closed channel makes the loop tear down on its next emit).
+/// every clone talks to the same loop. [`shutdown`](Self::shutdown) is the
+/// clean stop (it emits [`IoEvent::Disconnected`] first, when the event
+/// channel has room); dropping every clone ends the loop silently once the
+/// command channel closes.
 #[derive(Clone)]
 pub struct QmpIo {
     cmd_tx: mpsc::Sender<IoCommand>,
@@ -327,31 +328,36 @@ pub struct QmpIo {
 impl QmpIo {
     /// Spawn the run loop for `endpoint`.
     ///
-    /// The loop runs on tokio's blocking pool inside its own current-thread
-    /// runtime (built inside the blocking task), so it is independent of the
-    /// caller's runtime and outlives it. **Requires a tokio runtime context**
-    /// (`Handle::try_current`): `tokio::task::spawn_blocking` resolves
-    /// `Handle::current`, which panics outside a runtime — this method fails
-    /// closed with `InvalidInput` instead. The returned [`JoinHandle`] is
-    /// detached: a panicking loop surfaces as channel closure (the consumer
-    /// sees the event channel close), never as a propagated panic.
+    /// The loop runs on a dedicated, named OS thread (`vb-qmp-io`) inside its
+    /// own current-thread runtime — the house pattern of the sibling IO
+    /// layers (`vb-mux-io`, `vb-egress-io`). Keeping the loop OFF the caller's
+    /// runtime is deliberate: dropping that runtime never waits for the loop,
+    /// so teardown cannot deadlock on drop order (the loop's last command
+    /// sender may live in the very structure whose runtime drop is blocked —
+    /// see `docs/designs/host-memory-overcommit-ballooning.md` Follow-ups).
+    /// The thread is detached: it ends on [`shutdown`](Self::shutdown) or when
+    /// every [`QmpIo`] clone drops (the command channel closes); a panicking
+    /// loop surfaces as channel closure (the consumer sees the event channel
+    /// close), never as a propagated panic. No caller runtime context is
+    /// required.
     pub fn spawn(endpoint: QmpEndpoint, cfg: IoConfig) -> io::Result<(QmpIo, IoEvents)> {
         cfg.validate()?;
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "QmpIo::spawn requires a tokio runtime context (spawn_blocking needs Handle::current)",
-            ));
-        }
         let (cmd_tx, cmd_rx) = mpsc::channel(cfg.cmd_queue_cap);
         let (ev_tx, ev_rx) = mpsc::channel(cfg.event_queue_cap);
-        let _handle = tokio::task::spawn_blocking(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(run_loop(endpoint, cfg, cmd_rx, ev_tx));
-            Ok::<(), io::Error>(())
-        });
+        std::thread::Builder::new()
+            .name("vb-qmp-io".to_owned())
+            .spawn(move || {
+                // A runtime-build failure drops cmd_rx/ev_tx on the closure's
+                // unwind: consumers observe channel closure, same as a
+                // panicking loop.
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(run_loop(endpoint, cfg, cmd_rx, ev_tx));
+            })?;
         Ok((QmpIo { cmd_tx }, IoEvents { ev_rx }))
     }
 

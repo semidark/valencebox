@@ -290,6 +290,19 @@ fn memory_overcommit_warns() {
     )
     .expect("overcommit warns");
     assert!(warn.contains("overcommit"), "overcommit warns: {warn}");
+    // The tail was revised when the Option B balloon controller landed
+    // (docs/designs/host-memory-overcommit-ballooning.md): reclamation down to
+    // the floors is enforced host-side, but the balloon stays guest-cooperative.
+    assert!(
+        warn.contains("default-on host-pressure balloon controller reclaims down to the configured floors")
+            && warn.contains("guest-cooperative")
+            && warn.contains("swap/thrash"),
+        "warning reflects the landed balloon controller: {warn}"
+    );
+    assert!(
+        !warn.contains("unenforced"),
+        "stale pre-controller tail must not return: {warn}"
+    );
 }
 
 // ---- confirmation gate (TS lines 130-144) -----------------------------------

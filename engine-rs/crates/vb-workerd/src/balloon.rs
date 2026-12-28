@@ -115,11 +115,11 @@ fn meminfo_sample(text: &str) -> Option<HostSample> {
 
 /// The design's `pressure = mem_available / mem_total` as a whole percent.
 fn host_pressure_pct(sample: &HostSample) -> u64 {
-    if sample.mem_total_kb == 0 {
-        0
-    } else {
-        sample.mem_available_kb * 100 / sample.mem_total_kb
-    }
+    sample
+        .mem_available_kb
+        .checked_mul(100)
+        .and_then(|scaled| scaled.checked_div(sample.mem_total_kb))
+        .unwrap_or(0)
 }
 
 /// The QMP run loop is gone and this layer never reconnects after the first

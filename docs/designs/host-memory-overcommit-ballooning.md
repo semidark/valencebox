@@ -1,7 +1,7 @@
 # Host Memory Overcommit: Free Page Reporting (Decision Record)
 
 * **Author:** Nico Thomaier
-* **Status:** Part 1 implemented 2026-12-25; Option B controller in implementation (2026-12-25, Rust-only, default-on)
+* **Status:** Part 1 implemented 2026-12-25; Option B controller implemented + live-verified 2026-12-27 (Rust-only, default-on)
 * **Date:** 2026-12-25
 * **Related:** `engine-rs/review/REVIEW-2026-12-24.md` (boot-balloon bug `556bede` + controller-gap note `b9b8939`), `sandbox/src/core/arbitration.ts` (overcommit warning), `docs/designs/engine-decoupling-multi-vm.md`, `docs/rewrite/oracle-freeze-build-decoupling.md` (Rust-only doctrine)
 
@@ -179,7 +179,7 @@ the property is on unconditionally; a knob can be added later if a
 workload ever needs it off. Guests keep full `memMb`; host memory
 undercommit improves automatically.
 
-**Part 2 (in implementation, 2026-12-25, Rust-only):** the Option B controller
+**Part 2 (implemented, 2026-12-27, Rust-only):** the Option B controller
 per the §Option B spec above — worker-embedded, default-enabled, with
 `balloonFloorMb` honored as its lower bound (this is why the floor stays
 in the spec and the plan structs). The arbitration warning is revised once
@@ -209,15 +209,90 @@ the controller lands (noted in the review appendix).
   --workspace` exit 0 (134 suites); clippy `--workspace --all-targets -D
   warnings` clean.
 
+## Verification (Option B, live, 2026-12-27, Linux/KVM scratch VMs `ball1`/`ball2`)
+
+Host `frmwrk01` (Fedora 43, AMD Strix Halo, 128 GB unified RAM, KVM accel).
+Staged assets built in-worktree with the pinned toolchain: QEMU **11.1.4**
+(`scripts/qemu.version`, tarball sha256 verified, `MANIFEST.json`
+`builtAt 2026-12-27T15:09:28Z` — built via the podman-docker shim, `docker`
+hardcoded in `scripts/build-qemu.sh`/`build-guest.sh` without edits) +
+Ubuntu 24.04 amd64 guest images (`root.qcow2`, `vmlinuz.bin`,
+`initramfs.bin`, `vm-debug` key, `base-manifest.json`).
+
+Driven via CONFIG only (no host load): both VMs
+`memMb 4096`, `balloonFloorMb 1536`, `stepMb 4096`, `guestReserveMb 64`,
+`logAdjustments true`; host pressure sat at ~20-22 % throughout
+(`MemAvailable/MemTotal` on the idle-ish host).
+
+- **Fresh stats:** neither worker.log shows a single `stats stale` /
+  `stats unavailable` / `host pressure unavailable` line — every move ran on
+  a fresh `guest-stats` sample (QEMU `guest-stats-polling-interval=10`).
+- **Inflate leg** (`ball1`, watermarks `hostLow=100`/`hostHigh=99` →
+  pressure ≤ high → reclaim toward used+reserve). Worker log:
+  ```
+  balloon: controller start (poll 120000ms, floor 1536MiB, mem 4096MiB)
+  balloon move: inflate: reclaim guest used + reserve (pressure 22%, actual 4096MiB, available 3658MiB, target 1536MiB)
+  balloon move: step toward target (pressure 20%, actual 2377MiB, available 0MiB, target 2441MiB)
+  balloon move: inflate: reclaim guest used + reserve (pressure 21%, actual 2441MiB, available 548MiB, target 1957MiB)
+  balloon move: step toward target (pressure 21%, actual 1957MiB, available 59MiB, target 1962MiB)
+  balloon move: inflate: reclaim guest used + reserve (pressure 21%, actual 1968MiB, available 67MiB, target 1965MiB)
+  balloon move: inflate: reclaim guest used + reserve (pressure 22%, actual 1965MiB, available 1575MiB, target 1536MiB)
+  ```
+- **Round trip:** QMP `actual` (the controller's guest-total signal) moved
+  **4096 → 2377 → 2441 → 1957 → 1962 → 1968 → 1965 → 1536 MiB** — inflate and
+  deflate in both directions. The 2377→2441 step is the guardrail: the guest
+  reported 0 available under a 1.5 GiB shmem load, so `used + reserve`
+  raised the target back toward `mem`. That cycle also exercised the
+  confirmation machinery: the armed 1536 target went unconformed against
+  `actual 2377` (> 16 MiB tolerance) and was re-armed while the policy
+  re-derived the target from the fresh sample — the bounded
+  confirmation/mismatch path the design specifies. Guest-visible memory
+  moved with it: the same `free -m` read showed `Mem: 3915 total, 3856 used`
+  with `MemAvailable` dipped to **59-67 MB** at the deepest inflation (from
+  3.6-3.8 GB idle), and recovered once the shmem load was freed.
+- **Floor honoring:** every `balloon move` target is ≥ 1536 MiB; the clamp
+  binds exactly — cycle 1 (idle guest: used+reserve ≈ 500 MiB) and the final
+  cycle both land on **1536 = balloonFloorMb**, never below.
+- **Deflate leg / watermark flip** (`ball2`, watermarks flipped to
+  `hostLow=1`/`hostHigh=0` → pressure ≥ low → give everything back; fresh
+  boot, balloon at `mem`): the guest allocated **2.5 GiB shmem**; across
+  5+ cycles after the load the controller logged only
+  `balloon: controller start (poll 15000ms, floor 1536MiB, mem 4096MiB)` and
+  **zero** `balloon move` lines — target stayed `mem`, guest `MemTotal`
+  constant **4009944 kB**, `MemAvailable` 1.16 GB. Same-class guest load
+  that `ball1`'s reclaim band squeezed to the floor.
+- **MemTotal observability (negative result, documented):** `/proc/meminfo`
+  `MemTotal` stayed **4009944 kB** (full `memMb`) across all live moves on
+  both VMs — live virtio-balloon moves squeeze `MemFree`/`MemAvailable`, not
+  `MemTotal`. A guest-visible `MemTotal` drop is only reachable via a
+  **boot-time** balloon set (the 556bede boot-balloon evidence) — the
+  finished controller is stats-gated ("never inflate without a fresh stats
+  sample") and cannot move before the guest kernel has sized its memory, so
+  this smoke reports `MemTotal` as intentionally static under controller
+  moves, with the QMP `actual`/guest `MemAvailable` as the moving signals.
+- **Engine behavior observed (not a balloon defect):** QEMU is launched with
+  `-no-reboot` by design; a guest-initiated `reboot` tears the VM down
+  (`pty: chardev closed (child exited)` → `balloon: QMP gone (QMP run loop
+  stopped) — controller ends`), and the worker then keeps the VM in
+  `starting` state until `vb stop`. The controller's teardown path and the
+  absence of further moves after QMP loss were both observed as designed.
+- No engine code changed in this round: the smoke ran the merged tree tip
+  (44c08a1, `docs(balloon): close the QmpIo drop-deadlock follow-up`), so no
+  cargo/clippy gate re-run was required.
+
 ## Follow-ups
 
-- **QmpIo drop-deadlock on panic** (found by the Option B integration suite):
-  if a test panics before `QmpIo::shutdown()`, `Runtime::drop` blocks forever
-  on the QmpIo blocking-pool task (observed as a 25-min hung test binary with
-  threads parked in `accept()`). Test-side mitigation in
-  `vb-workerd/tests/balloon_integration.rs` (Drop guard). Product-side fix
-  (make the blocking-pool task exit on channel close / drop-resilient runtime
-  teardown) is a follow-up for `vb-qmp-io`.
+- **QmpIo drop-deadlock on panic** (found by the Option B integration suite) —
+  **fixed 2026-12-27**: the run loop now runs on its own named thread
+  (`vb-qmp-io`), the house pattern of `vb-mux-io`/`vb-egress-io`, so dropping
+  the caller's runtime never waits for it and the drop-order cycle cannot
+  form. The "exit on channel close" half was already true — the real cycle was
+  field-drop order: `Runtime::drop` blocked on the blocking-pool task while
+  the last command sender sat, unreachable, in the same struct (observed as a
+  25-min hung test binary with threads parked in `accept()`). Regression
+  suite: `vb-qmp-io/tests/drop_teardown.rs` (verified to fail against the
+  pre-fix code). The Drop guard in `vb-workerd/tests/balloon_integration.rs`
+  stays as clean-shutdown hygiene.
 - **win32 host pressure**: controller Holds with a logged warning on Windows
   (`NoHostPressure`); real `GlobalMemoryStatusEx` source + hardware
   verification banked with the other win32 items.

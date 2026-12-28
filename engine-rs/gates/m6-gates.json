@@ -6,9 +6,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-model"
+        "cd {engineRs} && cargo test -p vb-model"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -24,7 +24,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -63,9 +63,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-transform"
+        "cd {engineRs} && cargo test -p vb-transform"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -81,7 +81,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -119,9 +119,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-hash"
+        "cd {engineRs} && cargo test -p vb-hash"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -137,7 +137,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -177,9 +177,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-qemu"
+        "cd {engineRs} && cargo test -p vb-qemu"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -195,7 +195,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -235,9 +235,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-workerd"
+        "cd {engineRs} && cargo test -p vb-workerd"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -253,7 +253,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -293,9 +293,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-mux-svc"
+        "cd {engineRs} && cargo test -p vb-mux-svc"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -311,7 +311,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -350,9 +350,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-rpc-io"
+        "cd {engineRs} && cargo test -p vb-rpc-io"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -368,7 +368,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -406,9 +406,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-egress"
+        "cd {engineRs} && cargo test -p vb-egress"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -424,7 +424,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -462,9 +462,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-egress-io"
+        "cd {engineRs} && cargo test -p vb-egress-io"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -480,7 +480,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -520,9 +520,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-share"
+        "cd {engineRs} && cargo test -p vb-share"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -538,7 +538,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -575,9 +575,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-sharefs"
+        "cd {engineRs} && cargo test -p vb-sharefs"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -593,7 +593,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -630,9 +630,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-share-fs --quiet"
+        "cd {engineRs} && cargo test -p vb-share-fs --quiet"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -648,7 +648,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -683,9 +683,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-share-http"
+        "cd {engineRs} && cargo test -p vb-share-http"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -701,7 +701,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -740,9 +740,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-cli"
+        "cd {engineRs} && cargo test -p vb-cli"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -758,7 +758,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -797,9 +797,9 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs && cargo test -p vb-bin"
+        "cd {engineRs} && cargo test -p vb-bin"
       ],
-      "cwd": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs",
+      "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": "/home/semidark",
@@ -815,7 +815,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -863,10 +863,10 @@
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
-        "VB_ACCEPT_VB": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin",
-        "VB_ACCEPT_WORKERD": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd",
-        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources",
-        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images"
+        "VB_ACCEPT_VB": "{engineRs}/target/release/vb-bin",
+        "VB_ACCEPT_WORKERD": "{engineRs}/target/release/vb-workerd",
+        "VB_ACCEPT_RESOURCES": "{repoRoot}/stage/resources",
+        "VB_ACCEPT_IMAGES": "{repoRoot}/stage/images"
       },
       "timeoutMs": 1800000,
       "prerequisites": [
@@ -875,7 +875,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -902,7 +902,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-system-x86_64"
+            "test -x {repoRoot}/stage/resources/qemu/linux/qemu-system-x86_64"
           ],
           "required": true
         },
@@ -911,7 +911,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-img"
+            "test -x {repoRoot}/stage/resources/qemu/linux/qemu-img"
           ],
           "required": true
         },
@@ -920,7 +920,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/pc-bios"
+            "test -d {repoRoot}/stage/resources/qemu/linux/pc-bios"
           ],
           "required": true
         },
@@ -929,7 +929,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/root.qcow2"
+            "test -r {repoRoot}/stage/images/root.qcow2"
           ],
           "required": true
         },
@@ -938,7 +938,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vmlinuz.bin"
+            "test -r {repoRoot}/stage/images/vmlinuz.bin"
           ],
           "required": true
         },
@@ -947,7 +947,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/initramfs.bin"
+            "test -r {repoRoot}/stage/images/initramfs.bin"
           ],
           "required": true
         },
@@ -956,7 +956,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vm-debug"
+            "test -r {repoRoot}/stage/images/vm-debug"
           ],
           "required": true
         },
@@ -965,7 +965,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin"
+            "test -x {engineRs}/target/release/vb-bin"
           ],
           "required": true
         },
@@ -974,7 +974,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd"
+            "test -x {engineRs}/target/release/vb-workerd"
           ],
           "required": true
         },
@@ -1057,10 +1057,10 @@
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
-        "VB_ACCEPT_VB": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin",
-        "VB_ACCEPT_WORKERD": "/home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd",
-        "VB_ACCEPT_RESOURCES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources",
-        "VB_ACCEPT_IMAGES": "/home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images"
+        "VB_ACCEPT_VB": "{engineRs}/target/release/vb-bin",
+        "VB_ACCEPT_WORKERD": "{engineRs}/target/release/vb-workerd",
+        "VB_ACCEPT_RESOURCES": "{repoRoot}/stage/resources",
+        "VB_ACCEPT_IMAGES": "{repoRoot}/stage/images"
       },
       "timeoutMs": 3600000,
       "prerequisites": [
@@ -1069,7 +1069,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs"
+            "test -d {engineRs}"
           ],
           "required": true
         },
@@ -1096,7 +1096,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-system-x86_64"
+            "test -x {repoRoot}/stage/resources/qemu/linux/qemu-system-x86_64"
           ],
           "required": true
         },
@@ -1105,7 +1105,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/qemu-img"
+            "test -x {repoRoot}/stage/resources/qemu/linux/qemu-img"
           ],
           "required": true
         },
@@ -1114,7 +1114,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/resources/qemu/linux/pc-bios"
+            "test -d {repoRoot}/stage/resources/qemu/linux/pc-bios"
           ],
           "required": true
         },
@@ -1123,7 +1123,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/root.qcow2"
+            "test -r {repoRoot}/stage/images/root.qcow2"
           ],
           "required": true
         },
@@ -1132,7 +1132,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vmlinuz.bin"
+            "test -r {repoRoot}/stage/images/vmlinuz.bin"
           ],
           "required": true
         },
@@ -1141,7 +1141,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/initramfs.bin"
+            "test -r {repoRoot}/stage/images/initramfs.bin"
           ],
           "required": true
         },
@@ -1150,7 +1150,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -r /home/semidark/Projects/valencebox-plan-rust-rewrite/stage/images/vm-debug"
+            "test -r {repoRoot}/stage/images/vm-debug"
           ],
           "required": true
         },
@@ -1159,7 +1159,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-bin"
+            "test -x {engineRs}/target/release/vb-bin"
           ],
           "required": true
         },
@@ -1168,7 +1168,7 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -x /home/semidark/Projects/valencebox-plan-rust-rewrite/engine-rs/target/release/vb-workerd"
+            "test -x {engineRs}/target/release/vb-workerd"
           ],
           "required": true
         },

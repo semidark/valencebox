@@ -139,7 +139,12 @@ pub struct MemSpec {
 /// Overcommit is allowed; the warning is the contract (TS
 /// `checkMemoryCommitment`, lines 147-159). `committed = Σ max(0, memMb −
 /// balloonFloor)` vs host RAM; returns the warning text when overcommitted,
-/// `None` otherwise.
+/// `None` otherwise. The warning tail is deliberately NOT the TS text: the
+/// Option B host-pressure balloon controller landed (default-on), so
+/// reclamation down to the floors IS enforced host-side; the balloon remains
+/// guest-cooperative, so overcommit still risks swap/thrash. See
+/// `docs/designs/host-memory-overcommit-ballooning.md` ("The arbitration
+/// warning is revised once the controller lands").
 pub fn check_memory_commitment(committed_specs: &[MemSpec], probe: &dyn HostProbe) -> Option<String> {
     let committed: i64 = committed_specs
         .iter()
@@ -149,8 +154,11 @@ pub fn check_memory_commitment(committed_specs: &[MemSpec], probe: &dyn HostProb
     if committed > ram {
         // NOTE: `Σ` (U+03A3), `−` (U+2212 MINUS SIGN, not ASCII hyphen) and
         // `—` (U+2014 EM DASH) are copied byte-for-byte from the TS oracle.
+        // The tail is the deliberate revision the design doc deferred until the
+        // Option B controller landed: the controller enforces reclamation down
+        // to the floors, but the balloon is still guest-cooperative.
         return Some(format!(
-            "memory overcommit: committed VM memory {committed} MiB (Σ memMb − balloon floors) exceeds host RAM {ram} MiB; ballooning is cooperative and unenforced — expect swap/thrash"
+            "memory overcommit: committed VM memory {committed} MiB (Σ memMb − balloon floors) exceeds host RAM {ram} MiB; the default-on host-pressure balloon controller reclaims down to the configured floors, but the balloon is guest-cooperative — a guest can refuse, so overcommit still risks swap/thrash"
         ));
     }
     None
