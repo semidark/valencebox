@@ -4,6 +4,11 @@
 //! `Transport` driven through queues of canned outcomes, and the clock is the
 //! explicit `pump(now_ms)` argument — exactly the transport-independent
 //! contract this crate models.
+//!
+//! W4-1: the session gate refuses every command except `qmp_capabilities`
+//! until the capability negotiation settles (real QEMU enforces the same
+//! rule on the wire), so every "ready" client completes the negotiation
+//! first — ordinary commands therefore start at id "2".
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -100,7 +105,34 @@ fn state_with(reads: Vec<Result<Option<String>, TransportError>>) -> Rc<RefCell<
     state
 }
 
-/// A client that completed `connect` + greeting at clock 0.
+/// Complete the W4-1 capability negotiation on the client's current
+/// transport: submit `qmp_capabilities`, feed its success reply (the id is
+/// read back from the wire so it always correlates), pump the settle.
+fn negotiate(c: &mut QmpClient, state: &Rc<RefCell<MockState>>, now: u64) {
+    c.submit("qmp_capabilities", None, 5_000)
+        .expect("qmp_capabilities is legal pre-negotiation");
+    let line = state
+        .borrow()
+        .written
+        .last()
+        .cloned()
+        .expect("capabilities line on the wire");
+    let id = parse(line.trim())
+        .expect("capabilities line parses")
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("capabilities id")
+        .to_string();
+    state
+        .borrow_mut()
+        .reads
+        .push(Ok(Some(format!("{{\"return\":{{}},\"id\":\"{id}\"}}\n"))));
+    let ev = c.pump(now);
+    assert_eq!(ev.settled.len(), 1, "negotiation must settle");
+}
+
+/// A client that completed `connect` + greeting + capability negotiation at
+/// clock 0 (W4-1: ordinary commands are gate-refused until then).
 fn ready_client() -> (QmpClient, Rc<RefCell<MockState>>) {
     let state = state_with(vec![Ok(Some(GREETING.to_string()))]);
     let mut c = client(state.clone());
@@ -108,6 +140,7 @@ fn ready_client() -> (QmpClient, Rc<RefCell<MockState>>) {
     let ev = c.pump(0);
     assert!(ev.greeting, "connect must complete on the greeting");
     assert_eq!(c.phase(), ClientPhase::Ready);
+    negotiate(&mut c, &state, 0);
     (c, state)
 }
 
@@ -234,7 +267,8 @@ fn replaced_transport_rejects_old_work_and_reconnects() {
     let (mut c, state) = ready_client();
     assert_eq!(c.generation(), 1);
     c.submit("query-status", None, 5_000).unwrap();
-    assert_eq!(state.borrow().written.len(), 1);
+    // Negotiation line + the command.
+    assert_eq!(state.borrow().written.len(), 2);
 
     // Reconnect replaces the transport: the in-flight command is rejected
     // with "QMP connection replaced" (TS tryConnect cleanup, qmp.ts:56).
@@ -247,9 +281,16 @@ fn replaced_transport_rejects_old_work_and_reconnects() {
     assert!(ev.greeting);
     assert_eq!(c.phase(), ClientPhase::Ready);
 
+    // W4-1: a fresh transport requires a fresh negotiation — ordinary
+    // commands are gate-refused until qmp_capabilities settles on it.
+    assert_eq!(
+        c.submit("query-status", None, 5_000).unwrap_err(),
+        SessionError::NotNegotiated
+    );
+    negotiate(&mut c, &state, 10);
     // The old command is gone; the new connection accepts work.
     c.submit("query-status", None, 5_000).unwrap();
-    assert_eq!(state.borrow().written.len(), 2);
+    assert_eq!(state.borrow().written.len(), 4);
     // The client never read from the closed transport.
     assert_eq!(state.borrow().reads_after_close, 0);
 }
@@ -259,33 +300,34 @@ fn replaced_transport_rejects_old_work_and_reconnects() {
 #[test]
 fn single_in_flight_fifo_queue_and_promotion() {
     let (mut c, state) = ready_client();
-    c.submit("query-status", None, 5_000).unwrap(); // id 1, in flight
-    c.submit("system_powerdown", None, 5_000).unwrap(); // id 2, queued
-    c.submit("query-balloon", None, 5_000).unwrap(); // id 3, queued
-    // Only the first command hit the wire.
-    assert_eq!(state.borrow().written.len(), 1);
+    c.submit("query-status", None, 5_000).unwrap(); // id 2, in flight
+    c.submit("system_powerdown", None, 5_000).unwrap(); // id 3, queued
+    c.submit("query-balloon", None, 5_000).unwrap(); // id 4, queued
+    // Only the first command hit the wire (plus the negotiation line).
+    assert_eq!(state.borrow().written.len(), 2);
 
-    // Reply for id 1 + an event in the same chunk.
+    // Reply for id 2 + an event in the same chunk.
     state.borrow_mut().reads.push(Ok(Some(
-        "{\"return\":{},\"id\":\"1\"}\n{\"event\":\"SHUTDOWN\"}\n".to_string(),
+        "{\"return\":{},\"id\":\"2\"}\n{\"event\":\"SHUTDOWN\"}\n".to_string(),
     )));
     let ev = c.pump(10);
     assert_eq!(ev.settled.len(), 1);
     assert_eq!(ev.events.len(), 1);
     // The queued command was promoted on settlement.
-    assert_eq!(state.borrow().written.len(), 2);
+    assert_eq!(state.borrow().written.len(), 3);
 
-    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"2\"}\n".to_string())));
+    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"3\"}\n".to_string())));
     let ev = c.pump(20);
     assert_eq!(ev.settled.len(), 1);
-    assert_eq!(state.borrow().written.len(), 3);
+    assert_eq!(state.borrow().written.len(), 4);
 
     assert_eq!(
         state.borrow().written,
         vec![
-            "{\"execute\":\"query-status\",\"id\":\"1\"}\n",
-            "{\"execute\":\"system_powerdown\",\"id\":\"2\"}\n",
-            "{\"execute\":\"query-balloon\",\"id\":\"3\"}\n",
+            "{\"execute\":\"qmp_capabilities\",\"id\":\"1\"}\n",
+            "{\"execute\":\"query-status\",\"id\":\"2\"}\n",
+            "{\"execute\":\"system_powerdown\",\"id\":\"3\"}\n",
+            "{\"execute\":\"query-balloon\",\"id\":\"4\"}\n",
         ]
     );
 
@@ -300,8 +342,8 @@ fn single_in_flight_fifo_queue_and_promotion() {
 #[test]
 fn command_timeout_invalidates_the_connection() {
     let (mut c, state) = ready_client();
-    c.submit("query-status", None, 1_000).unwrap(); // id 1, in flight
-    c.submit("query-status", None, 1_000).unwrap(); // id 2, queued
+    c.submit("query-status", None, 1_000).unwrap(); // id 2, in flight
+    c.submit("query-status", None, 1_000).unwrap(); // id 3, queued
 
     let ev = c.pump(1_000);
     // TS: the timer firing calls cleanup, which rejects in-flight first,
@@ -322,7 +364,7 @@ fn command_timeout_invalidates_the_connection() {
         c.submit("query-status", None, 1_000).unwrap_err(),
         SessionError::NotConnected
     );
-    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"1\"}\n".to_string())));
+    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"2\"}\n".to_string())));
     let ev = c.pump(2_000);
     assert!(ev.rejected.is_empty() && ev.settled.is_empty());
     assert_eq!(state.borrow().reads_after_close, 0);
@@ -335,23 +377,23 @@ fn balloon_helpers_convert_mb_to_bytes() {
     let (mut c, state) = ready_client();
     c.set_balloon(128, 5_000).unwrap();
     assert_eq!(
-        state.borrow().written[0],
-        "{\"execute\":\"balloon\",\"arguments\":{\"value\":134217728},\"id\":\"1\"}\n"
+        state.borrow().written[1],
+        "{\"execute\":\"balloon\",\"arguments\":{\"value\":134217728},\"id\":\"2\"}\n"
     );
     c.query_balloon(5_000).unwrap();
-    // id 2 queues behind the in-flight balloon command (single-in-flight);
+    // id 3 queues behind the in-flight balloon command (single-in-flight);
     // it is promoted only after the reply settles.
-    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"1\"}\n".to_string())));
+    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"2\"}\n".to_string())));
     let ev = c.pump(10);
     assert_eq!(ev.settled.len(), 1);
     assert_eq!(
-        state.borrow().written[1],
-        "{\"execute\":\"query-balloon\",\"id\":\"2\"}\n"
+        state.borrow().written[2],
+        "{\"execute\":\"query-balloon\",\"id\":\"3\"}\n"
     );
 
     // The reply's `actual` field is bytes.
     state.borrow_mut().reads.push(Ok(Some(
-        "{\"return\":{\"actual\":268435456},\"id\":\"2\"}\n".to_string(),
+        "{\"return\":{\"actual\":268435456},\"id\":\"3\"}\n".to_string(),
     )));
     let ev = c.pump(20);
     let actual = match &ev.settled[..] {
@@ -390,18 +432,22 @@ fn disconnect_rejects_everything_and_blocks_submit() {
     assert_eq!(state.borrow().reads_after_close, 0);
 
     // Reconnect works and accepts new work. `cmd_seq` never resets (TS
-    // `String(++this.cmdSeq)`), so the new command carries id "3".
+    // `String(++this.cmdSeq)`), and the fresh transport re-negotiates
+    // (W4-1), so the new commands carry ids "4" and "5".
     state.borrow_mut().reads.push(Ok(Some(GREETING.to_string())));
     c.connect(1_000);
     let ev = c.pump(1_000);
     assert!(ev.greeting);
     assert_eq!(c.generation(), 3);
+    negotiate(&mut c, &state, 1_000);
     c.submit("query-status", None, 5_000).unwrap();
     assert_eq!(
         state.borrow().written,
         vec![
-            "{\"execute\":\"query-status\",\"id\":\"1\"}\n",
-            "{\"execute\":\"query-status\",\"id\":\"3\"}\n",
+            "{\"execute\":\"qmp_capabilities\",\"id\":\"1\"}\n",
+            "{\"execute\":\"query-status\",\"id\":\"2\"}\n",
+            "{\"execute\":\"qmp_capabilities\",\"id\":\"4\"}\n",
+            "{\"execute\":\"query-status\",\"id\":\"5\"}\n",
         ]
     );
 }
@@ -438,8 +484,10 @@ fn write_failure_tears_down_on_next_pump() {
 
 #[test]
 fn submit_during_greeting_pending_is_allowed() {
-    // TS gates execute on the socket, not on the greeting (qmp.ts:108): a
-    // command submitted before the greeting arrives is written immediately.
+    // The W4-1 gate is transport-only, not greeting-gated: the negotiation
+    // command submitted before the greeting arrives is written immediately
+    // (mirrors real usage — qmp_capabilities rides the fresh socket).
+    // Ordinary commands stay gate-refused until the negotiation settles.
     let state = state_with(vec![]); // no greeting yet
     let mut c = client(state.clone());
     c.connect(0);
@@ -447,6 +495,10 @@ fn submit_during_greeting_pending_is_allowed() {
     assert!(!ev.greeting);
     assert_eq!(c.phase(), ClientPhase::TransportUp);
     assert!(c.connected());
-    c.submit("query-status", None, 5_000).unwrap();
+    assert_eq!(
+        c.submit("query-status", None, 5_000).unwrap_err(),
+        SessionError::NotNegotiated
+    );
+    c.submit("qmp_capabilities", None, 5_000).unwrap();
     assert_eq!(state.borrow().written.len(), 1);
 }

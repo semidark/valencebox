@@ -8,6 +8,10 @@
 //! samples. Asserts the `set_balloon` sequence, the hold paths (no stats,
 //! stale stats, host read failure), the confirm budget + self-heal, and the
 //! target bounds. No real QEMU, no real `/proc` reads.
+//!
+//! W4-1: the harness negotiates `qmp_capabilities` once per connection
+//! before the controller starts (the session gate refuses every other
+//! command until then, exactly like real QEMU).
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -89,6 +93,9 @@ struct FakeQemu {
     stats: Arc<Mutex<StatsMode>>,
     follow: Arc<AtomicBool>,
     last_applied_mb: Arc<Mutex<Option<u64>>>,
+    /// When set, `balloon` commands get an error reply and are NOT recorded
+    /// as applied (the M-14 fixture: QEMU rejecting a target).
+    reject_moves: Arc<AtomicBool>,
 }
 
 struct PeerInner {
@@ -106,6 +113,7 @@ impl FakeQemu {
             stats: Arc::new(Mutex::new(StatsMode::Ok)),
             follow: Arc::new(AtomicBool::new(true)),
             last_applied_mb: Arc::new(Mutex::new(None)),
+            reject_moves: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -197,7 +205,13 @@ impl FakeQemu {
                 format!(r#"{{"return":{{"actual":{}}},"id":"{id}"}}"#, mb * MIB)
             }
             "balloon" => {
-                if let Some(v) = req
+                if self.reject_moves.load(Ordering::SeqCst) {
+                    // M-14 fixture: QEMU rejects the target. The settled
+                    // set_balloon must surface this error, not ack it.
+                    format!(
+                        r#"{{"error":{{"class":"GenericError","desc":"fake-qemu: balloon target rejected"}},"id":"{id}"}}"#
+                    )
+                } else if let Some(v) = req
                     .get("arguments")
                     .and_then(|a| a.get("value"))
                     .and_then(Value::as_f64)
@@ -205,8 +219,12 @@ impl FakeQemu {
                     let mb = (v / MIB as f64) as u64;
                     *self.last_applied_mb.lock().expect("applied lock") = Some(mb);
                     inner.events.push(PeerEvent::Move(mb));
+                    format!(r#"{{"return":{{}},"id":"{id}"}}"#)
+                } else {
+                    format!(
+                        r#"{{"error":{{"class":"GenericError","desc":"fake-qemu: missing value"}},"id":"{id}"}}"#
+                    )
                 }
-                format!(r#"{{"return":{{}},"id":"{id}"}}"#)
             }
             _ => format!(r#"{{"return":{{}},"id":"{id}"}}"#),
         };
@@ -353,6 +371,10 @@ impl Harness {
             .expect("spawn QmpIo");
         let (ev_rx, final_rx) = mirror_events(events);
         await_greeting(&ev_rx);
+        // W4-1: negotiate before the controller starts — the session gate
+        // refuses every command until qmp_capabilities settles, and the
+        // peer's catch-all arm answers it with {"return":{}}.
+        rt.block_on(io.negotiate(2_000)).expect("qmp negotiate");
         Harness {
             rt,
             io,
@@ -736,6 +758,45 @@ fn pressure_walk_keeps_targets_in_bounds_and_matches_policy() {
             current = *t;
         }
     }
+    h.stop();
+    h.await_controller_end();
+}
+
+// 9. M-14 consumer contract: a QEMU that REJECTS the balloon command (error
+//    reply, not an ack) must not be treated as applied. With the settled
+//    `set_balloon` the rejection surfaces: the controller logs "no move
+//    applied", keeps its model at the boot value, and re-issues the same
+//    first step next cycle instead of confirming a move that never happened.
+#[test]
+fn rejected_balloon_move_is_retried_not_confirmed() {
+    let peer = FakeQemu::new();
+    peer.reject_moves.store(true, Ordering::SeqCst);
+    let mut h = Harness::start(peer.clone());
+    h.run(
+        cfg(true),
+        ScriptedPressure::new(&peer, &h.log, |_, _| Some(host(RECLAIM_PCT))),
+    );
+    h.wait_for("two rejected moves", || {
+        h.log_count("no move applied") >= 2
+    });
+    // Nothing was applied: the peer records no move and `actual` stays at the
+    // boot value, so every retry carries the same first step (3840 MiB).
+    assert!(
+        peer.moves().is_empty(),
+        "a rejected command must not record a move"
+    );
+    assert!(
+        peer.count_lines("\"value\":4026531840") >= 2,
+        "the same target must be re-issued every cycle"
+    );
+    // A QMP-level rejection does not end the controller (only
+    // Shutdown/NotConnected do): it keeps cycling after the rejections.
+    settle();
+    assert!(
+        h.log_count("no move applied") >= 3,
+        "controller keeps cycling after rejections; logs: {:?}",
+        h.logs()
+    );
     h.stop();
     h.await_controller_end();
 }

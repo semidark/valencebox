@@ -111,22 +111,22 @@ move being falsely confirmed. Two follow-ups for P16:
    boot; if it ever does, the controller currently logs per cycle instead
    of ending. Either add it to the match or leave it as a loud per-cycle
    signal — a deliberate choice, not an oversight left behind here.
-2. `vb-workerd/tests/balloon_integration.rs` (7 failing at handoff time):
+2. ~~`vb-workerd/tests/balloon_integration.rs` (7 failing at handoff time):
    its fake peer answers the greeting but never negotiates, so every
-   `set_balloon`/`qom-get` now fails the gate. Fix recipe: in the harness
-   (after `await_greeting`, before running the controller), call
-   `qmp.negotiate(2_000)` once per connection — the peer's default
-   catch-all arm already answers `qmp_capabilities` with `{"return":{}}`.
-   Then add one regression: a peer policy that answers `balloon` with an
-   error reply → controller logs "no move applied" and retries the same
-   target next cycle (the M-14 consumer contract).
+   `set_balloon`/`qom-get` now fails the gate.~~ **Closed on this branch**
+   (test-only): the harness calls `io.negotiate(2_000)` after
+   `await_greeting`, and the recipe's regression landed as
+   `rejected_balloon_move_is_retried_not_confirmed` — a `reject_moves`
+   peer policy answers `balloon` with an error reply, and the test asserts
+   the controller logs "no move applied", records no move, re-issues the
+   same target and keeps cycling (the M-14 consumer contract).
 
-## 5. Residuals (documented, NOT fixed here — out of P07 scope)
+## 5. Residuals
 
-| Suite | State at handoff | Fix recipe |
+| Suite | State | Note |
 |---|---|---|
-| `vb-qmpclient/tests/client.rs` | 7 failed / 5 passed | Test-only change: make `ready_client()` negotiate (submit `qmp_capabilities`, feed its `{"return":{}}` reply, pump), shift expected ids +1 in the affected tests, and switch `submit_during_greeting_pending_is_allowed` to use `qmp_capabilities` as the pre-greeting command (ordinary commands are gate-refused pre-negotiation — same adaptation as `vb-qmp/tests/session.rs`). |
-| `vb-workerd/tests/balloon_integration.rs` | 7 failed / 1 passed | See §4.1. |
+| `vb-qmpclient/tests/client.rs` | **closed on this branch** (12/12) | Test-only change applied as prescribed: `ready_client()` negotiates (submit `qmp_capabilities`, feed its `{"return":{}}` reply, pump), expected ids shifted +1, `submit_during_greeting_pending_is_allowed` now submits `qmp_capabilities` pre-greeting (and asserts ordinary commands stay gate-refused), and `replaced_transport_rejects_old_work_and_reconnects` gained the fresh-transport re-negotiation regression. |
+| `vb-workerd/tests/balloon_integration.rs` | **closed on this branch** (9/9) | See §4.2. |
 | `vb-qmpclient::QmpClient::set_balloon`/`query_balloon` | ack-only, unchanged | The client-layer helpers stay ack-only (the settled correlation lives in `vb-qmp-io`); no consumer uses them on the worker path. |
 
 ## 6. Verification at handoff (real tails in the branch report)
@@ -135,5 +135,7 @@ move being falsely confirmed. Two follow-ups for P16:
   (vb-qmp 36, vb-qmp-io 29, testkit 16).
 - `cargo clippy -p vb-qmp -p vb-qmp-io -p vb-workerd-testkit --all-targets -- -D warnings` — clean.
 - `cargo build --workspace` — clean.
+- After the residual closure: `cargo test --workspace` fully green
+  (vb-qmpclient 12/12, vb-workerd balloon_integration 9/9 included).
 - No real QEMU was run (P07 constraint); all evidence is fake-peer/session
   level, consistent with the finding's "Honest unverified" note.
