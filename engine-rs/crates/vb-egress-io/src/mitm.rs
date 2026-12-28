@@ -1180,3 +1180,177 @@ mod chunked_tests {
     }
 }
 
+#[cfg(test)]
+mod response_head_tests {
+    use super::*;
+
+    /// Test reader: hands out bytes in `slice`-sized chunks (inter-read
+    /// framing splits).
+    struct Seeded(Vec<u8>, usize);
+    impl AsyncRead for Seeded {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.0.is_empty() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let n = std::cmp::min(buf.remaining(), self.1.min(self.0.len()));
+            buf.put_slice(&self.0[..n]);
+            self.0.drain(..n);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// M-03: a bare `\r` inside a response line fails the parse (and the
+    /// final-head read) instead of smuggling an embedded line into the
+    /// sanitized head.
+    #[tokio::test]
+    async fn response_head_rejects_bare_cr_mid_line() {
+        let wire = b"HTTP/1.1 200 OK\r\nX-A: 1\rbad\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        assert!(parse_response_head(&wire).is_none());
+        let mut r = Seeded(wire, 7);
+        assert!(read_final_response_head(&mut r).await.is_err());
+    }
+
+    /// M-02: `Expect: 100-continue` servers emit the interim `100` and the
+    /// real final head in one segment; the read must return the final head
+    /// and the parsed interim separately (never a raw concatenation), with
+    /// the over-read body prefix plus the still-in-flight remainder
+    /// reconstructing the body, and `raw` accumulating the bytes actually
+    /// read (volume accounting for `push_upstream_bytes`) — a prefix of the
+    /// wire, since the final read stops at the head-end marker.
+    #[tokio::test]
+    async fn final_head_read_parses_interim_1xx() {
+        let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+            .to_vec();
+        let mut r = Seeded(wire.clone(), 11);
+        let (rh, interims, body_prefix, raw) =
+            read_final_response_head(&mut r).await.expect("final head");
+        assert_eq!(rh.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(interims.len(), 1);
+        assert_eq!(interims[0].status_line, "HTTP/1.1 100 Continue");
+        // The remaining body bytes still sit in the reader (read-chunk
+        // dependent): prefix + remainder must reconstruct the full body.
+        let mut rest: Vec<u8> = Vec::new();
+        loop {
+            let mut tmp = [0u8; 64];
+            let n = r.read(&mut tmp).await.expect("read rest");
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        let mut body = body_prefix;
+        body.extend_from_slice(&rest);
+        assert_eq!(body, b"hello", "prefix + in-flight bytes must be the full body");
+        assert!(
+            wire.starts_with(&raw) && raw.len() <= wire.len(),
+            "raw must be exactly the bytes read so far (a prefix of the wire), got len {} of {}",
+            raw.len(),
+            wire.len()
+        );
+    }
+
+    #[test]
+    fn interims_exclude_101_and_finals() {
+        assert!(is_interim_status("HTTP/1.1 100 Continue"));
+        assert!(is_interim_status("HTTP/1.1 102 Processing"));
+        assert!(!is_interim_status("HTTP/1.1 101 Switching Protocols"));
+        assert!(!is_interim_status("HTTP/1.1 200 OK"));
+        assert!(!is_interim_status("garbage"));
+    }
+
+    /// M-02 rendering: `Connection: close` is injected on the final head
+    /// (one response per TLS connection) and keep-alive framing headers are
+    /// dropped; interims are rendered bare.
+    #[test]
+    fn render_response_injects_connection_close() {
+        let head = ResponseHead {
+            status_line: "HTTP/1.1 200 OK".to_string(),
+            headers: vec![
+                ("content-length".to_string(), "5".to_string()),
+                ("keep-alive".to_string(), "timeout=5".to_string()),
+                ("connection".to_string(), "keep-alive".to_string()),
+            ],
+        };
+        let clean: Vec<(String, String)> = head
+            .headers
+            .iter()
+            .filter(|(n, _)| n != "keep-alive" && n != "connection")
+            .cloned()
+            .collect();
+        let rendered = render_response(&head, &clean, Some(("connection", "close")));
+        let text = String::from_utf8_lossy(&rendered);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("content-length: 5\r\n"));
+        assert!(text.contains("connection: close\r\n"));
+        assert!(!text.contains("keep-alive"), "keep-alive must be dropped: {text}");
+        assert!(text.ends_with("\r\n\r\n"));
+    }
+}
+
+#[cfg(test)]
+mod leaf_cache_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Poll a tokio oneshot to completion from a sync test.
+    fn recv_blocking(rx: &mut oneshot::Receiver<LeafResult>) -> LeafResult {
+        for _ in 0..400 {
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("leaf material never arrived");
+    }
+
+    /// M-02: the in-memory leaf cache serves repeat connections to the same
+    /// host without touching disk (or spawning a thread). After the first
+    /// generation, the on-disk `certs/` dir is deleted; a second leaf
+    /// request must still deliver byte-identical material — the cache-hit
+    /// path is the only way it can.
+    #[test]
+    fn leaf_cache_serves_material_without_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "vb-egress-io-leaf-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let ca = crate::certs::ensure_ca(&dir).expect("CA");
+        let cache_dir = dir.join("certs");
+        let slot: LeafSlot = Arc::new(StdMutex::new(None));
+        let mut provider = RealMitmLeafProvider::new(slot.clone(), cache_dir.clone(), ca);
+
+        // First call: thread + disk generation.
+        let (tx, mut rx) = oneshot::channel();
+        *slot.lock().expect("slot") = Some(PendingLeaf { outcome_tx: tx });
+        let status = provider.leaf("127.0.0.1", 443);
+        assert!(matches!(status, LeafStatus::Pending));
+        let first = recv_blocking(&mut rx).expect("first material");
+        // The generated leaf must have hit the disk cache.
+        assert!(cache_dir.join(cache_key("127.0.0.1") + ".pem").is_file());
+
+        // Delete the disk cache: only the in-memory cache can serve now.
+        std::fs::remove_dir_all(&cache_dir).expect("remove cache dir");
+        let (tx, mut rx) = oneshot::channel();
+        *slot.lock().expect("slot") = Some(PendingLeaf { outcome_tx: tx });
+        let status = provider.leaf("127.0.0.1", 443);
+        assert!(matches!(status, LeafStatus::Pending));
+        // Cache hit: delivered synchronously through the oneshot.
+        let second = rx.try_recv().expect("cache hit must deliver immediately").expect("second material");
+        assert_eq!(first.cert_der, second.cert_der);
+        assert_eq!(first.key_der, second.key_der);
+    }
+
+    fn cache_key(host: &str) -> String {
+        vb_hash::sha256_hex(normalize_host(host).as_bytes())
+    }
+}
+

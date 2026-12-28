@@ -342,6 +342,7 @@ pub(crate) fn request_path(target: &str) -> String {
 
 // ---- Explicit pipeline ----------------------------------------------------
 
+#[derive(Debug)]
 enum Classified {
     Connect { host: String, port: u16 },
     Forward { host: String, port: u16, path: String },
@@ -1039,6 +1040,113 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                 )
                 .await;
             }
+        }
+    }
+}
+
+// ---- parsing unit tests (M-03 / C-09) --------------------------------------
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    fn parse_one(wire: &str) -> ReqHead {
+        let (h, _) = parse_head(wire.as_bytes()).expect("head parses");
+        h
+    }
+
+    #[test]
+    fn parse_head_keeps_body_bytes_in_rest() {
+        let head = parse_one(
+            "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nBODY12",
+        );
+        assert_eq!(head.method, "POST");
+        assert_eq!(head.target, "/p");
+        assert_eq!(head.rest, b"BODY12");
+    }
+
+    /// M-03: a bare `\r` inside a request or header line (anywhere but as the
+    /// final byte of a CRLF line) must fail the parse — the old parser kept
+    /// it in the header value and could forward an embedded-CRLF request
+    /// (request smuggling).
+    #[test]
+    fn parse_head_rejects_bare_cr_mid_line() {
+        let cases = [
+            "GET /p HTTP/1.1\r\nHost: a\rb\r\n\r\n",        // \r in a header value
+            "GET /p H\rTTP/1.1\r\nHost: x\r\n\r\n",         // \r in the request line
+            "GET /p HTTP/1.1\r\r\nHost: x\r\n\r\n",         // bare \r before \n
+            "GET /p HTTP/1.1\nHost: x\r\n\r\n",             // LF-only still fine (classic)...
+        ];
+        for (i, wire) in cases.iter().enumerate() {
+            // ...but the LF-only case remains parseable (HTTP allows bare LF
+            // lines on the proxy from the TS parser's perspective).
+            if *wire == "GET /p HTTP/1.1\nHost: x\r\n\r\n" {
+                assert!(parse_head(wire.as_bytes()).is_some(), "case {i} must parse");
+                continue;
+            }
+            assert!(parse_head(wire.as_bytes()).is_none(), "case {i} must fail: {wire:?}");
+        }
+    }
+
+    #[test]
+    fn content_length_agrees_or_fails_closed() {
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(content_len(&h).unwrap(), None);
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\n\r\n");
+        assert_eq!(content_len(&h).unwrap(), Some(42));
+        // Duplicates that agree are tolerated (RFC 7230 §3.3.3).
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n");
+        assert_eq!(content_len(&h).unwrap(), Some(7));
+        // M-03: unparseable and conflicting duplicates fail closed.
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\n\r\n");
+        assert!(content_len(&h).is_err());
+        let h = parse_one("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\n");
+        assert!(content_len(&h).is_err());
+    }
+
+    #[test]
+    fn split_hostport_defaults_and_rejects_overflow() {
+        assert_eq!(split_hostport("h", 80).unwrap(), ("h".to_string(), 80));
+        assert_eq!(split_hostport("h:8080", 80).unwrap(), ("h".to_string(), 8080));
+        assert_eq!(split_hostport("[::1]:8443", 80).unwrap(), ("[::1]".to_string(), 8443));
+        assert_eq!(split_hostport("[::1]", 80).unwrap(), ("[::1]".to_string(), 80));
+        // M-03: a port that overflows u16 must be an error, not silently
+        // coerced to the default port.
+        assert!(split_hostport("h:99999", 80).is_err());
+        assert!(split_hostport("h:abc", 80).is_err());
+    }
+
+    /// C-09: the query must survive; only the `#fragment` is truncated, and
+    /// query-only / fragment-only targets gain a `/` origin-form path.
+    #[test]
+    fn split_abs_url_preserves_query_and_drops_fragment() {
+        assert_eq!(split_abs_url("h/p?q=1#frag").0, "h");
+        assert_eq!(split_abs_url("h/p?q=1#frag").1, "/p?q=1");
+        assert_eq!(split_abs_url("h/p").1, "/p");
+        assert_eq!(split_abs_url("h").1, "/");
+        assert_eq!(split_abs_url("h?q=1").1, "/?q=1");
+        assert_eq!(split_abs_url("h#frag").1, "/");
+    }
+
+    #[test]
+    fn classify_port_overflow_is_400() {
+        // URL authority port overflow.
+        match classify_explicit(&parse_one("GET http://h:99999/x HTTP/1.1\r\nHost: h\r\n\r\n")) {
+            Classified::Bad { status: 400, .. } => {}
+            other => panic!("expected Bad 400, got: {other:?}"),
+        }
+        // Host header port overflow.
+        match classify_explicit(&parse_one("GET /x HTTP/1.1\r\nHost: h:99999\r\n\r\n")) {
+            Classified::Bad { status: 400, .. } => {}
+            other => panic!("expected Bad 400, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_https_target_is_501() {
+        match classify_explicit(&parse_one("GET https://h/x HTTP/1.1\r\nHost: h\r\n\r\n")) {
+            Classified::Bad { status: 501, .. } => {}
+            other => panic!("expected Bad 501, got: {other:?}"),
         }
     }
 }
