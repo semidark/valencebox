@@ -15,7 +15,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1000,6 +1000,8 @@ impl VmAssembly {
         };
         if let Some(ca) = ca_src {
             let dest = plan.runtime_dir.join("mitm-ca.pem");
+            // H-06: atomic 0600 install (temp+rename) — a concurrent
+            // reader can never see a torn or umask-exposed CA file.
             copy_private(&ca, &dest)?;
             mitm_ca = Some(dest);
         }
@@ -1578,17 +1580,109 @@ fn forward_scope_hex16(runtime_dir: &Path) -> String {
     digest[..16].to_string()
 }
 
+/// H-06 (docs/REVIEW-2026-12-28-pre-merge.md): write private material
+/// (proxy.token, share-config.json) with 0600 from the very first open —
+/// no default-umask window where the file exists group/other-readable —
+/// and install it via an atomic temp+rename so no reader ever observes a
+/// torn/partial target. Same pattern as the merged
+/// `vb-egress-io/src/certs.rs`; kept in-crate because the two crates share
+/// no file-write surface (no cross-crate dependency introduced).
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    std::fs::write(path, bytes)?;
-    chmod(path, 0o600)
+    atomic_write(path, bytes, 0o600)
 }
 
-/// Copy `src` to `dest` with 0600 perms (the `mitm-ca.pem` guest-CA
-/// delivery; H-06 makes the install atomic — this helper is the seam the
-/// regression tests drive). The source is only ever read, never modified.
+/// Copy `src` to `dest` with the same atomic 0600 install as
+/// [`write_private`] (the `mitm-ca.pem` guest-CA delivery, H-06). The
+/// source is only ever read, never modified; the CA bundle is small, so
+/// buffering it and installing via one atomic rename keeps the copy
+/// semantics.
 fn copy_private(src: &Path, dest: &Path) -> io::Result<()> {
-    std::fs::copy(src, dest)?;
-    chmod(dest, 0o600)
+    let bytes = std::fs::read(src)?;
+    atomic_write(dest, &bytes, 0o600)
+}
+
+/// Atomically replace `path` with `bytes` (H-06): the content goes to a
+/// unique temp file in the SAME directory — created with `create_new` and
+/// the final permission bits applied at open — is fsynced, then renamed
+/// over the target (atomic on POSIX). A concurrent or crashed writer can
+/// never leave a torn or partially written target; at worst an inert temp
+/// survives a kill. On Windows `rename` over an existing file is refused
+/// (std uses MoveFileExW without REPLACE_EXISTING), so the target is
+/// removed first on that platform only — the create_new temp + unique
+/// name still guarantee every complete file is one writer's full output.
+/// (Port of `vb-egress-io`'s `certs.rs::atomic_write`.)
+fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no parent dir for atomic write")
+    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name for atomic write"))?
+        .to_string_lossy()
+        .into_owned();
+    let (tmp, mut file) = create_temp(dir, &name, mode)?;
+    let outcome = (|| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        rename_over(&tmp, path)
+    })();
+    drop(file);
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// `rename(tmp, path)`, tolerating a pre-existing target on Windows
+/// (POSIX rename replaces the target atomically and never takes this
+/// branch).
+fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            std::fs::rename(tmp, path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Per-process unique temp-name sequence (pid + counter).
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Open a unique `.name.tmp<pid>-<seq>` file next to `dir` with
+/// `create_new` and the final mode applied at creation (unix:
+/// `OpenOptionsExt::mode`; the umask can only strip bits a freshly created
+/// file — 0600 has none to spare — and the chmod re-applies the full mode
+/// before any content is written, so the target path itself only ever
+/// appears via the rename, already 0600, H-06). `create_new` gives
+/// concurrent writers in one directory each their own temp; the first
+/// rename wins and later identical writes converge on the same content.
+fn create_temp(dir: &Path, name: &str, mode: u32) -> io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.tmp{}-{}", std::process::id(), seq));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                chmod(&candidate, mode)?;
+                return Ok((candidate, f));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file name",
+    ))
 }
 
 /// Epoch milliseconds (oracle `Date.now()`; milestone timestamps on the
@@ -1999,22 +2093,19 @@ mod tests {
         let reader_path = path.clone();
         let reader = std::thread::spawn(move || {
             while !reader_done.load(Ordering::SeqCst) {
-                match std::fs::read(&reader_path) {
-                    Ok(bytes) => {
-                        let hits = reader_payloads
-                            .iter()
-                            .filter(|p| p.as_slice() == bytes.as_slice())
-                            .count();
-                        assert_eq!(
-                            hits,
-                            1,
-                            "torn snapshot: {} bytes that are not exactly one writer's full payload",
-                            bytes.len()
-                        );
-                    }
-                    // Target briefly absent (Windows remove+rename) — the
-                    // reader skips; never a partial state.
-                    Err(_) => {}
+                // Target briefly absent (Windows remove+rename) — the
+                // reader skips; never a partial state.
+                if let Ok(bytes) = std::fs::read(&reader_path) {
+                    let hits = reader_payloads
+                        .iter()
+                        .filter(|p| p.as_slice() == bytes.as_slice())
+                        .count();
+                    assert_eq!(
+                        hits,
+                        1,
+                        "torn snapshot: {} bytes that are not exactly one writer's full payload",
+                        bytes.len()
+                    );
                 }
             }
         });
@@ -2036,7 +2127,7 @@ mod tests {
         // Final on-disk state: one complete payload, still 0600.
         let bytes = std::fs::read(&path).unwrap();
         assert!(
-            payloads.iter().any(|p| *p == bytes),
+            payloads.contains(&bytes),
             "final content torn ({} bytes)",
             bytes.len()
         );
@@ -2096,27 +2187,24 @@ mod tests {
         let reader_path = dest.clone();
         let reader = std::thread::spawn(move || {
             while !reader_done.load(Ordering::SeqCst) {
-                match std::fs::read(&reader_path) {
-                    Ok(bytes) => {
-                        let hits = reader_payloads
-                            .iter()
-                            .filter(|p| p.as_slice() == bytes.as_slice())
-                            .count();
-                        assert_eq!(
-                            hits,
-                            1,
-                            "torn destination snapshot: {} bytes that are not exactly one source's full content",
-                            bytes.len()
-                        );
-                    }
-                    Err(_) => {}
+                if let Ok(bytes) = std::fs::read(&reader_path) {
+                    let hits = reader_payloads
+                        .iter()
+                        .filter(|p| p.as_slice() == bytes.as_slice())
+                        .count();
+                    assert_eq!(
+                        hits,
+                        1,
+                        "torn destination snapshot: {} bytes that are not exactly one source's full content",
+                        bytes.len()
+                    );
                 }
             }
         });
         let mut writers = Vec::new();
-        for i in 0..3 {
+        for src in &sources {
             let w_dest = dest.clone();
-            let w_src = sources[i].clone();
+            let w_src = src.clone();
             writers.push(std::thread::spawn(move || {
                 for _ in 0..N {
                     copy_private(&w_src, &w_dest).unwrap();
@@ -2130,7 +2218,7 @@ mod tests {
         reader.join().expect("reader");
         let bytes = std::fs::read(&dest).unwrap();
         assert!(
-            payloads.iter().any(|p| *p == bytes),
+            payloads.contains(&bytes),
             "final destination torn ({} bytes)",
             bytes.len()
         );
