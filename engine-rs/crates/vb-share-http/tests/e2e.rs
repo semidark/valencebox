@@ -6,9 +6,11 @@
 //! auth with the share token). The guest mount itself is a separate,
 //! VM-level concern (documented gap in the crate docs).
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -749,4 +751,345 @@ async fn config_loads_from_fw_cfg_payload() {
     let server = ShareHttp::new(cfg).bind("127.0.0.1:0").await.expect("bind");
     let resp = one_shot(server.local_addr(), &raw("GET", "/", None, &[])).await;
     assert_eq!(resp.status, 401);
+}
+
+// ---- H-32 / M-27: streamed-GET hardening regressions ----
+//
+// The fakes below model what a live host workspace does around a GET: the
+// share root is mutated concurrently (unison publishes MOVE/PUT/DELETE while
+// a GET streams), and disk reads can be slow. A deterministic in-crate store
+// reproduces both without racing a real file.
+
+use std::sync::mpsc;
+
+use vb_sharefs::model::{EntryKind, EntryStat};
+use vb_sharefs::path::StorePath;
+use vb_sharefs::store::{ShareStore, StoreError};
+
+/// A single-file store whose `open_read` reader delivers a caller-chosen
+/// byte count regardless of the size `stat` advertises — the deterministic
+/// model of the host truncating (delivered < advertised) or appending
+/// (delivered > advertised) while a streamed GET is in flight.
+struct DriftStore {
+    name: &'static str,
+    advertised: u64,
+    delivered: usize,
+}
+
+impl DriftStore {
+    fn new(name: &'static str, advertised: u64, delivered: usize) -> Self {
+        Self { name, advertised, delivered }
+    }
+
+    fn is_own(&self, path: &StorePath) -> bool {
+        path.segments() == [self.name]
+    }
+}
+
+impl ShareStore for DriftStore {
+    fn stat(&self, path: &StorePath) -> Option<EntryStat> {
+        self.is_own(path).then_some(EntryStat {
+            kind: EntryKind::File,
+            size: Some(self.advertised),
+            mtime: None,
+        })
+    }
+
+    fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
+        if self.is_own(path) {
+            Ok(vec![0x5a; self.delivered])
+        } else {
+            Err(StoreError::NotFound)
+        }
+    }
+
+    fn open_read(&self, path: &StorePath) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        if self.is_own(path) {
+            Ok(Box::new(std::io::Cursor::new(vec![0x5a; self.delivered])))
+        } else {
+            Err(StoreError::NotFound)
+        }
+    }
+
+    fn write_file(&mut self, path: &StorePath, _contents: &[u8]) -> Result<(), StoreError> {
+        Err(if self.is_own(path) { StoreError::WrongKind } else { StoreError::ParentMissing })
+    }
+
+    fn mkcol(&mut self, path: &StorePath) -> Result<(), StoreError> {
+        Err(if self.is_own(path) { StoreError::Exists } else { StoreError::ParentMissing })
+    }
+
+    fn delete(&mut self, path: &StorePath) -> Result<(), StoreError> {
+        Err(if self.is_own(path) { StoreError::WrongKind } else { StoreError::NotFound })
+    }
+
+    fn move_path(&mut self, from: &StorePath, _to: &StorePath) -> Result<(), StoreError> {
+        Err(if self.is_own(from) { StoreError::WrongKind } else { StoreError::NotFound })
+    }
+
+    fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
+        Err(if path.segments().is_empty() { StoreError::WrongKind } else { StoreError::NotFound })
+    }
+}
+
+/// A keep-alive GET request line block (no `Connection` header → HTTP/1.1
+/// keep-alive).
+fn get_keepalive(target: &str) -> String {
+    format!(
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\n\r\n",
+        auth_header()
+    )
+}
+
+#[tokio::test]
+async fn truncated_stream_closes_connection_explicit() {
+    // H-32, explicit framing check: read the head, then read_to_end the
+    // body. Post-fix the server closes after the short body (EOF arrives
+    // promptly with exactly the delivered bytes). Pre-fix the connection
+    // stays open waiting for the next request: `read_to_end` never
+    // completes and the timeout fires (red).
+    let server = ShareHttp::new(config())
+        .with_store(DriftStore::new("shrunk.bin", 64 * 1024, 1024))
+        .bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(get_keepalive("/shrunk.bin").as_bytes())
+        .await
+        .expect("write GET");
+    // Head up to the blank line.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("head arrives")
+            .expect("read");
+        assert_ne!(n, 0, "connection closed mid-head");
+        head.extend_from_slice(&byte[..n]);
+    }
+    let text = String::from_utf8(head).expect("ascii head");
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    assert!(text.contains("Content-Length: 65536\r\n"), "{text}");
+    // Body: the store delivers 1 KiB then EOFs. The fix must close the
+    // connection (read_to_end completes with the short body), never keep
+    // it alive on a truncated response.
+    let mut body = Vec::new();
+    let got = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut body))
+        .await
+        .expect("the server closes the connection after a short body (H-32)")
+        .expect("read body");
+    assert_eq!(got, body.len());
+    assert_eq!(body, vec![0x5a; 1024], "exactly the delivered bytes arrive");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn grown_stream_is_bounded_to_content_length_and_keeps_alive() {
+    // H-32 (long EOF): the host appended to the file after the size was
+    // stat'ed. The body must be cut at the advertised `Content-Length` so
+    // the keep-alive framing stays intact and the next pipelined response
+    // parses cleanly. Pre-fix the extra bytes leaked into the stream: the
+    // second response read saw them and failed (red).
+    let server = ShareHttp::new(config())
+        .with_store(DriftStore::new("grew.bin", 1024, 8 * 1024))
+        .bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let resp = tokio::time::timeout(Duration::from_secs(5), read_response_keepalive(&mut stream, "/grew.bin"))
+        .await
+        .expect("first response")
+        .expect("framing intact");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, vec![0x5a; 1024], "body is cut at Content-Length");
+    // The connection is still usable: a second request on the same socket
+    // answers cleanly (OPTIONS is auth-exempt).
+    stream
+        .write_all(b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .expect("write OPTIONS");
+    let second = tokio::time::timeout(Duration::from_secs(5), read_response_keepalive_raw(&mut stream))
+        .await
+        .expect("second response")
+        .expect("keep-alive framing intact after a bounded stream");
+    assert_eq!(second.status, 200);
+    assert_eq!(second.header("DAV"), Some("1, 3"));
+    server.shutdown().await;
+}
+
+/// `read_response` variant surfacing framing failures as errors (so a test
+/// can assert on them instead of panicking inside the helper).
+async fn read_response_keepalive(stream: &mut TcpStream, target: &str) -> io::Result<ParsedResponse> {
+    stream.write_all(get_keepalive(target).as_bytes()).await?;
+    read_response_keepalive_raw(stream).await
+}
+
+async fn read_response_keepalive_raw(stream: &mut TcpStream) -> io::Result<ParsedResponse> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed mid-head"));
+        }
+        head.extend_from_slice(&byte[..n]);
+    }
+    let text = String::from_utf8(head).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Strict framing: the head must start exactly at the status line —
+    // leftover body bytes from the previous response (the H-32 corruption)
+    // are an error, not a silently-shifted parse.
+    if !text.starts_with("HTTP/1.1 ") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("head does not start at the status line: {text}"),
+        ));
+    }
+    let mut lines = text.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed status line"))?;
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse::<usize>().ok());
+    let mut body = Vec::new();
+    if let Some(len) = content_length {
+        body.resize(len, 0);
+        stream.read_exact(&mut body).await?;
+    }
+    Ok(ParsedResponse { status, headers, body })
+}
+
+/// A single-file store whose reader delivers one chunk, then blocks until
+/// the test releases it — the deterministic model of a slow/blocked disk
+/// read during a streamed GET (M-27).
+struct SlowStore {
+    rx: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl SlowStore {
+    fn new(rx: mpsc::Receiver<()>) -> Self {
+        Self { rx: Arc::new(Mutex::new(rx)) }
+    }
+
+    fn is_own(&self, path: &StorePath) -> bool {
+        path.segments() == ["slow.bin"]
+    }
+}
+
+impl ShareStore for SlowStore {
+    fn stat(&self, path: &StorePath) -> Option<EntryStat> {
+        self.is_own(path).then_some(EntryStat {
+            kind: EntryKind::File,
+            size: Some(128 * 1024),
+            mtime: None,
+        })
+    }
+
+    fn read(&self, path: &StorePath) -> Result<Vec<u8>, StoreError> {
+        if self.is_own(path) {
+            Ok(vec![0x11; 128 * 1024])
+        } else {
+            Err(StoreError::NotFound)
+        }
+    }
+
+    fn open_read(&self, path: &StorePath) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        if !self.is_own(path) {
+            return Err(StoreError::NotFound);
+        }
+        Ok(Box::new(SlowReader {
+            inner: std::io::Cursor::new(vec![0x11; 128 * 1024]),
+            gate: Arc::clone(&self.rx),
+            blocked_once: false,
+        }))
+    }
+
+    fn write_file(&mut self, path: &StorePath, _contents: &[u8]) -> Result<(), StoreError> {
+        Err(if self.is_own(path) { StoreError::WrongKind } else { StoreError::ParentMissing })
+    }
+
+    fn mkcol(&mut self, path: &StorePath) -> Result<(), StoreError> {
+        Err(if self.is_own(path) { StoreError::Exists } else { StoreError::ParentMissing })
+    }
+
+    fn delete(&mut self, path: &StorePath) -> Result<(), StoreError> {
+        Err(if self.is_own(path) { StoreError::WrongKind } else { StoreError::NotFound })
+    }
+
+    fn move_path(&mut self, from: &StorePath, _to: &StorePath) -> Result<(), StoreError> {
+        Err(if self.is_own(from) { StoreError::WrongKind } else { StoreError::NotFound })
+    }
+
+    fn list(&self, path: &StorePath) -> Result<Vec<StorePath>, StoreError> {
+        Err(if path.segments().is_empty() { StoreError::WrongKind } else { StoreError::NotFound })
+    }
+}
+
+/// Delivers its buffered bytes until the second read, which blocks on the
+/// gate (released only when the test drops the sender) — a blocked disk.
+struct SlowReader {
+    inner: std::io::Cursor<Vec<u8>>,
+    gate: Arc<Mutex<mpsc::Receiver<()>>>,
+    blocked_once: bool,
+}
+
+impl std::io::Read for SlowReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.blocked_once {
+            self.blocked_once = true;
+            return std::io::Read::read(&mut self.inner, buf);
+        }
+        // Block like a stalled disk until the test releases the gate.
+        let gate = self.gate.lock().expect("gate lock");
+        let _ = gate.recv();
+        Ok(0)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_streamed_get_does_not_hang_shutdown() {
+    // M-27: a GET whose store read blocks (stalled disk) must not pin the
+    // runtime or make shutdown wait on it indefinitely. Pre-fix the pump
+    // blocked a worker thread inside `read` and never consulted the
+    // shutdown flag, so the drain hung (red: the timeout below fires).
+    // Post-fix the blocking reads run on the blocking pool and the pump
+    // honors shutdown between chunks: shutdown completes promptly and the
+    // accept loop keeps serving.
+    let (tx, rx) = mpsc::channel::<()>();
+    let server =
+        ShareHttp::new(config()).with_store(SlowStore::new(rx)).bind("127.0.0.1:0").await.expect("bind");
+    let addr = server.local_addr();
+
+    // Start the blocked GET: the head and the first chunk arrive, then the
+    // store read stalls.
+    let mut slow_conn = TcpStream::connect(addr).await.expect("connect");
+    slow_conn.write_all(get_keepalive("/slow.bin").as_bytes()).await.expect("write GET");
+    let mut seen = vec![0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(5), slow_conn.read_exact(&mut seen))
+        .await
+        .expect("head + first chunk arrive")
+        .expect("read");
+
+    // The accept loop still serves other traffic while the GET is stuck.
+    let resp = tokio::time::timeout(Duration::from_secs(5), one_shot(addr, &raw("OPTIONS", "/", None, &[])))
+        .await
+        .expect("accept loop is not pinned by the blocked GET");
+    assert_eq!(resp.status, 200);
+
+    // Shutdown must complete within a bounded time despite the stuck GET.
+    tokio::time::timeout(Duration::from_secs(5), server.shutdown())
+        .await
+        .expect("shutdown completes while a GET is blocked (M-27)");
+    drop(tx); // release any still-blocked store read before the runtime tears down
 }
