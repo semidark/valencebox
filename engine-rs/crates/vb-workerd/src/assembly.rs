@@ -47,7 +47,7 @@ use vb_model::domain::{FailureKind, StopReason};
 use vb_model::dto::last_exit::LastExit;
 use vb_mux::{MuxChannel, Role};
 use vb_mux_svc::MuxBridge;
-use vb_qmp_io::{IoConfig, IoEvent, QmpEndpoint, QmpIo, Settled};
+use vb_qmp_io::{IoConfig, IoEvent, QmpEndpoint, QmpIo};
 use vb_serial::SerialEvent;
 use vb_serial_io::{Address as SerialAddress, Console, ConsoleEvent, ConsoleOptions, Retry};
 use vb_share::config::{ShareConfig, ShareToken};
@@ -952,42 +952,14 @@ impl VmAssembly {
                 None => return Err("qmp event stream ended".into()),
             }
         }
-        // H4 (review W4-1): negotiate before any command. Real QEMU rejects
-        // every command except `qmp_capabilities` pre-negotiation, so the
-        // balloon command and the stop-path powerdown fallback would have
-        // been silently rejected (submit is ack-only, rejections dropped by
-        // the drain). Submit, then await this command's settle — nothing
-        // else is in flight, so the first settlement is its reply.
-        let submit = tokio::time::timeout(
-            Duration::from_secs(5),
-            qmp.submit("qmp_capabilities", None, 5_000),
-        )
-        .await;
-        match submit {
-            Err(_) => return Err("qmp: qmp_capabilities submit timed out".into()),
+        // H4 (review W4-1): negotiate before any command. The session now
+        // enforces real QEMU's rule locally (every command except
+        // qmp_capabilities is refused pre-negotiation), and negotiate() is
+        // settled: it resolves when QEMU's reply lands.
+        match tokio::time::timeout(Duration::from_secs(5), qmp.negotiate(5_000)).await {
+            Err(_) => return Err("qmp: qmp_capabilities negotiate timed out".into()),
+            Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(format!("qmp: {e}")),
-            Ok(Ok(())) => {}
-        }
-        let settle = async {
-            loop {
-                match events.next_async().await {
-                    Some(IoEvent::Settled(Settled::Ok { .. })) => return Ok(()),
-                    Some(IoEvent::Settled(Settled::Err { .. })) | Some(IoEvent::Rejected(_)) => {
-                        return Err("qmp: qmp_capabilities rejected".to_string())
-                    }
-                    Some(IoEvent::Disconnected) => return Err("qmp disconnected".to_string()),
-                    Some(IoEvent::ConnectFailed(_)) | Some(IoEvent::GreetingRejected(_)) => {
-                        return Err("qmp connect failed".to_string())
-                    }
-                    Some(_) => continue, // e.g. a QMP event; skip
-                    None => return Err("qmp event stream ended".to_string()),
-                }
-            }
-        };
-        match tokio::time::timeout(Duration::from_secs(5), settle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(message)) => return Err(message),
-            Err(_) => return Err("qmp: qmp_capabilities settle timed out".into()),
         }
         // Drain QMP events (SHUTDOWN etc.) so the bounded queue never
         // stalls the pump; the oracle only logs them. W3-F3 note: this
