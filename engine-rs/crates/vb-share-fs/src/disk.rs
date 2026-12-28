@@ -704,10 +704,10 @@ impl ShareStore for DiskStore {
     ///   positive makes the rename fail cleanly instead of deleting
     ///   anything.
     fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
-        let host_from = self.host_path(from)?;
-        let host_to = self.host_path(to)?;
         #[cfg(unix)]
         {
+            let host_from = self.host_path(from)?;
+            let host_to = self.host_path(to)?;
             match (
                 std::fs::symlink_metadata(&host_from),
                 std::fs::symlink_metadata(&host_to),

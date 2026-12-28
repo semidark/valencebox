@@ -3,6 +3,8 @@
 //! bridge end-to-end into real vb-egress-io / vb-share-http servers and
 //! fake upstreams.
 
+#![cfg(unix)]
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};

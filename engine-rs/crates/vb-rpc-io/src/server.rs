@@ -26,7 +26,9 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
+#[cfg(unix)]
+use tokio::sync::Semaphore;
 
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};

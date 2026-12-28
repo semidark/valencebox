@@ -7,6 +7,10 @@
 //! boot timeout (classification + fast teardown), the stop ladder (mux
 //! shutdown primary, grace expiry → kill → grace-timeout), forward socket
 //! bridging through the tunnel, and share reachability on loopback.
+//!
+//! Unix-socket fixture (the testkit binds QMP/mux/serial chardev sockets and
+//! the worker's `worker.sock` for forward bridging); skipped on Windows.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

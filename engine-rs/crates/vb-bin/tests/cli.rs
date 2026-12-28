@@ -5,6 +5,8 @@
 //! No QEMU, no workerd, no guest — the fake `Spawn` records the launch
 //! intent and serves the RPC contract in-process.
 
+#![cfg(unix)]
+
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

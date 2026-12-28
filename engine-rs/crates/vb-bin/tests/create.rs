@@ -8,6 +8,8 @@
 //! `buildSeedImage` calls (the volume serial is the one injected input, see
 //! `seed.rs`).
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 
 use vb_bin::base::{compute_base_hash, import_base};
