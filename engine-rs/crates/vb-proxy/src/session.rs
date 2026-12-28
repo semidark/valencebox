@@ -53,15 +53,20 @@ pub enum SessionPhase {
     /// HTTP forward in flight; the driver performs the exchange, the machine
     /// accounts bytes and teardown.
     Forwarding,
-    /// Policy/limit denial written (or stream destroyed); waiting for closes.
+    /// Policy/limit denial written (or stream destroyed). **Terminal**: the
+    /// machine ends/destroys the client itself, so the admission slot is
+    /// released and the session dropped immediately — the driver's later
+    /// close reports are idempotent no-ops (C-05/H-09).
     Denied,
     /// Dial/leaf failure; 502 written (explicit) or destroy issued
-    /// (transparent); waiting for closes.
+    /// (transparent). **Terminal**: same immediate release/drop as `Denied`.
     Failed,
     /// One side gone; the peer destroy has been issued, waiting for the other
     /// side's close to join.
     Closing,
-    /// Both sides joined; connection count released.
+    /// Both sides joined; the admission slot is released and the session is
+    /// removed from the service inventory (the map never retains closed
+    /// sessions — H-09).
     Closed,
 }
 
@@ -98,8 +103,12 @@ impl SessionKind {
 /// The next thing the driver must do for an accepted/submitted session.
 #[derive(Debug)]
 pub enum Action {
-    /// Dial the given target now; answer with `Service::dial_outcome`.
-    Dial { target: DialTarget },
+    /// Dial `target` for the **named session** and answer with
+    /// `Service::dial_outcome`. Emitted per session for transparent peek
+    /// expirations (from the injected clock's `tick`), so the driver dials
+    /// with explicit session attribution — no shared slot can hand one
+    /// session's upstream stream to another (H-01).
+    Dial { id: SessionId, target: DialTarget },
     /// Perform an HTTP forward to the given target route over the driver's own
     /// streams (the twice-rewritten headers are returned for MITM requests).
     Forward {
