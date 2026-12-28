@@ -47,6 +47,10 @@ struct Guest {
     /// helpers park data/FINs that belong to other streams here.
     side: std::collections::HashMap<u32, Vec<u8>>,
     fins: std::collections::HashSet<u32>,
+    /// Bytes of DATA consumed per stream since the last CREDIT grant: the
+    /// real daemon returns credit as its consumer drains, and a peer with a
+    /// full send window stalls without it (needed for > window transfers).
+    credit: std::collections::HashMap<u32, usize>,
 }
 
 impl Guest {
@@ -59,6 +63,7 @@ impl Guest {
             next_id: 2,
             side: std::collections::HashMap::new(),
             fins: std::collections::HashSet::new(),
+            credit: std::collections::HashMap::new(),
         };
         g.send(Frame::new(FrameType::Hello.value(), 0, b"1".to_vec()))
             .await;
@@ -167,6 +172,10 @@ impl Guest {
 
     async fn read_data(&mut self, id: u32, want: usize) -> Vec<u8> {
         let mut out = self.side.remove(&id).unwrap_or_default();
+        if !out.is_empty() {
+            let n = out.len();
+            self.credit_note(id, n).await;
+        }
         while out.len() < want {
             let f = self.frame().await;
             assert_ne!(
@@ -175,6 +184,7 @@ impl Guest {
                 "stream {id} was reset"
             );
             if f.frame_type == FrameType::Data.value() && f.stream_id == id {
+                self.credit_note(id, f.payload.len()).await;
                 out.extend_from_slice(&f.payload);
             } else {
                 self.park(&f);
@@ -182,6 +192,25 @@ impl Guest {
         }
         out.truncate(want);
         out
+    }
+
+    /// Record `n` drained bytes on `id` and return credit once a batch is
+    /// full (the real daemon's consumer-drain grant; without it the host's
+    /// 256 KiB send window stalls any larger transfer).
+    async fn credit_note(&mut self, id: u32, n: usize) {
+        let entry = self.credit.entry(id).or_default();
+        *entry += n;
+        if *entry < 64 * 1024 {
+            return;
+        }
+        let grant = u32::try_from(*entry).unwrap_or(u32::MAX);
+        *entry = 0;
+        self.send(Frame::new(
+            FrameType::Credit.value(),
+            id,
+            grant.to_be_bytes().to_vec(),
+        ))
+        .await;
     }
 
     /// Accumulate DATA on `id` until the HTTP head terminator.
@@ -696,4 +725,58 @@ async fn clean_fin_after_data_yields_eof_not_reset() {
         .expect("test timeout");
     let got = outcome.lock().unwrap().clone().unwrap();
     assert_eq!(got, "eof:10:short-resp", "clean close must read as EOF, not reset");
+}
+
+/// H-15: the guest floods the host on one stream while the host floods the
+/// guest on another, and the single-task guest only reads after it finished
+/// writing. The old inline `write_all` blocked `rd.read` while the transport
+/// was full: the guest writer was never drained and the tunnel hung forever.
+/// The write side is now a `select!` branch, so full-duplex load completes.
+#[tokio::test]
+async fn full_duplex_load_does_not_deadlock() {
+    const N: usize = 2 * 1024 * 1024; // > socket buffers + per-stream windows
+    let payload: Vec<u8> = (0..N).map(|i| (i % 253) as u8).collect();
+    let guest_payload = payload.clone();
+    let bridge = MuxBridge::builder()
+        // Inbound bulk: drain and discard (keeps guest credit flowing).
+        .fwd(80, |mut stream: MuxStream| {
+            Box::pin(async move {
+                let mut sink = Vec::new();
+                let _ = stream.read_to_end(&mut sink).await;
+            })
+        })
+        // Outbound bulk: write everything before reading anything back.
+        .fwd(81, move |mut stream: MuxStream| {
+            let payload = payload.clone();
+            Box::pin(async move {
+                if stream.write_all(&payload).await.is_ok() {
+                    let _ = stream.shutdown().await;
+                }
+            })
+        })
+        .build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let bulk_in = g.open("fwd:80").await;
+        let bulk_out = g.open("fwd:81").await;
+        g.expect_open_ok(bulk_in).await;
+        g.expect_open_ok(bulk_out).await;
+        // Write the full inbound bulk BEFORE reading anything: the host's
+        // outbound bulk backs up against the guest's full receive buffer.
+        for chunk in guest_payload.chunks(64 * 1024) {
+            g.data(bulk_in, chunk).await;
+        }
+        g.send(Frame::control(FrameType::Fin.value(), bulk_in)).await;
+        assert_eq!(g.read_data(bulk_out, N).await, guest_payload);
+        g.expect_fin(bulk_out).await;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("full-duplex load deadlocked the mux tunnel");
 }

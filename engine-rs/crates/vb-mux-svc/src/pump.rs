@@ -2,9 +2,13 @@
 //! between them and the per-stream queues.
 //!
 //! One loop iteration is: flush every live stream's bounded queues (inbound
-//! drain from the channel buffer, outbound write under send credit), write
-//! all emitted frames, then wait for transport bytes / a liveness tick / a
-//! handler queue event. The data-path queues are bounded (RS-05): a stalled
+//! drain from the channel buffer, outbound write under send credit), then
+//! wait for transport bytes / transport write capacity / a liveness tick / a
+//! handler queue event. The transport write is a `select!` branch, never an
+//! inline `write_all` (H-15): a full guest-side buffer backs the frames up in
+//! `pending_out` but can never stall `rd.read` or the liveness ticker, so
+//! full-duplex traffic cannot deadlock the tunnel. The data-path queues are
+//! bounded (RS-05): a stalled
 //! consumer holds mux credit instead of growing memory, and a dead or
 //! panicking handler only ever kills its own stream (isolation). The
 //! control-plane command path (`Cmd`, fed by `MuxBridge::open`) is the one
@@ -81,6 +85,12 @@ where
     let mut streams: HashMap<u32, StreamState> = HashMap::new();
     let mut pending_opens: HashMap<u32, PendingOpen> = HashMap::new();
     let mut buf = vec![0u8; CHUNK];
+    // H-15: frames emitted by the channel but not yet accepted by the
+    // transport. The write is a `select!` branch (never an inline
+    // `write_all`), so a full guest-side buffer backs bytes up here while
+    // `rd.read` and the liveness ticker keep running: full-duplex traffic
+    // cannot deadlock the tunnel.
+    let mut pending_out: Vec<u8> = Vec::new();
     let started = tokio::time::Instant::now();
     // A channel handed over already ready (HELLO observed pre-serve) still
     // owes the worker its ready notification.
@@ -133,13 +143,7 @@ where
                 _ => {}
             }
         }
-        if !out.is_empty() {
-            if let Err(e) = wr.write_all(&out).await {
-                teardown(&mut streams);
-                return Err(Error::Io(e));
-            }
-            wr.flush().await?;
-        }
+        pending_out.extend_from_slice(&out);
         if let Some(err) = quit {
             teardown(&mut streams);
             return Err(err);
@@ -153,6 +157,29 @@ where
                     return Ok(());
                 }
                 Ok(n) => channel.feed(&buf[..n]),
+                Err(e) => {
+                    teardown(&mut streams);
+                    return Err(Error::Io(e));
+                }
+            },
+            // H-15: transport write as a select branch, never an inline
+            // `write_all`. While the socket is full this branch stays
+            // pending and the pump keeps reading the guest and driving
+            // liveness, so a peer blocked in write can always be served
+            // and drained: full-duplex traffic cannot deadlock the tunnel.
+            r = wr.write(&pending_out), if !pending_out.is_empty() => match r {
+                Ok(0) => {
+                    teardown(&mut streams);
+                    return Err(Error::Io(std::io::Error::from(
+                        std::io::ErrorKind::WriteZero,
+                    )));
+                }
+                Ok(n) => {
+                    pending_out.drain(..n);
+                    if pending_out.is_empty() {
+                        wr.flush().await?;
+                    }
+                }
                 Err(e) => {
                     teardown(&mut streams);
                     return Err(Error::Io(e));
@@ -417,7 +444,11 @@ fn flush_streams(channel: &mut MuxChannel, streams: &mut HashMap<u32, StreamStat
             st.pending.drain(..written);
         }
         if !st.fin_sent {
-            if st.out.is_fin() && st.pending.is_empty() {
+            // FIN only after BOTH the credit window (`pending`) and the
+            // handler queue are fully drained: `pending` empties transiently
+            // while `out` still holds bytes, and a premature FIN would make
+            // `stream_write` refuse the remainder (stranded data).
+            if st.out.is_fin() && st.pending.is_empty() && st.out.is_empty() {
                 channel.stream_fin(id);
                 st.fin_sent = true;
             } else if st.out.is_closed() && !st.out.is_fin() {
