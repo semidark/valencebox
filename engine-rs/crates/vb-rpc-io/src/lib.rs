@@ -66,7 +66,7 @@ mod pipe;
 mod server;
 mod stream;
 
-pub use connection::{OnRequestFn, StreamFuture, StreamGateFn, StreamHandlerFn};
+pub use connection::{OnRequestFn, StreamDoneFn, StreamFuture, StreamGateFn, StreamHandlerFn};
 pub use error::{Error, StreamError};
 pub use methods::{FnRegistry, MethodRegistry};
 #[cfg(windows)]

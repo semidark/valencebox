@@ -35,9 +35,9 @@ use vb_mux::PING_INTERVAL_MS;
 use vb_rpc::ServerConfig;
 
 #[cfg(unix)]
-use crate::connection::{self, ConnSettings, OnRequestFn, StreamHandlerFn};
+use crate::connection::{self, ConnSettings, OnRequestFn, StreamDoneFn, StreamHandlerFn};
 #[cfg(not(unix))]
-use crate::connection::{ConnSettings, OnRequestFn, StreamHandlerFn};
+use crate::connection::{ConnSettings, OnRequestFn, StreamDoneFn, StreamHandlerFn};
 use crate::error::Error;
 use crate::methods::MethodRegistry;
 
@@ -56,6 +56,13 @@ pub struct ControlServerOptions {
     /// tunnel-not-up): `Some(message)` answers OPEN with OPEN_FAIL + the
     /// message, mirroring the oracle's `onStream` throw.
     pub stream_gate: Option<crate::connection::StreamGateFn>,
+    /// Teardown trail for accepted bridged streams (H-22): called exactly
+    /// once per stream — on `StreamDone`, or at connection teardown for any
+    /// bridge the connection died with (including the case where the
+    /// stream handler never ran). This is the rollback channel for
+    /// reservations made synchronously inside `stream_gate` (e.g.
+    /// vb-workerd's single-attach slot).
+    pub stream_done: Option<StreamDoneFn>,
     /// Observability trail (TS `onRequest`): method + `op` per request.
     pub on_request: Option<OnRequestFn>,
     /// Real-time cadence driving mux liveness ticks (default: half the
@@ -75,6 +82,7 @@ impl ControlServerOptions {
             methods,
             on_stream: None,
             stream_gate: None,
+            stream_done: None,
             on_request: None,
             tick_interval: Duration::from_millis(PING_INTERVAL_MS / 2),
             cmd_timeout: Duration::from_secs(30),
@@ -91,6 +99,7 @@ impl ControlServerOptions {
             methods: self.methods,
             on_stream: self.on_stream,
             stream_gate: self.stream_gate,
+            stream_done: self.stream_done,
             on_request: self.on_request,
             tick_interval: self.tick_interval,
             cmd_timeout: self.cmd_timeout,
