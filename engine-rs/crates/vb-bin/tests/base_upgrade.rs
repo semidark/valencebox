@@ -83,6 +83,9 @@ impl Fix {
     fn vm_guest(&self, id: &str, workspace: &str, guest: &str) {
         let dir = self.vm_dir(id);
         std::fs::create_dir_all(&dir).unwrap();
+        // JSON-escape the workspace path (Windows `C:\…` — a raw `\` is an
+        // invalid JSON escape → `parse_meta` fails closed).
+        let workspace = workspace.replace('\\', "\\\\").replace('"', "\\\"");
         std::fs::write(
             dir.join("meta.json"),
             format!(

@@ -2034,6 +2034,8 @@ mod tests {
             let spy_flag = Arc::clone(&saw_wrong_mode);
             let saw_any = Arc::new(AtomicBool::new(false));
             let spy_saw = Arc::clone(&saw_any);
+            let armed = Arc::new(AtomicBool::new(false));
+            let spy_armed = Arc::clone(&armed);
             let spy = std::thread::spawn(move || {
                 // Probe before checking `done` so the loop always observes
                 // once after the write completes — the installed file is then
@@ -2051,11 +2053,22 @@ mod tests {
                             spy_flag.store(true, Ordering::SeqCst);
                         }
                     }
+                    // Armed after the FIRST probe (any outcome): the writer
+                    // below does not start until the spy has actually polled,
+                    // so even a starved runner cannot finish the whole write
+                    // before the spy's first sighting (this guard tripped on a
+                    // loaded hosted runner: the spy never ran at all).
+                    spy_armed.store(true, Ordering::SeqCst);
                     if spy_done.load(Ordering::SeqCst) {
                         break;
                     }
                 }
             });
+            // Deterministic overlap: the spy must poll the target for the
+            // whole write duration, so the writer waits for its first probe.
+            while !armed.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             write_private(&path, &payload).expect("write");
             done.store(true, Ordering::SeqCst);
             spy.join().expect("spy");
