@@ -13,6 +13,12 @@
 //!     entries must be integers 1–65535;
 //!   - `upstreamProxy` / `upstreamNoProxy` are parsed EAGERLY so a bad value
 //!     fails at config load, not on first request;
+//!   - `maxConnections` / `rateLimitPerMin` are stored as validated
+//!     `Option`s when present (`None` = key absent; the spec.ts
+//!     `buildProxyConfig` defaults 256 / 0 are applied downstream by the
+//!     consumer, not here). The oracle's `validateNetworkConfig` checks
+//!     NEITHER key — H-08 (REVIEW-2026-12-28) adds fail-closed hardening:
+//!     integers only, `maxConnections >= 1`, `rateLimitPerMin >= 0`.
 //!   - secrets validate env-name charset, hosts, and the
 //!     value/fromFile/fromEnv source shape (value resolution is I/O, out of
 //!     scope here; the native runtime has implemented MITM TLS interception +
@@ -58,6 +64,20 @@ pub struct EgressConfigInput {
     pub secrets: Vec<SecretSpec>,
     pub upstream_proxy: Option<UpstreamProxy>,
     pub upstream_no_proxy: Option<UpstreamNoProxySet>,
+    /// `maxConnections` when the key is present (`None` = key absent; the
+    /// spec.ts `buildProxyConfig` default 256 is applied downstream, not
+    /// here — H-08: validated integer >= 1).
+    ///
+    /// P15 handoff: the worker boot path (`vb-workerd`) consumes this field
+    /// when it wires `ProxyConfig`; until then the test-code struct literals
+    /// in `vb-workerd` must add `max_connections: None` to keep compiling.
+    pub max_connections: Option<usize>,
+    /// `rateLimitPerMin` when the key is present (`None` = key absent; the
+    /// spec.ts `buildProxyConfig` default 0 is applied downstream, not
+    /// here — H-08: validated integer >= 0).
+    ///
+    /// P15 handoff: same as [`EgressConfigInput::max_connections`].
+    pub rate_limit_per_min: Option<u32>,
 }
 
 /// Fail-closed config error (message surfaces verbatim, like the TS throws).
@@ -196,8 +216,8 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
         });
     }
 
-    // caCertFile / guestCaFile / maxConnections / rateLimitPerMin: shape-only
-    // validation (content reading is I/O, out of scope for this crate).
+    // caCertFile / guestCaFile: shape-only validation (content reading is
+    // I/O, out of scope for this crate).
     for key in ["caCertFile", "guestCaFile"] {
         if let Some(v) = value.get(key) {
             if v.as_str().is_none() {
@@ -205,15 +225,35 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
             }
         }
     }
-    if let Some(v) = value.get("maxConnections") {
-        int_field(v, "maxConnections")?;
-    }
-    if let Some(v) = value.get("rateLimitPerMin") {
-        let n = int_field(v, "rateLimitPerMin")?;
-        if n < 0 {
-            return Err(ConfigError::new("egress.rateLimitPerMin must be >= 0"));
+    // maxConnections / rateLimitPerMin: stored, not dropped (H-08). The
+    // oracle's validateNetworkConfig checks neither; these are the
+    // fail-closed hardening the review asked for (a zero/negative or
+    // non-integer connection cap must not reach the runtime). Defaults
+    // (spec.ts buildProxyConfig: 256 / 0) are applied by the consumer.
+    let max_connections = match value.get("maxConnections") {
+        None => None,
+        Some(v) => {
+            let n = int_field(v, "maxConnections")?;
+            if n < 1 {
+                return Err(ConfigError::new("egress.maxConnections must be >= 1"));
+            }
+            Some(usize::try_from(n).map_err(|_| {
+                ConfigError::new("egress.maxConnections is too large for this platform")
+            })?)
         }
-    }
+    };
+    let rate_limit_per_min = match value.get("rateLimitPerMin") {
+        None => None,
+        Some(v) => {
+            let n = int_field(v, "rateLimitPerMin")?;
+            if n < 0 {
+                return Err(ConfigError::new("egress.rateLimitPerMin must be >= 0"));
+            }
+            Some(u32::try_from(n).map_err(|_| {
+                ConfigError::new("egress.rateLimitPerMin is too large (must fit u32)")
+            })?)
+        }
+    };
 
     Ok(EgressConfigInput {
         policy,
@@ -225,6 +265,8 @@ pub fn egress_config_from_json(value: &Value) -> Result<EgressConfigInput, Confi
         secrets,
         upstream_proxy,
         upstream_no_proxy,
+        max_connections,
+        rate_limit_per_min,
     })
 }
 

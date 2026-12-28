@@ -193,3 +193,47 @@ fn rejects_bad_upstream_eagerly() {
     assert!(err.to_string().contains("10.0.0.0/99"), "{err}");
     assert!(egress_config_from_json(&parse(r#"{ "upstreamProxy": 3128 }"#)).is_err());
 }
+
+#[test]
+fn h08_max_connections_and_rate_limit_stored() {
+    // H-08 (REVIEW-2026-12-28): both keys were parsed-then-dropped (shape
+    // check only). They are now stored as validated Options; None = key
+    // absent, and the spec.ts buildProxyConfig defaults (256 / 0) are
+    // applied downstream by the consumer — not hardcoded here.
+    let cfg = egress_config_from_json(&parse("{}")).unwrap();
+    assert_eq!(cfg.max_connections, None);
+    assert_eq!(cfg.rate_limit_per_min, None);
+
+    // Present → stored verbatim.
+    let cfg =
+        egress_config_from_json(&parse(r#"{ "maxConnections": 512, "rateLimitPerMin": 30 }"#)).unwrap();
+    assert_eq!(cfg.max_connections, Some(512));
+    assert_eq!(cfg.rate_limit_per_min, Some(30));
+
+    // Boundaries: 1 and 0 are the minimal valid values (H-08 hardening:
+    // maxConnections >= 1, rateLimitPerMin >= 0).
+    let cfg =
+        egress_config_from_json(&parse(r#"{ "maxConnections": 1, "rateLimitPerMin": 0 }"#)).unwrap();
+    assert_eq!(cfg.max_connections, Some(1));
+    assert_eq!(cfg.rate_limit_per_min, Some(0));
+
+    // 0 connections rejected (the oracle checks neither key; H-08 does).
+    let err = egress_config_from_json(&parse(r#"{ "maxConnections": 0 }"#)).unwrap_err();
+    assert!(err.to_string().contains("maxConnections must be >= 1"), "{err}");
+    // Negative values rejected for both.
+    let err = egress_config_from_json(&parse(r#"{ "maxConnections": -5 }"#)).unwrap_err();
+    assert!(err.to_string().contains("maxConnections must be >= 1"), "{err}");
+    let err = egress_config_from_json(&parse(r#"{ "rateLimitPerMin": -1 }"#)).unwrap_err();
+    assert!(err.to_string().contains("rateLimitPerMin must be >= 0"), "{err}");
+
+    // Non-integer / non-number shapes rejected (fail closed, no silent
+    // coercion of "512" or true).
+    assert!(egress_config_from_json(&parse(r#"{ "maxConnections": 2.5 }"#)).is_err());
+    assert!(egress_config_from_json(&parse(r#"{ "maxConnections": "512" }"#)).is_err());
+    assert!(egress_config_from_json(&parse(r#"{ "rateLimitPerMin": true }"#)).is_err());
+
+    // Overflow: rateLimitPerMin must fit the u32 counter width.
+    let err =
+        egress_config_from_json(&parse(r#"{ "rateLimitPerMin": 4294967296 }"#)).unwrap_err();
+    assert!(err.to_string().contains("must fit u32"), "{err}");
+}
