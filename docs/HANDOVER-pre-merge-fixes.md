@@ -83,6 +83,40 @@ Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root ca
 ### Wave 4 — Medium Cleanup, CI/Release Pipelines, Gates & Docs
 - [ ] **`C-19c`** Add Linux, macOS, and Windows Rust CI jobs to `.github/workflows/ci.yml` and update/gate `.github/workflows/release.yml` for Rust binaries (`vb-bin`, `vb-workerd`).
 - [ ] **`H-39`** Fix `engine-rs/gates/m6-gates.json` (`share-store-disk` count, `strict-boot-native-kvm` `vb ssh`, remove hardcoded `/home/semidark` & `/tmp/opencode`) and refresh `engine-rs/gates/README.md`.
+
+---
+
+## 2b. Progress Log — `vb-proxy` machine half (branch `fix/premerge-proxy-lifecycle`)
+
+Machine-side remediation for **C-01, C-05, H-01, H-09** landed in `crates/vb-proxy/*`
+(`cargo test -p vb-proxy` 41 tests green, clippy `-D warnings` green). Summary of the
+contract the **driver branch (`vb-egress-io`)** must consume:
+
+- **`MitmRoute::Denied(DenyReason)` added** — `submit_mitm_request` now enforces
+  `policy.host_ok` + `policy.port_ok` on the decrypted request target (C-01 defense
+  in depth). The current driver's exhaustive match (`vb-egress-io/src/mitm.rs:648`)
+  breaks compilation until it adds an arm; the driver must write the 403 over TLS
+  (e.g. `mitm_abort(..., 403, "Forbidden", &format!("Egress denied: {}\n", reason.message()))`)
+  and then close the session. Per-request denial does **not** release the admission
+  slot (the TLS stream stays counted until the driver closes it).
+- **`tick()` is now clock-only** — peek-expired sessions return as
+  `Action::Dial { id, target }` (per session, emitted once); the machine never dials
+  from `tick`. The driver must perform each dial attributed to `id` and report via
+  `dial_outcome(id, …)`; peek EOF must be reported via `client_closed(id, End)` (abort),
+  never dialed. The `connect_slot` priming dance around `svc.tick()` in
+  `vb-egress-io/src/server.rs:369-376` and `session.rs:563-565` is obsolete for the
+  tick path. The `Action::Dial` variant now carries the session `id`.
+- **Terminal transitions release the slot and drop the session immediately**
+  (`Denied`/`Failed`, incl. dial/leaf failures and the head-buffer guard), and
+  both-sides joins remove `Closed` sessions from the map — `client_closed`/
+  `upstream_closed` on a finished session are idempotent no-ops, so the current
+  driver's dial-failure exit path no longer leaks admission (C-05) or map entries
+  (H-09). `is_drained()` == empty inventory; `stats().sessions` holds live sessions only.
+- New public driver hooks: `host_allowed(&str)` / `port_allowed(u16)`.
+- Admission boundary unchanged (`>=` pre-increment == oracle `>` post-increment on
+  `trackConnection`: admit exactly `max_connections`, reject the (max+1)-th with 503);
+  covered by a boundary regression test. `maxConnections` default wiring is left to
+  the H-08 branch as instructed.
 - [ ] Address remaining Medium findings (`M-02`–`M-12`, `M-16`, `M-18`–`M-21`, `M-23`, `M-27`–`M-32`) prioritized by impact (especially `M-02` MITM `Connection: close`/`100-continue`, `M-05` JSON depth cap, `M-07` SIGTERM `mark_stopping`, `M-08` `vb-mux-io` 5× clock, `M-09` `vb-rpc-io` connection leak, `M-12` 120 s boot-stop wait, `M-19` `rebuild` clearing `stop-uncertain.json`, `M-21` `vb logs` path traversal, `M-27`–`M-32` share/guest hardening).
 - [ ] **`M-36`**, **`M-37`**: Set `engine-rs/Cargo.toml` `license = "AGPL-3.0-only"` (confirm with owner if needed) and intentional `version`; reconcile `AGENTS.md` (remove `sandbox/` contradictions, fix `flag > env`), `README.md`, `docs/howto-rust-demo-test.md`, `docs/release-pipeline.md`, and archive `docs/HANDOVER-rust-rewrite.md`.
 - [ ] Update `.gitignore` (`**/target/`) and delete any leftover local `sandbox/guest/` build directory.
