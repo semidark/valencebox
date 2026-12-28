@@ -33,3 +33,39 @@ jobs:
         run: npm run build
       - name: Fast tests
         run: npm test
+
+  # Rust engine (C-19c): the engine-rs workspace must build, test and stay
+  # clippy-clean on all three supported host OSes (AGENTS.md / HANDOVER
+  # ground rule 1). fail-fast stays off so a native failure on one OS is
+  # still visible while the other legs finish. guest/guest-mux is a
+  # standalone workspace (no lockfile sharing with engine-rs) and is a
+  # Linux-only build target in CI for now, so it runs on the linux leg.
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: engine-rs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        # Pinned to the workspace MSRV (engine-rs/Cargo.toml rust-version).
+        uses: dtolnay/rust-toolchain@1.93.1
+        with:
+          components: rustfmt, clippy
+      - name: Test
+        run: cargo test --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Guest mux test (linux)
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: guest/guest-mux
+        run: cargo test
+      - name: Guest mux clippy (linux)
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: guest/guest-mux
+        run: cargo clippy --all-targets -- -D warnings
