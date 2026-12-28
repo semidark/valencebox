@@ -43,7 +43,9 @@
 //! Bounds (RS-05): pending writes are buffered up to [`WRITE_BUFFER_CAP`]
 //! bytes (64 KiB) — beyond that [`Transport::write`] fails instead of growing
 //! without limit. Reads are drained per call (one 4 KiB buffer at a time) and
-//! bounded by the peer.
+//! bounded by the peer. A clean EOF (`read` → `Ok(0)`) never swallows data:
+//! the call that observes EOF still delivers the bytes drained so far, and
+//! only the next read reports the closed connection (M-11).
 //!
 //! UTF-8 disposition (the adapter's job per `vb-qmpclient` docs): incomplete
 //! multi-byte tails are held between reads; genuinely invalid UTF-8 fails
@@ -124,6 +126,11 @@ pub struct QmpTransport {
     /// Pending write bytes not yet accepted by the socket (partial writes /
     /// `WouldBlock`), FIFO. Bounded by [`WRITE_BUFFER_CAP`].
     out: Vec<u8>,
+    /// Clean EOF observed on the socket (peer closed the read side, M-11).
+    /// The read call that first sees EOF still delivers the bytes drained so
+    /// far; every later read reports the closed connection. Reset by a
+    /// successful connect and by [`Transport::close`].
+    eof: bool,
     /// Per-attempt connect budget for the sync facade.
     attempt_timeout: Duration,
 }
@@ -139,6 +146,7 @@ impl QmpTransport {
             stream: None,
             tail: Vec::new(),
             out: Vec::new(),
+            eof: false,
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
         }
     }
@@ -197,6 +205,7 @@ impl QmpTransport {
             }
         };
         self.stream = Some(stream);
+        self.eof = false;
         Ok(())
     }
 
@@ -300,6 +309,11 @@ impl Transport for QmpTransport {
         // session promotes queued commands through `write`; keeping the
         // output path ahead of the input path preserves request ordering).
         self.flush()?;
+        if self.eof {
+            // EOF was already delivered together with the bytes drained in
+            // the call that observed it (M-11); the connection is closed.
+            return Err(TransportError::new("QMP connection closed"));
+        }
         let mut buf = [0u8; READ_CHUNK];
         let mut received = Vec::new();
         loop {
@@ -308,7 +322,15 @@ impl Transport for QmpTransport {
                 None => return Err(TransportError::new("QMP transport closed")),
             };
             match stream.read(&mut buf) {
-                Ok(0) => return Err(TransportError::new("QMP connection closed")),
+                Ok(0) => {
+                    // Clean EOF (M-11): stop draining, but deliver whatever
+                    // was already read in this call first — a peer that
+                    // writes its final message and closes must not have that
+                    // message dropped on the floor. The next read reports
+                    // the closed connection.
+                    self.eof = true;
+                    break;
+                }
                 Ok(n) => {
                     received.extend_from_slice(&buf[..n]);
                     if n < buf.len() {
@@ -320,6 +342,9 @@ impl Transport for QmpTransport {
             }
         }
         if received.is_empty() {
+            if self.eof {
+                return Err(TransportError::new("QMP connection closed"));
+            }
             return Ok(None);
         }
         self.decode(&received)
@@ -343,6 +368,7 @@ impl Transport for QmpTransport {
         self.stream = None;
         self.tail.clear();
         self.out.clear();
+        self.eof = false;
     }
 }
 

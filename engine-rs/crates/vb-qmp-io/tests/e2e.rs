@@ -2,7 +2,9 @@
 //!
 //! Mirrors `test/qmp-frozen.test.ts` / `test/vb-qmpclient.test.ts`: exact
 //! request lines (wire.rs format), greeting, typed events, query-balloon
-//! byte math, and the `NotConnected` submit gate during phase 1 retry.
+//! byte math, the `NotConnected` submit gate during phase 1 retry, the W4-1
+//! negotiation gate, the M-14 settled `set_balloon` error surface, and the
+//! M-11 clean-EOF delivery / oversized-line fail-closed teardown.
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -108,12 +110,21 @@ fn reply_for(line: &str, qom: &Mutex<QomPolicy>) -> String {
                         r#"{{"return":{{"last-update":1475399199,"stats":{{"stat-free-memory":1,"stat-total-memory":2}}}},"id":"{id}"}}"#
                     )
                 }
-                QomPolicy::MalformedPrimary => guest_stats_ok(id),
+                QomPolicy::MalformedPrimary | QomPolicy::BalloonError => guest_stats_ok(id),
             }
         }
+        "qmp_capabilities" => format!(r#"{{"return":{{}},"id":"{id}"}}"#),
         "boom" => format!(
             r#"{{"error":{{"class":"CommandNotFound","desc":"Command 'boom' not found"}},"id":"{id}"}}"#
         ),
+        "balloon" if matches!(
+            *qom.lock().expect("qom policy lock"),
+            QomPolicy::BalloonError
+        ) => {
+            format!(
+                r#"{{"error":{{"class":"GenericError","desc":"unable to set balloon target"}},"id":"{id}"}}"#
+            )
+        }
         _ if id.is_empty() => String::new(),
         _ => format!(r#"{{"return":{{}},"id":"{id}"}}"#),
     }
@@ -151,6 +162,9 @@ enum QomPolicy {
     /// The primary path answers malformed (nested `stats` dict without
     /// `stat-available-memory`), the fallback answers.
     MalformedPrimary,
+    /// `balloon` answers with a `GenericError` reply (M-14: a QEMU rejection
+    /// of `set_balloon` must surface to the caller, not be swallowed).
+    BalloonError,
 }
 
 /// Bind a peer listener NOW (so the port is known), serve on a thread.
@@ -255,17 +269,24 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
     let (ev_rx, final_rx) = spawn_consumer(events);
     await_greeting(&ev_rx);
 
-    // Four commands: ids 1-4 (single in-flight + FIFO queue).
+    // W4-1: negotiate first (id 1) — real QEMU rejects every command
+    // pre-negotiation and the session enforces the same gate.
+    assert_eq!(rt.block_on(io.negotiate(2_000)), Ok(()));
+
+    // Four commands: ids 2-5 (single in-flight + FIFO queue).
     assert_eq!(rt.block_on(io.submit("query-status", None, 2_000)), Ok(()));
     assert_eq!(rt.block_on(io.submit("boom", None, 2_000)), Ok(()));
     // query_balloon now resolves with the reply's `actual` in MB instead of
     // discarding it (Option B controller surface): 268435456 bytes → 256 MB.
     assert_eq!(rt.block_on(io.query_balloon(2_000)), Ok(256));
+    // set_balloon is settled (M-14): it resolves on the reply, and the peer
+    // answers with success here.
     assert_eq!(rt.block_on(io.set_balloon(256, 2_000)), Ok(()));
 
-    // Wait until the run loop has settled all four commands before shutting
-    // down, so shutdown() cannot cut off a pending reply.
-    await_settled_count(&ev_rx, 4);
+    // Wait until the run loop has settled all five commands (negotiation +
+    // the four above) before shutting down, so shutdown() cannot cut off a
+    // pending reply.
+    await_settled_count(&ev_rx, 5);
 
     rt.block_on(io.shutdown());
     let all = final_rx
@@ -276,10 +297,11 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
     // omitted when None; MB→bytes for the balloon value).
     let recorded = lines.lock().expect("lines lock").clone();
     let expected = [
-        r#"{"execute":"query-status","id":"1"}"#.to_string(),
-        r#"{"execute":"boom","id":"2"}"#.to_string(),
-        r#"{"execute":"query-balloon","id":"3"}"#.to_string(),
-        r#"{"execute":"balloon","arguments":{"value":268435456},"id":"4"}"#.to_string(),
+        r#"{"execute":"qmp_capabilities","id":"1"}"#.to_string(),
+        r#"{"execute":"query-status","id":"2"}"#.to_string(),
+        r#"{"execute":"boom","id":"3"}"#.to_string(),
+        r#"{"execute":"query-balloon","id":"4"}"#.to_string(),
+        r#"{"execute":"balloon","arguments":{"value":268435456},"id":"5"}"#.to_string(),
     ];
     for line in &expected {
         assert!(
@@ -312,7 +334,7 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
         .expect("STOP event");
     assert_eq!(stop.as_str(), Some("STOP"));
 
-    // Settled commands: ids 1-4 in order.
+    // Settled commands: ids 1-5 in order (negotiation first).
     let settled: Vec<&vb_qmp_io::Settled> = all
         .iter()
         .filter_map(|ev| match ev {
@@ -320,7 +342,7 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
             _ => None,
         })
         .collect();
-    assert_eq!(settled.len(), 4, "settled: {all:?}");
+    assert_eq!(settled.len(), 5, "settled: {all:?}");
     let ids: Vec<&str> = settled
         .iter()
         .map(|s| match s {
@@ -328,10 +350,10 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
             vb_qmp_io::Settled::Err { id, .. } => id.as_str(),
         })
         .collect();
-    assert_eq!(ids, vec!["1", "2", "3", "4"]);
+    assert_eq!(ids, vec!["1", "2", "3", "4", "5"]);
 
-    // id 2: the boom error reply (QMP error object).
-    match &settled[1] {
+    // id 3: the boom error reply (QMP error object).
+    match &settled[2] {
         vb_qmp_io::Settled::Err { error, .. } => match error {
             vb_qmp_io::SessionError::Qmp { class, desc } => {
                 assert_eq!(class, "CommandNotFound");
@@ -342,8 +364,8 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
         other => panic!("expected Settled::Err, got {other:?}"),
     }
 
-    // id 3: query-balloon reply `actual` = 268435456 bytes.
-    match &settled[2] {
+    // id 4: query-balloon reply `actual` = 268435456 bytes.
+    match &settled[3] {
         vb_qmp_io::Settled::Ok { ret, .. } => {
             let actual = ret
                 .as_ref()
@@ -355,11 +377,12 @@ fn tcp_lifecycle_exact_lines_and_typed_events() {
     }
 }
 
-/// Spawn + greet a [`QmpIo`] against `port`; returns a fresh runtime (so the
-/// caller can `block_on` its IO), the io handle and the mirrored event
-/// consumer. The runtime is current_thread; the run loop itself lives on
-/// tokio's blocking pool.
-fn spawn_connected(port: u16) -> (tokio::runtime::Runtime, vb_qmp_io::QmpIo, mpsc::Receiver<vb_qmp_io::IoEvent>, mpsc::Receiver<Vec<vb_qmp_io::IoEvent>>) {
+/// Spawn + greet a [`QmpIo`] against `port` WITHOUT negotiating (W4-1:
+/// ordinary commands are refused until [`QmpIo::negotiate`]); returns a
+/// fresh runtime (so the caller can `block_on` its IO), the io handle and
+/// the mirrored event consumer. The runtime is current_thread; the run loop
+/// itself lives on its own named thread.
+fn spawn_greeted(port: u16) -> (tokio::runtime::Runtime, vb_qmp_io::QmpIo, mpsc::Receiver<vb_qmp_io::IoEvent>, mpsc::Receiver<Vec<vb_qmp_io::IoEvent>>) {
     let endpoint = vb_qmp_io::QmpEndpoint::Tcp { host: "127.0.0.1".to_string(), port };
     let cfg = IoConfig { pump_tick_ms: 1, ..IoConfig::default() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -371,6 +394,14 @@ fn spawn_connected(port: u16) -> (tokio::runtime::Runtime, vb_qmp_io::QmpIo, mps
         .expect("spawn");
     let (ev_rx, final_rx) = spawn_consumer(events);
     await_greeting(&ev_rx);
+    (rt, io, ev_rx, final_rx)
+}
+
+/// Like [`spawn_greeted`] but with the capability negotiation completed
+/// (W4-1: the session refuses every other command until then).
+fn spawn_connected(port: u16) -> (tokio::runtime::Runtime, vb_qmp_io::QmpIo, mpsc::Receiver<vb_qmp_io::IoEvent>, mpsc::Receiver<Vec<vb_qmp_io::IoEvent>>) {
+    let (rt, io, ev_rx, final_rx) = spawn_greeted(port);
+    rt.block_on(io.negotiate(2_000)).expect("negotiate");
     (rt, io, ev_rx, final_rx)
 }
 
@@ -394,11 +425,12 @@ fn guest_stats_reads_the_primary_device_path() {
     assert!(qom_gets[0].contains("guest-stats"), "{qom_gets:?}");
     // No fallback attempt on success.
     assert!(!recorded.iter().any(|l| l.contains(r#""path":"vb-balloon""#)), "{recorded:?}");
-    // The settle is still forwarded on the event stream (additive channel).
+    // The settle is still forwarded on the event stream (additive channel):
+    // the negotiation settlement plus the qom-get settlement.
     let all = final_rx.recv_timeout(Duration::from_secs(5)).expect("consumer finished");
     assert_eq!(
         all.iter().filter(|ev| matches!(ev, vb_qmp_io::IoEvent::Settled(_))).count(),
-        1,
+        2,
         "events: {all:?}"
     );
     assert!(matches!(all.last(), Some(vb_qmp_io::IoEvent::Disconnected)), "events: {all:?}");
@@ -503,5 +535,155 @@ fn submit_during_connect_retry_is_rejected_not_connected() {
     assert!(
         !all.iter().any(|ev| matches!(ev, vb_qmp_io::IoEvent::Greeting)),
         "no greeting without a peer: {all:?}"
+    );
+}
+
+#[test]
+fn submit_before_negotiation_is_rejected_not_negotiated() {
+    // W4-1 end-to-end: after the greeting but before qmp_capabilities has
+    // settled, the run loop refuses commands locally — the rejection real
+    // QEMU would send surfaces at submit instead of being lost on the wire.
+    let (port, lines) = spawn_peer(false);
+    let (rt, io, _ev_rx, _final_rx) = spawn_greeted(port);
+    assert_eq!(
+        rt.block_on(io.submit("query-status", None, 500)),
+        Err(vb_qmp_io::IoError::NotNegotiated)
+    );
+    assert_eq!(
+        rt.block_on(io.set_balloon(128, 500)),
+        Err(vb_qmp_io::IoError::NotNegotiated)
+    );
+    assert_eq!(
+        rt.block_on(io.query_balloon(500)),
+        Err(vb_qmp_io::IoError::NotNegotiated)
+    );
+    assert_eq!(
+        rt.block_on(io.guest_stats(500)),
+        Err(vb_qmp_io::IoError::NotNegotiated)
+    );
+    // None of it reached the wire: the commands were refused at the gate.
+    rt.block_on(io.shutdown());
+    let recorded = lines.lock().expect("lines lock").clone();
+    assert!(
+        recorded.iter().all(|l| !l.contains("query-status") && !l.contains("balloon")),
+        "pre-negotiation commands must not hit the wire: {recorded:?}"
+    );
+}
+
+#[test]
+fn set_balloon_surfaces_the_qemu_error_reply() {
+    // M-14 regression: the TS oracle's setBalloon was ack-only and dropped
+    // QEMU's error reply on the floor. The settled set_balloon resolves
+    // Err(IoError::Qmp) so the balloon controller can skip the move.
+    let (port, lines) = spawn_peer_with(false, QomPolicy::BalloonError);
+    let (rt, io, _ev_rx, _final_rx) = spawn_connected(port);
+    match rt.block_on(io.set_balloon(256, 2_000)) {
+        Err(vb_qmp_io::IoError::Qmp(msg)) => {
+            assert!(msg.contains("GenericError"), "{msg}");
+            assert!(msg.contains("balloon"), "{msg}");
+        }
+        other => panic!("expected IoError::Qmp, got {other:?}"),
+    }
+    rt.block_on(io.shutdown());
+    let recorded = lines.lock().expect("lines lock").clone();
+    assert!(recorded.iter().any(|l| l.contains("\"balloon\"")), "{recorded:?}");
+}
+
+#[test]
+fn trailing_event_before_clean_eof_is_delivered() {
+    // M-11 end-to-end: a QEMU that answers the negotiation and then pushes
+    // a final SHUTDOWN event while closing the socket must have that event
+    // delivered BEFORE IoEvent::Disconnected. The reply+event pair is padded
+    // to exactly one transport read-chunk (4096 bytes) so the clean EOF
+    // lands in the same drain as the bytes — the exact shape the old
+    // transport dropped on the floor.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.write_all(format!("{GREETING}\n").as_bytes());
+        let _ = stream.flush();
+        // Wait for the negotiation request, then answer + trailing event.
+        let mut buf = [0u8; 4096];
+        let mut acc = String::new();
+        let id = 'negotiate: loop {
+            let n = match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+            while let Some(pos) = acc.find('\n') {
+                let line: String = acc.drain(..=pos).collect();
+                let Ok(req) = json::parse(line.trim()) else { continue };
+                if req.get("execute").and_then(vb_qmp_io::Value::as_str)
+                    == Some("qmp_capabilities")
+                {
+                    break 'negotiate req
+                        .get("id")
+                        .and_then(vb_qmp_io::Value::as_str)
+                        .unwrap_or("1")
+                        .to_string();
+                }
+            }
+        };
+        let reply = format!(r#"{{"return":{{}},"id":"{id}"}}"#);
+        let overhead = r#"{"event":"SHUTDOWN","pad":""}"#.len();
+        let pad = "x".repeat(4096 - reply.len() - 2 - overhead); // 2 newlines
+        let bytes = format!("{reply}\n{{\"event\":\"SHUTDOWN\",\"pad\":\"{pad}\"}}\n");
+        debug_assert_eq!(bytes.len(), 4096);
+        let _ = stream.write_all(bytes.as_bytes());
+        let _ = stream.flush();
+        drop(stream); // clean EOF right behind the final event
+    });
+    let (rt, io, _ev_rx, final_rx) = spawn_greeted(port);
+    assert_eq!(rt.block_on(io.negotiate(2_000)), Ok(()));
+    let all = final_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("run loop ended");
+    assert!(
+        matches!(all.last(), Some(vb_qmp_io::IoEvent::Disconnected)),
+        "events: {all:?}"
+    );
+    let shutdown_at = all
+        .iter()
+        .position(|ev| {
+            matches!(ev, vb_qmp_io::IoEvent::QmpEvent(v) if v.as_str() == Some("SHUTDOWN"))
+        })
+        .expect("trailing SHUTDOWN event must be delivered (M-11)");
+    assert!(
+        shutdown_at < all.len() - 1,
+        "SHUTDOWN must precede Disconnected: {all:?}"
+    );
+}
+
+#[test]
+fn oversized_line_tears_the_connection_down() {
+    // M-11 end-to-end: a peer streaming an unterminated line beyond
+    // MAX_LINE_LEN trips the session's fail-closed cap; the run loop
+    // observes the session's self-teardown (protocol_violation) and ends the
+    // event stream with Disconnected instead of buffering without bound.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.write_all(format!("{GREETING}\n").as_bytes());
+        // More than the cap, no newline, then hold briefly and close.
+        let junk = "x".repeat(vb_qmp_io::MAX_LINE_LEN + 1);
+        let _ = stream.write_all(junk.as_bytes());
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(250));
+        drop(stream);
+    });
+    let (_rt, _io, _ev_rx, final_rx) = spawn_greeted(port);
+    let all = final_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("run loop ended after the violation");
+    assert!(
+        all.iter().any(|ev| matches!(ev, vb_qmp_io::IoEvent::Greeting)),
+        "greeting should have been forwarded: {all:?}"
+    );
+    assert!(
+        matches!(all.last(), Some(vb_qmp_io::IoEvent::Disconnected)),
+        "events: {all:?}"
     );
 }

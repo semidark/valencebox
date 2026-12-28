@@ -43,11 +43,19 @@
 //!     pending-id accessor, so results arrive as [`IoEvent::Settled`] /
 //!     [`IoEvent::Rejected`] carrying the session's correlation id — there is
 //!     no id → reply-channel correlation for plain submits in this layer.
-//!     The balloon value helpers are the exception: [`QmpIo::query_balloon`]
+//!     The value-returning helpers are the exception: [`QmpIo::query_balloon`]
 //!     and [`QmpIo::guest_stats`] resolve through a reply channel correlated
 //!     by the session's monotonically increasing command ids (predicted
 //!     exactly by a loop-side counter — every submission enters the run loop
-//!     through the command channel, so the prediction cannot drift).
+//!     through the command channel, so the prediction cannot drift). The same
+//!     correlation gives [`QmpIo::set_balloon`] and [`QmpIo::negotiate`]
+//!     **settled** results (M-14): a QEMU error reply surfaces as
+//!     `Err(IoError::Qmp)` instead of being swallowed behind an ack, as the
+//!     TS oracle's ack-only `setBalloon` did.
+//!   - The session enforces capability negotiation (W4-1): every command
+//!     except `qmp_capabilities` is refused with [`IoError::NotNegotiated`]
+//!     until [`QmpIo::negotiate`] resolves. Callers must negotiate after the
+//!     [`IoEvent::Greeting`] (real QEMU enforces the same rule).
 //!   - The run loop stops at the first [`IoEvent::Disconnected`]; there is no
 //!     auto-reconnect after the first success (mirrors TS: `connectRetry`
 //!     runs per `connect()` call, `qmp.ts:27-53`). Consumers spawn a fresh
@@ -65,7 +73,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot};
 use vb_model::json::Value;
-use vb_qmp::session::{SessionError, Settled};
+use vb_qmp::session::{NEGOTIATION_COMMAND, SessionError, Settled};
 use vb_qmpclient::balloon_actual_bytes;
 use vb_qmpclient::client::{ClientConfig, ClientEvent, ClientPhase, QmpClient};
 
@@ -179,9 +187,12 @@ pub enum IoError {
     /// The command was rejected by the session's not-connected gate (TS
     /// `execute` throws "QMP not connected", `qmp.ts:108`): the run loop is
     /// still in its phase 1 connect retry, or the connection was lost.
-    /// [`vb_qmp::session::QmpSession::submit`] rejects with *only* this
-    /// error, so every session rejection maps here.
     NotConnected,
+    /// The command was rejected by the session's capability-negotiation gate
+    /// (W4-1): `qmp_capabilities` has not settled successfully on this
+    /// connection yet, so real QEMU would reject every command. Negotiate
+    /// first with [`QmpIo::negotiate`].
+    NotNegotiated,
     /// The command settled with a QMP error reply (design §Option B: qom-get
     /// failed on both balloon-device paths, or query-balloon errored). Carries
     /// the formatted class/desc text (matches
@@ -198,6 +209,9 @@ impl std::fmt::Display for IoError {
         match self {
             IoError::Shutdown => write!(f, "QMP run loop stopped"),
             IoError::NotConnected => write!(f, "QMP not connected"),
+            IoError::NotNegotiated => {
+                write!(f, "QMP capabilities not negotiated (send qmp_capabilities first)")
+            }
             IoError::Qmp(msg) => write!(f, "QMP error: {msg}"),
             IoError::Malformed(what) => write!(f, "unexpected QMP reply: {what}"),
         }
@@ -237,8 +251,8 @@ impl GuestStats {
 
 /// A command for the run loop (private wire type).
 enum IoCommand {
-    /// [`QmpIo::submit`] (and [`QmpIo::set_balloon`]): the session accepts or
-    /// rejects; the oneshot carries the ack only (see the module docs).
+    /// [`QmpIo::submit`]: the session accepts or rejects; the oneshot carries
+    /// the ack only (see the module docs).
     Submit {
         /// Command name as submitted.
         cmd: String,
@@ -249,6 +263,20 @@ enum IoCommand {
         /// Ack channel: `Ok(())` = session accepted, `Err(NotConnected)` =
         /// the session's not-connected gate.
         reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    /// [`QmpIo::set_balloon`] / [`QmpIo::negotiate`]: like `Submit`, but the
+    /// oneshot resolves when the command's reply settles (M-14): `Ok(())`
+    /// on a success reply, `Err(IoError::Qmp)` on an error reply,
+    /// `Err(IoError::Shutdown)` when a teardown rejected it.
+    SubmitSettled {
+        /// Command name as submitted.
+        cmd: String,
+        /// Optional command arguments.
+        args: Option<Value>,
+        /// Per-command timeout in ms as submitted.
+        timeout_ms: u64,
+        /// Result channel, resolved on settlement (see above).
+        reply: oneshot::Sender<Result<(), IoError>>,
     },
     /// [`QmpIo::query_balloon`]: like `Submit`, but the oneshot resolves
     /// with the reply's `actual` (MB) instead of an ack.
@@ -294,6 +322,9 @@ struct PendingReply {
 /// [`GUEST_STATS_PATHS`] of the qom-get try it awaits (0 = primary path,
 /// 1 = fallback path).
 enum PendingKind {
+    /// A settled-ack command (`balloon` / `qmp_capabilities`): resolve with
+    /// `Ok(())` on a success reply, the mapped error otherwise (M-14).
+    Ack(oneshot::Sender<Result<(), IoError>>),
     /// `query-balloon`: decode `actual` to MB.
     Balloon(oneshot::Sender<Result<u64, IoError>>),
     /// `qom-get guest-stats` at attempt `attempt` of `GUEST_STATS_PATHS`.
@@ -366,11 +397,12 @@ impl QmpIo {
     /// FIFO queue, and arms the per-command deadline at submit time.
     ///
     /// The returned future resolves with the **ack**: `Ok(())` = the session
-    /// accepted the command, `Err(IoError::NotConnected)` = the gate (the
-    /// loop is still connecting, or the connection was lost). The command's
-    /// *result* arrives later as [`IoEvent::Settled`] / [`IoEvent::Rejected`]
-    /// — there is no id → reply correlation in this layer (the session
-    /// exposes no pending-id accessor).
+    /// accepted the command, `Err(IoError::NotConnected)` = the not-connected
+    /// gate (the loop is still connecting, or the connection was lost),
+    /// `Err(IoError::NotNegotiated)` = the capability-negotiation gate (W4-1:
+    /// call [`negotiate`](Self::negotiate) first). The command's *result*
+    /// arrives later as [`IoEvent::Settled`] / [`IoEvent::Rejected`] — there
+    /// is no id → reply correlation for plain submits in this layer.
     pub async fn submit(
         &self,
         cmd: &str,
@@ -389,17 +421,64 @@ impl QmpIo {
             .map_err(|_| IoError::Shutdown)?;
         match reply_rx.await.map_err(|_| IoError::Shutdown)? {
             Ok(()) => Ok(()),
-            Err(_) => Err(IoError::NotConnected),
+            Err(e) => Err(submit_error(&e)),
         }
+    }
+
+    /// Submit a command whose **result** the caller awaits (internal wire:
+    /// [`IoCommand::SubmitSettled`]): the oneshot resolves when the command's
+    /// reply settles — `Ok(())` on a success reply, `Err(IoError::Qmp)` on a
+    /// QEMU error reply (M-14: the error is surfaced, not swallowed),
+    /// `Err(IoError::Shutdown)` when a teardown (transport loss, command
+    /// timeout, loop stop) rejected it. Submission-gate errors
+    /// ([`IoError::NotConnected`] / [`IoError::NotNegotiated`]) resolve
+    /// immediately.
+    async fn submit_settled(
+        &self,
+        cmd: &str,
+        args: Option<&Value>,
+        timeout_ms: u64,
+    ) -> Result<(), IoError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(IoCommand::SubmitSettled {
+                cmd: cmd.to_string(),
+                args: args.cloned(),
+                timeout_ms,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| IoError::Shutdown)?;
+        reply_rx.await.map_err(|_| IoError::Shutdown)?
+    }
+
+    /// Complete the QMP capability negotiation (W4-1): submit
+    /// `qmp_capabilities` and resolve when its reply settles. Until this
+    /// resolves `Ok(())` the session refuses every other command with
+    /// [`IoError::NotNegotiated`] — real QEMU rejects every command
+    /// pre-negotiation, and a rejection lost on the wire would otherwise
+    /// surface as a bare command timeout. A fresh connection (including a
+    /// reconnect) requires a fresh negotiation.
+    pub async fn negotiate(&self, timeout_ms: u64) -> Result<(), IoError> {
+        self.submit_settled(NEGOTIATION_COMMAND, None, timeout_ms)
+            .await
     }
 
     /// Set the balloon target in MB (TS `setBalloon`, `qmp.ts:93-95`): the
     /// MB→bytes conversion mirrors [`QmpClient::set_balloon`] (the `value`
-    /// argument QEMU expects is bytes). Ack-only, like [`submit`](Self::submit).
+    /// argument QEMU expects is bytes).
+    ///
+    /// **Settled, not ack-only** (M-14): the returned future resolves when
+    /// QEMU's reply settles — `Ok(())` on success, `Err(IoError::Qmp)` when
+    /// QEMU rejected the command (e.g. an invalid target size), and
+    /// `Err(IoError::Shutdown)` when a teardown rejected it before an answer.
+    /// The TS oracle's `setBalloon` was ack-only and silently swallowed the
+    /// error reply; callers (the Option B balloon controller) must be able to
+    /// observe a failed move and not apply it.
     pub async fn set_balloon(&self, mb: u64, timeout_ms: u64) -> Result<(), IoError> {
         let value = mb as f64 * 1024.0 * 1024.0;
         let args = Value::Obj(vec![("value".to_string(), Value::Number(value))]);
-        self.submit("balloon", Some(&args), timeout_ms).await
+        self.submit_settled("balloon", Some(&args), timeout_ms).await
     }
 
     /// Query the current balloon size (TS `queryBalloon`, `qmp.ts:98-100`):
@@ -555,6 +634,9 @@ async fn run_loop(
                 Some(IoCommand::Submit { reply, .. }) => {
                     let _ = reply.send(Err(SessionError::NotConnected));
                 }
+                Some(IoCommand::SubmitSettled { reply, .. }) => {
+                    let _ = reply.send(Err(IoError::NotConnected));
+                }
                 Some(IoCommand::QueryBalloon { reply, .. }) => {
                     let _ = reply.send(Err(IoError::NotConnected));
                 }
@@ -665,6 +747,23 @@ async fn run_loop(
                         let _ = reply.send(ack);
                         continue;
                     }
+                    Some(IoCommand::SubmitSettled { cmd, args, timeout_ms, reply }) => {
+                        match client.submit(&cmd, args.as_ref(), timeout_ms) {
+                            Ok(()) => match predict_next_id(&mut submit_seq) {
+                                Some(id) => pending.push(PendingReply {
+                                    id,
+                                    kind: PendingKind::Ack(reply),
+                                }),
+                                None => {
+                                    let _ = reply.send(Err(IoError::Shutdown));
+                                }
+                            },
+                            Err(e) => {
+                                let _ = reply.send(Err(submit_error(&e)));
+                            }
+                        }
+                        continue;
+                    }
                     Some(IoCommand::QueryBalloon { timeout_ms, reply }) => {
                         match client.submit("query-balloon", None, timeout_ms) {
                             Ok(()) => match predict_next_id(&mut submit_seq) {
@@ -705,6 +804,16 @@ async fn run_loop(
             // RS-05: event queue full or consumer gone — tear down rather
             // than grow the queue or spin.
             client.disconnect();
+            return;
+        }
+        // M-11: the session detected a protocol violation (an oversized
+        // unterminated line) and tore itself down during the pump; the client
+        // machine cannot observe that self-teardown, so end the loop here.
+        // `disconnect` closes the transport; outstanding value commands
+        // resolve as `IoError::Shutdown` when `pending` drops.
+        if client.session().protocol_violation().is_some() {
+            client.disconnect();
+            let _ = ev_tx.try_send(IoEvent::Disconnected);
             return;
         }
         if client.phase() == ClientPhase::Disconnected {
@@ -772,6 +881,14 @@ fn settle_pending(
     };
     let entry = pending.remove(pos);
     match entry.kind {
+        PendingKind::Ack(reply) => match settled {
+            Settled::Ok { .. } => {
+                let _ = reply.send(Ok(()));
+            }
+            Settled::Err { error, .. } => {
+                let _ = reply.send(Err(settle_error(error)));
+            }
+        },
         PendingKind::Balloon(reply) => match settled {
             Settled::Ok { ret, .. } => match ret.as_ref().and_then(balloon_actual_mb) {
                 Some(mb) => {
@@ -817,12 +934,13 @@ fn settle_pending(
     }
 }
 
-/// Map a submission-rejection error from the session (only its not-connected
-/// gate rejects at submit time) to the public error, matching the ack path of
-/// [`QmpIo::submit`].
+/// Map a submission-rejection error from the session (its not-connected and
+/// not-negotiated gates reject at submit time) to the public error, matching
+/// the ack path of [`QmpIo::submit`].
 fn submit_error(e: &SessionError) -> IoError {
     match e {
         SessionError::NotConnected => IoError::NotConnected,
+        SessionError::NotNegotiated => IoError::NotNegotiated,
         _ => IoError::Shutdown,
     }
 }
