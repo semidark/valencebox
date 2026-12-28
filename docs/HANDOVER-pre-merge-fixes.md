@@ -100,3 +100,52 @@ Before opening/merging the PR into `main`, confirm every box. As of `2c8b39d` no
 - [ ] Live smoke test verified on Linux, macOS (incl. Apple Silicon), and Windows: `vb create` (on a fresh `--state-dir`), `vb start`, `vb ls`, `vb ssh`, plain HTTP + MITM HTTPS egress (>128 tunnels), host↔guest WebDAV sync (incl. guest→host `MOVE` and case-only rename), `vb stop` (verifying host workspace intact), `vb rm`. *(not yet run against the merged tree)*
 
 > **Gate note:** guest-mux `clippy -D warnings` is currently red (the `forget_non_drop` pair at `main.rs:327,335`) and stays red until `fix/premerge-guest-mux-reliability` (P14) lands — it is the last red gate closing the §1 item 5 verification check list.
+
+---
+
+## 4. Merge Ledger (2026-12-28)
+
+Status of every pre-merge remediation branch against `plan/rust-rewrite` (HEAD `2c8b39d`, which is this branch's base). Every row was verified before writing with `git log plan/rust-rewrite --oneline`, `git merge-base --is-ancestor <sha> plan/rust-rewrite`, `git branch --contains` and `git rev-list --count plan/rust-rewrite..<branch>` — nothing here is taken on trust from the remediation brief.
+
+| Branch | Findings | Merged into plan/rust-rewrite | Status |
+| --- | --- | --- | --- |
+| `fix/premerge-foundation` (P00) | `C-19b`, `C-19c` (ci.yml half), `H-40`, `M-36` + `.gitignore` + `ci.yml` | @ `9ff2f8a` | **MERGED** (pushed to origin for hosted CI) |
+| `fix/premerge-mux-core-clock` (P04) | `C-06` core, `H-21`, `M-16`, `M-08` | @ `3a6d126` (merged in `74309dd`) | **MERGED** |
+| `fix/premerge-guest-sync-safety` (P03) | `C-02`, `H-35`, `M-32` + guest low items | @ `a9b477c`.. (merged in `a2dd3fa`) | **MERGED** |
+| `fix/premerge-worker-lock` (P05) | `H-18` | @ `4cb93e5` (merged in `2c8b39d`) | **MERGED** |
+| `fix/premerge-proxy-lifecycle` (P01) | `C-01` machine / `C-05` machine / `H-09` / `H-01` machine | — | **BLOCKED**: needs the P10 driver `MitmRoute::Denied` match arm (workspace-green rule) |
+| `fix/premerge-share-move-safety` (P02) | `C-03`, `C-04`, `M-25`, `M-26` | — | in flight (@ `7acfa9b`, 1 commit ahead) |
+| `fix/premerge-egress-driver` (P10) | `C-01` driver, `C-05` driver, `H-02`, `H-03`, `H-04`, `H-10` | — | in flight |
+| `fix/premerge-rpc-backpressure` (P12) | `C-06` consumer half 1, `H-13`, `H-14` (`vb-rpc-io` side), `H-22` (`vb-rpc-io` side), `M-09`, `M-10` | — | in flight |
+| `fix/premerge-mux-service-pump` (P13) | `C-06` consumer half 2, `H-15`, `H-16` (`vb-mux-svc` side) | — | in flight |
+| `fix/premerge-guest-mux-reliability` (P14) | `H-34`, `M-30`, `M-31`, guest-mux clippy (closes last red gate) | — | in flight |
+| `fix/premerge-config-validation` (P06) | `M-05`, `M-06`, `H-05`, `H-08` (config side) | — | in flight |
+| `fix/premerge-qmp-correctness` (P07) | W4-1 crate side, `M-11`, `M-14` | — | in flight |
+| `fix/premerge-registry-reconcile` (P08) | `H-30`, `M-20`, `M-23` | — | in flight |
+| `fix/premerge-qemu-process-safety` (P09) | `H-19`, `C-12`, `qemu-img` flake | — | in flight |
+| `fix/premerge-docs-tracker` | this ledger | — | in flight |
+
+Notes and corrections found while verifying:
+
+- **`H-18` sha correction.** The remediation brief cited `ee68247` for the flock fix, but that object is **not** an ancestor of `plan/rust-rewrite` and no branch contains it — it is a duplicate of the same commit subject left behind by a rebase. The commit that actually landed is `4cb93e5` ("fix(workerd): serialise stale-socket reap with a process-held flock (H-18)"), merged by `2c8b39d`. The `fs2` `=0.4.3` dev-dependency, the safe wrapper and `unsafe_code = forbid` are all confirmed present on the merged tree.
+- **`C-06` is only half-closed on purpose.** The `vb-mux` core drain-before-release landed in P04 @ `3a6d126`; the two consumer halves (`vb-rpc-io` `connection.rs`, `vb-mux-svc` `pump.rs`) are still in flight on P12/P13. Do not mark `C-06` done until both land.
+- **The P01 block is real, not a guess.** On `fix/premerge-proxy-lifecycle`, `vb-egress-io/src/mitm.rs` matches only `MitmRoute::Allowed` and `MitmRoute::Ignored`, while `vb-proxy` now also returns `MitmRoute::Denied(DenyReason::…)`. That match is non-exhaustive, so the workspace stays red until the P10 driver branch (`fix/premerge-egress-driver`) adds the `Denied` arm — which is why the P01 machine half (`C-01`, `C-05`, `H-01`, `H-09`, commits `08dfe2e` + `823c469` + `6ed2aaf`) is held unmerged under the workspace-green rule.
+- **`C-19c` is partially closed.** P00 @ `bef7c65` added only the `ci.yml` Rust job (ubuntu-24.04 / macos-latest / windows-latest, MSRV 1.93.1, `fail-fast: false`, guest-mux on the linux leg). `.github/workflows/release.yml` still contains no Rust-binary gating for `vb-bin`/`vb-workerd`.
+- **`H-40` landed with a documented deviation.** Only `vb-mux-io` was pruned outright (from `vb-rpc-io`); `vb-share-http` (vb-mux-svc), `vb-qemu` (vb-qemu-proc) and `vb-qmp` (vb-workerd-testkit) moved to `[dev-dependencies]` because integration tests still drive them — a full deletion would break the very `cargo test`/`clippy --all-targets` gates the new CI job runs. The `vb-sharefs` clippy half already passes on that branch; the `guest-mux` `forget_non_drop` pair (`main.rs:327,335`) is untouched and stays red until P14.
+- **`M-36` is complete as merged.** `engine-rs/Cargo.toml` is `license = "AGPL-3.0-only"`; the two crates that pinned their own license (`vb-egress`, `vb-hash`) carry the literal, all other members inherit via `license.workspace`; `UNLICENSED` survives only inside an explanatory comment. `version = "0.0.0"` is intentionally unchanged (that is `M-37`).
+- **In-flight branches with no commits yet.** `fix/premerge-egress-driver` (P10), `fix/premerge-rpc-backpressure` (P12), `fix/premerge-mux-service-pump` (P13), `fix/premerge-guest-mux-reliability` (P14), `fix/premerge-config-validation` (P06), `fix/premerge-qmp-correctness` (P07), `fix/premerge-registry-reconcile` (P08) and `fix/premerge-qemu-process-safety` (P09) all currently resolve to a tip with **zero** commits ahead of `plan/rust-rewrite` in this worktree (they sit at `a2dd3fa`, and P10 sits at the P01 tip `6ed2aaf`). They are reserved branch names whose work has not been committed here yet — "in flight" means assigned, not yet written.
+- **Green gates after P05.** The merged tree at `2c8b39d` carries P00+P03+P04+P05. Hosted CI results for the merged tree are still unproven (the Rust job exists but its first hosted run on `plan/rust-rewrite` has not been reported), so no sign-off box in §3 is ticked on CI evidence alone.
+
+### Upcoming (planned, not yet started)
+
+No P-numbers are invented here beyond those already established by the remediation plan:
+
+- **P11** plain-HTTP forwarding: `C-08`, `C-09`, `C-10`, `M-01`, `M-02`, `M-03`, `M-04`
+- **P15** assembly / main / rpc wiring incl. `C-07`, `H-17`, `M-07`, `M-12`, `M-13`, `M-19`'s rpc half
+- **P16** balloon: `H-12`, `M-14` consumer
+- **P17** cli-contracts
+- **P18** windows-client
+- **P19** sshbridge
+- **P20** setup-build
+- **P21** acceptance-release-docs
+- **later wave (no branch assignment yet):** the §2 findings that no row above and no upcoming bullet covers — e.g. `H-06`, `H-07`, `H-32`, `H-33`, `H-39`, `M-37` and the rest of the Wave 3 platform-parity set. Left generic deliberately rather than guessed at a P-number.
