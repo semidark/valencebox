@@ -77,7 +77,9 @@ probe_proxy_auth() {
 run_probes() {
   grep -q '^nameserver 127.0.0.1' /etc/resolv.conf 2>/dev/null \
     || { echo "resolv.conf not steered to 127.0.0.1 (egress prep did not run?)"; return 1; }
-  ip route list default dev lo >/dev/null 2>&1 \
+  # H-35: `ip route list ...` exits 0 even with no route, so the check must
+  # test the OUTPUT, not the exit status.
+  [ -n "$(ip route list default dev lo 2>/dev/null)" ] \
     || { echo "no default route over lo (egress prep did not run?)"; return 1; }
   probe_dns || return 1
   probe_listeners "$proxy_port" "$tproxy_port" || return 1
