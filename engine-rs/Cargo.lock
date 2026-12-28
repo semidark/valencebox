@@ -1018,6 +1018,7 @@ name = "vb-workerd"
 version = "0.0.0"
 dependencies = [
  "fs2",
+ "getrandom 0.4.4",
  "tokio",
  "vb-arbitrate",
  "vb-balloon",

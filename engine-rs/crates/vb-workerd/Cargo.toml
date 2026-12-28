@@ -38,6 +38,17 @@ tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-m
 #     crate. `fd-lock` was rejected: 4.x exposes only a self-referential
 #     `RwLock`/guard (awkward to hold for a process lifetime) and pulls `rustix`.
 fs2 = "=0.4.3"
+# C-11 (docs/REVIEW-2026-12-28-pre-merge.md): the worker nonce/seed drew
+# entropy from `/dev/urandom`, which does not exist on win32 — vb-workerd
+# exited(1) at startup before its lock. `getrandom` is the standard safe
+# OS-CSPRNG path (Linux getrandom(2)/dev-urandom, macOS arc4random_buf,
+# Windows 10+ ProcessPrng). This crate stays `unsafe_code = "forbid"` (RS-07):
+# the FFI lives entirely inside the dependency (RS-07's own scope note).
+#   * pin `=0.4.4` — already resolved in Cargo.lock (a jobserver dep), so the
+#     direct edge adds no new package and no new transitive surface;
+#     rust-version 1.85 ≤ the workspace MSRV 1.93.1; MIT OR Apache-2.0.
+#   * default features only (`fill` needs none of `std`/`sys_rng`/`wasm_js`).
+getrandom = "=0.4.4"
 vb-model = { path = "../vb-model" }
 vb-hash = { path = "../vb-hash" }
 vb-cli = { path = "../vb-cli" }
