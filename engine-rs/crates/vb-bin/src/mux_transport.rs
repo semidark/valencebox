@@ -467,6 +467,40 @@ fn connect_unix(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportE
     }))
 }
 
+/// win32 `ERROR_PIPE_BUSY` (231): every pipe instance is momentarily
+/// connected — the normal outcome when two CLI calls race (`vb ls` polling
+/// while `vb stop` connects). The oracle's socket path has no equivalent
+/// failure, so the port retries the open (H-27) instead of surfacing a
+/// transient `TransportError::Other`.
+#[cfg(any(windows, test))]
+const ERROR_PIPE_BUSY: i32 = 231;
+
+/// Pause between busy-pipe retries (short sleeps within the connect budget).
+#[cfg(any(windows, test))]
+const PIPE_BUSY_RETRY: Duration = Duration::from_millis(25);
+
+/// Run `open` until it succeeds, fails with anything other than
+/// ERROR_PIPE_BUSY, or `timeout` elapses — the last error is then returned
+/// (H-27). `wait` is injected so tests can pin the retry cadence without
+/// real sleeping.
+#[cfg(any(windows, test))]
+fn open_with_pipe_busy_retry<T>(
+    timeout: Duration,
+    mut open: impl FnMut() -> Result<T, std::io::Error>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T, std::io::Error> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match open() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && std::time::Instant::now() < deadline => {
+                wait(PIPE_BUSY_RETRY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// win32 connect: open the worker's control pipe
 /// `\\.\pipe\valencebox-<scope16>-worker` (`sock.ts:21-25`; the scope is the
 /// same `forward_scope_hex16` derivation the worker's lock uses, mirrored in
@@ -482,9 +516,13 @@ fn connect_unix(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportE
 /// like the abandoned unix connect thread. `ERROR_FILE_NOT_FOUND` (the pipe
 /// name is gone → no worker) maps to `NotRunning` through the same
 /// [`map_connect_error`] table (win32 error code 2 is the ENOENT twin).
+/// `ERROR_PIPE_BUSY` (231, every instance momentarily connected by a
+/// concurrent CLI call) is retried with short sleeps inside the same
+/// `connect_timeout_ms` budget (H-27) before it surfaces.
 #[cfg(windows)]
 fn connect_win32(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, TransportError> {
     let address = crate::transport::forward_pipe_address(Path::new(&req.runtime_dir), "worker");
+    let timeout_ms = req.connect_timeout_ms;
     let (tx, rx) = unbounded_channel::<Cmd>();
     let (up_tx, up_rx) = channel::<Result<(), std::io::Error>>();
     let open_address = address.clone();
@@ -499,7 +537,16 @@ fn connect_win32(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, Transport
                 // IO driver, so it must run inside `block_on`: the pipe and
                 // the pump share one runtime for their whole lifetime.
                 runtime.block_on(async move {
-                    match TokioPipeClientOptions::new().open(&open_address) {
+                    // H-27: busy-pipe retry. The pump thread is dedicated to
+                    // this connection and nothing else runs on its runtime
+                    // yet, so a plain sleep between attempts is safe; the
+                    // caller independently times out on `up_rx` at the same
+                    // budget.
+                    match open_with_pipe_busy_retry(
+                        Duration::from_millis(timeout_ms),
+                        || TokioPipeClientOptions::new().open(&open_address),
+                        |d| thread::sleep(d),
+                    ) {
                         Ok(sock) => {
                             let _ = up_tx.send(Ok(()));
                             pump(Session::new(sock), rx).await;
@@ -1061,5 +1108,62 @@ mod tests {
             }
             other => panic!("parked read must fail on connection death, got {other:?}"),
         }
+    }
+
+    // H-27: the win32 busy-pipe retry core is generic over the open call, so
+    // its contract is pinned here (runs on every platform) even though the
+    // pipe itself only exists on Windows.
+    #[test]
+    fn pipe_busy_retry_until_success() {
+        let mut waits = Vec::new();
+        let mut calls = 0;
+        let got = open_with_pipe_busy_retry(
+            Duration::from_millis(500),
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::from_raw_os_error(ERROR_PIPE_BUSY))
+                } else {
+                    Ok("open")
+                }
+            },
+            |d| waits.push(d),
+        );
+        assert_eq!(got.unwrap(), "open");
+        assert_eq!(waits, vec![PIPE_BUSY_RETRY; 2]);
+    }
+
+    #[test]
+    fn pipe_busy_retry_gives_up_at_deadline() {
+        let mut calls = 0;
+        let mut waits = 0;
+        let got = open_with_pipe_busy_retry(
+            Duration::from_millis(30),
+            || {
+                calls += 1;
+                Err::<(), _>(std::io::Error::from_raw_os_error(ERROR_PIPE_BUSY))
+            },
+            |_| waits += 1,
+        );
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(ERROR_PIPE_BUSY));
+        assert!(calls >= 2, "must have retried, calls={calls}");
+        assert!(waits >= 1, "must have waited between attempts");
+    }
+
+    #[test]
+    fn non_busy_pipe_error_fails_without_retry() {
+        // ERROR_FILE_NOT_FOUND (2, the ENOENT twin → NotRunning) must pass
+        // straight through, never retried.
+        let mut calls = 0;
+        let got = open_with_pipe_busy_retry(
+            Duration::from_millis(500),
+            || {
+                calls += 1;
+                Err::<(), _>(std::io::Error::from_raw_os_error(2))
+            },
+            |_| panic!("must not wait on a non-busy error"),
+        );
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(calls, 1);
     }
 }

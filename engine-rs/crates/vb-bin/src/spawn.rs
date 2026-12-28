@@ -21,6 +21,25 @@ use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
 
 pub struct NativeWorkerSpawn;
 
+/// win32 process creation flags that detach the worker from the caller's
+/// console and process group — the `detached: true` oracle parity on Windows
+/// (H-23). Without them `vb-workerd.exe` inherits the CLI's console and
+/// process group, so a Ctrl-C or closing the terminal delivers `CTRL_C_EVENT`
+/// to the worker and kills the VM.
+///
+/// * `DETACHED_PROCESS` (`0x0000_0008`) — the child gets no console, so
+///   console Ctrl-C/Ctrl-Break never reaches it.
+/// * `CREATE_NEW_PROCESS_GROUP` (`0x0000_0200`) — the child starts a new
+///   process group, so `CTRL_C_EVENT`/`CTRL_BREAK_EVENT` aimed at the CLI's
+///   group (terminal close, `GenerateConsoleCtrlEvent`) does not reach it.
+///
+/// This is the win32 analogue of the unix `setpgid(0, 0)` below; the same
+/// residual limitation applies (the child stays in the caller's *session*, so
+/// a session-wide kill still reaches it — closing that needs a service/
+/// `setsid`-style helper, out of scope).
+#[cfg(windows)]
+const WORKER_CREATION_FLAGS: u32 = 0x0000_0008 | 0x0000_0200;
+
 /// Pull `--runtime-dir <dir>` out of the built worker argv (the log file and
 /// pidfile live there; the oracle passes the same dir to both).
 fn runtime_dir_from_argv(argv: &[String]) -> Option<&str> {
@@ -64,11 +83,18 @@ impl Spawn for NativeWorkerSpawn {
         // at logout, `kill -- -<sid>`) still reaches it — unlike the TS
         // oracle's full setsid detach. Closing that gap needs a setsid
         // helper (libc `pre_exec` or an `setsid`-style re-exec) and is
-        // deliberately out of scope here. Windows: unchanged (no process
-        // groups in the unix sense; the oracle's detached behavior there
-        // was already best-effort).
+        // deliberately out of scope here.
         #[cfg(unix)]
         cmd.process_group(0);
+        // win32 twin of the unix process-group detach above (H-23):
+        // `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` so Ctrl-C and
+        // closing the caller's terminal no longer deliver a console Ctrl-C
+        // to the worker (which would kill the VM it owns).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(WORKER_CREATION_FLAGS);
+        }
         let child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn worker: {e}"))?;
@@ -174,6 +200,32 @@ mod tests {
         assert_ne!(
             child_pgid, test_pgid,
             "child must not share the spawning process's group"
+        );
+    }
+}
+
+/// Pins the win32 worker-detachment contract (H-23). std exposes no API to
+/// read `creation_flags` back off a `Command`, and querying a child's process
+/// group / console requires FFI that `unsafe_code = "forbid"` rules out, so
+/// the contract is pinned at the exact flag value the spawn applies. The
+/// spawn code path is the sole consumer of [`WORKER_CREATION_FLAGS`].
+#[cfg(all(test, windows))]
+mod win32_tests {
+    use super::WORKER_CREATION_FLAGS;
+
+    // winbase.h constants.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    #[test]
+    fn worker_spawn_requests_detached_new_group_flags() {
+        assert_eq!(WORKER_CREATION_FLAGS, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        assert_eq!(WORKER_CREATION_FLAGS, 0x208);
+        assert_ne!(WORKER_CREATION_FLAGS & DETACHED_PROCESS, 0, "DETACHED_PROCESS must be set");
+        assert_ne!(
+            WORKER_CREATION_FLAGS & CREATE_NEW_PROCESS_GROUP,
+            0,
+            "CREATE_NEW_PROCESS_GROUP must be set"
         );
     }
 }

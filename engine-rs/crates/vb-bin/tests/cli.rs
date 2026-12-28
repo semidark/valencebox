@@ -541,6 +541,31 @@ fn create_workspace_conflict_exits_4() {
     assert!(out.stderr.contains("workspace"), "stderr: {out:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn create_workspace_conflict_through_symlink_exits_4() {
+    // H-24: uniqueness must canonicalize like the oracle (realpath of the
+    // deepest existing ancestor + re-append the missing tail). A symlinked
+    // workspace root with a nested subdir is an equal/nested conflict even
+    // though the raw strings share no prefix.
+    let fx = Fix::new("exit4-symlink");
+    let real = fx.root.join("real-ws");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = fx.root.join("link-ws");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let ws = real.display().to_string();
+    fx.vm("demo", &ws, "null");
+    let nested = link.join("sub").display().to_string();
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(
+        &fx.env(),
+        &spawn,
+        &["create", "other", "--workspace", &nested, "--yes"],
+    );
+    assert_eq!(out.code, 4, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("workspace"), "stderr: {out:?}");
+}
+
 #[test]
 fn start_already_running_exits_5() {
     let fx = Fix::new("exit5");
@@ -551,6 +576,63 @@ fn start_already_running_exits_5() {
     let out = run_with(&fx.env(), &spawn, &["start", "demo"]);
     assert_eq!(out.code, 5);
     assert!(out.stderr.contains("is already"), "stderr: {out:?}");
+}
+
+#[test]
+fn start_refuses_below_disk_floor_exit_3() {
+    // H-25: the disk-floor refusal must happen pre-spawn (oracle `verbStart`
+    // `runArbitration`), not as a slow `WorkerDidNotComeUp` exit-1 timeout
+    // after the worker was already launched.
+    let fx = Fix::new("start-diskfloor");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let spawn = FakeSpawn::new("running");
+    let probe = FixedProbe {
+        free_bytes: 0,
+        total_mem_mb: 64 * 1024,
+    };
+    let out = run_with_probe(&fx.env(), &spawn, &probe, &["start", "demo"]);
+    assert_eq!(out.code, 3, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("insufficient free disk"), "stderr: {out:?}");
+    assert!(spawn.calls().is_empty(), "must not spawn the worker on refusal");
+}
+
+#[test]
+fn start_refuses_workspace_conflict_exit_4() {
+    // H-25: a workspace conflict that exists at start time (registry mutated
+    // outside `vb create`) must refuse with exit 4 pre-spawn.
+    let fx = Fix::new("start-wsconflict");
+    let ws = fx.root.join("ws").display().to_string();
+    let nested = fx.root.join("ws").join("nested").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.vm("other", &nested, "null");
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(out.code, 4, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("workspace"), "stderr: {out:?}");
+    assert!(spawn.calls().is_empty(), "must not spawn the worker on refusal");
+}
+
+#[test]
+fn start_memory_overcommit_never_refuses() {
+    // H-25: the memory-overcommit leg of the pre-spawn arbitration is a
+    // warning, never a refusal — the start still spawns. (The `warning: …`
+    // line itself rides the process stderr via `eprintln!`, which
+    // `RunOutput` does not capture; `tests/start_arbitration.rs` pins it
+    // end-to-end against the compiled binary.)
+    let fx = Fix::new("start-memwarn");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, r#"{"memMb":4096}"#);
+    let spawn = FakeSpawn::new("starting");
+    let probe = FixedProbe {
+        // Disk: 2 TiB free (≫ 10 GiB floor) — the disk leg must PASS.
+        free_bytes: 2 * 1024 * 1024 * 1024 * 1024,
+        // RAM: 64 MiB vs the 4096 MiB spec → overcommit warning.
+        total_mem_mb: 64,
+    };
+    let out = run_with_probe(&fx.env(), &spawn, &probe, &["start", "demo"]);
+    assert_eq!(out.code, 0, "overcommit must not refuse: {out:?}");
+    assert_eq!(spawn.calls().len(), 1, "the start still spawns");
 }
 
 #[test]
@@ -885,6 +967,64 @@ fn ssh_spawns_ssh_with_oracle_args_and_propagates_child_code() {
     assert!(args.contains(&"IdentitiesOnly=yes"));
     assert!(args.contains(&"root@demo"));
     assert_eq!(args.last().copied(), Some("-t"), "passthrough goes last");
+}
+
+#[test]
+fn ssh_quotes_known_hosts_and_proxy_for_spaced_state_dir() {
+    // H-29: a state dir containing a space (macOS "Application Support",
+    // Windows user profiles) must not truncate the `UserKnownHostsFile`
+    // value at the first space when ssh re-parses the `-o` value, and the
+    // ProxyCommand must carry the spaced dirs shell-quoted.
+    let fx = Fix::new("ssh-spaced-state");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.mark_running("demo");
+    std::fs::write(fx.images_dir().join("vm-debug"), "fake-key").unwrap();
+    let spaced = fx.root.join("state dir");
+    std::fs::rename(fx.state_dir(), &spaced).unwrap();
+    let bin = fx.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.root.join("ssh-argv.log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        bin.join("ssh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut env = fx.env();
+    for (k, v) in env.vars.iter_mut() {
+        if k == "VALENCEBOX_STATE_DIR" {
+            *v = spaced.display().to_string();
+        }
+    }
+    env.vars.push(("PATH".to_string(), bin.display().to_string()));
+    let out = run_with(&env, &FakeSpawn::new("running"), &["ssh", "demo"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let logged = std::fs::read_to_string(&log).expect("fake ssh ran");
+    let args: Vec<&str> = logged.lines().collect();
+    let expected_kh = format!(
+        "UserKnownHostsFile=\"{}\"",
+        spaced.join("known_hosts").display()
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-o" && w[1] == expected_kh),
+        "known-hosts value must be quoted as one ssh_config token: {logged:?}"
+    );
+    let pc = args
+        .windows(2)
+        .find(|w| w[0] == "-o" && w[1].starts_with("ProxyCommand="))
+        .map(|w| w[1])
+        .expect("ProxyCommand arg missing");
+    assert!(
+        pc.contains(&format!("--state-dir '{}'", spaced.display())),
+        "spaced state dir must be single-quoted in the ProxyCommand: {pc}"
+    );
 }
 
 #[test]
@@ -1284,6 +1424,39 @@ fn logs_lists_and_reads_files() {
     let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo"]);
     assert_eq!(out.code, 0);
     assert_eq!(out.stdout, "boot.log\n");
+    let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo", "boot"]);
+    assert_eq!(out.stdout, "hello boot\n");
+}
+
+#[test]
+fn logs_refuses_path_traversal_and_absolute_names() {
+    // M-21: `vb logs <id> <file>` must never read outside the VM's `logs/`
+    // dir. A sibling file that WOULD leak via `../` proves the refusal.
+    let fx = Fix::new("logs-traversal");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.write("state/vms/demo/logs/boot.log", "hello boot\n");
+    fx.write("state/vms/demo/escape.log", "SECRET\n");
+    fx.write("state/secret.log", "SECRET\n");
+    for bad in [
+        "../escape",        // parent dir, suffix appended
+        "../escape.log",    // parent dir, explicit suffix
+        "../../secret.log", // two levels up
+        "/etc/passwd",      // absolute
+        "sub/boot.log",     // subdir (not a plain name)
+    ] {
+        let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo", bad]);
+        assert_eq!(out.code, 1, "`{bad}` must be refused: {out:?}");
+        assert!(
+            out.stderr.contains("invalid log name"),
+            "`{bad}`: stderr: {out:?}"
+        );
+        assert!(
+            !out.stdout.contains("SECRET"),
+            "`{bad}` leaked content: {out:?}"
+        );
+    }
+    // The legitimate read still works.
     let out = run_with(&fx.env(), &FakeSpawn::new("running"), &["logs", "demo", "boot"]);
     assert_eq!(out.stdout, "hello boot\n");
 }

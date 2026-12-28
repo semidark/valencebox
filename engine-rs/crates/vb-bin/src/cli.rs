@@ -562,26 +562,18 @@ impl VmCommand for Cli<'_> {
         // outcome and messages are identical; documented deviation.) The VM
         // being created is excluded from the check (oracle `runArbitration`
         // passes `vmId`), so a duplicate id falls through to the registry's
-        // `already exists` refusal instead of a self-conflict.
-        for entry in self.registry().list().map_err(registry_err)? {
-            if entry.id == id {
-                continue;
-            }
-            let Some(other) = entry.meta.as_ref().map(|m| m.workspace_dir.clone()) else {
-                continue;
-            };
-            if let Some(kind) = vb_cli::validate::workspace_conflict_kind_any(
-                &canonical(&workspace),
-                &canonical(&other),
-            ) {
-                return Err(messages::refuse_workspace_conflict(
-                    &workspace,
-                    &entry.id,
-                    &other,
-                    kind,
-                ));
-            }
-        }
+        // `already exists` refusal instead of a self-conflict. H-24: the
+        // shared `vb-arbitrate` check is the single implementation — it
+        // canonicalizes like the oracle (deepest-existing-ancestor realpath +
+        // case-insensitive lowercasing), so a symlinked workspace root is
+        // caught as the equal/nested conflict it is.
+        vb_arbitrate::check_workspace_uniqueness(
+            &self.registry(),
+            id,
+            Path::new(&workspace),
+            self.paths.platform(),
+        )
+        .map_err(arbitrate_err)?;
         // Workspace confirmation gate (oracle `gateWorkspaceDir` via
         // `runArbitration`, `arbitration.ts:173-191` + `:226`): confirmation
         // is required ONLY when the workspace falls outside the default
@@ -828,6 +820,46 @@ impl VmCommand for Cli<'_> {
                 eprintln!("warning: {block} — proceeding per --allow-unclean");
             }
         }
+        // H-25: pre-spawn arbitration (oracle `verbStart` → `runArbitration`,
+        // vb.ts:417-429). Without it the exit-3 (disk floor) and exit-4
+        // (workspace conflict) refusals only surface inside the worker — as a
+        // slow exit-1 `WorkerDidNotComeUp` timeout — and the memory-overcommit
+        // warning never reaches the CLI's stderr. The confirmation gate is
+        // skipped: it ran at create and `meta.json` is authoritative (oracle
+        // `skipGate: true`).
+        let spec_workspace = meta
+            .spec
+            .get("workspaceDir")
+            .and_then(Value::as_str)
+            .unwrap_or(&meta.workspace_dir);
+        let spec_i64 = |key: &str| {
+            meta.spec
+                .get(key)
+                .and_then(Value::as_f64)
+                .map(|n| n as i64)
+                .unwrap_or(0)
+        };
+        let arb = vb_arbitrate::run_arbitration(
+            &self.paths,
+            vb_arbitrate::ArbitrationInput {
+                registry: &self.registry(),
+                vm_id: id,
+                workspace_dir: Path::new(spec_workspace),
+                mem_mb: spec_i64("memMb"),
+                balloon_floor_mb: spec_i64("balloonFloorMb"),
+                overlay_actual_bytes: overlay_actual_bytes(&self.paths, id),
+                allowlist: None,
+                stdin_is_tty: self.stdin_tty,
+                yes: cmd.globals.yes,
+                confirm: None,
+                probe: Some(self.effects.probe),
+                skip_gate: true,
+            },
+        )
+        .map_err(arbitrate_err)?;
+        for w in &arb.warnings {
+            eprintln!("warning: {w}");
+        }
 
         // Launch intent: resolved workerd binary + the frozen worker argv.
         // The real spawn is behind the injected `Spawn` trait.
@@ -967,6 +999,7 @@ impl VmCommand for Cli<'_> {
         // reads. When the bridge ends the thread may stay parked on stdin —
         // the process exits right after, so nothing outlives the session.
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let chord_enabled = self.stdin_tty;
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
@@ -989,6 +1022,13 @@ impl VmCommand for Cli<'_> {
         let mut buf = [0u8; 32 * 1024];
         'pump: loop {
             while let Ok(bytes) = rx.try_recv() {
+                // H-26 detach chord: Ctrl-] as the first byte of a stdin
+                // chunk ends the session through the normal exit path
+                // (terminal restored by the `RawTerminal` drop) instead of
+                // killing the CLI. The chord byte is consumed, not forwarded.
+                if chord_enabled && detach_chord_hit(&bytes) {
+                    break 'pump;
+                }
                 if stream.write_all(&bytes).is_err() {
                     break 'pump;
                 }
@@ -1045,14 +1085,22 @@ impl VmCommand for Cli<'_> {
             if cfg!(windows) { QuoteStyle::Win32 } else { QuoteStyle::Posix },
         );
         // Oracle `verbSsh` arg vector, in order; `--` passthrough last.
+        // `UserKnownHostsFile` is double-quoted (H-29): ssh parses `-o`
+        // values with its ssh_config tokenizer, which splits on whitespace,
+        // so a state dir containing a space (macOS `Application Support`,
+        // Windows user profiles) would otherwise truncate the value at the
+        // first space. The arg rides argv (no shell), so ssh-level quoting is
+        // the only layer; embedded quotes are backslash-escaped for its
+        // parser.
         let known_hosts = self.paths.state_dir().join("known_hosts");
+        let kh_value = known_hosts.display().to_string().replace('"', "\\\"");
         let mut ssh_args: Vec<String> = vec![
             "-o".to_string(),
             format!("ProxyCommand={proxy}"),
             "-o".to_string(),
             "StrictHostKeyChecking=accept-new".to_string(),
             "-o".to_string(),
-            format!("UserKnownHostsFile={}", known_hosts.display()),
+            format!("UserKnownHostsFile=\"{kh_value}\""),
             "-i".to_string(),
             key_path.display().to_string(),
             "-o".to_string(),
@@ -1131,6 +1179,18 @@ impl VmCommand for Cli<'_> {
         } else {
             format!("{which}.log")
         };
+        // M-21: the file argument must be a PLAIN name inside `logs/` —
+        // absolute paths and anything with directory components (`..`
+        // traversal, subdirs) are rejected before the join. The log set is
+        // a flat directory of `*.log` files.
+        let mut comps = Path::new(name.as_str()).components();
+        let plain = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+            && comps.next().is_none();
+        if !plain {
+            return Err(CliError::generic(format!(
+                "invalid log name '{which}' (expected a file name inside the VM's logs dir)"
+            )));
+        }
         let file = logs_dir.join(name);
         // Oracle order: existence gate first (`log not found`), then the
         // byte-exact `drain()` (raw bytes, truncation rewinds the position).
@@ -1232,6 +1292,12 @@ impl VmCommand for Cli<'_> {
             &self.store,
         )
         .map_err(CliError::generic)?;
+        // M6-R1 / M-19: the rebuild discarded the overlay and workspace
+        // disks — the only holders of the unconfirmed guest edits the marker
+        // refers to. A fresh instance makes the recorded uncertainty moot;
+        // clearing it keeps the next `vb rm`/`vb rebuild` from being poisoned
+        // by a marker about state that no longer exists.
+        uncertain::clear(&self.vm_dir(id));
         Ok(CommandOutcome::message(format!(
             "rebuilt vm '{id}' (generation {}{})",
             meta.generation,
@@ -1368,32 +1434,79 @@ pub fn drain_log(file: &Path, pos: &mut u64, out: &mut dyn std::io::Write) -> st
     Ok(())
 }
 
+/// The `stty` runner signature injected into [`RawTerminal`] (tests inject a
+/// fake to pin the exit-status contract and the drop-time restore).
+#[cfg(unix)]
+type SttyRunner =
+    std::sync::Arc<dyn Fn(&[&str]) -> std::io::Result<std::process::Output>>;
+
 /// Raw-mode capture for `attach` (the oracle's `process.stdin.setRawMode`).
 /// No libc and no unsafe: the terminal is reconfigured through `stty`
 /// subprocesses — the saved state (`stty -g`) is applied as `raw -echo` and
 /// restored on drop. Non-unix platforms and non-TTY stdin keep cooked mode
 /// (the oracle requests raw mode only when stdin `isTTY`; the pipe stays
 /// byte-transparent either way).
+///
+/// Residuals (documented, not fixable under `unsafe_code = "forbid"` and the
+/// minimal-dependency doctrine):
+/// * win32 raw mode requires `SetConsoleMode` (Win32 FFI). The win32 console
+///   stays cooked, so typed input is echoed twice (console + guest). Closing
+///   this needs a `windows-sys` wrapper crate with the vb-qemu-proc-style
+///   lint exception — a product decision, not a CLI-local fix.
+/// * An unhandled `SIGTERM`/`SIGHUP` kills the process without running
+///   destructors, leaving the terminal raw. std exposes no signal API;
+///   handling them needs a libc/signal-hook dependency (out of the allowed
+///   set). `SIGINT` is already safe in raw mode (delivered as a byte, not a
+///   signal), and the Ctrl-] detach chord removes the main reason to
+///   kill-switch an attach: the session ends through the normal `Drop` path.
 pub struct RawTerminal {
+    #[cfg_attr(not(unix), allow(dead_code))]
     saved: Option<String>,
+    #[cfg(unix)]
+    stty: SttyRunner,
 }
 
 impl RawTerminal {
     pub fn enable(stdin_tty: bool) -> RawTerminal {
         #[cfg(unix)]
-        if stdin_tty {
-            // A failed save or apply leaves the terminal untouched (cooked),
-            // exactly the oracle's non-TTY behavior — never a half-raw tty.
-            if let Some(saved) = stty_run(&["-g"]).ok().filter(|o| o.status.success()) {
-                let saved = String::from_utf8_lossy(&saved.stdout).trim_end().to_string();
-                if !saved.is_empty() && stty_run(&["raw", "-echo"]).is_ok() {
-                    return RawTerminal { saved: Some(saved) };
-                }
-            }
-            return RawTerminal { saved: None };
+        {
+            RawTerminal::enable_with(std::sync::Arc::new(stty_run), stdin_tty)
         }
-        let _ = stdin_tty;
-        RawTerminal { saved: None }
+        #[cfg(not(unix))]
+        {
+            let _ = stdin_tty;
+            RawTerminal { saved: None }
+        }
+    }
+
+    /// Testable core of [`Self::enable`]: `run` executes one `stty`
+    /// invocation (injected so tests can pin the exit-status contract).
+    /// A failed save or apply leaves the terminal untouched (cooked),
+    /// exactly the oracle's non-TTY behavior — never a half-raw tty.
+    /// H-26: the apply must EXIT 0, not merely spawn — `is_ok()` proved
+    /// nothing about the terminal state, so a failing `raw -echo` used to
+    /// leave `saved` set while the console stayed cooked.
+    #[cfg(unix)]
+    fn enable_with(run: SttyRunner, stdin_tty: bool) -> RawTerminal {
+        if !stdin_tty {
+            return RawTerminal {
+                saved: None,
+                stty: run,
+            };
+        }
+        let saved = run(&["-g"])
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_string())
+            .filter(|s| !s.is_empty());
+        let applied = saved.is_some()
+            && run(&["raw", "-echo"])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        RawTerminal {
+            saved: if applied { saved } else { None },
+            stty: run,
+        }
     }
 }
 
@@ -1401,7 +1514,7 @@ impl Drop for RawTerminal {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(saved) = &self.saved {
-            let _ = stty_run(&[saved.as_str()]);
+            let _ = (self.stty)(&[saved.as_str()]);
         }
     }
 }
@@ -1414,6 +1527,17 @@ fn stty_run(args: &[&str]) -> std::io::Result<std::process::Output> {
         .args(args)
         .stdin(std::process::Stdio::inherit())
         .output()
+}
+
+/// Telnet-style detach chord (H-26): `Ctrl-]` (`0x1D`, the ASCII group
+/// separator) as the FIRST byte of a stdin chunk ends the attach session
+/// cleanly — the chord is consumed, never forwarded to the guest. Only
+/// active when raw mode was requested (`stdin_tty`), so piped stdin stays
+/// byte-transparent.
+const DETACH_CHORD: u8 = 0x1d;
+
+fn detach_chord_hit(chunk: &[u8]) -> bool {
+    chunk.first() == Some(&DETACH_CHORD)
 }
 
 /// `expandHome` (oracle): a leading `~` or `~/` maps to the home dir.
@@ -1430,13 +1554,24 @@ fn expand_home(path: &str) -> String {
     path.to_string()
 }
 
-/// Best-effort canonicalization for workspace-conflict comparison (paths that
-/// do not exist yet compare raw).
-fn canonical(path: &str) -> String {
-    match std::fs::canonicalize(path) {
-        Ok(p) => p.display().to_string(),
-        Err(_) => path.to_string(),
-    }
+/// The overlay's actual on-disk size for the disk-floor growth reserve
+/// (oracle `verbStart`: `imageInfo(overlay.qcow2)["actual-size"]` — any
+/// failure means 0 and the floor-only check applies). Best-effort by
+/// contract: a missing staged `qemu-img`, a missing overlay, or a failing
+/// probe never blocks a start on its own.
+fn overlay_actual_bytes(paths: &Paths<'_>, id: &str) -> u64 {
+    let Ok(qemu_img) = paths.qemu_img_path() else {
+        return 0;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return 0;
+    };
+    rt.block_on(vb_qemu_img::QemuImg::new(qemu_img).info(paths.vm_dir(id).join("overlay.qcow2")))
+        .map(|info| info.actual_size)
+        .unwrap_or(0)
 }
 
 fn create_dir_0700(path: &Path) -> Result<(), CliError> {
@@ -1493,4 +1628,99 @@ pub fn new_op() -> String {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     format!("{:x}{:x}", std::process::id(), nanos)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    fn output(raw_status: i32, stdout: &[u8]) -> std::process::Output {
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(raw_status),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<Vec<String>>>>);
+
+    impl Log {
+        fn call(&self, args: &[&str]) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| s.to_string()).collect());
+        }
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn raw_apply_failure_leaves_terminal_cooked() {
+        // H-26 regression: `stty raw -echo` merely SPAWNING is not enough —
+        // a non-zero exit must not claim raw mode (`saved` stays None) and
+        // the drop must not attempt a restore of a mode never applied.
+        let log = Log::default();
+        let log2 = log.clone();
+        let term = RawTerminal::enable_with(
+            std::sync::Arc::new(move |args| {
+                log2.call(args);
+                if args == ["-g"] {
+                    Ok(output(0, b"42:1200:5301:8a3b:3:1c:7f:15\n"))
+                } else {
+                    Ok(output(256, b"")) // exit 1: apply failed
+                }
+            }),
+            true,
+        );
+        assert!(term.saved.is_none(), "a failed apply must not claim raw mode");
+        drop(term);
+        assert_eq!(log.calls().len(), 2, "no restore may run: {:?}", log.calls());
+    }
+
+    #[test]
+    fn raw_apply_success_saves_and_drop_restores() {
+        let log = Log::default();
+        let log2 = log.clone();
+        let term = RawTerminal::enable_with(
+            std::sync::Arc::new(move |args| {
+                log2.call(args);
+                if args == ["-g"] {
+                    Ok(output(0, b"SAVED\n"))
+                } else {
+                    Ok(output(0, b""))
+                }
+            }),
+            true,
+        );
+        assert_eq!(term.saved.as_deref(), Some("SAVED"));
+        drop(term);
+        let calls = log.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], vec!["SAVED".to_string()]);
+    }
+
+    #[test]
+    fn raw_noop_without_tty() {
+        let term = RawTerminal::enable_with(
+            std::sync::Arc::new(
+                |_: &[&str]| -> std::io::Result<std::process::Output> { panic!("stty must not run") },
+            ),
+            false,
+        );
+        assert!(term.saved.is_none());
+    }
+
+    #[test]
+    fn detach_chord_only_leading_ctrl_bracket() {
+        assert!(detach_chord_hit(&[0x1d]));
+        assert!(detach_chord_hit(&[0x1d, b'l', b's']));
+        assert!(!detach_chord_hit(&[b'l', 0x1d]));
+        assert!(!detach_chord_hit(&[]));
+    }
 }

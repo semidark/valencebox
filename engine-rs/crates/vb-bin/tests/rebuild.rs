@@ -630,6 +630,17 @@ fn rebuild_refuses_uncertain_sync_without_override() {
         &["rebuild", "demo", "--yes", "--force-after-uncertain-sync"],
     );
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+
+    // M-19: the forced rebuild discarded the disks the marker referred to —
+    // the marker must be cleared, or the next destructive verb is poisoned
+    // by uncertainty about state that no longer exists.
+    assert!(
+        vb_bin::uncertain::read(&fx.vm_dir("demo")).is_none(),
+        "marker must be cleared after a successful rebuild"
+    );
+    // A second rebuild proceeds WITHOUT the override (no stale marker).
+    let out = run_with(&fx.env(), &NoopSpawn, &["rebuild", "demo", "--yes"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
 }
 
 // ---- --force on a live VM: the stop-first path ----
