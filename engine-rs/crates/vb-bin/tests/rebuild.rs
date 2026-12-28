@@ -21,6 +21,7 @@ use vb_bin::mux_transport::MuxConnector;
 use vb_bin::{run, RunOutput};
 use vb_client::spawn::{Spawn, SpawnRequest, SpawnedWorker};
 use vb_model::json::{parse, Value};
+use vb_paths::Platform;
 
 /// Synthetic base trio, versioned: swapping `root.qcow2` bytes between the
 /// two versions changes the content hash, simulating a shipped base upgrade.
@@ -181,11 +182,23 @@ impl Fix {
         std::fs::write(dir.join("worker.pid"), "stale").unwrap();
     }
 
-    /// Install the fake qemu-img at the staged path
-    /// (`<resources>/qemu/linux/qemu-img` — the only location the CLI will
-    /// resolve).
+    /// Install the fake qemu-img at the staged path the CLI resolves
+    /// (`<resources>/qemu/<platform>/qemu-img`, vb-paths `Platform`
+    /// `qemu_dir_name`: `linux`/`darwin` — the `win32` name is unreachable
+    /// here because this suite is `#![cfg(unix)]`). Hard-coding `linux`
+    /// made the suite fail on macOS, where the CLI resolves the `darwin`
+    /// tree ("qemu-img not found at …/resources/qemu/darwin/qemu-img",
+    /// hosted CI).
     fn install_fake_qemu_img(&self) {
-        let dir = self.root.join("resources/qemu/linux");
+        let platform = if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else {
+            Platform::Linux
+        };
+        let dir = self
+            .root
+            .join("resources/qemu/")
+            .join(platform.qemu_dir_name());
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("qemu-img");
         std::fs::write(&bin, FAKE_QEMU_IMG_SH).unwrap();

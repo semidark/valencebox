@@ -16,6 +16,8 @@
 //!   scratch is gone, `preserved`/`logs_captured_before_cleanup` true
 //! - malformed manifest → hard rejection (parser unit tests + binary exit 3)
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
