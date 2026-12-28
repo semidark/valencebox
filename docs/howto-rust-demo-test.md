@@ -86,7 +86,8 @@ roots) and prints how to get `vb` on PATH. Two ways:
 
 `setup.sh` is idempotent — rerun it after pulling to refresh binaries and
 staged artifacts ("update"). `--fast` skips builds when everything is current.
-PowerShell (Windows): `. scripts/setup-shell.ps1`.
+PowerShell (Windows): `pwsh scripts\setup.ps1` for the full native flow
+(NOT Git Bash/WSL); `. scripts\setup-shell.ps1` for session-only wiring.
 
 The old manual alias approach is obsolete — the launcher resolves its own
 paths and respects `VALENCEBOX_*` env overrides if you set them.

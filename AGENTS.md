@@ -129,6 +129,9 @@ is the frozen TS oracle — never build or run it (doctrine:
 bash scripts/setup.sh --install     # build QEMU + guest images + release
                                     # binaries, then symlink ~/.local/bin/vb
                                     # (asks before long builds; --yes to auto-accept)
+# Windows (PowerShell 7, native flow — NOT Git Bash/WSL):
+pwsh scripts/setup.ps1 -Install     # same phases; -Yes/-Fast/-Help mirror
+                                    # setup.sh's --yes/--fast/--help
 # manual equivalent (when you want the pieces separately):
 bash scripts/build-qemu.sh          # QEMU for this platform → stage/resources/qemu/<platform>/
                                     # (mandatory; Windows: pwsh scripts/build-qemu.ps1)

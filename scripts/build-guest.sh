@@ -56,9 +56,26 @@ esac
 
 GUEST_ARCH_LABEL=$(echo "$ARCH" | sed 's/amd64/x86-64/')
 
-# Register QEMU user-mode emulators for cross-arch Docker builds (e.g., arm64 on
-# x86-64 host). Idempotent — safe to run every build.
-if [ "$ARCH" != "amd64" ]; then
+# Host architecture + cross flag (M-33): only a host whose arch differs from
+# the target needs emulation. The old code keyed binfmt off the TARGET
+# ("$ARCH" != amd64), which ran a privileged binfmt container on native Apple
+# Silicon for nothing — and SKIPPED it for an arm64 host building an amd64
+# target, which then died with exec format errors inside the build.
+HOST_ARCH=$(uname -m)
+case "$HOST_ARCH" in
+  x86_64) HOST_ARCH="amd64" ;;
+  aarch64|arm64) HOST_ARCH="arm64" ;;
+  *) echo "unsupported host arch: $HOST_ARCH"; exit 1 ;;
+esac
+
+CROSS=0
+if [ "$HOST_ARCH" != "$ARCH" ]; then
+  CROSS=1
+fi
+
+# Register QEMU user-mode emulators for cross-arch Docker builds (e.g., arm64
+# on x86-64 host). Idempotent — safe to run every build; skipped for native.
+if [ "$CROSS" = 1 ]; then
   docker run --privileged --rm tonistiigi/binfmt --install "$ARCH" 2>/dev/null || true
 fi
 
@@ -72,24 +89,32 @@ MIN_ROOT_MB="${MIN_ROOT_MB:-25600}"
 WSZ="${WORKSPACE_MB:-10240}"
 
 echo "==> building guest docker image ($GUEST_ARCH_LABEL Ubuntu, linux-image-virtual)"
-if [ "$ARCH" = "arm64" ]; then
+# One tag variable shared by build + create (M-33): the old code duplicated
+# the tag logic in two places and only used buildx for the arm64 branch.
+GUEST_TAG="sandbox-guest"
+if [ "$CROSS" = 1 ]; then
+  # Cross build: buildx with --load so the emulated image lands in the local
+  # image store, under an arch-suffixed tag that cannot clobber the native
+  # `sandbox-guest` tag on this host (both arches may be built on one Mac).
+  GUEST_TAG="sandbox-guest-$ARCH"
   docker buildx build \
     --platform="$PLATFORM_FLAG" \
-    -t sandbox-guest-"$ARCH" \
+    -t "$GUEST_TAG" \
     -f guest/Dockerfile \
     --load \
     guest
 else
+  # Native build: plain docker build — no emulation, no buildx needed.
   docker build \
     --platform="$PLATFORM_FLAG" \
-    -t sandbox-guest \
+    -t "$GUEST_TAG" \
     -f guest/Dockerfile guest
 fi
 
 echo "==> exporting rootfs"
 docker rm -f sandbox-export-"$ARCH" >/dev/null 2>&1 || true
 docker create --platform="$PLATFORM_FLAG" --name sandbox-export-"$ARCH" \
-  $( [ "$ARCH" = "arm64" ] && echo "sandbox-guest-arm64" || echo "sandbox-guest" ) \
+  "$GUEST_TAG" \
   >/dev/null
 docker export sandbox-export-"$ARCH" -o stage/images/rootfs"$SUFFIX".tar
 docker rm sandbox-export-"$ARCH" >/dev/null
@@ -151,8 +176,14 @@ docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
     # Extract kernel + initramfs for direct kernel boot
     KREL=$(ls /stage/lib/modules | head -1)
     [ -n "$KREL" ] || { echo "ERROR: no kernel modules found in exported rootfs" >&2; exit 1; }
-    install -m 0644 "/stage/boot/vmlinuz-$KREL" "/images/vmlinuz${SUFFIX}.bin"
-    install -m 0644 "/stage/boot/initrd.img-$KREL" "/images/initramfs${SUFFIX}.bin"
+    # M-33: write to .tmp and rename last — same discipline as the qcow2
+    # outputs below. The old in-place `install` overwrote the previous good
+    # vmlinuz/initramfs BEFORE mkfs/qemu-img ran, so any later failure in the
+    # pipeline left the image set half-new (new kernel, old rootfs).
+    install -m 0644 "/stage/boot/vmlinuz-$KREL" "/images/vmlinuz${SUFFIX}.bin.tmp"
+    mv -f "/images/vmlinuz${SUFFIX}.bin.tmp" "/images/vmlinuz${SUFFIX}.bin"
+    install -m 0644 "/stage/boot/initrd.img-$KREL" "/images/initramfs${SUFFIX}.bin.tmp"
+    mv -f "/images/initramfs${SUFFIX}.bin.tmp" "/images/initramfs${SUFFIX}.bin"
     rm -rf /stage/boot/*
 
     # Root image size: rootfs size + 25% slack, floor MIN_ROOT_MB.
