@@ -127,6 +127,7 @@ fn mem_and_disk_stores_render_identical_propfind_bodies() {
     let mem_entries = propfind_entries(mem_store());
 
     let disk_xml = render_propfind(&disk_entries, Some(DAVFS2_BODY)).expect("render disk");
+    #[cfg(unix)]
     let mem_xml = render_propfind(&mem_entries, Some(DAVFS2_BODY)).expect("render mem");
 
     #[cfg(unix)]
