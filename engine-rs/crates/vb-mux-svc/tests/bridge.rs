@@ -8,7 +8,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -641,4 +641,59 @@ async fn host_open_without_live_pump_is_not_connected() {
     let bridge = MuxBridge::builder().build();
     let err = bridge.open("shutdown").await.expect_err("no pump");
     assert!(matches!(err, vb_mux_svc::Error::NotConnected), "got {err}");
+}
+
+// -- pre-merge remediation regressions (P13: C-06 consumer / H-15) ----------
+
+/// C-06 consumer half: the host handler half-closes (FIN) first, then the
+/// guest answers with DATA+FIN in one batch. The pump's own drain releases
+/// the stream (both FINs, buffer finally empty), so the registry is already
+/// gone when the terminal marker is decided — the old fallback read that as
+/// a RESET. The handler must see the full short response and a clean EOF.
+#[tokio::test]
+async fn clean_fin_after_data_yields_eof_not_reset() {
+    let outcome: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&outcome);
+    let bridge = MuxBridge::builder()
+        .fwd(22, move |mut stream: MuxStream| {
+            let out = Arc::clone(&out);
+            Box::pin(async move {
+                // Graceful half-close toward the guest first (the pump
+                // sends FIN), then read the short response to EOF.
+                let _ = stream.shutdown().await;
+                let mut buf = Vec::new();
+                let status = match stream.read_to_end(&mut buf).await {
+                    Ok(n) => format!("eof:{n}:{}", String::from_utf8_lossy(&buf)),
+                    Err(e) => format!("err:{}", e.kind()),
+                };
+                *out.lock().unwrap() = Some(status);
+            })
+        })
+        .build();
+    let path = temp_sock_path();
+    let listener = UnixListener::bind(&path).expect("bind");
+    let serve = async {
+        let (io, _) = listener.accept().await.expect("accept");
+        bridge.serve(MuxChannel::new(Role::Host), io).await.expect("serve");
+    };
+    let drive = async {
+        let mut g = Guest::connect(&path).await;
+        let id = g.open("fwd:22").await;
+        g.expect_open_ok(id).await;
+        g.expect_fin(id).await; // the handler's half-close reaches the guest
+        // DATA + FIN in a single write: the C-06 batch shape. The release
+        // is deferred until the pump drains the final bytes.
+        let mut batch = Vec::new();
+        batch.extend_from_slice(
+            &Frame::new(FrameType::Data.value(), id, b"short-resp".to_vec()).to_bytes(),
+        );
+        batch.extend_from_slice(&Frame::control(FrameType::Fin.value(), id).to_bytes());
+        g.io.write_all(&batch).await.expect("batch write");
+        wait_until(|| outcome.lock().unwrap().is_some()).await;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(serve, drive); })
+        .await
+        .expect("test timeout");
+    let got = outcome.lock().unwrap().clone().unwrap();
+    assert_eq!(got, "eof:10:short-resp", "clean close must read as EOF, not reset");
 }

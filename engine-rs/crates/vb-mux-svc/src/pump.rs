@@ -61,6 +61,9 @@ struct StreamState {
     /// Outbound bytes waiting for mux send credit.
     pending: Vec<u8>,
     fin_sent: bool,
+    /// A RESET was observed or issued for this stream (latched: the registry
+    /// forgets the stream the moment it releases, clean or not — C-06).
+    reset: bool,
     terminal_sent: bool,
 }
 
@@ -195,6 +198,7 @@ fn route_incoming(
             out: Arc::clone(&out),
             pending: Vec::new(),
             fin_sent: false,
+            reset: false,
             terminal_sent: false,
         },
     );
@@ -282,6 +286,7 @@ fn open_host_stream(
             out: Arc::clone(&out),
             pending: Vec::new(),
             fin_sent: false,
+            reset: false,
             terminal_sent: false,
         },
     );
@@ -368,8 +373,22 @@ fn flush_streams(channel: &mut MuxChannel, streams: &mut HashMap<u32, StreamStat
                 }
             }
             if !st.terminal_sent {
+                // Latch reset state while the stream is still in the
+                // registry: a clean release (C-06) removes it the moment
+                // the drain above delivers the final bytes, and a peer
+                // RESET removes it between flushes — afterwards the
+                // registry can no longer answer "was this a reset?".
+                if let Some(s) = channel.registry().get(id) {
+                    st.reset |= s.is_reset();
+                }
                 let (fin, reset, drained) = channel.registry().get(id).map_or(
-                    (true, true, true),
+                    // Gone from the registry. A clean release requires both
+                    // FINs and a fully drained buffer, and the pump only
+                    // ever sends a graceful FIN, so a vanished stream the
+                    // pump had half-closed is a clean close (Eof); one that
+                    // vanished without the pump's FIN was reset (peer
+                    // RESET, credit-cap teardown).
+                    (st.fin_sent, st.reset || !st.fin_sent, true),
                     |s| (s.fin_received(), s.is_reset(), s.buffered() == 0),
                 );
                 let terminal = match (reset, fin && drained) {
@@ -406,6 +425,7 @@ fn flush_streams(channel: &mut MuxChannel, streams: &mut HashMap<u32, StreamStat
                 // resulting StreamDone event removes the state below.
                 channel.stream_reset(id);
                 st.fin_sent = true;
+                st.reset = true;
             }
         }
     }
