@@ -16,7 +16,9 @@
 //!   ([`service::EgressProxyService`]); wall-clock behavior (rate-limit
 //!   windows, the transparent peek deadline) is driven by injected
 //!   [`service::EgressProxyService::tick`] and the injected
-//!   [`ratelimit::RateLimiter`].
+//!   [`ratelimit::RateLimiter`]. `tick` is clock-only: peek-expired sessions
+//!   surface as per-session [`session::Action::Dial`]s the driver performs
+//!   and attributes by session id (H-01).
 //!
 //! The machine mirrors the TS check/decision ordering exactly:
 //!
@@ -27,10 +29,13 @@
 //! 4. upstream route selection ([`vb_egress::no_proxy::route_for`]: direct vs.
 //!    via-proxy, honoring the always-loopback no_proxy set),
 //! 5. dial (injected `Connect`), then tunnel relay / HTTP forward / MITM
-//!    handoff.
+//!    handoff — with the same policy gate re-applied to decrypted MITM
+//!    requests (`submit_mitm_request`, C-01).
 //!
 //! Teardown/join mirrors the TS pipes: one side closing or erroring destroys
-//! the peer; a session is `Closed` only once both sides are gone.
+//! the peer; a session is `Closed` only once both sides are gone. Terminal
+//! transitions (`Denied`/`Failed`) release the admission slot and drop the
+//! session immediately (C-05); closed sessions are never retained (H-09).
 #![forbid(unsafe_code)]
 
 pub mod classify;

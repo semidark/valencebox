@@ -763,3 +763,174 @@ async fn mitm_refuses_malformed_chunked_request_body() {
     }
     server.shutdown();
 }
+
+// ---- C-01: spoofed Host header + Denied-route contract (driver half) -------
+
+/// C-01 regression over the real network: the guest spoofs its `Host:`
+/// header on a decrypted MITM request. The proxy must route to the
+/// INTERCEPTED CONNECT target (never the spoofed host) and re-emit the
+/// intercepted host upstream — the sniffed request must not redirect the
+/// dial, the SNI verify, or the secret-rewrite key to an unapproved target.
+#[tokio::test(flavor = "multi_thread")]
+async fn mitm_spoofed_host_header_routes_to_intercepted_target() {
+    let dir = scratch("spoof");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let (ca_key, _, ca_pem) = test_ca();
+    let ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    let up = spawn_tls_origin(&ca_key);
+    let ca_dir = dir.join("mitm-ca");
+    let server = ProxyServer::start(mitm_cfg(&ca_dir, &ca_file, vec!["127.0.0.1".to_string()])).unwrap();
+
+    let mut tls = connect_and_tls(&server, &up).await;
+    tls.write_all(b"GET /v1/chat HTTP/1.1\r\nhost: evil.example\r\n\r\n")
+        .await
+        .unwrap();
+    let rhead = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("response head timeout");
+    assert!(rhead.starts_with("HTTP/1.1 200 OK"), "got: {rhead}");
+    let mut rbody = vec![0u8; 5];
+    tls.read_exact(&mut rbody).await;
+    assert_eq!(&rbody, b"hello");
+    tls.shutdown().await.ok();
+
+    let (up_head, _up_body) = up.first_request();
+    assert!(
+        up_head
+            .to_ascii_lowercase()
+            .contains(&format!("host: 127.0.0.1:{}", up.port)),
+        "upstream must see the INTERCEPTED host, got: {up_head}"
+    );
+    assert!(
+        !up_head.to_ascii_lowercase().contains("evil.example"),
+        "spoofed Host must be stripped and never reach upstream: {up_head}"
+    );
+    assert!(
+        up_head.contains("GET /v1/chat HTTP/1.1"),
+        "request must be routed/forwarded verbatim otherwise: {up_head}"
+    );
+    server.shutdown();
+}
+
+/// C-01 Denied-route contract pinned from the DRIVER crate: admission lets
+/// the intercepted target through, but the decrypted request's route
+/// re-applies host/port policy — a blocked target surfaces as
+/// `MitmRoute::Denied` carrying exactly the message the driver's 403 body
+/// (`mitm_abort(…, 403, "Forbidden", "Egress denied: {message}\n")`) embeds.
+#[test]
+fn mitm_denied_contract_deny_message_feeds_driver_403() {
+    use vb_egress::decision::ProxyRequest;
+    use vb_proxy::{
+        Acceptance, Action, CloseCause, Connect, DialStatus, DialTarget, DuplexStream,
+        EgressProxyService, ForwardSpec, LeafHandle, LeafStatus, MitmLeafProvider, MitmRoute,
+        RateLimiter, ServiceConfig, SubmitOutcome, Transport,
+    };
+
+    /// Machine-side client stream stub: the machine only writes 200/403
+    /// bodies and tears the peer down in this flow.
+    #[derive(Clone, Default)]
+    struct FakeStream;
+    impl DuplexStream for FakeStream {
+        fn write(&mut self, _bytes: &[u8]) {}
+        fn end(&mut self) {}
+        fn destroy(&mut self) {}
+    }
+
+    #[derive(Default)]
+    struct NoDial;
+    impl Connect for NoDial {
+        fn dial(&mut self, _target: &DialTarget) -> DialStatus {
+            panic!("this flow never dials through the connect actor")
+        }
+    }
+
+    #[derive(Default)]
+    struct PendingLeaf;
+    impl MitmLeafProvider for PendingLeaf {
+        fn leaf(&mut self, _host: &str, _port: u16) -> LeafStatus {
+            LeafStatus::Pending
+        }
+    }
+
+    #[derive(Default)]
+    struct AlwaysAllow;
+    impl RateLimiter for AlwaysAllow {
+        fn allow(&mut self, _client_key: &str, _now_ms: u64) -> bool {
+            true
+        }
+    }
+
+    let service = ServiceConfig {
+        policy: EgressPolicyConfig {
+            policy: EgressPolicy::Allowlist,
+            allow_hosts: vec!["127.0.0.1".to_string()],
+            deny_hosts: vec![],
+            allow_ports: vec![443],
+            allow_all: false,
+            auth_token: String::new(),
+        },
+        secrets: vec![secret("K", "127.0.0.1")],
+        enable_mitm: true,
+        max_connections: 4,
+        upstream: None,
+        no_proxy_entries: vec![],
+        connect: Box::new(NoDial),
+        leaf: Box::new(PendingLeaf),
+        limiter: Box::new(AlwaysAllow),
+    };
+    let mut svc = EgressProxyService::new(service).expect("service");
+    let stream = FakeStream;
+    let id = match svc.accept(Transport::Explicit, "peer".into(), Box::new(stream.clone())) {
+        Acceptance::Admitted(id) => id,
+        _ => panic!("connection must be admitted"),
+    };
+    // CONNECT to the intercepted secret host → MITM preparing → TLS up.
+    let out = svc.submit_request(
+        id,
+        &ProxyRequest::Connect { host: "127.0.0.1".into(), port: 443 },
+        None,
+    );
+    assert!(matches!(out, SubmitOutcome::Allowed { action: Action::None }), "got: {out:?}");
+    svc.leaf_outcome(id, Ok(LeafHandle { host: "127.0.0.1".into(), port: 443 }));
+
+    // Blocked route host (the spoof case): Denied with the driver's message.
+    let spoofed = ForwardSpec { host: "evil.example".into(), port: 443, label: "GET /".into() };
+    match svc.submit_mitm_request(id, &spoofed) {
+        MitmRoute::Denied(reason) => {
+            assert_eq!(reason.message(), "host 'evil.example' is not allowed");
+            assert_eq!(
+                format!("Egress denied: {}\n", reason.message()),
+                "Egress denied: host 'evil.example' is not allowed\n"
+            );
+        }
+        other => panic!("spoofed route must be Denied, got: {other:?}"),
+    }
+
+    // Blocked route port: denied even for the intercepted (allowed) host.
+    match svc.submit_mitm_request(
+        id,
+        &ForwardSpec { host: "127.0.0.1".into(), port: 9999, label: "GET /".into() },
+    ) {
+        MitmRoute::Denied(reason) => {
+            assert_eq!(reason.message(), "port 9999 is not allowed");
+        }
+        other => panic!("blocked port must be Denied, got: {other:?}"),
+    }
+
+    // The intercepted host + port still routes through the same decision.
+    let ok = ForwardSpec { host: "127.0.0.1".into(), port: 443, label: "GET /".into() };
+    assert_eq!(
+        svc.submit_mitm_request(id, &ok),
+        MitmRoute::Allowed {
+            target: DialTarget::Direct { host: "127.0.0.1".into(), port: 443 }
+        }
+    );
+
+    // Denials do not release the slot while the TLS stream is connected;
+    // joining does (the driver closes the stream on its 403 abort).
+    assert_eq!(svc.stats().active_connections, 1);
+    svc.client_closed(id, CloseCause::End);
+    svc.upstream_closed(id, CloseCause::End);
+    assert!(svc.is_drained());
+}

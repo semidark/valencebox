@@ -288,7 +288,7 @@ fn connect_lifecycle_pending_dial_to_tunnel_to_join() {
     let view = h.svc.session_view(id).unwrap();
     assert_eq!(view.phase, SessionPhase::Closing);
     h.svc.upstream_closed(id, CloseCause::Destroy);
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Closed);
+    assert!(h.svc.session_view(id).is_none(), "closed sessions are dropped from the inventory");
     assert_eq!(h.svc.stats().active_connections, 0);
     assert!(h.svc.is_drained());
 }
@@ -319,7 +319,10 @@ fn dial_failure_502_explicit_destroy_transparent() {
     };
     let out = h.svc.submit_request(id, &connect_req("example.com", 443), None);
     assert!(matches!(out, SubmitOutcome::Allowed { action: Action::None }));
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Failed);
+    // Dial failure is terminal: the slot is released and the session dropped
+    // without waiting for any driver close report (C-05).
+    assert!(h.svc.session_view(id).is_none());
+    assert_eq!(h.svc.stats().active_connections, 0);
     assert!(client.contains("HTTP/1.1 502 Bad Gateway"));
     assert!(client.ended());
 
@@ -333,7 +336,8 @@ fn dial_failure_502_explicit_destroy_transparent() {
     };
     h2.svc.submit_transparent(id2, "example.com".to_string(), 443);
     h2.svc.push_client_bytes(id2, b"\x00raw");
-    assert_eq!(h2.svc.session_view(id2).unwrap().phase, SessionPhase::Failed);
+    assert!(h2.svc.session_view(id2).is_none(), "transparent dial failure drops the session");
+    assert_eq!(h2.svc.stats().active_connections, 0);
     assert!(c.destroyed());
     assert!(c.writes().is_empty());
 }
@@ -356,7 +360,8 @@ fn late_dial_outcome_after_stop_is_destroyed() {
     assert!(matches!(action, Action::None));
     assert!(late.destroyed(), "late dial stream must be destroyed");
     assert!(!client.contains("200"));
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Closed);
+    assert!(h.svc.session_view(id).is_none(), "the joined session is gone");
+    assert_eq!(h.svc.stats().active_connections, 0);
 }
 
 // ---- Auth failures -----------------------------------------------------
@@ -378,7 +383,10 @@ fn missing_wrong_auth_writes_407_and_denies() {
     assert!(matches!(out, SubmitOutcome::Denied { reason: DenyReason::AuthRequired }));
     assert!(c.contains("HTTP/1.1 407 Proxy Authentication Required"));
     assert!(c.contains("Proxy-Authenticate: Basic realm=\"valencebox\""));
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Denied);
+    // Denials are terminal: slot released and session dropped at once — the
+    // driver's later close report is an idempotent no-op (C-05).
+    assert!(h.svc.session_view(id).is_none());
+    assert_eq!(h.svc.stats().active_connections, 0);
     assert_eq!(h.connect.borrow().dials.len(), 0, "no dial on denied auth");
     h.svc.client_closed(id, CloseCause::End);
     assert_eq!(h.svc.stats().active_connections, 0);
@@ -431,7 +439,8 @@ fn rate_limit_checked_after_auth_before_policy() {
     let out = h.svc.submit_request(id, &connect_req("example.com", 443), Some(&basic_auth("sekret")));
     assert!(matches!(out, SubmitOutcome::RateLimited));
     assert!(c.contains("HTTP/1.1 429 Too Many Requests"));
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Denied);
+    assert!(h.svc.session_view(id).is_none(), "rate-limit denials drop the session immediately");
+    assert_eq!(h.svc.stats().active_connections, 0);
     assert_eq!(h.connect.borrow().dials.len(), 0);
 }
 
@@ -554,7 +563,8 @@ fn transparent_rate_host_port_denials() {
     let out = h.svc.submit_transparent(id, "example.com".to_string(), 443);
     assert!(matches!(out, SubmitOutcome::RateLimited));
     assert!(c.destroyed());
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Denied);
+    assert!(h.svc.session_view(id).is_none(), "rate-limited transparent session is dropped");
+    assert_eq!(h.svc.stats().active_connections, 0);
 
     // Host blocked → destroy (no HTTP in transparent mode) + deny recorded.
     let mut h2 = harness(
@@ -580,7 +590,8 @@ fn transparent_rate_host_port_denials() {
     let out = h2.svc.submit_transparent(id, "evil.example".to_string(), 443);
     assert!(matches!(&out, SubmitOutcome::Denied { reason: DenyReason::HostBlocked(h) } if h == "evil.example"));
     assert!(c.destroyed());
-    assert_eq!(h2.svc.session_view(id).unwrap().phase, SessionPhase::Denied);
+    assert!(h2.svc.session_view(id).is_none());
+    assert_eq!(h2.svc.stats().active_connections, 0);
 
     // Port blocked.
     let mut h3 = harness(
@@ -606,6 +617,8 @@ fn transparent_rate_host_port_denials() {
     let out = h3.svc.submit_transparent(id, "example.com".to_string(), 8080);
     assert!(matches!(out, SubmitOutcome::Denied { reason: DenyReason::PortBlocked(8080) }));
     assert!(c.destroyed());
+    assert!(h3.svc.session_view(id).is_none());
+    assert_eq!(h3.svc.stats().active_connections, 0);
 }
 
 #[test]
@@ -635,9 +648,8 @@ fn transparent_peek_dispatch_plain_http_forwards() {
 }
 
 #[test]
-fn transparent_peek_deadline_tunnels_raw() {
+fn transparent_peek_deadline_returns_dial_action_without_dialing() {
     let mut h = harness(basic_policy(), vec![], false, 4, None, vec![]);
-    h.connect.borrow_mut().results.push_back(DialStatus::Connected(Box::new(FakeDuplex::new())));
     h.svc.tick(1000);
     let c = FakeDuplex::new();
     let id = match h.svc.accept(Transport::Transparent, "10.0.0.1".to_string(), Box::new(c.clone())) {
@@ -651,14 +663,32 @@ fn transparent_peek_deadline_tunnels_raw() {
     h.svc.tick(1149);
     assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Peeking);
 
-    // At/after the 150 ms deadline a raw tunnel is dialed.
+    // At/after the 150 ms deadline the machine surfaces a per-session dial
+    // action and advances the session to `Authorized` — it never dials
+    // itself, and the session's own transport cannot be handed to another.
     let actions = h.svc.tick(1150);
-    assert!(actions.is_empty(), "raw-tunnel dials are machine-internal");
+    assert_eq!(actions.len(), 1, "one due session → one dial action");
+    match &actions[0] {
+        Action::Dial { id: dial_id, target } => {
+            assert_eq!(*dial_id, id);
+            assert_eq!(*target, DialTarget::Direct { host: "example.com".to_string(), port: 22 });
+        }
+        other => panic!("expected Action::Dial, got {other:?}"),
+    }
+    assert!(h.connect.borrow().dials.is_empty(), "tick must not dial through the connect actor");
     let view = h.svc.session_view(id).unwrap();
-    assert_eq!(view.phase, SessionPhase::Tunneling);
-    let dials = h.connect.borrow().dials.clone();
-    assert_eq!(dials, vec![DialTarget::Direct { host: "example.com".to_string(), port: 22 }]);
+    assert_eq!(view.phase, SessionPhase::Authorized);
+    assert_eq!(view.dial_target, Some(DialTarget::Direct { host: "example.com".to_string(), port: 22 }));
+
+    // The driver performs the dial and reports the outcome per id.
+    let upstream = FakeDuplex::new();
+    h.svc.dial_outcome(id, Ok(Box::new(upstream.clone())));
+    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Tunneling);
     assert!(!c.contains("200"), "transparent tunnels have no CONNECT handshake");
+
+    // A second, later tick must not re-emit or re-dial (deadline consumed).
+    assert!(h.svc.tick(5000).is_empty());
+    assert_eq!(h.connect.borrow().dials.len(), 0);
 }
 
 #[test]
@@ -716,7 +746,8 @@ fn explicit_connect_secret_host_writes_200_after_leaf_and_502_without() {
     };
     let out = h.svc.submit_request(id, &connect_req("vault.internal", 443), None);
     assert!(matches!(out, SubmitOutcome::Allowed { action: Action::None }));
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Failed);
+    assert!(h.svc.session_view(id).is_none(), "leaf failure is terminal (502)");
+    assert_eq!(h.svc.stats().active_connections, 0);
     assert!(c.contains("HTTP/1.1 502 Bad Gateway"));
 
     // Leaf ready → 200 written, then MitmConnect handoff.
@@ -771,6 +802,7 @@ fn mitm_decrypted_request_route_and_rewrite_gate() {
             assert_eq!(target, DialTarget::Direct { host: "vault.internal".to_string(), port: 443 });
         }
         MitmRoute::Ignored => panic!("session is TlsEstablished; must route"),
+        MitmRoute::Denied(reason) => panic!("policy is None; must route, got {reason:?}"),
     }
 
     // Authorized host: placeholder rewritten to the real value.
@@ -907,12 +939,12 @@ fn upstream_close_destroys_client_and_joins() {
     assert!(client.destroyed(), "upstream error destroys the client");
     assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Closing);
     h.svc.client_closed(id, CloseCause::Destroy);
-    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Closed);
+    assert!(h.svc.session_view(id).is_none(), "joined sessions are dropped from the inventory");
     assert!(h.svc.is_drained());
 }
 
 #[test]
-fn denied_session_releases_admission_on_client_close() {
+fn denied_session_releases_admission_immediately() {
     let mut policy = basic_policy();
     policy.auth_token = "t".to_string();
     let mut h = harness(policy, vec![], false, 1, None, vec![]);
@@ -922,9 +954,12 @@ fn denied_session_releases_admission_on_client_close() {
         _ => panic!(),
     };
     h.svc.submit_request(id, &connect_req("example.com", 443), None);
-    assert_eq!(h.svc.stats().active_connections, 1);
-    h.svc.client_closed(id, CloseCause::End);
+    // The denial itself frees the slot — no driver close report involved (C-05).
     assert_eq!(h.svc.stats().active_connections, 0);
+    assert!(h.svc.session_view(id).is_none());
+    // A fresh admission works again (max was 1).
+    let c2 = FakeDuplex::new();
+    assert!(matches!(h.svc.accept(Transport::Explicit, "p2".to_string(), Box::new(c2)), Acceptance::Admitted(_)));
 }
 
 // ---- Stop / force stop ------------------------------------------------
@@ -1004,6 +1039,233 @@ fn submit_on_stale_or_unknown_session_is_ignored() {
     assert!(matches!(h.svc.submit_request(id, &connect_req("a.example", 443), None), SubmitOutcome::Allowed { .. }));
     let again = h.svc.submit_request(id, &connect_req("b.example", 443), None);
     assert!(matches!(again, SubmitOutcome::Ignored));
+}
+
+// ---- Terminal-state regressions (C-05, H-09) ----------------------------
+
+#[test]
+fn failed_and_denied_release_admission_without_close_reports() {
+    let mut policy = basic_policy();
+    policy.allow_ports = vec![80, 443];
+    let mut h = harness(policy, vec![], false, 1, None, vec![]);
+
+    // (1) A denial frees the only slot immediately — before any driver close
+    // report (the C-05 leak: the driver's dial-failure path only reports
+    // `dial_outcome(Err)` and returns).
+    let id1 = accept_explicit(&mut h.svc, "a");
+    assert!(matches!(
+        h.svc.submit_request(id1, &connect_req("blocked.example", 9999), None),
+        SubmitOutcome::Denied { reason: DenyReason::PortBlocked(9999) }
+    ));
+    assert_eq!(h.svc.stats().active_connections, 0, "denial releases the slot at once");
+    assert!(h.svc.session_view(id1).is_none());
+
+    // (2) A fresh admission succeeds at max == 1 …
+    let id2 = accept_explicit(&mut h.svc, "b");
+    assert_eq!(h.svc.stats().active_connections, 1);
+    // … and a dial failure also releases the slot immediately.
+    h.connect.borrow_mut().results.push_back(DialStatus::Failed("ECONNREFUSED".to_string()));
+    assert!(matches!(h.svc.submit_request(id2, &connect_req("down.example", 443), None), SubmitOutcome::Allowed { .. }));
+    assert_eq!(h.svc.stats().active_connections, 0, "dial failure releases the slot at once");
+    assert!(h.svc.session_view(id2).is_none());
+
+    // (3) The next admission succeeds again — nothing leaked.
+    let id3 = accept_explicit(&mut h.svc, "c");
+    assert_eq!(h.svc.stats().active_connections, 1);
+    let _ = id3;
+}
+
+#[test]
+fn sessions_map_empty_after_terminal_transitions() {
+    let policy = EgressPolicyConfig {
+        policy: EgressPolicy::Denylist,
+        allow_hosts: vec![],
+        deny_hosts: vec!["evil.example".to_string()],
+        allow_ports: vec![80, 443],
+        allow_all: false,
+        auth_token: String::new(),
+    };
+    let mut h = harness(policy, vec![], false, 8, None, vec![]);
+
+    // Denied (host policy) → dropped immediately.
+    let d1 = accept_explicit(&mut h.svc, "d1");
+    h.svc.submit_request(d1, &connect_req("evil.example", 80), None);
+    // Failed (dial) → dropped immediately.
+    h.connect.borrow_mut().results.push_back(DialStatus::Failed("reset".to_string()));
+    let f1 = accept_explicit(&mut h.svc, "f1");
+    h.svc.submit_request(f1, &connect_req("ok.example", 80), None);
+    // Closed (tunnel join) → dropped on the both-sides close (H-09).
+    h.connect.borrow_mut().results.push_back(DialStatus::Pending);
+    let t1 = accept_explicit(&mut h.svc, "t1");
+    h.svc.submit_request(t1, &connect_req("ok.example", 80), None);
+    let up = FakeDuplex::new();
+    h.svc.dial_outcome(t1, Ok(Box::new(up)));
+    h.svc.client_closed(t1, CloseCause::End);
+    h.svc.upstream_closed(t1, CloseCause::End);
+
+    let inventory = h.svc.stats().sessions;
+    let phases: Vec<(u64, SessionPhase)> = inventory.iter().map(|v| (v.id, v.phase)).collect();
+    assert!(inventory.is_empty(), "no terminal residue in the session inventory; leftovers: {phases:?}");
+    assert!(h.svc.session_view(d1).is_none());
+    assert!(h.svc.session_view(f1).is_none());
+    assert!(h.svc.session_view(t1).is_none());
+    assert!(h.svc.is_drained());
+    assert_eq!(h.svc.stats().active_connections, 0);
+}
+
+#[test]
+fn admission_boundary_admits_exactly_max_and_rejects_max_plus_one() {
+    let mut h = harness(basic_policy(), vec![], false, 2, None, vec![]);
+    let id1 = accept_explicit(&mut h.svc, "a");
+    let id2 = accept_explicit(&mut h.svc, "b");
+    assert_eq!(h.svc.stats().active_connections, 2);
+
+    // The (max+1)-th connection is rejected with 503: the oracle rejects
+    // when the post-increment count is `> maxConnections` (egress-proxy.ts
+    // line 759); the pre-increment form is `>=`.
+    let c3 = FakeDuplex::new();
+    let acc = h.svc.accept(Transport::Explicit, "c".to_string(), Box::new(c3.clone()));
+    assert_eq!(acc, Acceptance::RejectedConnectionLimit);
+    assert!(c3.contains("HTTP/1.1 503 Service Unavailable"));
+
+    // After one session joins, admission at the boundary succeeds again.
+    h.svc.client_closed(id1, CloseCause::End);
+    h.svc.upstream_closed(id1, CloseCause::End);
+    assert_eq!(h.svc.stats().active_connections, 1);
+    assert!(matches!(h.svc.accept(Transport::Explicit, "d".to_string(), Box::new(FakeDuplex::new())), Acceptance::Admitted(_)));
+    assert_eq!(h.svc.stats().active_connections, 2);
+    let _ = id2;
+}
+
+// ---- H-01: clock-only tick with per-session dial attribution ------------
+
+#[test]
+fn tick_returns_per_session_dial_actions_and_never_dials_itself() {
+    let mut h = harness(basic_policy(), vec![], false, 4, None, vec![]);
+    h.svc.tick(1000); // set the machine clock
+
+    // Two concurrent transparent sessions, both peeking with the same
+    // deadline; a third EOFs during its peek window.
+    let c1 = FakeDuplex::new();
+    let id1 = match h.svc.accept(Transport::Transparent, "10.0.0.1".to_string(), Box::new(c1.clone())) {
+        Acceptance::Admitted(id) => id,
+        _ => panic!(),
+    };
+    let id2 = match h.svc.accept(Transport::Transparent, "10.0.0.2".to_string(), Box::new(FakeDuplex::new())) {
+        Acceptance::Admitted(id) => id,
+        _ => panic!(),
+    };
+    h.svc.submit_transparent(id1, "db.internal".to_string(), 5432);
+    h.svc.submit_transparent(id2, "ssh.internal".to_string(), 22);
+    let c3 = FakeDuplex::new();
+    let id3 = match h.svc.accept(Transport::Transparent, "10.0.0.3".to_string(), Box::new(c3.clone())) {
+        Acceptance::Admitted(id) => id,
+        _ => panic!(),
+    };
+    h.svc.submit_transparent(id3, "smtp.internal".to_string(), 25);
+    h.svc.client_closed(id3, CloseCause::End); // peek EOF → abort, no dial
+
+    // One tick fires both due sessions into independent per-session dials;
+    // the EOF'd session produces no action and the connect actor is never
+    // invoked by the machine.
+    let actions = h.svc.tick(1150);
+    assert_eq!(actions.len(), 2, "two due sessions → two independent dial actions");
+    let mut dialed: Vec<(u64, DialTarget)> = actions
+        .iter()
+        .map(|a| match a {
+            Action::Dial { id, target } => (*id, target.clone()),
+            other => panic!("expected Action::Dial, got {other:?}"),
+        })
+        .collect();
+    dialed.sort_by_key(|(id, _)| *id);
+    assert_eq!(dialed[0].0, id1);
+    assert_eq!(dialed[0].1, DialTarget::Direct { host: "db.internal".to_string(), port: 5432 });
+    assert_eq!(dialed[1].0, id2);
+    assert_eq!(dialed[1].1, DialTarget::Direct { host: "ssh.internal".to_string(), port: 22 });
+    assert!(h.connect.borrow().dials.is_empty(), "tick must never dial through the connect actor");
+    assert!(h.svc.session_view(id3).is_none(), "peek EOF aborted the session");
+
+    // A later tick must not re-emit (each deadline is consumed once).
+    assert!(h.svc.tick(5000).is_empty());
+
+    // The driver completes each dial per session: each outcome attaches to
+    // its own id and relays only that session's bytes.
+    let up1 = FakeDuplex::new();
+    let up2 = FakeDuplex::new();
+    h.svc.dial_outcome(id1, Ok(Box::new(up1.clone())));
+    h.svc.dial_outcome(id2, Ok(Box::new(up2.clone())));
+    assert_eq!(h.svc.session_view(id1).unwrap().phase, SessionPhase::Tunneling);
+    assert_eq!(h.svc.session_view(id2).unwrap().phase, SessionPhase::Tunneling);
+    h.svc.push_client_bytes(id1, b"from-session-1");
+    h.svc.push_client_bytes(id2, b"from-session-2");
+    assert!(up1.writes().iter().any(|w| w == b"from-session-1"));
+    assert!(up1.writes().iter().all(|w| w != b"from-session-2"), "session 1 must never see session 2 bytes");
+    assert!(up2.writes().iter().any(|w| w == b"from-session-2"));
+    assert!(up2.writes().iter().all(|w| w != b"from-session-1"));
+
+    // Late close of the EOF'd session id remains a no-op.
+    h.svc.client_closed(id3, CloseCause::End);
+    assert_eq!(h.svc.stats().active_connections, 2);
+}
+
+// ---- C-01: MITM decrypted-request policy gate (machine half) ------------
+
+#[test]
+fn mitm_decrypted_request_enforced_host_and_port_policy() {
+    let secret = ResolvedSecret {
+        env: "K".to_string(),
+        value: "v".to_string(),
+        placeholder: "psbx-sec-222222222222222222222222".to_string(),
+        hosts: vec!["vault.internal".to_string()],
+    };
+    let policy = EgressPolicyConfig {
+        policy: EgressPolicy::Allowlist,
+        // The intercepted CONNECT target itself must pass policy; the
+        // decrypted request's host/port is what the machine clamps again.
+        allow_hosts: vec!["*.allowed.example".to_string(), "vault.internal".to_string()],
+        deny_hosts: vec!["evil.example".to_string()],
+        allow_ports: vec![80, 443],
+        allow_all: false,
+        auth_token: String::new(),
+    };
+    let mut h = harness(policy, vec![secret], true, 4, None, vec![]);
+
+    // Establish the MITM session (CONNECT to an allowed secret host).
+    let id = accept_explicit(&mut h.svc, "p");
+    assert!(matches!(h.svc.submit_request(id, &connect_req("vault.internal", 443), None), SubmitOutcome::Allowed { .. }));
+    h.svc.leaf_outcome(id, Ok(LeafHandle { host: "vault.internal".to_string(), port: 443 }));
+    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::TlsEstablished);
+
+    // Blocked host (Host-header spoof attempt): denied, never routed.
+    let spoofed = vb_proxy::session::ForwardSpec { host: "evil.example".to_string(), port: 443, label: "GET /".to_string() };
+    assert_eq!(
+        h.svc.submit_mitm_request(id, &spoofed),
+        MitmRoute::Denied(DenyReason::HostBlocked("evil.example".to_string()))
+    );
+
+    // Blocked port: denied even for an allowed host.
+    let bad_port = vb_proxy::session::ForwardSpec { host: "vault.internal".to_string(), port: 9999, label: "GET /".to_string() };
+    assert_eq!(h.svc.submit_mitm_request(id, &bad_port), MitmRoute::Denied(DenyReason::PortBlocked(9999)));
+
+    // Allowed host + port still routes through the same decision core.
+    let ok = vb_proxy::session::ForwardSpec { host: "svc.allowed.example".to_string(), port: 443, label: "GET /".to_string() };
+    assert_eq!(
+        h.svc.submit_mitm_request(id, &ok),
+        MitmRoute::Allowed { target: DialTarget::Direct { host: "svc.allowed.example".to_string(), port: 443 } }
+    );
+
+    // Per-request denial does not release the admission slot: the TLS stream
+    // is still connected and stays counted until the driver closes it
+    // (releasing here would recycle `max_connections` MITM streams via
+    // repeated blocked requests).
+    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::TlsEstablished);
+    assert_eq!(h.svc.stats().active_connections, 1);
+
+    // Joining (driver closes the TLS session) still releases the slot.
+    h.svc.client_closed(id, CloseCause::End);
+    h.svc.upstream_closed(id, CloseCause::End);
+    assert_eq!(h.svc.stats().active_connections, 0);
+    assert!(h.svc.is_drained());
 }
 
 fn accept_explicit(svc: &mut EgressProxyService, peer: &str) -> u64 {

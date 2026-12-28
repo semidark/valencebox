@@ -33,7 +33,7 @@
 Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root cause, and fix direction in [`docs/REVIEW-2026-12-28-pre-merge.md`](./REVIEW-2026-12-28-pre-merge.md). Add focused regression tests for every Critical and High fix.
 
 ### Wave 1 — Security, Data-Loss & Repo Hygiene Blockers (Do First)
-- [ ] **`C-01`** MITM `Host` header routing bypasses `allowHosts`/`denyHosts` (`vb-egress-io/src/mitm.rs:618-665`, `vb-proxy/src/service.rs:413-420`). Add regression test: MITM session to allowed secret host sending `Host: blocked.example` must NOT dial `blocked.example`. (machine half done on `fix/premerge-proxy-lifecycle` @ `08dfe2e` — unmerged, blocked on the P10 driver `MitmRoute::Denied` arm)
+- [ ] **`C-01`** MITM `Host` header routing bypasses `allowHosts`/`denyHosts` (`vb-egress-io/src/mitm.rs:618-665`, `vb-proxy/src/service.rs:413-420`). Add regression test: MITM session to allowed secret host sending `Host: blocked.example` must NOT dial `blocked.example`. (merged: P10 driver @ `1f2f0b4` with P01 machine half @ `08dfe2e`/`7ac8fc7` — routes to intercepted target, `Denied` arm wired)
 - [x] **`C-02`** Remove `-force /workspace` from `guest/usr/local/libexec/shutdown-flush.sh:59-60` and guard flush on `.valence-sync-marker` + existing `/root/.unison/ar*` archive. (merged: P03 @ `a9b477c`, regression tests `7c6c5ac`)
 - [ ] **`C-03`** Fix case-insensitive WebDAV `MOVE` self/ancestor deletion (`vb-sharefs/src/service.rs:320-328`, `vb-share-fs/src/disk.rs:450-465`) using OS file identity before pre-deleting `host_to`; also fix `M-25` (`Destination` query/fragment/scheme & `Overwrite` validation) and `M-26` (atomic file→file `rename`, Windows read-only/ADS/reserved names). (in flight: `fix/premerge-share-move-safety` @ `7acfa9b`, unmerged)
 - [ ] **`C-04`** Block Windows NTFS directory junctions / mount points (`FILE_ATTRIBUTE_REPARSE_POINT`) in `vb-share-fs/src/disk.rs:141,194,269` and remove Windows directory symlinks with `remove_dir`.
@@ -47,7 +47,7 @@ Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root ca
   - Cap `vb-mux` `Stream::recv_buffer` (`H-21`). (merged: P04 @ `3a6d126`)
 
 ### Wave 2 — Core Engine Reliability & Protocol Correctness (All OSes)
-- [ ] **`C-05`** Fix `active_connections` permanent leak in `vb-egress-io/src/session.rs:469-505` & `vb-proxy/src/service.rs` (add regression test running > `max_connections` sequential `CONNECT`/failed dials). Also fix **`H-09`** (`sessions.remove(&id)` on close). (machine half done on `fix/premerge-proxy-lifecycle` @ `08dfe2e`/`823c469` — unmerged, blocked on the P10 driver `MitmRoute::Denied` arm)
+- [ ] **`C-05`** Fix `active_connections` permanent leak in `vb-egress-io/src/session.rs:469-505` & `vb-proxy/src/service.rs` (add regression test running > `max_connections` sequential `CONNECT`/failed dials). Also fix **`H-09`** (`sessions.remove(&id)` on close). (merged: P10 driver @ `1f2f0b4` with P01 machine half @ `08dfe2e`/`823c469` — terminal transitions release slots, `sessions.remove` on close)
 - [ ] **`C-06`** Fix `vb-mux` `exchange_complete()` dropping unread `recv_buffer` bytes (`vb-mux/src/stream.rs:205-207`, `channel.rs`, `vb-rpc-io`, `vb-mux-svc`). Add regression test with `DATA`+`FIN` in one read batch after local `FIN`. (**PARTIAL — not fully closed:** `vb-mux` core drain-before-release merged P04 @ `3a6d126`; the two consumer halves — `vb-rpc-io` `connection.rs` and `vb-mux-svc` `pump.rs` — are still in flight on `fix/premerge-rpc-backpressure` (P12) / `fix/premerge-mux-service-pump` (P13))
 - [ ] **`C-07`** Watch QEMU child exit in `vb-workerd/src/main.rs:285-289` (`select!` against `stop.wait()`), writing honest `LastExit` (`QemuExit` / clean guest shutdown) and tearing down cleanly.
 - [ ] **`C-08`**, **`C-09`**, **`C-10`**, **`M-01`**: Fix plain-HTTP forwarding (`head.rest` body prefix, preserve `?query` in `split_abs_url`, append upstream `Proxy-Authorization` *after* `rewrite_headers`, return 403 on `PlaceholderViolation`, sanitize response headers, rewrite bodies / handle chunked).
@@ -89,6 +89,40 @@ Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root ca
 
 ---
 
+## 2b. Progress Log — `vb-proxy` machine half (branch `fix/premerge-proxy-lifecycle`)
+
+Machine-side remediation for **C-01, C-05, H-01, H-09** landed in `crates/vb-proxy/*`
+(`cargo test -p vb-proxy` 41 tests green, clippy `-D warnings` green). Summary of the
+contract the **driver branch (`vb-egress-io`)** must consume:
+
+- **`MitmRoute::Denied(DenyReason)` added** — `submit_mitm_request` now enforces
+  `policy.host_ok` + `policy.port_ok` on the decrypted request target (C-01 defense
+  in depth). The current driver's exhaustive match (`vb-egress-io/src/mitm.rs:648`)
+  breaks compilation until it adds an arm; the driver must write the 403 over TLS
+  (e.g. `mitm_abort(..., 403, "Forbidden", &format!("Egress denied: {}\n", reason.message()))`)
+  and then close the session. Per-request denial does **not** release the admission
+  slot (the TLS stream stays counted until the driver closes it).
+- **`tick()` is now clock-only** — peek-expired sessions return as
+  `Action::Dial { id, target }` (per session, emitted once); the machine never dials
+  from `tick`. The driver must perform each dial attributed to `id` and report via
+  `dial_outcome(id, …)`; peek EOF must be reported via `client_closed(id, End)` (abort),
+  never dialed. The `connect_slot` priming dance around `svc.tick()` in
+  `vb-egress-io/src/server.rs:369-376` and `session.rs:563-565` is obsolete for the
+  tick path. The `Action::Dial` variant now carries the session `id`.
+- **Terminal transitions release the slot and drop the session immediately**
+  (`Denied`/`Failed`, incl. dial/leaf failures and the head-buffer guard), and
+  both-sides joins remove `Closed` sessions from the map — `client_closed`/
+  `upstream_closed` on a finished session are idempotent no-ops, so the current
+  driver's dial-failure exit path no longer leaks admission (C-05) or map entries
+  (H-09). `is_drained()` == empty inventory; `stats().sessions` holds live sessions only.
+- New public driver hooks: `host_allowed(&str)` / `port_allowed(u16)`.
+- Admission boundary unchanged (`>=` pre-increment == oracle `>` post-increment on
+  `trackConnection`: admit exactly `max_connections`, reject the (max+1)-th with 503);
+  covered by a boundary regression test. `maxConnections` default wiring is left to
+  the H-08 branch as instructed.
+
+---
+
 ## 3. Pre-Merge Sign-Off Checklist
 
 Before opening/merging the PR into `main`, confirm every box. As of `2c8b39d` none of them is provably satisfied yet — annotations below record what has landed and what is still missing (see §4 for the per-branch ledger):
@@ -113,7 +147,7 @@ Status of every pre-merge remediation branch against `plan/rust-rewrite` (HEAD `
 | `fix/premerge-mux-core-clock` (P04) | `C-06` core, `H-21`, `M-16`, `M-08` | @ `3a6d126` (merged in `74309dd`) | **MERGED** |
 | `fix/premerge-guest-sync-safety` (P03) | `C-02`, `H-35`, `M-32` + guest low items | @ `a9b477c`.. (merged in `a2dd3fa`) | **MERGED** |
 | `fix/premerge-worker-lock` (P05) | `H-18` | @ `4cb93e5` (merged in `2c8b39d`) | **MERGED** |
-| `fix/premerge-proxy-lifecycle` (P01) | `C-01` machine / `C-05` machine / `H-09` / `H-01` machine | — | **BLOCKED**: needs the P10 driver `MitmRoute::Denied` match arm (workspace-green rule) |
+| `fix/premerge-proxy-lifecycle` (P01) | `C-01` machine / `C-05` machine / `H-09` / `H-01` machine | @ `08dfe2e` (contained in P10 branch) | **MERGED** with `fix/premerge-egress-driver` (P10) — `Denied` arm wired, workspace green |
 | `fix/premerge-share-move-safety` (P02) | `C-03`, `C-04`, `M-25`, `M-26` | — | in flight (@ `7acfa9b`, 1 commit ahead) |
 | `fix/premerge-egress-driver` (P10) | `C-01` driver, `C-05` driver, `H-02`, `H-03`, `H-04`, `H-10` | — | in flight |
 | `fix/premerge-rpc-backpressure` (P12) | `C-06` consumer half 1, `H-13`, `H-14` (`vb-rpc-io` side), `H-22` (`vb-rpc-io` side), `M-09`, `M-10` | — | in flight |

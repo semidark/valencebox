@@ -164,6 +164,15 @@ type Attempt = Pin<Box<dyn Future<Output = Result<TcpStream, String>>>>;
 /// all-fail returns an aggregate describing every attempted address (and
 /// any skipped by budget exhaustion). Split out from [`dial_target`] so
 /// tests can feed a hand-built address list.
+///
+/// Stagger is tracked relative to the **last attempt's actual start**
+/// ([RFC 8305 §5] "ConnectAttemptDelay" counts from the previous attempt) and
+/// a stagger timer is armed **only when its instant lies strictly inside the
+/// race window** — a deadline at/after `budget` must never arm a past
+/// instant, which would fire immediately and spin the loop heap-allocating
+/// boxes until every in-flight attempt resolves (H-02); in-flight attempts
+/// carry their own per-attempt caps, so they resolve no later than `budget`
+/// and the race still terminates.
 pub(crate) async fn dial_addrs(
     addrs: &[SocketAddr],
     budget: Duration,
@@ -180,16 +189,20 @@ pub(crate) async fn dial_addrs(
     let mut inflight: Vec<(usize, Attempt)> = Vec::new();
     let mut next_start = 0usize;
     let race_start = Instant::now();
+    // Earliest instant the NEXT un-started attempt may begin: 250 ms after
+    // the previous attempt actually started (RFC 8305 §5), refreshed on
+    // every start; the first attempt starts immediately.
+    let mut next_stagger = race_start;
 
     loop {
         // Start every attempt that is due: the first immediately; a later
-        // one when all started attempts have already failed or its stagger
-        // slot has elapsed — but never after the budget.
+        // one when all started attempts have already failed or its own
+        // stagger slot has elapsed — but never after the budget.
         while next_start < n {
             let elapsed = race_start.elapsed();
             let due = next_start == 0
                 || inflight.is_empty()
-                || elapsed >= HAPPY_EYEBALLS_DELAY * next_start as u32;
+                || Instant::now() >= next_stagger;
             if !due || elapsed >= budget {
                 break;
             }
@@ -197,17 +210,22 @@ pub(crate) async fn dial_addrs(
             let cap = per_attempt.min(budget - elapsed);
             inflight.push((next_start, Box::pin(dial_one(addr, cap))));
             next_start += 1;
+            next_stagger = Instant::now() + HAPPY_EYEBALLS_DELAY;
         }
         if inflight.is_empty() {
             // Budget exhausted with addresses never attempted; the
             // aggregate error below reports them as skipped.
             break;
         }
-        // Arm the stagger timer for the next un-started attempt, if any.
-        let mut timer: Option<Pin<Box<Sleep>>> = if next_start < n {
-            Some(Box::pin(sleep_until(
-                race_start + HAPPY_EYEBALLS_DELAY * next_start as u32,
-            )))
+        // Arm the stagger timer for the next un-started attempt only when
+        // its instant is strictly inside the race window (H-02). A stagger
+        // at/after `budget` arms nothing: no attempt may start past the
+        // budget anyway, and the in-flight attempts resolve by their own
+        // caps, so the loop terminates without a past-timer spin.
+        let mut timer: Option<Pin<Box<Sleep>>> = if next_start < n
+            && next_stagger < race_start + budget
+        {
+            Some(Box::pin(sleep_until(next_stagger)))
         } else {
             None
         };
@@ -259,26 +277,67 @@ pub(crate) async fn dial_addrs(
 }
 
 /// Direct dial of `host:port`: resolve all addresses, race them with the
-/// caller's budget (see [`dial_addrs`]). Error messages keep the
-/// `upstream connect failed:` prefix the 502 body surfaces.
+/// caller's budget (see [`dial_addrs`]). **H-10:** one remaining-budget
+/// `tokio::time::timeout` spans DNS resolution **and** the connect race —
+/// a stalled resolver can no longer hang a session past `timeout`. Error
+/// messages keep the `upstream connect failed:` prefix the 502 body
+/// surfaces.
 pub(crate) async fn dial_host_port(
     host: &str,
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, String> {
-    let addrs = resolve_all(host, port)
-        .await
-        .map_err(|detail| format!("upstream connect failed: {host}:{port}: {detail}"))?;
-    dial_addrs(&addrs, timeout)
-        .await
-        .map_err(|detail| format!("upstream connect failed: {host}:{port}: {detail}"))
+    let fut = async {
+        let addrs = resolve_all(host, port)
+            .await
+            .map_err(|detail| format!("upstream connect failed: {host}:{port}: {detail}"))?;
+        dial_addrs(&addrs, timeout).await.map_err(|detail| {
+            format!("upstream connect failed: {host}:{port}: {detail}")
+        })
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(detail)) => Err(detail),
+        Err(_) => Err(format!(
+            "upstream connect failed: {host}:{port}: dial timed out after {} ms",
+            timeout.as_millis()
+        )),
+    }
 }
 
 /// Real dial for one route: direct connect, or chain through the upstream
 /// proxy with `CONNECT target:port` (+ pre-rendered `Proxy-Authorization`),
 /// validating the 2xx status line and returning trailing payload bytes.
 /// Both routes race every resolved address (see module docs).
+/// **H-10:** one remaining-budget `tokio::time::timeout` spans the whole
+/// operation — DNS resolution, the TCP connect race, AND the upstream
+/// `CONNECT` write/read handshake — so a stalled corporate proxy or resolver
+/// can never hold a session longer than `timeout`.
 pub(crate) async fn dial_target(target: &DialTarget, timeout: Duration) -> DialResult {
+    let fut = dial_target_unbounded(target, timeout);
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(match target {
+            DialTarget::Direct { host, port } => format!(
+                "upstream connect failed: {host}:{port}: dial timed out after {} ms",
+                timeout.as_millis()
+            ),
+            DialTarget::ViaUpstream { upstream, .. } => format!(
+                "upstream proxy connect failed: {}:{}: dial timed out after {} ms",
+                upstream.host,
+                upstream.port,
+                timeout.as_millis()
+            ),
+        }),
+    }
+}
+
+/// The [`dial_target`] body without the outer remaining-budget timeout.
+/// Inner budgets still use the caller's `timeout` (per-attempt caps and the
+/// race's skip-by-budget bookkeeping stay `budget`-shaped); the outer
+/// [`dial_target`] timeout remains the authoritative total bound, covering
+/// DNS + connect + the upstream `CONNECT` handshake together.
+async fn dial_target_unbounded(target: &DialTarget, timeout: Duration) -> DialResult {
     match target {
         DialTarget::Direct { host, port } => {
             let stream = dial_host_port(host, *port, timeout).await?;
@@ -367,6 +426,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+    use vb_egress::upstream::UpstreamProxy;
 
     /// Short overall budget for tests: TEST-NET addresses blackhole, so the
     /// timeout path (not an instant refusal) is what gets exercised.
@@ -442,6 +502,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dial_addrs_blackhole_budget_stagger_boundary_terminates_and_skips() {
+        // H-02 regression: a budget that is an exact multiple of the stagger
+        // delay puts the last address's stagger slot ON the budget boundary.
+        // Such a timer must never be armed (it fires immediately and
+        // busy-spins until an in-flight attempt's own cap ends it): the
+        // race terminates at the budget, the boundary address is reported
+        // skipped, and nothing starts after the budget.
+        let b = SocketAddr::from(([192, 0, 2, 2], 80));
+        let c = SocketAddr::from(([192, 0, 2, 3], 80));
+        let started = std::time::Instant::now();
+        let err = dial_addrs(
+            &[test_net(80), b, c],
+            HAPPY_EYEBALLS_DELAY * 2, // 500 ms: exact stagger multiple
+        )
+        .await
+        .expect_err("TEST-NET addresses blackhole");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < HAPPY_EYEBALLS_DELAY * 3,
+            "race must terminate at the budget even with a boundary stagger slot: {elapsed:?}"
+        );
+        assert!(err.contains("tried 2 addresses"), "got: {err}");
+        // The third address's slot equals the budget: never started.
+        assert!(
+            err.contains("not attempted (dial budget exhausted)"),
+            "got: {err}"
+        );
+        assert!(err.contains("192.0.2.3:80"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn dial_addrs_stagger_rebases_off_last_start() {
+        // H-02: the next stagger slot counts 250 ms from the LAST attempt's
+        // actual start (RFC 8305 §5), not from the race origin. Here the
+        // first address refuses instantly, so the second starts immediately
+        // (no reason to wait for a failed pile) and the third becomes due at
+        // ~250 ms — inside a 450 ms budget. An index-times-delay stagger
+        // would slot the third at 500 ms, skip it under the 450 ms budget,
+        // and report only 2 attempts.
+        let refused = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            drop(l); // closed port → instant ECONNREFUSED
+            SocketAddr::from(([127, 0, 0, 1], port))
+        };
+        let b = SocketAddr::from(([192, 0, 2, 2], 80));
+        let c = SocketAddr::from(([192, 0, 2, 3], 80));
+        let started = std::time::Instant::now();
+        let err = dial_addrs(&[refused, b, c], Duration::from_millis(450))
+            .await
+            .expect_err("all addresses unreachable");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < HAPPY_EYEBALLS_DELAY * 3,
+            "rebased stagger must not stretch the race: {elapsed:?}"
+        );
+        // The third address was attempted at its REBASED slot (~250 ms), so
+        // the aggregate reports all three.
+        assert!(err.contains("tried 3 addresses"), "got: {err}");
+        assert!(err.contains("192.0.2.3:80"), "got: {err}");
+        assert!(
+            !err.contains("not attempted"),
+            "third address must be attempted at the rebased slot: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn dial_target_direct_connects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = listener.local_addr().unwrap();
@@ -470,5 +597,71 @@ mod tests {
             "got: {err}"
         );
         assert!(err.contains("192.0.2.1:80"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn dial_target_direct_times_out_and_keeps_prefix() {
+        // H-10: the outer remaining-budget timeout spans resolve + the
+        // connect race; a blackholed target must fail with the 502-body
+        // prefix and a timeout wording inside the budget — whichever of the
+        // per-attempt caps or the outer budget wins the ~same-moment race.
+        let target = DialTarget::Direct {
+            host: "192.0.2.1".to_string(),
+            port: 80,
+        };
+        let started = std::time::Instant::now();
+        let err = dial_target(&target, TEST_BUDGET)
+            .await
+            .expect_err("TEST-NET blackholes");
+        let elapsed = started.elapsed();
+        assert!(
+            err.starts_with("upstream connect failed: 192.0.2.1:80:"),
+            "got: {err}"
+        );
+        assert!(err.contains("timed out after"), "got: {err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "dial must fail at the budget: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_target_via_upstream_stalled_proxy_times_out() {
+        // H-10: an upstream proxy that accepts the TCP connection but never
+        // answers the CONNECT stalls the handshake; the outer timeout must
+        // fail the whole dial (resolve + connect + CONNECT read) with the
+        // chaining prefix rather than hang the session past the budget.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let holding = tokio::spawn(async move {
+            // Accept and hold the socket open without writing a byte.
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let target = DialTarget::ViaUpstream {
+            target_host: "example.test".to_string(),
+            target_port: 443,
+            upstream: UpstreamProxy {
+                host: "127.0.0.1".to_string(),
+                port: upstream_port,
+                auth_header: None,
+            },
+        };
+        let started = std::time::Instant::now();
+        let err = dial_target(&target, Duration::from_millis(300))
+            .await
+            .expect_err("stalled upstream proxy");
+        let elapsed = started.elapsed();
+        assert!(
+            err.starts_with(&format!("upstream proxy connect failed: 127.0.0.1:{upstream_port}:")),
+            "got: {err}"
+        );
+        assert!(err.contains("dial timed out after 300 ms"), "got: {err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stalled CONNECT must fail at the budget: {elapsed:?}"
+        );
+        holding.abort();
     }
 }

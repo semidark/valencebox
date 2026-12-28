@@ -8,13 +8,18 @@
 //!   `submit_transparent`, `push_client_bytes`, `push_upstream_bytes`,
 //!   `client_closed`, `upstream_closed`, `dial_outcome`, `leaf_outcome`,
 //!   `tick(now_ms)`, `stop`/`force_stop`.
-//! - **Out**: [`Action`]s (HTTP forward to execute, MITM TLS handoff) and
-//!   machine-written HTTP responses on the session's client stream (407/403/
-//!   429/503/200/502) — the same bytes `egress-proxy.ts` writes.
+//! - **Out**: [`Action`]s (per-session dials to execute and report, HTTP
+//!   forward to execute, MITM TLS handoff) and machine-written HTTP responses
+//!   on the session's client stream (407/403/429/503/200/502) — the same
+//!   bytes `egress-proxy.ts` writes.
 //! - **Determinism**: no timers, no wall clock. All time (`now_ms`) enters via
 //!   `tick`; rate-limit buckets and the transparent peek deadline derive from
 //!   it. `dial_outcome`/`leaf_outcome` let the injected actors report
 //!   transport async (TS `Promise` semantics) without an async runtime.
+//!   `tick` itself is **clock-only**: peek-expired sessions surface as
+//!   per-session `Action::Dial { id, target }` that the driver performs and
+//!   attributes to `id` (H-01) — the machine never dials from `tick` and no
+//!   session can receive another session's upstream stream.
 //!
 //! # Decision/ordering (mirrors the TS handlers)
 //!
@@ -24,11 +29,16 @@
 //! upstream proxy), then dial/forward/MITM. Transparent
 //! (`injectTransparentConnection`): **rate → host → port** (no auth), peeked
 //! dispatch (plain HTTP ⇒ forward; `0x16` + secret host + MITM ⇒ interception;
-//! else raw tunnel; peek deadline ⇒ raw tunnel).
+//! else raw tunnel; peek deadline ⇒ `Action::Dial` for the driver). Every
+//! route decision — including decrypted MITM requests via
+//! `submit_mitm_request` — passes the same host/port policy gate (C-01
+//! defense in depth).
 //!
 //! Teardown/join mirrors the TS pipes: one side closing or erroring emits the
-//! peer destroy; a session reaches `Closed` (and releases its admission slot)
-//! only when both sides are gone.
+//! peer destroy; a session reaches `Closed` only when both sides are gone.
+//! Terminal transitions (`Denied`/`Failed`) release the admission slot and
+//! drop the session immediately — the machine itself already ended/destroyed
+//! the client, so nothing waits on the driver's close reports (C-05).
 
 use std::collections::BTreeMap;
 
@@ -108,12 +118,24 @@ pub enum SubmitOutcome {
 /// Result of routing a decrypted request inside an established MITM session.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MitmRoute {
+    /// The request target passes host/port policy; carry out the route.
     Allowed { target: DialTarget },
+    /// The decrypted request's target violates host or port policy (C-01
+    /// defense in depth). **Per-request denial**: the driver writes the 403
+    /// over TLS and closes the session when done; the admission slot stays
+    /// held while the TLS stream is connected (releasing it here would let
+    /// `max_connections` simultaneous MITM streams be recycled by repeated
+    /// blocked requests).
+    Denied(DenyReason),
+    /// Not in a state that accepts this event (stale handle, not
+    /// `TlsEstablished`, stopping, …).
     Ignored,
 }
 
 /// Snapshot counters (`getStats()`-shaped: active connections + per-host
-/// bytes, plus the machine's session inventory for diagnostics).
+/// bytes, plus the machine's live session inventory for diagnostics).
+/// Sessions are dropped on terminal transitions (`Denied`/`Failed`/`Closed`),
+/// so `sessions` holds only live sessions and never retains history (H-09).
 #[derive(Clone, Debug)]
 pub struct ServiceStats {
     pub active_connections: usize,
@@ -175,6 +197,11 @@ impl EgressProxyService {
             client.destroy();
             return Acceptance::RejectedStopping;
         }
+        // Oracle `trackConnection` (`egress-proxy.ts:759`) increments the
+        // counter and rejects when the post-increment value is
+        // `> maxConnections`; the pre-increment form is `>=` — admit while
+        // the count is strictly below `max_connections` and reject the
+        // (max+1)-th. A rejected session is never admitted or counted.
         if self.active_connections >= self.max_connections {
             self.reject_connection_limit(transport, client);
             return Acceptance::RejectedConnectionLimit;
@@ -409,11 +436,27 @@ impl EgressProxyService {
     /// Route one decrypted HTTP request inside an established MITM session
     /// (`handleMitmRequest`): the driver performs header rewriting via
     /// [`Self::rewrite_headers`] (or vb-egress directly) and writes the
-    /// response over TLS; the machine owns the upstream route decision.
+    /// response over TLS; the machine owns the host/port policy gate and the
+    /// upstream route decision.
+    ///
+    /// **C-01 defense in depth:** the decrypted request's target must pass
+    /// the same host/port policy as every other route, even though the
+    /// intercepted CONNECT/tproxy target already passed policy at admission —
+    /// a spoofed `Host:` header must never route to an unapproved target.
+    /// The denial is per-request: the driver writes the 403 (e.g.
+    /// `DenyReason::message()` in a `Connection: close` error body) and then
+    /// closes the session; the admission slot is not released here because
+    /// the TLS stream is still connected and must stay counted.
     pub fn submit_mitm_request(&mut self, id: SessionId, spec: &ForwardSpec) -> MitmRoute {
         let established = matches!(self.sessions.get(&id).map(|s| s.phase), Some(SessionPhase::TlsEstablished));
         if !established {
             return MitmRoute::Ignored;
+        }
+        if !self.policy.host_ok(&spec.host) {
+            return MitmRoute::Denied(DenyReason::HostBlocked(vb_egress::host::normalize_host(&spec.host)));
+        }
+        if !self.policy.port_ok(spec.port) {
+            return MitmRoute::Denied(DenyReason::PortBlocked(spec.port));
         }
         let target = self.target_for(&spec.host, spec.port);
         MitmRoute::Allowed { target }
@@ -433,6 +476,21 @@ impl EgressProxyService {
     /// The secret-host gate (`egress-proxy.ts` `isSecretHost`).
     pub fn is_secret_host(&self, host: &str) -> bool {
         is_secret_host(host, &self.secrets)
+    }
+
+    /// Driver-side host-policy gate (`hostAllowed`): the same normalized
+    /// deny-then-allow semantics (incl. `allow_all`) every admission path
+    /// uses. Exposed for driver-held checks that the machine does not see
+    /// directly — the plain-HTTP `Host:` header enforcement (H-04) and MITM
+    /// `Host:` defense.
+    pub fn host_allowed(&self, host: &str) -> bool {
+        self.policy.host_ok(host)
+    }
+
+    /// Driver-side port-policy gate (`allowPorts`): an empty list means no
+    /// restriction; `allow_all` never bypasses it.
+    pub fn port_allowed(&self, port: u16) -> bool {
+        self.policy.port_ok(port)
     }
 
     // ---- Close / teardown / join ---------------------------------------
@@ -468,12 +526,22 @@ impl EgressProxyService {
         self.maybe_join(id);
     }
 
-    /// Advance the injected clock: drives the transparent peek deadline and
-    /// gives rate limiter buckets a consistent `now`. Returns the peek-expiry
-    /// handoffs (raw tunnels, so normally empty).
+    /// Advance the injected clock: drives rate-limiter windows and the
+    /// transparent peek deadline. **Clock only — never dials** (H-01):
+    /// peek-expired sessions surface as per-session
+    /// [`Action::Dial`](crate::session::Action) requests that the driver must
+    /// execute and report via [`Self::dial_outcome`], attributed to the
+    /// carried session id, so no shared slot can hand one session's upstream
+    /// stream to another.
+    ///
+    /// Each due session is emitted exactly once: the transition out of
+    /// `Peeking` consumes the deadline, so a second `tick` (e.g. the
+    /// housekeeping beat racing the session's own peek timer) cannot double
+    /// dial. A client EOF during the peek window is the peer of a timeout —
+    /// the driver reports it via [`Self::client_closed`] (peek **abort**), the
+    /// session joins and no dial action is ever emitted for it.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
         self.now_ms = now_ms;
-        let mut actions = Vec::new();
         let due: Vec<SessionId> = self
             .sessions
             .iter()
@@ -481,14 +549,21 @@ impl EgressProxyService {
             .filter(|(_, s)| s.peek_deadline.map(|d| now_ms >= d).unwrap_or(false))
             .map(|(id, _)| *id)
             .collect();
+        let mut actions = Vec::with_capacity(due.len());
         for id in due {
             let (host, port) = match self.sessions.get(&id).and_then(|s| s.target.clone()) {
                 Some(t) => t,
                 None => continue,
             };
-            let action = self.connect_tunnel(id, &host, port, &[]);
-            if !matches!(action, Action::None) {
-                actions.push(action);
+            let target = self.target_for(&host, port);
+            if let Some(sess) = self.sessions.get_mut(&id) {
+                if sess.phase == SessionPhase::Peeking {
+                    sess.kind = Some(SessionKind::Tunnel { host: host.clone(), port });
+                    sess.dial_target = Some(target.clone());
+                    sess.peek_deadline = None;
+                    sess.phase = SessionPhase::Authorized; // awaits dial_outcome
+                    actions.push(Action::Dial { id, target });
+                }
             }
         }
         actions
@@ -520,9 +595,10 @@ impl EgressProxyService {
         self.stopping
     }
 
-    /// True when every session has fully joined (`Closed`).
+    /// True when every admitted session has joined or hit a terminal state —
+    /// the inventory only ever holds live sessions, so drained == empty.
     pub fn is_drained(&self) -> bool {
-        self.sessions.values().all(|s| s.phase == SessionPhase::Closed)
+        self.sessions.is_empty()
     }
 
     pub fn session_view(&self, id: SessionId) -> Option<SessionView> {
@@ -681,7 +757,8 @@ impl EgressProxyService {
     }
 
     /// Policy denial: write the exact TS response (explicit) or destroy
-    /// (transparent); park in `Denied` until the driver reports closes.
+    /// (transparent), then release the admission slot and drop the session
+    /// (C-05: no waiting for the driver's close report; H-09: no residue).
     fn deny(&mut self, id: SessionId, reason: DenyReason) {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
         sess.deny_reason = Some(reason.clone());
@@ -691,12 +768,14 @@ impl EgressProxyService {
             DenyReason::PortBlocked(p) => sess.client.write(http_403_port(*p).as_bytes()),
         }
         finish_deny(sess);
+        self.terminate(id);
     }
 
     fn deny_rate_limited(&mut self, id: SessionId) {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
         sess.client.write(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         finish_deny(sess);
+        self.terminate(id);
     }
 
     fn reject_connection_limit(&mut self, transport: Transport, mut client: Box<dyn DuplexStream>) {
@@ -717,7 +796,10 @@ impl EgressProxyService {
     }
 
     /// Dial/leaf failure: explicit clients get `502 Bad Gateway`, transparent
-    /// clients get a bare destroy (`pipeTransparentTunnel` catch).
+    /// clients get a bare destroy (`pipeTransparentTunnel` catch). Terminal:
+    /// the slot is released and the session dropped immediately — this is the
+    /// C-05 leak fix for the driver's dial-failure exit path, which never
+    /// reports a close.
     fn fail_500(&mut self, id: SessionId, msg: String, transport: Transport) {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
         if transport == Transport::Explicit {
@@ -726,14 +808,15 @@ impl EgressProxyService {
         } else {
             sess.client.destroy();
         }
-        sess.phase = SessionPhase::Failed;
+        self.terminate(id);
     }
 
     /// Resource-abuse guard (head buffer overflow): hard destroy, no response.
+    /// Terminal (drops the session + releases the slot) like `fail_500`.
     fn transient_fail_destroy(&mut self, id: SessionId) {
         let Some(sess) = self.sessions.get_mut(&id) else { return };
         sess.client.destroy();
-        sess.phase = SessionPhase::Failed;
+        self.terminate(id);
     }
 
     fn destroy_client(&mut self, id: SessionId) {
@@ -744,12 +827,28 @@ impl EgressProxyService {
         }
     }
 
+    /// Join a session whose client and upstream are both gone (or that never
+    /// had an upstream): release the admission slot and drop it from the
+    /// inventory (H-09 — closed sessions are never retained).
     fn maybe_join(&mut self, id: SessionId) {
-        let Some(sess) = self.sessions.get_mut(&id) else { return };
+        let Some(sess) = self.sessions.get(&id) else { return };
         if !sess.released && sess.client_gone && sess.upstream_gone && sess.phase == SessionPhase::Closing {
-            sess.phase = SessionPhase::Closed;
-            sess.released = true;
-            self.active_connections -= 1;
+            self.terminate(id);
+        }
+    }
+
+    /// Drop a session that can never progress again, releasing its admission
+    /// slot exactly once. The caller has already ended/destroyed the client
+    /// stream (the machine wrote the final response); the driver's subsequent
+    /// close reports are idempotent no-ops. This is the single cleanup point
+    /// for every terminal path — `fail_500`/`deny`/dial-failure bookkeeping
+    /// (C-05) and the both-sides join (H-09) — so a slot can never leak and
+    /// the session map never grows unbounded.
+    fn terminate(&mut self, id: SessionId) {
+        if let Some(sess) = self.sessions.remove(&id) {
+            if !sess.released {
+                self.active_connections -= 1;
+            }
         }
     }
 
