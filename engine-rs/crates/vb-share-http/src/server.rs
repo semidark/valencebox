@@ -21,10 +21,11 @@
 //! - `TcpListener::bind`/`accept` (`tokio::net`), accept is cancel-safe in
 //!   `select!`;
 //! - `AsyncReadExt::read` / `AsyncWriteExt::write_all` (`tokio::io::io-util`);
-//! - `tokio::spawn` + `JoinSet` for the bounded task pool, `Semaphore`
-//!   (`acquire_owned`) for the connection bound, `Notify` + `AtomicBool` for
-//!   the shutdown broadcast (task cancellation drops losing `select!`
-//!   branches, which is what makes the drain prompt).
+//! - `tokio::spawn` + `JoinSet` for the bounded task pool (completed tasks
+//!   are reaped in the accept loop, H-33), `Semaphore` (`acquire_owned`) for
+//!   the connection bound, `Notify` + `AtomicBool` for the shutdown
+//!   broadcast (task cancellation drops losing `select!` branches, which is
+//!   what makes the drain prompt);
 //!
 //! # Bounds and shutdown (RS-04/RS-05)
 //!
@@ -307,6 +308,13 @@ async fn run_listener(
         if shutdown.is_triggered() {
             break;
         }
+        // H-33: reap every finished connection task each iteration.
+        // Completed tasks are otherwise only drained after shutdown, so a
+        // long-lived share server accumulated one dead task per connection
+        // forever (unbounded `JoinSet` growth).
+        while tasks.try_join_next().is_some() {}
+        #[cfg(test)]
+        shared.tasks_gauge.store(tasks.len(), Ordering::SeqCst);
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _peer) = match accepted {
@@ -336,6 +344,10 @@ async fn run_listener(
                 #[cfg(test)]
                 shared.tasks_gauge.store(tasks.len(), Ordering::SeqCst);
             }
+            // Wake the loop when a connection finishes so the reap above
+            // runs even while no new connections arrive (idle server with
+            // a long-tail GET finishing). `join_next` is cancel-safe.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             _ = shutdown.wait() => break,
         }
     }
