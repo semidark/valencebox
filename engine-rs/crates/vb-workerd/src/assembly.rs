@@ -32,7 +32,7 @@ use tokio::net::TcpStream;
 // Windows; `\\.\pipe\valencebox-<scope16>-<name>`, first-instance-free so
 // multiple server instances may wait for clients like libuv's `net.Server`).
 #[cfg(not(unix))]
-use tokio::net::windows::named_pipe::ServerOptions;
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use vb_egress::config::EgressConfigInput;
@@ -346,6 +346,12 @@ impl ForwardBridges {
 /// wait AND the mux OPEN confirmation, mirroring the oracle's
 /// `openStream(target, 30_000)`).
 const FORWARD_OPEN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// M-13 condition code: a win32 forward named pipe stopped listening for a
+/// FATAL reason (the accept loop surfaces the error instead of spinning on
+/// it silently; boot-time failures go through `fail_boot` instead).
+#[cfg(not(unix))]
+const FORWARD_PIPE_FAILED: &str = "PIPE_LISTEN_FAILED";
 
 /// RAII increment on a successfully opened **worker-side** mux stream
 /// (M7 `selfStats.muxStreams`; the oracle's `mux.streamCount()` counts live
@@ -1162,10 +1168,18 @@ impl VmAssembly {
         // `net.Server.listen(pipe)` instance churn in miniature. The TS
         // oracle's `close()` unlinks are no-ops on win32; dropping the
         // instance handles here closes the pipes.
+        //
+        // M-13: the FIRST waiting instance is created synchronously here —
+        // a fatal error (bad name, access denied) fails the boot like the
+        // unix branch's `UnixListener::bind?`, instead of hiding inside a
+        // spawned task's silent retry loop. In-task recreation retries
+        // ONLY ERROR_PIPE_BUSY, bounded, and records + stops on any other
+        // error (`create_waiting_pipe`).
         #[cfg(not(unix))]
         for fwd in &self.plan.forwards {
             let scope = forward_scope_hex16(&self.plan.runtime_dir);
             let name = forward_named_pipe_name(&scope, fwd);
+            let first = ServerOptions::new().create(&name)?;
             let target = fwd_target(fwd.guest_port);
             let ready = self.mux_ready.clone();
             let accept_bridge = bridge.clone();
@@ -1173,44 +1187,46 @@ impl VmAssembly {
             let conditions = Arc::clone(&self.conditions);
             let streams = Arc::clone(&self.mux_streams);
             tasks.push(tokio::spawn(async move {
+                let mut waiting = first;
                 loop {
-                    // Keep one waiting instance per forward; a create error
-                    // here is transient (ERROR_PIPE_BUSY while a client is
-                    // mid-connect) — retry, don't record (the name is only
-                    // ever served by this worker, which holds the lock).
-                    let client = match ServerOptions::new().create(&name) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                    };
-                    match client.connect().await {
+                    match waiting.connect().await {
                         Ok(()) => {
-                            let accept_bridge = accept_bridge.clone();
-                            let target = target.clone();
-                            let ready = ready.clone();
-                            let label = label.clone();
-                            let conditions = Arc::clone(&conditions);
-                            let streams = Arc::clone(&streams);
-                            tokio::spawn(async move {
-                                bridge_forward_client(
-                                    client,
-                                    accept_bridge,
-                                    target,
-                                    ready,
-                                    label,
-                                    conditions,
-                                    streams,
-                                )
-                                .await
-                            });
-                            // loop: create the next waiting instance while
-                            // the accepted one is bridged.
+                            // M-13: re-create the next waiting instance
+                            // BEFORE spawning the bridge for the accepted
+                            // client — the name must not sit without a
+                            // listener while this task handles the client
+                            // (the pre-fix loop's zero-listener window
+                            // made a concurrent dialer see
+                            // ERROR_FILE_NOT_FOUND). A residual
+                            // microsecond gap between `connect()`
+                            // consuming the instance and `create()`
+                            // returning is inherent to the tokio API.
+                            let next = create_waiting_pipe(&name, &conditions).await;
+                            spawn_forward_bridge(
+                                waiting,
+                                accept_bridge.clone(),
+                                target.clone(),
+                                ready.clone(),
+                                label.clone(),
+                                Arc::clone(&conditions),
+                                Arc::clone(&streams),
+                            );
+                            match next {
+                                Some(next) => waiting = next,
+                                // Fatal: the condition is recorded inside
+                                // the helper. The accepted client above is
+                                // still bridged; stop listening.
+                                None => break,
+                            }
                         }
                         Err(_) => {
-                            // Client dropped before the session pumped; the
-                            // instance is discarded with this task.
+                            // Client dropped before the session pumped;
+                            // the instance is discarded — recreate and
+                            // keep listening (or stop on a fatal error).
+                            match create_waiting_pipe(&name, &conditions).await {
+                                Some(next) => waiting = next,
+                                None => break,
+                            }
                         }
                     }
                 }
@@ -1454,6 +1470,88 @@ fn chmod(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// M-13: classify a win32 forward-pipe create error for the accept loop.
+/// `ERROR_PIPE_BUSY` (231 — the pipe manager is saturated or another
+/// instance is mid-connect) is TRANSIENT: retry within the bounded budget.
+/// Every other error (bad name, access denied, …) is FATAL: record the
+/// condition and stop listening instead of spinning silently forever on an
+/// error that will never clear. Pure — the unit tests below exercise it on
+/// every platform (the `lock.rs::classify_pipe_error` precedent).
+#[cfg(any(test, not(unix)))]
+#[derive(Debug, PartialEq, Eq)]
+enum PipeCreateOutcome {
+    /// Transient: retry within the bounded busy budget.
+    Busy,
+    /// Fatal: record the condition and stop listening.
+    Fatal,
+}
+
+/// M-13 error classification (see [`PipeCreateOutcome`]).
+#[cfg(any(test, not(unix)))]
+fn classify_pipe_create_error(e: &std::io::Error) -> PipeCreateOutcome {
+    match e.raw_os_error() {
+        Some(231) => PipeCreateOutcome::Busy,
+        _ => PipeCreateOutcome::Fatal,
+    }
+}
+
+/// M-13: create the next waiting pipe instance for `name` (win32 forward
+/// accept loop).
+///
+/// `ERROR_PIPE_BUSY` (231) is transient: retry with 100 ms sleeps up to a
+/// BOUNDED budget (~5 s). Every other error is fatal: record the
+/// `port-forward` condition and return `None` so the accept loop stops
+/// instead of spinning silently forever.
+#[cfg(not(unix))]
+async fn create_waiting_pipe(name: &str, conditions: &ConditionSink) -> Option<NamedPipeServer> {
+    /// Bounded busy-retry budget: 50 tries × 100 ms ≈ 5 s.
+    const MAX_BUSY_TRIES: u32 = 50;
+
+    for _ in 0..MAX_BUSY_TRIES {
+        match ServerOptions::new().create(name) {
+            Ok(pipe) => return Some(pipe),
+            Err(e) => match classify_pipe_create_error(&e) {
+                PipeCreateOutcome::Busy => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                PipeCreateOutcome::Fatal => {
+                    conditions.record(
+                        "port-forward",
+                        FORWARD_PIPE_FAILED,
+                        format!("named pipe '{name}' listen failed: {e}"),
+                    );
+                    return None;
+                }
+            },
+        }
+    }
+    conditions.record(
+        "port-forward",
+        FORWARD_PIPE_FAILED,
+        format!("named pipe '{name}' stayed busy for {MAX_BUSY_TRIES} attempts"),
+    );
+    None
+}
+
+/// Spawn one accepted forward client's bridge task (win32 accept loop;
+/// mirrors the unix branch's per-accept spawn).
+#[cfg(not(unix))]
+fn spawn_forward_bridge<C>(
+    client: C,
+    bridge: MuxBridge,
+    target: String,
+    ready: watch::Receiver<bool>,
+    label: String,
+    conditions: Arc<ConditionSink>,
+    streams: Arc<AtomicUsize>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        bridge_forward_client(client, bridge, target, ready, label, conditions, streams).await;
+    });
+}
+
 /// win32 forward-pipe scope (`sock.ts:23-24`, ADDR-01): the first 16 hex
 /// chars of SHA-256 of the **lowercased** runtime dir — the same digest the
 /// `worker` lock pipe uses (`lock.rs::pipe_scope_hex16`, pinned vectors
@@ -1647,5 +1745,35 @@ mod tests {
     fn resolve_secrets_requires_a_source() {
         let err = resolve_secrets(&cfg_with(vec![secret_spec("A", None)])).unwrap_err();
         assert!(err.contains("must specify 'value', 'fromFile', or 'fromEnv'"), "got: {err}");
+    }
+
+    #[test]
+    fn win32_pipe_create_error_retries_only_busy() {
+        // M-13: the win32 forward accept loop must retry ONLY
+        // ERROR_PIPE_BUSY (231 — bounded) and surface every other error as
+        // fatal (record + stop listening). The pre-fix loop retried ALL
+        // errors silently forever — a 100 ms spin with no condition, on
+        // errors that will never clear. Pure classification table, run on
+        // every platform (the lock.rs precedent).
+        // Transient: pipe manager saturated / another instance mid-connect.
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::from_raw_os_error(231)),
+            PipeCreateOutcome::Busy
+        );
+        // Fatal: name held by another process (ERROR_ACCESS_DENIED).
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::from_raw_os_error(5)),
+            PipeCreateOutcome::Fatal
+        );
+        // Fatal: path not found (ERROR_FILE_NOT_FOUND).
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::from_raw_os_error(2)),
+            PipeCreateOutcome::Fatal
+        );
+        // Fatal: any non-Win32 error (no raw OS code at all).
+        assert_eq!(
+            classify_pipe_create_error(&std::io::Error::other("x")),
+            PipeCreateOutcome::Fatal
+        );
     }
 }
