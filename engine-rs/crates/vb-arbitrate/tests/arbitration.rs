@@ -9,10 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vb_arbitrate::{
-    canonical_workspace, check_free_disk, check_memory_commitment, check_workspace_uniqueness,
-    default_workspace_dir, gate_workspace_dir, run_arbitration, ArbitrationError, ArbitrationInput,
-    DiskCheckInput, GateInput, HostProbe, MemSpec, SystemProbe, FREE_DISK_FLOOR_BYTES,
+    check_free_disk, check_memory_commitment, check_workspace_uniqueness, default_workspace_dir,
+    gate_workspace_dir, run_arbitration, ArbitrationError, ArbitrationInput, DiskCheckInput,
+    GateInput, HostProbe, MemSpec, SystemProbe, FREE_DISK_FLOOR_BYTES,
 };
+// Unix-only: the symlink-canonicalization test below is the sole consumer
+// (win32 has no unprivileged symlinks), so the import is dead there.
+#[cfg(unix)]
+use vb_arbitrate::canonical_workspace;
 use vb_cli::exit::ExitCode;
 use vb_paths::{EnvContext, Exists, Paths, PathsOptions, Platform};
 use vb_registry::{MemoryStore, Registry};
