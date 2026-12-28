@@ -7,9 +7,11 @@
 //! single-client QMP chardev, and drives the virtio-balloon device through
 //! the pure `vb_balloon::next_target` policy:
 //!
-//! 1. host pressure (`/proc/meminfo` `MemAvailable/MemTotal` on unix;
-//!    `None` on win32 — the controller logs a warning and holds, win32
-//!    verification is banked);
+//! 1. host pressure — the same policy on every OS, only the source differs
+//!    (C-17): `/proc/meminfo` `MemAvailable/MemTotal` on Linux, `vm_stat` +
+//!    `sysctl hw.memsize` on macOS, WMI `Win32_OperatingSystem` via
+//!    PowerShell on win32 (the C-16 tool-probe pattern — no FFI, no new
+//!    deps); an unreadable source is `None` and the controller holds;
 //! 2. `guest_stats()` (`qom-get guest-stats`, primary path
 //!    `/machine/peripheral/vb-balloon`, fallback `vb-balloon`) — a sample is
 //!    only usable when fresh (last update within `3 × poll_ms`,
@@ -52,20 +54,21 @@ const CONFIRM_TOLERANCE_MB: u64 = 16;
 /// (design: "bounded retries, else Hold").
 const CONFIRM_RETRIES: u32 = 3;
 
-/// Host memory pressure source (design §Option B "Signals"). The default
-/// unix implementation reads `/proc/meminfo`; integration tests inject
-/// scripted samples through this trait. `None` means "no host signal" — the
-/// policy holds rather than inflating blind.
+/// Host memory pressure source (design §Option B "Signals"). Each supported
+/// OS has a default implementation (C-17: Linux `/proc/meminfo`, macOS
+/// `vm_stat` + `sysctl hw.memsize`, win32 WMI via PowerShell); integration
+/// tests inject scripted samples through this trait. `None` means "no host
+/// signal" — the policy holds rather than inflating blind.
 pub trait HostPressure {
     /// Current host pressure sample, or `None` when unreadable/unavailable.
     fn sample(&self) -> Option<HostSample>;
 }
 
-/// Default unix source: `/proc/meminfo` `MemTotal`/`MemAvailable` (kB).
-#[cfg(unix)]
+/// Default Linux source: `/proc/meminfo` `MemTotal`/`MemAvailable` (kB).
+#[cfg(target_os = "linux")]
 pub struct ProcMemInfo;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl HostPressure for ProcMemInfo {
     fn sample(&self) -> Option<HostSample> {
         std::fs::read_to_string("/proc/meminfo")
@@ -74,13 +77,101 @@ impl HostPressure for ProcMemInfo {
     }
 }
 
-/// Default non-unix source (win32): there is no cross-platform host-pressure
-/// read in this layer, so the controller always logs the warning and holds
-/// (win32 verification is banked, design §Option B).
-#[cfg(not(unix))]
+/// Default macOS source (C-17): `vm_stat` page counters + `sysctl
+/// hw.memsize` (total RAM). `host_statistics64` would need FFI (`unsafe`),
+/// which this workspace forbids (RS-07), so the pressure input is the
+/// platform's own tool output — the same std-only tool-probe pattern as the
+/// C-16 arbitration probe (`vb-arbitrate::probe::SystemProbe`). Available ≈
+/// (free + inactive) pages: both are reclaimable without swapping;
+/// speculative/purgeable pages stay out of the estimate so availability is
+/// slightly under-reported (delaying reclaim, never inflating blind).
+/// `hw.memsize` is constant for the process lifetime and cached.
+#[cfg(any(test, target_os = "macos"))]
+pub struct VmStatPressure;
+
+#[cfg(any(test, target_os = "macos"))]
+impl HostPressure for VmStatPressure {
+    fn sample(&self) -> Option<HostSample> {
+        let total_kb = sysctl_total_kb()?;
+        let out = std::process::Command::new("vm_stat").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (page_size, free, inactive) = vm_stat_pages(&text)?;
+        Some(HostSample {
+            mem_total_kb: total_kb,
+            mem_available_kb: vm_stat_available_kb(page_size, free, inactive),
+        })
+    }
+}
+
+/// `sysctl -n hw.memsize` → kB. The value never changes for the process
+/// lifetime, so a successful read is cached; a failed read is NOT cached (the
+/// source is either there or it is not — retrying costs one cheap subprocess
+/// per cycle only while it stays broken).
+#[cfg(any(test, target_os = "macos"))]
+fn sysctl_total_kb() -> Option<u64> {
+    static TOTAL_KB: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let mut cache = TOTAL_KB
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(kb) = *cache {
+        return Some(kb);
+    }
+    let out = std::process::Command::new("sysctl")
+        .arg("-n")
+        .arg("hw.memsize")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let kb = bytes / 1024;
+    *cache = Some(kb);
+    Some(kb)
+}
+
+/// Default win32 source (C-17): WMI `Win32_OperatingSystem`
+/// (`FreePhysicalMemory` / `TotalVisibleMemorySize`, KiB) via PowerShell —
+/// the std-only `GlobalMemoryStatusEx` stand-in and the same tool-probe
+/// pattern as the C-16 arbitration probe (`vb-arbitrate::probe`) and the C-15
+/// registry adapter. Direct FFI would need `unsafe`, which this workspace
+/// forbids (RS-07); the CIM properties carry the same numbers. The script is
+/// a fixed literal with no interpolated input (no quoting can escape). Any
+/// failure (no PowerShell, no instance, unparsable output) → `None` → hold.
+#[cfg(any(test, windows))]
+pub struct CimMemoryPressure;
+
+#[cfg(any(test, windows))]
+impl HostPressure for CimMemoryPressure {
+    fn sample(&self) -> Option<HostSample> {
+        const SCRIPT: &str = "$os = Get-CimInstance Win32_OperatingSystem; \
+             '{0} {1}' -f $os.FreePhysicalMemory, $os.TotalVisibleMemorySize";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (free_kb, total_kb) = win32_memory_sample(&text)?;
+        Some(HostSample {
+            mem_total_kb: total_kb,
+            mem_available_kb: free_kb,
+        })
+    }
+}
+
+/// Fallback source for platforms without a dedicated reader (everything but
+/// Linux/macOS/win32): there is no host-pressure read in this layer, so the
+/// controller always logs the warning and holds (fail-closed).
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub struct NoHostPressure;
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl HostPressure for NoHostPressure {
     fn sample(&self) -> Option<HostSample> {
         None
@@ -113,6 +204,55 @@ fn meminfo_sample(text: &str) -> Option<HostSample> {
     })
 }
 
+/// Parse `vm_stat` output (C-17): the page size from the header line and the
+/// `Pages free` / `Pages inactive` counters (macOS prints the values with a
+/// trailing period). Pure — compiled and unit-tested on every platform
+/// (C-17); only the macOS `sample()` consumes it.
+#[cfg(any(test, target_os = "macos"))]
+fn vm_stat_pages(text: &str) -> Option<(u64, u64, u64)> {
+    let mut page_size = None;
+    let mut free = None;
+    let mut inactive = None;
+    for line in text.lines() {
+        if let Some(rest) = line.split_once("page size of").map(|(_, rest)| rest) {
+            page_size = rest.split_whitespace().next().and_then(|n| n.parse().ok());
+        } else if let Some(v) = line.strip_prefix("Pages free:") {
+            free = vm_stat_count(v);
+        } else if let Some(v) = line.strip_prefix("Pages inactive:") {
+            inactive = vm_stat_count(v);
+        }
+        if page_size.is_some() && free.is_some() && inactive.is_some() {
+            break;
+        }
+    }
+    Some((page_size?, free?, inactive?))
+}
+
+/// A `vm_stat` counter value: optional whitespace + trailing period + digits.
+#[cfg(any(test, target_os = "macos"))]
+fn vm_stat_count(value: &str) -> Option<u64> {
+    value.trim().trim_end_matches('.').parse().ok()
+}
+
+/// (free + inactive) pages × page size → kB — the macOS availability estimate
+/// (design: `pressure = mem_available / mem_total`, same shape as the Linux
+/// `MemAvailable` reading). Pure — tested on every platform (C-17).
+#[cfg(any(test, target_os = "macos"))]
+fn vm_stat_available_kb(page_size: u64, free: u64, inactive: u64) -> u64 {
+    (free + inactive).saturating_mul(page_size) / 1024
+}
+
+/// Parse the two KiB numbers the win32 CIM script prints (`free total`).
+/// Pure — compiled and unit-tested on every platform (C-17); only the
+/// win32 `sample()` consumes it.
+#[cfg(any(test, windows))]
+fn win32_memory_sample(text: &str) -> Option<(u64, u64)> {
+    let mut fields = text.split_whitespace();
+    let free_kb = fields.next()?.parse().ok()?;
+    let total_kb = fields.next()?.parse().ok()?;
+    Some((free_kb, total_kb))
+}
+
 /// The design's `pressure = mem_available / mem_total` as a whole percent.
 fn host_pressure_pct(sample: &HostSample) -> u64 {
     sample
@@ -122,11 +262,27 @@ fn host_pressure_pct(sample: &HostSample) -> u64 {
         .unwrap_or(0)
 }
 
-/// The QMP run loop is gone and this layer never reconnects after the first
-/// teardown: no balloon call can ever succeed again, so the controller ends
-/// with the worker instead of logging per cycle.
+/// Terminal QMP conditions for the controller: the channel can never carry a
+/// successful balloon call again, so the controller ends with the worker
+/// instead of logging per cycle.
+///
+/// `NotNegotiated` is terminal by decision (P07 handoff
+/// `review/w4-crate-api-handoff.md` §6.1 — fail-closed position): the W4-1
+/// session gate resets only on teardown or a fresh transport, and this layer
+/// never reconnects nor re-negotiates, so once the gate refuses a command it
+/// refuses every command for the channel's whole life. Assembly negotiates at
+/// boot, so this cannot occur on a healthy VM; if it ever does (a future
+/// pre-negotiation spawn path), ending is the safe and honest behaviour: the
+/// balloon stays at its last applied target (the state a Hold would leave it
+/// in), the condition is logged once instead of spamming every `poll_ms`, and
+/// no false confirmation can be recorded. A recoverable QEMU-level rejection
+/// (`IoError::Qmp`) deliberately stays non-terminal — the controller keeps
+/// cycling and re-issues (the M-14 consumer contract below).
 fn controller_over(error: &IoError) -> bool {
-    matches!(error, IoError::Shutdown | IoError::NotConnected)
+    matches!(
+        error,
+        IoError::Shutdown | IoError::NotConnected | IoError::NotNegotiated
+    )
 }
 
 /// Run one Option B controller for a VM's QMP channel. Spawned detached like
@@ -157,12 +313,12 @@ pub async fn balloon_controller<P, L>(
     loop {
         tokio::time::sleep(Duration::from_millis(cfg.poll_ms)).await;
 
-        // 1. Host pressure. None (win32 or a read failure) → the policy
-        // holds; the warning is the paper trail for the banked win32
-        // verification.
+        // 1. Host pressure. None (the source is unreadable on this host —
+        // C-17: Linux meminfo, macOS vm_stat+sysctl, win32 WMI) → the policy
+        // holds; the warning is the paper trail for the failed read.
         let host = pressure.sample();
         if host.is_none() {
-            log("balloon: host pressure unavailable — holding (meminfo read failed here; win32 verification banked)");
+            log("balloon: host pressure unavailable — holding (pressure source unreadable on this host)");
         }
 
         // 2. Guest stats: never inflate without a fresh sample.
@@ -219,7 +375,15 @@ pub async fn balloon_controller<P, L>(
                         current_mb = actual.unwrap_or(current_mb);
                         continue;
                     }
+                    // H-12: burn this cycle on confirmation only. Falling
+                    // through to the policy would re-issue (possibly the same)
+                    // target and re-arm `confirm` with `misses = 0` on the
+                    // next successful `set_balloon`, resetting the bounded
+                    // retry budget — a stuck guest balloon would never reach
+                    // the give-up above (the pre-fix walk stepped down to the
+                    // floor with the budget resetting every cycle).
                     confirm = Some((target, misses));
+                    continue;
                 }
             }
         }
@@ -252,6 +416,12 @@ pub async fn balloon_controller<P, L>(
                     guest.as_ref().map_or(0, |g| g.available_mb),
                 ));
             }
+            // M-14 consumer (settled `set_balloon`, P07): `Ok(())` only on
+            // QEMU's success reply. A QEMU rejection (`IoError::Qmp`) lands in
+            // the error arm — the move is NOT applied: `current_mb` keeps the
+            // prior target, no confirmation is armed (nothing to confirm), and
+            // the policy recomputes and re-issues the same target next cycle.
+            // Only terminal QMP failures (`controller_over`) end the task.
             match qmp.set_balloon(target_mb, QMP_TIMEOUT_MS).await {
                 Ok(()) => {
                     current_mb = target_mb;
@@ -274,10 +444,18 @@ pub async fn balloon_controller<P, L>(
 #[cfg(test)]
 mod tests {
     use super::{host_pressure_pct, meminfo_sample, HostPressure};
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use super::ProcMemInfo;
-    #[cfg(not(unix))]
+    #[cfg(any(test, target_os = "macos"))]
+    use super::VmStatPressure;
+    #[cfg(any(test, windows))]
+    use super::CimMemoryPressure;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     use super::NoHostPressure;
+    #[cfg(any(test, target_os = "macos"))]
+    use super::{vm_stat_available_kb, vm_stat_pages};
+    #[cfg(any(test, windows))]
+    use super::win32_memory_sample;
     use vb_balloon::HostSample;
 
     #[test]
@@ -322,12 +500,86 @@ SwapCached:              0 kB
 
     #[test]
     fn default_pressure_sources_are_constructible() {
-        // The unix source reads the real /proc/meminfo — parseable on any
-        // Linux host (total can legitimately be reported, available may be
-        // absent on ancient kernels; both are required for a sample).
-        #[cfg(unix)]
+        // Each supported OS builds its real source (C-17); the exotic-OS
+        // fallback always returns None. Linux parses the real /proc/meminfo
+        // (total can legitimately be reported, available may be absent on
+        // ancient kernels; both are required for a sample).
+        #[cfg(target_os = "linux")]
         let _: Option<HostSample> = ProcMemInfo.sample();
-        #[cfg(not(unix))]
+        #[cfg(any(test, target_os = "macos"))]
+        let _: Option<HostSample> = VmStatPressure.sample();
+        #[cfg(any(test, windows))]
+        let _: Option<HostSample> = CimMemoryPressure.sample();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         assert_eq!(NoHostPressure.sample(), None);
+    }
+
+    // C-17: macOS `vm_stat` fixtures (Intel 4 KiB pages, Apple Silicon
+    // 16 KiB pages). The parser is pure and runs on every OS gate.
+    #[cfg(any(test, target_os = "macos"))]
+    #[test]
+    fn vm_stat_fixture_parses_page_size_and_counters() {
+        let intel = "\
+Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free:                              1048576.
+Pages active:                           2097152.
+Pages inactive:                           524288.
+Pages speculative:                         65536.
+Pages wired down:                        786432.
+Pages purgeable:                            4096.
+";
+        assert_eq!(vm_stat_pages(intel), Some((4096, 1_048_576, 524_288)));
+        let apple_silicon = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                65536.
+Pages inactive:                            32768.
+";
+        assert_eq!(vm_stat_pages(apple_silicon), Some((16384, 65_536, 32_768)));
+        // Fail-closed: missing header, missing counters, junk values.
+        assert_eq!(vm_stat_pages("Pages free: 1.\nPages inactive: 2.\n"), None);
+        assert_eq!(
+            vm_stat_pages(
+                "Mach Virtual Memory Statistics: (page size of bytes)\n\
+                 Pages free: 1.\nPages inactive: 2.\n"
+            ),
+            None
+        );
+        assert_eq!(
+            vm_stat_pages(
+                "Pages free: junk.\nPages inactive: 2.\n\
+                 Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
+            ),
+            None
+        );
+        assert_eq!(vm_stat_pages(""), None);
+    }
+
+    // C-17: the macOS availability estimate ((free + inactive) × page size).
+    #[cfg(any(test, target_os = "macos"))]
+    #[test]
+    fn vm_stat_available_kb_is_free_plus_inactive_pages() {
+        // 1.5 Mi pages × 4 KiB = 6 GiB in kB.
+        assert_eq!(vm_stat_available_kb(4096, 1_048_576, 524_288), 6_291_456);
+        // 16 KiB pages: 98304 pages × 16384 = 1.5 GiB in kB.
+        assert_eq!(vm_stat_available_kb(16384, 65_536, 32_768), 1_572_864);
+        assert_eq!(vm_stat_available_kb(4096, 0, 0), 0);
+    }
+
+    // C-17: win32 CIM fixture — the two KiB numbers the PowerShell script
+    // prints. The parser is pure and runs on every OS gate.
+    #[cfg(any(test, windows))]
+    #[test]
+    fn win32_memory_sample_parses_free_and_total_kib() {
+        assert_eq!(
+            win32_memory_sample("2621440 8388608\n"),
+            Some((2_621_440, 8_388_608))
+        );
+        assert_eq!(
+            win32_memory_sample(" 2621440 8388608 "),
+            Some((2_621_440, 8_388_608))
+        );
+        assert_eq!(win32_memory_sample(""), None);
+        assert_eq!(win32_memory_sample("2621440"), None);
+        assert_eq!(win32_memory_sample("junk 8388608"), None);
     }
 }
