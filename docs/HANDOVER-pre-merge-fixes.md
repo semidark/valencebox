@@ -162,8 +162,8 @@ Status of every pre-merge remediation branch against `plan/rust-rewrite` (HEAD `
 | `fix/premerge-acceptance-release-docs` (P21) | `H-39`, `C-19c` (release.yml half), `M-37` (docs half) + personal-path fixture hygiene | @ `668f952` (merged in `618a5e1`) | **MERGED** |
 | `fix/premerge-rpc-backpressure` (P12) | `C-06` consumer half 1 (`vb-rpc-io`), `H-13`, `H-14`, `H-22` (`vb-rpc-io` side), `M-09`, `M-10` | @ `e1264e6` (merged in `792c0e9`) | **MERGED** |
 | `fix/premerge-balloon` (P16) | `H-12` confirm-budget no-reset + self-heal, `C-17`, `C-18` (`M-14` consumer — already closed by P07) | @ `09837b6` (merged in `a2e5a2c` = current HEAD) | **MERGED** |
-| `fix/premerge-sshbridge` (P19) | `H-31`, `C-13` | — | in flight — 3 commits ahead @ `293d4a1` (`ef412b0` H-31, `03e7695` C-13 win32 overlapped async pipes, `293d4a1` test hygiene), worktree clean |
-| `fix/premerge-setup-build` (P20) | `C-19a`, `H-36`, `H-37`, `H-38`, `M-33`, `M-34`, `M-35` | — | in flight — 8 commits ahead @ `239d3c5` (`0bd1d99` H-36/M-34, `0a72954` H-37, `8068fd6` H-38, `3d7e819` M-33, `367fd16` C-19a, `b1527a9` M-35, `8ecfce3` setup.ps1 `-Install` fix, `239d3c5` docs pointer), worktree clean |
+| `fix/premerge-sshbridge` (P19) | `H-31`, `C-13` | @ `293d4a1` (merged in `689bc95`) | **MERGED** |
+| `fix/premerge-setup-build` (P20) | `C-19a`, `H-36`, `H-37`, `H-38`, `M-33`, `M-34`, `M-35` | @ `239d3c5` (merged in `135ce65`) | **MERGED** |
 | `fix/premerge-egress-plain-http` (P11) | `C-08`, `C-09`, `C-10`, `M-01`–`M-04` | — | in flight — 0 commits ahead (tip = `485ad5b`); work is uncommitted in the worktree (`vb-egress-io` `certs`/`forward`/`mitm`/`server`/`session` modified) |
 | `fix/premerge-stream-done-wiring` (P22) | `H-22` consumer wiring | — | reserved — 0 commits ahead (tip = `792c0e9`), worktree clean — not started |
 | `fix/premerge-handover-ledger` | this ledger update | — | in flight |
