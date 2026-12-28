@@ -212,6 +212,15 @@ async fn run(args: WorkerArgs) -> ! {
     let stop = std::sync::Arc::new(StopSignal::default());
     {
         let stop = std::sync::Arc::clone(&stop);
+        // M-07: the signal path needs the `vm.stop` RPC handler's
+        // mark-before-request ordering — without `mark_stopping()` a fast
+        // `vm.get`/`vb ls` reports `running` for the entire graceful stop
+        // (the phase only flips to Stopping once `graceful_stop` runs,
+        // after the stop ladder starts). unix-only: win32 has no signal
+        // path (`vm.stop` over the control pipe is the stop path, and its
+        // handler already marks).
+        #[cfg(unix)]
+        let core = std::sync::Arc::clone(&core);
         tokio::spawn(async move {
             // POSIX: SIGTERM/SIGINT fold into the same stop seam as `vm.stop`.
             #[cfg(unix)]
@@ -221,8 +230,8 @@ async fn run(args: WorkerArgs) -> ! {
                 loop {
                     tokio::select! {
                         cmd = cmd_rx.recv() => if cmd.is_some() { stop.request(); return; },
-                        _ = sigterm.recv() => { log_line("SIGTERM: graceful stop"); stop.request(); return; }
-                        _ = sigint.recv() => { log_line("SIGINT: graceful stop"); stop.request(); return; }
+                        _ = sigterm.recv() => { log_line("SIGTERM: graceful stop"); core.mark_stopping(); stop.request(); return; }
+                        _ = sigint.recv() => { log_line("SIGINT: graceful stop"); core.mark_stopping(); stop.request(); return; }
                     }
                 }
             }

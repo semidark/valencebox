@@ -27,7 +27,7 @@ use vb_balloon::BalloonConfig;
 use vb_workerd::assembly::{BalloonPlan, ChildLauncher, VmAssembly, WorkerPlan};
 use vb_workerd::child::{ChildExit, QemuProcess};
 use vb_workerd::lifecycle::{race_start_with_stop, StartRace, StopSignal};
-use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore};
+use vb_workerd::rpc::{EgressSummary, WorkerCmd, WorkerCore, WorkerPhase};
 // `vm.get` values are the RPC wire JSON (`vb_rpc::json::Value`), not the
 // vb-model DTO parser's type.
 use vb_rpc::json::Value;
@@ -709,6 +709,66 @@ async fn serial_fanout_broadcasts_each_boot_byte_exactly_once() {
         quiet.is_err(),
         "the fan-out must stay quiet after the boot output"
     );
+    asm.stop().await;
+}
+
+#[tokio::test]
+async fn mark_stopping_flips_vm_get_to_stopping_immediately() {
+    // M-07: the SIGTERM/SIGINT arms must mark stopping before handing the
+    // stop to the main task — otherwise `vm.get`/`vb ls` reports `running`
+    // for the entire graceful-stop window (the phase only flips once
+    // `graceful_stop` runs). A binary-level signal test is infeasible here
+    // (the worker's `prepare()` gates need staged QEMU), so this pins the
+    // contract the signal path relies on: with a live VM (phase Running,
+    // QEMU alive, HELLO observed), `mark_stopping()` flips the derived
+    // state to `stopping` and `status.stopInProgress` to true — exactly
+    // what the `vm.stop` RPC handler already did before this fix.
+    let dirs = Dirs::new("m07mark");
+    let p = plan(&dirs, Duration::from_secs(10), Duration::from_secs(5));
+    let egress_summary = EgressSummary::from_input(&p.egress);
+    let (mut asm, _probe) = harness(&dirs, p, |f| f.poweroff_on_shutdown(true));
+    tokio::time::timeout(TEST_TIMEOUT, asm.start())
+        .await
+        .expect("boot resolves")
+        .expect("boot ok");
+
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let core = WorkerCore::new(
+        dirs.vm(),
+        asm.child_slot(),
+        asm.bridge_slot(),
+        asm.mux_ready_rx(),
+        asm.serial_fanout(),
+        asm.serial_input(),
+        cmd_tx,
+        egress_summary,
+        asm.condition_sink(),
+        asm.mux_streams(),
+        asm.proxy_slot(),
+    );
+    core.set_phase(WorkerPhase::Running);
+
+    // Before the mark: a live VM reports `running`.
+    let get = core.vm_get();
+    assert_eq!(
+        get.get("state").unwrap().get("state").unwrap().as_str().unwrap(),
+        "running"
+    );
+    assert!(
+        !get.get("status").unwrap().get("stopInProgress").unwrap().as_bool().unwrap()
+    );
+
+    // The mark (what the signal arms now call before `stop.request()`):
+    // an immediate `stopping` + `stopInProgress: true`.
+    core.mark_stopping();
+    let get = core.vm_get();
+    assert_eq!(
+        get.get("state").unwrap().get("state").unwrap().as_str().unwrap(),
+        "stopping",
+        "a signal-triggered stop must not report `running` for the grace window"
+    );
+    assert!(get.get("status").unwrap().get("stopInProgress").unwrap().as_bool().unwrap());
+
     asm.stop().await;
 }
 
