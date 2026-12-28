@@ -1,5 +1,7 @@
 //! Self-tests: prove the fake behaves like the TS oracles expect —
 //! greeting + query-status round-trip through the real vb-qmp session,
+//! the negotiation gates on both sides (the fake refuses pre-negotiation
+//! commands on the wire, the session refuses them before the wire),
 //! mux HELLO/OPEN/echo observed through the real vb-mux host-side channel,
 //! the serial login prompt (`LOGIN_DETECTOR` = `/login:/`), the `shutdown`
 //! mux target powering the fake off, and `die_after` recording a qemu-exit.
@@ -12,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use vb_mux::{Event, MuxChannel, Role};
-use vb_qmp::session::{QmpSession, Settled, SubmitResult};
+use vb_qmp::session::{QmpSession, SessionError, Settled, SubmitResult};
 use vb_workerd_testkit::{ExitReason, FakeEvent, FakeExit, FakeQemu};
 
 /// Process-scoped disposable socket paths (same pattern as vb-mux-io tests).
@@ -307,6 +309,57 @@ async fn commands_before_qmp_capabilities_are_refused() {
             "qmp_capabilities".to_owned(),
             "query-status".to_owned(),
         ]
+    );
+    fake.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn session_gate_refuses_pre_negotiation_before_the_wire() {
+    // W4-1: the vb-qmp session refuses ordinary commands locally before
+    // qmp_capabilities settles — the rejection real QEMU (and this fake)
+    // would send never has to hit the wire. After negotiation the same
+    // command flows and settles normally.
+    let qmp = tmp_path("qmp.sock");
+    let fake = FakeQemu::builder().qmp_unix(&qmp).spawn().expect("spawn fake");
+    let stream = UnixStream::connect(&qmp).await.expect("qmp connect");
+    let (rd, mut wr) = stream.into_split();
+    let mut lines = BufReader::new(rd).lines();
+    let greeting = lines.next_line().await.unwrap().expect("greeting line");
+
+    let mut session = QmpSession::new();
+    session.transport_established(5_000);
+    assert!(session.feed(&format!("{greeting}\n")).greeting);
+    assert!(!session.negotiated());
+    assert_eq!(
+        session.submit("query-status", None, 5_000).unwrap_err(),
+        SessionError::NotNegotiated,
+        "the session gate refuses pre-negotiation commands"
+    );
+
+    // Negotiate through the session; the fake answers.
+    let SubmitResult::Send { command } = session.negotiate(5_000).expect("negotiate") else {
+        panic!("negotiation must be in flight");
+    };
+    wr.write_all(command.request.as_bytes()).await.expect("write capabilities");
+    let line = lines.next_line().await.unwrap().expect("capabilities reply");
+    assert!(session.feed(&format!("{line}\n")).negotiated, "session negotiated");
+    assert!(session.negotiated());
+
+    let SubmitResult::Send { command } =
+        session.submit("query-status", None, 5_000).expect("query-status after negotiation")
+    else {
+        panic!("query-status must be in flight");
+    };
+    wr.write_all(command.request.as_bytes()).await.expect("write query-status");
+    let line = lines.next_line().await.unwrap().expect("query-status reply");
+    assert_eq!(session.feed(&format!("{line}\n")).settled.len(), 1);
+
+    // The refused command never reached the fake: only the negotiation and
+    // the settled query-status were recorded.
+    assert_eq!(
+        fake.qmp_commands(),
+        vec!["qmp_capabilities".to_owned(), "query-status".to_owned()],
+        "pre-negotiation refusal must stay local"
     );
     fake.shutdown().await.expect("shutdown");
 }
