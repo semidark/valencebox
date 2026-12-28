@@ -276,8 +276,9 @@ pub(crate) fn content_len(head: &ReqHead) -> Result<Option<u64>, String> {
 }
 
 /// Split `host[:port]` (bracketed IPv6 allowed); default port when absent.
-/// `Err` on a port that overflows `u16` (M-03: `:99999` must be 400, not
-/// silently coerced to the default port).
+/// `Err` on a port that is not a well-formed decimal or overflows `u16`
+/// (M-03: `:99999` or `:abc` must be 400, not silently coerced to the
+/// default port like Node's HTTP parser rejects them).
 fn split_hostport(raw: &str, default_port: u16) -> Result<(String, u16), ()> {
     let raw = raw.trim();
     if let Some(rest) = raw.strip_prefix('[') {
@@ -294,6 +295,9 @@ fn split_hostport(raw: &str, default_port: u16) -> Result<(String, u16), ()> {
         Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
             Ok((h.to_string(), p.parse::<u16>().map_err(|_| ())?))
         }
+        // An explicit but malformed port (non-numeric, or overflowing u16)
+        // fails closed instead of being treated as part of the hostname.
+        Some((_h, p)) if !p.is_empty() => Err(()),
         _ => Ok((raw.to_string(), default_port)),
     }
 }
