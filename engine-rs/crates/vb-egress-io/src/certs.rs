@@ -61,6 +61,7 @@ pub(crate) struct MitmCa {
 
 /// Issued leaf material for one normalized host (DER forms ready for
 /// `rustls` on the intercepting side).
+#[derive(Clone)]
 pub(crate) struct LeafMaterial {
     pub(crate) cert_der: Vec<u8>,
     /// PKCS#8 private key DER.

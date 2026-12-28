@@ -38,6 +38,7 @@
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -79,20 +80,32 @@ pub(crate) struct PendingLeaf {
 
 pub(crate) type LeafSlot = Arc<StdMutex<Option<PendingLeaf>>>;
 
-/// The injected leaf actor: answers `Pending` and generates the host leaf
-/// on a `std::thread` (key generation is blocking crypto; keeping
+/// The injected leaf actor: answers `Pending` and generates the host leaf on
+/// a `std::thread` (key generation is blocking crypto; keeping
 /// it off the proxy thread keeps accept/relay latency flat). The CA and the
 /// per-host leaf cache hold the actual material; only the DER forms travel
-/// back over the oneshot.
+/// back over the oneshot. An in-memory cache keyed by normalized host
+/// (M-02) means repeated connections to the same host reuse the material
+/// without spawning one OS thread per connection — only a genuine first
+/// generation for a host (or a restart) hits the thread + disk.
 pub(crate) struct RealMitmLeafProvider {
     slot: LeafSlot,
     cache_dir: PathBuf,
     ca: MitmCa,
+    /// In-memory leaf material cache (normalized host → material). The
+    /// on-disk `certs/` cache remains the deduplicating authority across
+    /// restarts; this entry avoids re-reading/regenerating per connection.
+    cache: Arc<StdMutex<HashMap<String, Arc<LeafMaterial>>>>,
 }
 
 impl RealMitmLeafProvider {
     pub(crate) fn new(slot: LeafSlot, cache_dir: PathBuf, ca: MitmCa) -> Self {
-        RealMitmLeafProvider { slot, cache_dir, ca }
+        RealMitmLeafProvider {
+            slot,
+            cache_dir,
+            ca,
+            cache: Arc::new(StdMutex::new(HashMap::new())),
+        }
     }
 }
 
@@ -102,11 +115,28 @@ impl MitmLeafProvider for RealMitmLeafProvider {
             return LeafStatus::Failed("leaf requested without session context".to_string());
         };
         let host = host.to_string();
+        let normalized = normalize_host(&host);
+        // M-02: in-memory cache hit — deliver synchronously through the
+        // one-shot (the machine still sees `Pending` and the session driver
+        // receives the material on its leaf channel; no thread, no disk).
+        if let Some(material) = self.cache.lock().expect("leaf cache").get(&normalized) {
+            let _ = pending.outcome_tx.send(Ok((**material).clone()));
+            return LeafStatus::Pending;
+        }
         let cache_dir = self.cache_dir.clone();
         let ca = self.ca.clone();
+        let cache = Arc::clone(&self.cache);
         std::thread::spawn(move || {
             let result = generate_leaf(&host, &ca, &cache_dir)
                 .map_err(|e| format!("leaf generation failed: {e}"));
+            // Populate the in-memory cache on success (last writer wins for
+            // the first-time race; the on-disk file cache is the authority).
+            if let Ok(material) = &result {
+                cache
+                    .lock()
+                    .expect("leaf cache")
+                    .insert(normalized, Arc::new(material.clone()));
+            }
             let _ = pending.outcome_tx.send(result);
         });
         LeafStatus::Pending
@@ -292,20 +322,30 @@ pub(crate) async fn read_head_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<V
 
 /// Minimal response-head parse: the full first line (status line preserved
 /// verbatim for re-serialization) + lowercased header pairs.
-struct ResponseHead {
-    status_line: String,
-    headers: Vec<(String, String)>,
+pub(crate) struct ResponseHead {
+    pub(crate) status_line: String,
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 fn parse_response_head(bytes: &[u8]) -> Option<ResponseHead> {
     let end = find_header_end(bytes)?;
     let head = &bytes[..end.saturating_sub(4)];
-    let mut lines = head
+    let lines = head
         .split(|b| *b == b'\n')
-        .map(|line| if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line });
-    let status_line = String::from_utf8_lossy(lines.next()?).trim_end().to_string();
+        .map(|line| {
+            // M-03: fail closed on a bare `\r` — it may only end a line
+            // (RFC 7230 CRLF), never appear mid-line.
+            if let Some(pos) = line.iter().position(|b| *b == b'\r') {
+                if pos != line.len() - 1 {
+                    return None;
+                }
+            }
+            Some(if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let status_line = String::from_utf8_lossy(lines.first()?).trim_end().to_string();
     let mut headers = Vec::new();
-    for line in lines {
+    for line in lines.iter().skip(1) {
         if line.is_empty() {
             continue;
         }
@@ -315,6 +355,79 @@ fn parse_response_head(bytes: &[u8]) -> Option<ResponseHead> {
         headers.push((name, value));
     }
     Some(ResponseHead { status_line, headers })
+}
+
+/// True for interim 1xx response status lines (RFC 7231 §6.2); a 101
+/// `Switching Protocols` is final here (it ends the HTTP exchange).
+fn is_interim_status(status_line: &str) -> bool {
+    let code = status_line.split(' ').nth(1).and_then(|c| c.parse::<u16>().ok());
+    matches!(code, Some(c) if (100..=199).contains(&c) && c != 101)
+}
+
+/// Render one response head (status line + headers + blank line), with an
+/// optional extra header appended last (`Connection: close` callers).
+pub(crate) fn render_response(
+    head: &ResponseHead,
+    headers: &[(String, String)],
+    extra: Option<(&str, &str)>,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(head.status_line.len() + 64);
+    out.extend_from_slice(head.status_line.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for (name, value) in headers {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    if let Some((name, value)) = extra {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Read the final response head from `r`, forwarding past every interim 1xx
+/// response (M-02: `Expect: 100-continue` servers emit a real `200` head in
+/// the same segment; it must be parsed and sanitized like any final head,
+/// never relayed raw as an over-read "body prefix"). Returns the final head,
+/// the parsed interim heads (in order), the body bytes that over-read with
+/// the final head, and the raw bytes consumed (interims + final head +
+/// body prefix — for the machine's byte accounting). `Err` on malformed
+/// framing or EOF before a complete final head.
+pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<(ResponseHead, Vec<ResponseHead>, Vec<u8>, Vec<u8>), String> {
+    let mut buf = read_head_bytes(r).await?;
+    let mut raw: Vec<u8> = buf.clone();
+    let mut interims = Vec::new();
+    loop {
+        let Some(rh) = parse_response_head(&buf) else {
+            return Err("malformed upstream response".to_string());
+        };
+        if is_interim_status(&rh.status_line) {
+            interims.push(rh);
+            let end = find_header_end(&buf).ok_or("malformed upstream response")?;
+            buf.drain(..end);
+            // Top the buffer back up until the next full head is present.
+            let mut tmp = [0u8; 8192];
+            while find_header_end(&buf).is_none() {
+                if buf.len() >= HEADER_LIMIT {
+                    return Err("response head exceeds the 64 KiB limit".to_string());
+                }
+                let n = r
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|e| format!("response head read failed: {e}"))?;
+                if n == 0 {
+                    return Err("connection closed before the response head completed".to_string());
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            continue;
+        }
+        let end = find_header_end(&buf).ok_or("malformed upstream response")?;
+        let body_prefix = buf[end..].to_vec();
+        return Ok((rh, interims, body_prefix, raw));
+    }
 }
 
 /// Close both machine sides (join the session slot).
@@ -364,7 +477,7 @@ async fn take_write_half(tx: &mpsc::Sender<StreamCmd>) -> Option<OwnedWriteHalf>
 }
 
 /// One HTTP/1.1 chunk frame (`<hex>\r\n<bytes>\r\n`).
-fn chunk_frame(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn chunk_frame(bytes: &[u8]) -> Vec<u8> {
     let mut frame: Vec<u8> = format!("{:x}\r\n", bytes.len()).into_bytes();
     frame.extend_from_slice(bytes);
     frame.extend_from_slice(b"\r\n");
@@ -378,7 +491,7 @@ const MAX_CHUNK_LINE: usize = 8192;
 /// Fail-closed outcome of the guest chunked-body parse; the driver maps
 /// these to the same refusal class as the pre-support driver (501 for
 /// unparseable framing, 502 when the client ended mid-body).
-enum ChunkedError {
+pub(crate) enum ChunkedError {
     Malformed(String),
     Eof,
 }
@@ -389,7 +502,7 @@ enum ChunkedError {
 /// over-read). Chunk extensions are tolerated; trailer sections are
 /// consumed and dropped (the TS oracle pipes the decoded body upstream,
 /// which drops trailers with it). CRLF terminators are required.
-struct ChunkedBodyParser {
+pub(crate) struct ChunkedBodyParser {
     /// Bytes consumed from the stream but not yet classified.
     carry: Vec<u8>,
     /// Declared bytes of the current chunk still to be emitted.
@@ -402,7 +515,7 @@ struct ChunkedBodyParser {
 }
 
 impl ChunkedBodyParser {
-    fn new(prefix: Vec<u8>) -> Self {
+    pub(crate) fn new(prefix: Vec<u8>) -> Self {
         ChunkedBodyParser {
             carry: prefix,
             remaining: 0,
@@ -478,7 +591,7 @@ impl ChunkedBodyParser {
     /// (including any trailer section) has been consumed. Every read from
     /// `r` is capped at the window gap, so `carry` never grows beyond the
     /// framing-line bound.
-    async fn next_payload<R: AsyncRead + Unpin>(
+    pub(crate) async fn next_payload<R: AsyncRead + Unpin>(
         &mut self,
         r: &mut R,
         max: usize,
@@ -536,6 +649,37 @@ impl ChunkedBodyParser {
     }
 }
 
+/// Outcome of racing a bounded fallible wait against proxy shutdown.
+pub(crate) enum Wait<T> {
+    Value(T),
+    Timeout,
+    Stopped,
+}
+
+/// Race `fut` against [`TLS_TIMEOUT`]/the given bound and proxy shutdown.
+///
+/// M-02: the MITM driver holds the guest TLS connection directly (the
+/// machine's stream teardown cannot kick these waits), so an in-flight MITM
+/// session stuck in a full 15 s head read would otherwise stall
+/// `ProxyServer::shutdown()` past its whole grace. Every long wait here
+/// exits promptly once `stopping` is set. The `stopping` pre-check covers a
+/// stop already in progress; the server re-notifies on the housekeeping
+/// beat while stopping, closing the register-after-notify race.
+pub(crate) async fn wait_or_stopped<T>(
+    shared: &Rc<Shared>,
+    timeout: Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Wait<T> {
+    if shared.stopping.load(Ordering::SeqCst) {
+        return Wait::Stopped;
+    }
+    tokio::select! {
+        v = fut => Wait::Value(v),
+        _ = shared.stopped.notified() => Wait::Stopped,
+        _ = tokio::time::sleep(timeout) => Wait::Timeout,
+    }
+}
+
 /// The full MITM exchange for one session (`handleMitmConnect` +
 /// `handleMitmRequest`): TLS-terminate the guest, rewrite + re-encrypt one
 /// request upstream, sanitize + relay the response, join the session.
@@ -557,15 +701,17 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
         Ok(cfg) => cfg,
         Err(_) => return end_session(shared, id).await,
     });
-    let mut tls = match tokio::time::timeout(TLS_TIMEOUT, acceptor.accept(Unshift::new(head, socket))).await {
-        Ok(Ok(t)) => t,
-        Ok(Err(_)) | Err(_) => return end_session(shared, id).await, // guest never completed TLS
+    let mut tls = match wait_or_stopped(shared, TLS_TIMEOUT, acceptor.accept(Unshift::new(head, socket)))
+        .await
+    {
+        Wait::Value(Ok(t)) => t,
+        _ => return end_session(shared, id).await, // guest never completed TLS / shutdown
     };
 
     // 3. Decrypted request head (bounded; a silent guest can only hold the
     //    session for HEAD_READ_TIMEOUT).
-    let head_bytes = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head_bytes(&mut tls)).await {
-        Ok(Ok(b)) => b,
+    let head_bytes = match wait_or_stopped(shared, HEAD_READ_TIMEOUT, read_head_bytes(&mut tls)).await {
+        Wait::Value(Ok(b)) => b,
         _ => {
             // Nothing to answer over (half-)completed handshakes reliably;
             // just close.
@@ -596,7 +742,16 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
         )
         .await;
     }
-    let body_len = content_len(&req).unwrap_or(0);
+    let body_len = match content_len(&req) {
+        Ok(Some(n)) => n,
+        Ok(None) => 0,
+        // M-03: an invalid or conflicting duplicate Content-Length is
+        // fail-closed 400 (the old driver forwarded it verbatim with
+        // `has_body = false`).
+        Err(msg) => {
+            return mitm_abort(&mut tls, shared, id, 400, "Bad Request", &format!("{msg}\n")).await;
+        }
+    };
     let has_body = chunked || body_len > 0;
 
     // 5. Route + rewrite host: ALWAYS the intercepted CONNECT/tproxy target
@@ -653,11 +808,12 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     };
 
     // 8. Upstream dial + TLS re-encryption (verification ON).
-    let upstream = match dial_target(&target, shared.cfg.dial_timeout).await {
-        Ok((stream, prefill)) => (stream, prefill),
-        Err(msg) => {
+    let upstream = match wait_or_stopped(shared, shared.cfg.dial_timeout, dial_target(&target, shared.cfg.dial_timeout)).await {
+        Wait::Value(Ok(v)) => v,
+        Wait::Value(Err(msg)) => {
             return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", &format!("Bad Gateway: {msg}\n")).await;
         }
+        Wait::Timeout | Wait::Stopped => return end_session(shared, id).await,
     };
     let name = match server_name(&route_host) {
         Ok(name) => name,
@@ -671,15 +827,17 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
             .clone()
             .expect("MITM sessions require the upstream client TLS config"),
     );
-    let mut up_tls = match tokio::time::timeout(
+    let mut up_tls = match wait_or_stopped(
+        shared,
         TLS_TIMEOUT,
         connector.connect(name, Unshift::new(upstream.1, upstream.0)),
     )
     .await
     {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(_)) | Err(_) => {
-            return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream TLS failed\n").await;
+        Wait::Value(Ok(tls)) => tls,
+        _ => {
+            return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: upstream TLS failed\n")
+                .await;
         }
     };
 
@@ -858,10 +1016,22 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     // `forward.rs`. The TS oracle matches: it pipes the body into
     // `https.request`, which ends the message, not the socket.
 
-    // 11. Response head: sanitize (strip HSTS/HPKP/Expect-CT) and relay;
-    //     body relayed raw until upstream EOF.
-    let rhead = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head_bytes(&mut up_tls)).await {
-        Ok(Ok(b)) => b,
+    // 11. Response head: read PAST any interim 1xx (M-02: an upstream that
+    //     answers `Expect: 100-continue` emits the real `200` head in the
+    //     same segment — it must be parsed and sanitized, never relayed raw
+    //     as an over-read "body prefix"), sanitize every head that reaches
+    //     the guest (HSTS/HPKP/Expect-CT), and inject `Connection: close`:
+    //     this driver serves exactly one response per TLS connection, so a
+    //     keep-alive hint from the origin must not make the guest pool the
+    //     connection. The body then relays raw until upstream EOF.
+    let (rh, interims, body_prefix, raw_head) = match wait_or_stopped(
+        shared,
+        HEAD_READ_TIMEOUT,
+        read_final_response_head(&mut up_tls),
+    )
+    .await
+    {
+        Wait::Value(Ok(v)) => v,
         _ => {
             return mitm_abort(
                 &mut tls,
@@ -874,45 +1044,38 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
             .await;
         }
     };
-    let Some(rh) = parse_response_head(&rhead) else {
-        return mitm_abort(&mut tls, shared, id, 502, "Bad Gateway", "Bad Gateway: malformed upstream response\n")
-            .await;
-    };
-    // The head read may have consumed body bytes past `\r\n\r\n` in the same
-    // segment (`read_head_bytes` returns the whole buffer); relay that
-    // over-read body prefix to the guest before the streaming loop.
-    let body_offset = find_header_end(&rhead).unwrap_or(rhead.len());
-    let clean = sanitize_response_headers(&rh.headers);
-    let mut wire_resp: Vec<u8> = Vec::with_capacity(rhead.len() + 64);
-    wire_resp.extend_from_slice(rh.status_line.as_bytes());
-    wire_resp.extend_from_slice(b"\r\n");
-    for (name, value) in &clean {
-        wire_resp.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    let mut wire_resp: Vec<u8> = Vec::with_capacity(raw_head.len() + 64);
+    for interim in &interims {
+        let clean = sanitize_response_headers(&interim.headers);
+        wire_resp.extend_from_slice(&render_response(interim, &clean, None));
     }
-    wire_resp.extend_from_slice(b"\r\n");
+    let mut clean = sanitize_response_headers(&rh.headers);
+    clean.retain(|(n, _)| n != "connection" && n != "keep-alive" && n != "proxy-connection");
+    wire_resp.extend_from_slice(&render_response(&rh, &clean, Some(("connection", "close"))));
     {
         let mut svc = shared.service.lock().await;
-        svc.push_upstream_bytes(id, &rhead);
+        svc.push_upstream_bytes(id, &raw_head);
     }
     if tls.write_all(&wire_resp).await.is_err() {
         return end_session(shared, id).await;
     }
-    if body_offset < rhead.len() && tls.write_all(&rhead[body_offset..]).await.is_err() {
+    if !body_prefix.is_empty() && tls.write_all(&body_prefix).await.is_err() {
         return end_session(shared, id).await;
     }
 
     loop {
-        match up_tls.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                {
-                    let mut svc = shared.service.lock().await;
-                    svc.push_upstream_bytes(id, &buf[..n]);
-                }
-                if shared.stopping.load(Ordering::SeqCst) || tls.write_all(&buf[..n]).await.is_err() {
-                    break;
-                }
-            }
+        // The bound only exists so `Stopped` (shutdown) is a prompt exit
+        // from an idle read; normal progress wakes on upstream bytes.
+        let n = match wait_or_stopped(shared, Duration::from_secs(3600), up_tls.read(&mut buf)).await {
+            Wait::Value(Ok(0)) | Wait::Value(Err(_)) | Wait::Stopped | Wait::Timeout => break,
+            Wait::Value(Ok(n)) => n,
+        };
+        {
+            let mut svc = shared.service.lock().await;
+            svc.push_upstream_bytes(id, &buf[..n]);
+        }
+        if shared.stopping.load(Ordering::SeqCst) || tls.write_all(&buf[..n]).await.is_err() {
+            break;
         }
     }
     let _ = tls.shutdown().await; // close_notify to the guest
