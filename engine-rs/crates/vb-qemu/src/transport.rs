@@ -7,6 +7,7 @@
 
 use crate::alloc::format;
 use crate::alloc::string::String;
+use crate::args::escape_option_value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -27,19 +28,28 @@ impl Transport {
 
     /// `-qmp` / `-serial` socket spec: `unix:...,server,nowait` or
     /// `tcp:127.0.0.1:...,server,nowait` (TS `buildArgs` instance layer).
+    /// The Unix path is comma-escaped (H-19): it is interpolated into a
+    /// comma-separated option string, so a path containing `,` would
+    /// otherwise inject extra key/value options.
     pub fn server_nowait(&self) -> String {
         match self {
-            Transport::Unix { path } => format!("unix:{path},server,nowait"),
+            Transport::Unix { path } => {
+                format!("unix:{},server,nowait", escape_option_value(path))
+            }
             Transport::Tcp { port } => format!("tcp:127.0.0.1:{port},server,nowait"),
         }
     }
 
     /// virtio-serial chardev spec (PTY/mux): `socket,id=...,path=...,server=on,
     /// wait=off` or `socket,id=...,host=127.0.0.1,port=...,server=on,wait=off`.
+    /// The Unix path is comma-escaped (H-19).
     pub fn virtio_serial_chardev(&self, id: &str) -> String {
         match self {
             Transport::Unix { path } => {
-                format!("socket,id={id},path={path},server=on,wait=off")
+                format!(
+                    "socket,id={id},path={},server=on,wait=off",
+                    escape_option_value(path)
+                )
             }
             Transport::Tcp { port } => {
                 format!("socket,id={id},host=127.0.0.1,port={port},server=on,wait=off")

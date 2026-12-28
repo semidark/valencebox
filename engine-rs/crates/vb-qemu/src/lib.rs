@@ -37,7 +37,10 @@ pub mod args;
 pub mod profile;
 pub mod transport;
 
-pub use args::{build_kernel_cmdline, build_qemu_args, fw_cfg_entry, GuestProfile, ProcessEnv, QemuOptions};
+pub use args::{
+    build_kernel_cmdline, build_qemu_args, escape_option_value, fw_cfg_entry, GuestProfile,
+    ProcessEnv, QemuOptions,
+};
 pub use profile::{
     active_accel, cpu_for, extra_cmdline, machine_arg, machine_for, machine_for_resolved,
     resolve_accels, select_guest, virtio_suffix, Accel, Arch, Machine,

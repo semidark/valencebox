@@ -7,9 +7,10 @@
 // golden cases and profile/accel/transport invariants.
 
 use vb_qemu::{
-    active_accel, build_kernel_cmdline, build_qemu_args, cpu_for, extra_cmdline, fw_cfg_entry,
-    machine_arg, machine_for, machine_for_resolved, resolve_accels, select_guest, virtio_suffix,
-    Accel, Arch, GuestProfile, Machine, ProcessEnv, QemuOptions, Transport,
+    active_accel, build_kernel_cmdline, build_qemu_args, cpu_for, escape_option_value,
+    extra_cmdline, fw_cfg_entry, machine_arg, machine_for, machine_for_resolved, resolve_accels,
+    select_guest, virtio_suffix, Accel, Arch, GuestProfile, Machine, ProcessEnv, QemuOptions,
+    Transport,
 };
 
 fn mux_unix() -> Transport {
@@ -789,4 +790,258 @@ fn process_env_resolved_accels_and_machine() {
     let accels = ProcessEnv::resolved_accels(Some("tcg"), Some(Accel::Kvm));
     assert_eq!(accels, vec![Accel::TcgThreaded]);
     assert_eq!(machine_for_resolved(Arch::X86_64, &accels), Machine::Pc);
+}
+
+// ---- H-19: comma escaping in QEMU option strings -------------------------
+//
+// A path containing ',' must be escaped as ',,' everywhere it is interpolated
+// into a comma-separated QEMU option value (-blockdev filename=, -fw_cfg
+// file=, -chardev/-qmp/-serial path=, logfile=), otherwise QEMU's option
+// parser either breaks the launch or injects extra key/value options.
+// The regression below drives a workspace/image/transport path that contains
+// ',' through the real builders and asserts (a) the exact escaped argv
+// strings and (b) a round-trip: a QEMU-style option parser recovers the
+// original path as ONE value.
+
+/// Minimal QEMU option-string reader: splits a comma-separated option string
+/// into its logical segments, treating `,,` as one literal comma inside the
+/// current segment (the escape QEMU's option parser applies). This is the
+/// inverse of `escape_option_value` at the segment level and proves the
+/// escaped value survives QEMU's parse as a single value.
+fn split_qemu_option(s: &str) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == ',' {
+            if it.peek() == Some(&',') {
+                it.next(); // consume the escape comma
+                cur.push(','); // ',,' -> one literal ','
+            } else {
+                segments.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    segments.push(cur);
+    segments
+}
+
+/// Extract the value of `key=` from an option string via the QEMU-style
+/// segment parse, then unescape it. Returns `None` when the key is absent.
+fn qemu_opt_value(opt: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    split_qemu_option(opt)
+        .into_iter()
+        .find_map(|seg| seg.strip_prefix(&prefix).map(str::to_string))
+}
+
+#[test]
+fn escape_option_value_doubles_commas() {
+    assert_eq!(escape_option_value("/a/b"), "/a/b");
+    assert_eq!(escape_option_value(""), "");
+    assert_eq!(escape_option_value(","), ",,");
+    assert_eq!(escape_option_value("/vms/dev,1/ws.qcow2"), "/vms/dev,,1/ws.qcow2");
+    assert_eq!(escape_option_value(",,,"), ",,,,,,");
+    // Round-trip: escaping then the QEMU segment parse recovers the original.
+    let original = "/vms/dev,1,2/ws.qcow2";
+    let escaped = escape_option_value(original);
+    let unescaped = split_qemu_option(&format!("filename={escaped}"))
+        .into_iter()
+        .find_map(|s| s.strip_prefix("filename=").map(str::to_string))
+        .expect("filename segment");
+    assert_eq!(unescaped, original);
+}
+
+#[test]
+fn comma_paths_round_trip_through_argv_builders() {
+    // Every interpolated path carries a ',' so an unescaped emission would
+    // inject extra key/value options.
+    let root = "/vms/dev,1/overlay.qcow2".to_string();
+    let ws = "/vms/dev,1/workspace.qcow2".to_string();
+    let seed = "/vms/dev,1/seed.img".to_string();
+    let base = "/state/bases/dev,1/root.qcow2".to_string();
+    let share_cfg = "/srv/share,config.json".to_string();
+    let mitm_ca = "/srv/ca,.pem".to_string();
+    let mux = Transport::Unix { path: "/tmp/mux,sock".to_string() };
+    let pty = Transport::Unix { path: "/tmp/pty,sock".to_string() };
+
+    let opts = QemuOptions {
+        root_image: Some(root.clone()),
+        workspace_image: Some(ws.clone()),
+        seed_image: Some(seed.clone()),
+        base_image: Some(base.clone()),
+        kernel_cmdline: Some("console=ttyS0 root=/dev/vda quiet".to_string()),
+        share_config_file: Some(share_cfg.clone()),
+        mitm_ca_file: Some(mitm_ca.clone()),
+        ..QemuOptions::default()
+    };
+    let profile = GuestProfile::x86_64("/images/root.qcow2", "/images/ws.qcow2", None, None);
+    let args = build_qemu_args(&profile, &opts, Machine::Pc, None, Some(&pty), Some(&mux));
+
+    // (a) Exact escaped emissions (assert the output strings).
+    let blockdevs: Vec<&String> = args
+        .windows(2)
+        .filter(|w| w[0] == "-blockdev")
+        .map(|w| &w[1])
+        .collect();
+    assert!(
+        blockdevs.contains(&&"driver=file,node-name=vb-root-base,filename=/state/bases/dev,,1/root.qcow2,read-only=on".to_string()),
+        "root base filename must be comma-escaped: {blockdevs:#?}"
+    );
+    assert!(
+        blockdevs.contains(&&"driver=file,node-name=vb-root-ovl,filename=/vms/dev,,1/overlay.qcow2".to_string()),
+        "root overlay filename must be comma-escaped: {blockdevs:#?}"
+    );
+    assert!(
+        blockdevs.contains(&&"driver=file,node-name=vb-ws-file,filename=/vms/dev,,1/workspace.qcow2".to_string()),
+        "workspace filename must be comma-escaped: {blockdevs:#?}"
+    );
+    assert!(
+        blockdevs.contains(&&"driver=file,node-name=vb-seed-file,filename=/vms/dev,,1/seed.img,read-only=on".to_string()),
+        "seed filename must be comma-escaped: {blockdevs:#?}"
+    );
+    let fw: Vec<&String> = args
+        .windows(2)
+        .filter(|w| w[0] == "-fw_cfg")
+        .map(|w| &w[1])
+        .collect();
+    assert!(
+        fw.contains(&&"name=opt/org.valencebox.config,file=/srv/share,,config.json".to_string()),
+        "fw_cfg file must be comma-escaped: {fw:#?}"
+    );
+    assert!(
+        fw.contains(&&"name=opt/org.valencebox.mitm-ca,file=/srv/ca,,.pem".to_string()),
+        "fw_cfg CA file must be comma-escaped: {fw:#?}"
+    );
+    assert!(
+        args.iter().any(|a| a == "socket,id=pty,path=/tmp/pty,,sock,server=on,wait=off"),
+        "pty chardev path must be comma-escaped"
+    );
+    assert!(
+        args.iter().any(|a| a == "socket,id=mux,path=/tmp/mux,,sock,server=on,wait=off"),
+        "mux chardev path must be comma-escaped"
+    );
+
+    // (b) Round-trip: a QEMU-style parse of each emitted option string
+    // recovers the original comma-containing path as ONE value.
+    let find_blockdev = |node: &str| {
+        blockdevs
+            .iter()
+            .find(|b| b.contains(&format!("node-name={node},")))
+            .copied()
+    };
+    let root_base = find_blockdev("vb-root-base").expect("root base blockdev");
+    assert_eq!(
+        qemu_opt_value(root_base, "filename").as_deref(),
+        Some(base.as_str()),
+        "root base path must round-trip as one value"
+    );
+    let root_ovl = find_blockdev("vb-root-ovl").expect("root ovl blockdev");
+    assert_eq!(
+        qemu_opt_value(root_ovl, "filename").as_deref(),
+        Some(root.as_str()),
+        "root overlay path must round-trip as one value"
+    );
+    let ws_dev = find_blockdev("vb-ws-file").expect("ws blockdev");
+    assert_eq!(
+        qemu_opt_value(ws_dev, "filename").as_deref(),
+        Some(ws.as_str()),
+        "workspace path must round-trip as one value"
+    );
+    let seed_dev = find_blockdev("vb-seed-file").expect("seed blockdev");
+    assert_eq!(
+        qemu_opt_value(seed_dev, "filename").as_deref(),
+        Some(seed.as_str()),
+        "seed path must round-trip as one value"
+    );
+    let cfg_entry = fw
+        .iter()
+        .find(|e| e.starts_with("name=opt/org.valencebox.config,"))
+        .copied()
+        .expect("config fw_cfg");
+    assert_eq!(
+        qemu_opt_value(cfg_entry, "file").as_deref(),
+        Some(share_cfg.as_str()),
+        "fw_cfg share-config path must round-trip as one value"
+    );
+
+    // Chardev round-trip: the mux chardev path parses back to the original.
+    let mux_chardev = args
+        .iter()
+        .find(|a| a.starts_with("socket,id=mux,"))
+        .expect("mux chardev");
+    assert_eq!(
+        qemu_opt_value(mux_chardev, "path").as_deref(),
+        Some("/tmp/mux,sock"),
+        "mux chardev path must round-trip as one value"
+    );
+}
+
+#[test]
+fn comma_paths_round_trip_through_process_env_qmp_and_serial() {
+    // -qmp and -serial socket specs (ProcessEnv preamble) plus the serial
+    // logfile chardev must escape comma-containing Unix paths too.
+    let profile = GuestProfile::x86_64("/images/root.qcow2", "/images/ws.qcow2", None, None);
+    let opts = QemuOptions {
+        kernel_cmdline: Some("console=ttyS0 quiet".to_string()),
+        ..QemuOptions::default()
+    };
+    let env = ProcessEnv {
+        freeze: false,
+        accels: vec![Accel::TcgThreaded],
+        qmp: Transport::Unix { path: "/tmp/qmp,sock".to_string() },
+        serial: Transport::Unix { path: "/tmp/serial,sock".to_string() },
+        serial_logfile: Some("/tmp/serial,log".to_string()),
+        firmware_dir: "/opt/val/fw".to_string(),
+    };
+    let args = env.build(&profile, &opts, Machine::Pc, None, None);
+
+    // (a) Exact escaped emissions.
+    let qmp = arg_after(&args, "-qmp").expect("-qmp present");
+    assert_eq!(qmp, "unix:/tmp/qmp,,sock,server,nowait");
+    let serial_chardev = args
+        .iter()
+        .find(|a| a.starts_with("socket,id=serial0,"))
+        .expect("serial logfile chardev");
+    assert_eq!(
+        serial_chardev,
+        "socket,id=serial0,path=/tmp/serial,,sock,server,nowait,logfile=/tmp/serial,,log"
+    );
+
+    // (b) Round-trip via the QEMU-style parser.
+    // -qmp value is `unix:<path>,server,nowait`: the path is the segment
+    // after `unix:` up to the next unescaped comma.
+    let qmp_path = qmp
+        .strip_prefix("unix:")
+        .and_then(|rest| {
+            split_qemu_option(rest)
+                .into_iter()
+                .next()
+                .map(|seg| seg.to_string())
+        })
+        .expect("qmp unix path segment");
+    assert_eq!(qmp_path, "/tmp/qmp,sock", "qmp path must round-trip as one value");
+    assert_eq!(
+        qemu_opt_value(serial_chardev, "path").as_deref(),
+        Some("/tmp/serial,sock"),
+        "serial chardev path must round-trip as one value"
+    );
+    assert_eq!(
+        qemu_opt_value(serial_chardev, "logfile").as_deref(),
+        Some("/tmp/serial,log"),
+        "serial logfile path must round-trip as one value"
+    );
+}
+
+#[test]
+fn comma_paths_tcp_transports_need_no_escaping() {
+    // Loopback-TCP transports carry only a numeric port: no path, no comma.
+    let tcp = Transport::Tcp { port: "47111".to_string() };
+    assert_eq!(tcp.server_nowait(), "tcp:127.0.0.1:47111,server,nowait");
+    assert_eq!(
+        tcp.virtio_serial_chardev("mux"),
+        "socket,id=mux,host=127.0.0.1,port=47111,server=on,wait=off"
+    );
 }

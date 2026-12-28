@@ -15,7 +15,9 @@
 //!   never resolves binaries itself and never falls back to a system
 //!   `qemu-img`.
 //! - **Env hygiene.** Every spawn calls `.env_clear()`: no inherited proxy
-//!   variables (or anything else) reach the child.
+//!   variables reach the child. On Windows a bare clear would break the
+//!   MSYS2/QEMU runtime, so a minimal system-env allowlist + a scoped
+//!   staged-qemu-img `PATH` are preserved instead (C-12).
 //! - **Deadlines (RS-04).** Every call is bounded by a per-call timeout
 //!   (default 30 s, [`QemuImg::with_timeout`]); on expiry the child is
 //!   killed (tokio `kill_on_drop`) and [`QemuImgError::Timeout`] is
@@ -70,6 +72,40 @@ mod image;
 pub use check::{CheckOutcome, CheckReport};
 pub use error::QemuImgError;
 pub use image::ImageInfo;
+
+/// Minimal Windows system-env allowlist preserved across `.env_clear()`
+/// (C-12). A bare `env_clear()` on Windows drops the variables the MSYS2/
+/// QEMU runtime and Winsock rely on, breaking `qemu-img` launch. Mirrored in
+/// `vb-qemu-proc` — keep both lists identical.
+#[cfg(windows)]
+const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+];
+
+/// Apply the Windows env policy after `.env_clear()` (C-12): copy the
+/// allowlisted system variables through, and set a **scoped staged-qemu-img
+/// `PATH`** — the staged binary's own directory, so its runtime DLLs resolve
+/// without re-exposing the parent's full `PATH` (DLL-hijack surface). System
+/// DLLs resolve via `%SYSTEMROOT%` regardless of `PATH`. No-op on non-Windows.
+#[cfg(windows)]
+fn apply_windows_env(cmd: &mut tokio::process::Command, binary: &Path) {
+    for &key in WINDOWS_ENV_ALLOWLIST {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    if let Some(dir) = binary.parent() {
+        if !dir.as_os_str().is_empty() {
+            cmd.env("PATH", dir.as_os_str());
+        }
+    }
+}
 
 /// Adapter for one staged `qemu-img` binary.
 ///
@@ -256,10 +292,15 @@ impl QemuImg {
     ) -> Result<RunOutput, QemuImgError> {
         let mut cmd = tokio::process::Command::new(&self.binary);
         cmd.args(args)
-            // Env hygiene: no inherited proxy variables (or anything else)
-            // reach the child.
-            .env_clear()
-            .stdin(std::process::Stdio::null())
+            // Env hygiene: no inherited proxy variables reach the child
+            // (Windows additionally preserves the minimal system-env
+            // allowlist below — C-12).
+            .env_clear();
+        #[cfg(windows)]
+        // C-12: preserve the minimal Windows system-env allowlist + a scoped
+        // staged-qemu-img PATH so the MSYS2/QEMU runtime DLLs resolve.
+        apply_windows_env(&mut cmd, &self.binary);
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -297,4 +338,81 @@ struct RunOutput {
     status: std::process::ExitStatus,
     stdout: String,
     stderr: String,
+}
+
+// C-12 regression (Windows-only): the public `info`/`create`/`check` API runs
+// fixed qemu-img argv, so the child env cannot be observed through it. These
+// unit tests exercise `apply_windows_env` directly (private, hence in-crate)
+// by spawning `cmd.exe /C set` and reading back its environment. The whole
+// module is gated to `cfg(test, windows)`; on unix it compiles to nothing and
+// `tests/env_hygiene.rs` proves the cleared-env behavior instead.
+#[cfg(all(test, windows))]
+mod windows_env_tests {
+    use super::{apply_windows_env, WINDOWS_ENV_ALLOWLIST};
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    #[test]
+    fn allowlist_has_required_system_keys() {
+        for key in [
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+        ] {
+            assert!(
+                WINDOWS_ENV_ALLOWLIST.contains(&key),
+                "allowlist missing {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_windows_env_preserves_systemroot_and_drops_proxy() {
+        // Poison a proxy variable; env hygiene must keep it out of the child
+        // even though the Windows allowlist is applied.
+        std::env::set_var("HTTP_PROXY", "vb-qemu-img-win-marker");
+
+        let systemroot = std::env::var("SYSTEMROOT").expect("SYSTEMROOT is set on Windows");
+        let cmd_exe = PathBuf::from(systemroot)
+            .join("System32")
+            .join("cmd.exe");
+        assert!(cmd_exe.exists(), "cmd.exe must exist under SYSTEMROOT");
+
+        let dir = std::env::temp_dir().join(format!(
+            "vb-qemu-img-win-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dump = dir.join("env.dump");
+
+        let mut cmd = tokio::process::Command::new(&cmd_exe);
+        cmd.arg("/C").arg("set");
+        apply_windows_env(&mut cmd, &cmd_exe);
+        cmd.stdout(Stdio::from(std::fs::File::create(&dump).expect("create dump")));
+        let status = cmd.status().await.expect("run cmd.exe");
+        assert!(status.success(), "cmd.exe must succeed");
+
+        let dumped = std::fs::read_to_string(&dump).expect("read env dump");
+        assert!(
+            dumped.contains("SYSTEMROOT="),
+            "SYSTEMROOT must survive env_clear (C-12):\n{dumped}"
+        );
+        assert!(
+            dumped.contains("WINDIR="),
+            "WINDIR must survive env_clear (C-12):\n{dumped}"
+        );
+        assert!(
+            !dumped.contains("vb-qemu-img-win-marker"),
+            "a proxy variable leaked into the child env:\n{dumped}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

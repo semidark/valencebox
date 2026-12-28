@@ -10,6 +10,42 @@ use crate::spec::{SpawnError, SpawnSpec};
 #[cfg(unix)]
 use crate::signal::{kill_group, SIGKILL, SIGTERM};
 
+/// Minimal Windows system-env allowlist preserved across `.env_clear()`
+/// (C-12). On Windows a bare `env_clear()` drops the variables Winsock
+/// (`WSAStartup`, needed by the loopback-TCP chardevs) and the MSYS2/QEMU
+/// runtime rely on; clearing them breaks QEMU launch. Mirrored in
+/// `vb-qemu-img` — keep both lists identical.
+#[cfg(windows)]
+const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+];
+
+/// Apply the Windows env policy after `.env_clear()` (C-12): copy the
+/// allowlisted system variables through, and set a **scoped staged-QEMU
+/// `PATH`** — the staged binary's own directory, so its runtime DLLs resolve
+/// without re-exposing the parent's full `PATH` (DLL-hijack surface).
+/// System DLLs resolve via `%SYSTEMROOT%` regardless of `PATH`. No-op on
+/// non-Windows (this item is `#[cfg(windows)]`).
+#[cfg(windows)]
+fn apply_windows_env(cmd: &mut Command, binary: &std::path::Path) {
+    for &key in WINDOWS_ENV_ALLOWLIST {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    if let Some(dir) = binary.parent() {
+        if !dir.as_os_str().is_empty() {
+            cmd.env("PATH", dir.as_os_str());
+        }
+    }
+}
+
 /// How a QEMU child process ended — the Rust shape of the oracle's exit
 /// event `{code, signal}` (`sandbox/src/core/qemu.ts`: `exit` carries
 /// `code` and `signal`, exactly one of which is set for a normally
@@ -111,11 +147,14 @@ pub struct QemuChild {
 impl QemuChild {
     /// Spawn the staged QEMU binary described by `spec`.
     ///
-    /// The environment is cleared (`.env_clear()`); `HOME` is passed
+    /// The environment is cleared (`.env_clear()`). On unix, `HOME` is passed
     /// through when the parent has it — the documented env policy: QEMU is
-    /// self-contained via argv (images, firmware, serial are explicit
-    /// paths), `HOME` is conventional and harmless, and proxy variables
-    /// (HTTP_PROXY/…) can never leak (proven by `tests/env_isolation.rs`).
+    /// self-contained via argv (images, firmware, serial are explicit paths),
+    /// `HOME` is conventional and harmless, and proxy variables (HTTP_PROXY/…)
+    /// can never leak (proven by `tests/env_isolation.rs`). On Windows a bare
+    /// clear would break Winsock and MSYS2/QEMU DLL resolution, so a minimal
+    /// system-env allowlist + a scoped staged-QEMU `PATH` are preserved
+    /// instead (C-12; see [`apply_windows_env`]).
     ///
     /// On unix the child is placed in its own process group
     /// (`process_group(0)`, pgid == child pid) so
@@ -129,10 +168,21 @@ impl QemuChild {
     pub fn spawn(spec: SpawnSpec) -> Result<Self, SpawnError> {
         let mut cmd = Command::new(&spec.binary);
         cmd.args(&spec.argv);
-        // Env hygiene: cleared env + the documented HOME passthrough.
+        // Env hygiene: cleared env + the platform-specific passthrough.
         cmd.env_clear();
-        if let Ok(home) = std::env::var("HOME") {
-            cmd.env("HOME", home);
+        #[cfg(unix)]
+        {
+            // HOME is conventional and harmless; proxy variables can never
+            // leak (proven by tests/env_isolation.rs).
+            if let Ok(home) = std::env::var("HOME") {
+                cmd.env("HOME", home);
+            }
+        }
+        #[cfg(windows)]
+        {
+            // C-12: preserve the minimal Windows system-env allowlist so
+            // Winsock + MSYS2/QEMU DLL resolution keep working.
+            apply_windows_env(&mut cmd, &spec.binary);
         }
         cmd.stdin(spec.stdin);
         cmd.stdout(spec.stdout);
