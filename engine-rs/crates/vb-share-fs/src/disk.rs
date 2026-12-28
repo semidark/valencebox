@@ -904,7 +904,12 @@ mod tests {
         // level (deep MKCOL trees → stack overflow → worker abort). The
         // explicit-stack walk removes ~1900 levels (single-char names; Linux
         // PATH_MAX bounds deeper on-disk trees) in bounded stack, post-order.
-        const DEPTH: usize = 1900;
+        //
+        // macOS PATH_MAX (1024) bounds the CREATED tree: 1900 levels of 2
+        // bytes each (`d/`) exceeds it (ENAMETOOLONG at mkdir), so macOS
+        // keeps the deepest tree its filesystem permits — ~440 levels is
+        // still far beyond any recursion budget that could overflow pre-fix.
+        const DEPTH: usize = if cfg!(target_os = "macos") { 440 } else { 1900 };
         let tmp = TempDir::new("deep-tree");
         let mut path = tmp.path().to_path_buf();
         for _ in 0..DEPTH {
@@ -1143,7 +1148,11 @@ mod tests {
         assert_eq!(store.list(&sp(&["nope"])), Err(StoreError::NotFound));
     }
 
-    #[cfg(unix)]
+    /// Fail-closed skip of names the store cannot represent. macOS APFS
+    /// enforces UTF-8 file names — a non-UTF-8 name cannot even be created
+    /// there (EILSEQ at write), so this scenario is only exercisable on
+    /// filesystems that permit such names (ext4 & friends).
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_names_are_skipped_in_list() {
         use std::ffi::OsString;

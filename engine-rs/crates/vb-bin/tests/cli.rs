@@ -80,6 +80,10 @@ impl Fix {
     fn vm(&self, id: &str, workspace: &str, spec: &str) {
         let dir = self.vm_dir(id);
         std::fs::create_dir_all(&dir).unwrap();
+        // JSON-escape the workspace path (Windows `C:\…` — a raw `\` is an
+        // invalid JSON escape → `parse_meta` fails closed); the fixture
+        // value is byte-identical after parsing on every platform.
+        let workspace = workspace.replace('\\', "\\\\").replace('"', "\\\"");
         std::fs::write(
             dir.join("meta.json"),
             format!(

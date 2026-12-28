@@ -37,14 +37,22 @@ fn vm_with_mem(root: &Path, id: &str, mem_mb: u64) {
     let dir = root.join("state").join("vms").join(id);
     std::fs::create_dir_all(&dir).unwrap();
     let ws = root.join("ws");
+    // JSON-escape the workspace path: on Windows `display()` yields
+    // `C:\…`, a raw `\` is an invalid JSON escape and `parse_meta` fails
+    // closed (same shape as the vb-arbitrate meta_json fix, run
+    // 52389775526). The parsed value is byte-identical on every platform.
+    let ws_escaped = ws
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     std::fs::write(
         dir.join("meta.json"),
         format!(
             "{{\"schemaVersion\":1,\"id\":\"{id}\",\"name\":\"{id}\",\
              \"created\":\"2026-01-01T00:00:00Z\",\"baseHash\":\"{BASE_HASH}\",\
-             \"guest\":\"x86_64\",\"workspaceDir\":\"{}\",\
+             \"guest\":\"x86_64\",\"workspaceDir\":\"{ws_escaped}\",\
              \"generation\":\"gen-1\",\"workspaceMb\":1024,\"spec\":{{\"memMb\":{mem_mb}}}}}",
-            ws.display()
         ),
     )
     .unwrap();

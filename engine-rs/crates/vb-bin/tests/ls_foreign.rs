@@ -107,6 +107,12 @@ fn vb(root: &Path, args: &[&str]) -> (String, String, i32) {
 fn add_never_booted_vm(root: &Path, id: &str) {
     let dir = root.join("state").join("vms").join(id);
     std::fs::create_dir_all(&dir).unwrap();
+    let ws = root
+        .join("ws")
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     std::fs::write(
         dir.join("meta.json"),
         format!(
@@ -115,7 +121,6 @@ fn add_never_booted_vm(root: &Path, id: &str) {
              \"guest\":\"x86_64\",\"workspaceDir\":\"{ws}\",\
              \"generation\":\"gen-1\",\"workspaceMb\":1024,\
              \"spec\":{{\"memMb\":1024,\"smp\":2}}}}",
-            ws = root.join("ws").display(),
         ),
     )
     .unwrap();
