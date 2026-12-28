@@ -716,11 +716,26 @@ mod tests {
 
     #[test]
     fn roots_derive_only_from_the_committed_layout() {
-        let roots =
-            ManifestRoots::from_manifest_path(std::path::Path::new("/repo/engine-rs/gates/m6-gates.json"))
-                .expect("committed layout anchors");
-        assert_eq!(roots.engine_rs, PathBuf::from("/repo/engine-rs"));
-        assert_eq!(roots.repo_root, PathBuf::from("/repo"));
+        // The anchor input is `/repo/engine-rs/gates/…`, but the contract is
+        // the *committed layout shape*, not unix literals: the anchor logic
+        // re-roots the manifest path through `std::path::absolute`, which on
+        // Windows drive-qualifies the root-relative input (`C:\repo\…`), so
+        // a hard-coded `/repo/engine-rs` expectation failed the hosted
+        // windows leg. The expectations below are derived from the same
+        // normalized input the anchor runs on, and the layout contract is
+        // asserted by the leaf names.
+        let manifest = std::path::Path::new("/repo/engine-rs/gates/m6-gates.json");
+        let mut want_engine_rs = std::path::absolute(manifest).expect("absolute");
+        want_engine_rs.pop(); // gates/
+        want_engine_rs.pop(); // engine-rs/
+        let mut want_repo_root = want_engine_rs.clone();
+        want_repo_root.pop(); // repo/
+        let roots = ManifestRoots::from_manifest_path(manifest)
+            .expect("committed layout anchors");
+        assert_eq!(roots.engine_rs, want_engine_rs);
+        assert_eq!(roots.repo_root, want_repo_root);
+        assert_eq!(roots.engine_rs.file_name().and_then(|s| s.to_str()), Some("engine-rs"));
+        assert_eq!(roots.repo_root.file_name().and_then(|s| s.to_str()), Some("repo"));
         // Anywhere else there is no anchor.
         assert!(ManifestRoots::from_manifest_path(std::path::Path::new("/elsewhere/m6-gates.json")).is_none());
         assert!(ManifestRoots::from_manifest_path(std::path::Path::new("/repo/engine-rs/other/m.json")).is_none());

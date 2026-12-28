@@ -2035,7 +2035,14 @@ mod tests {
             let saw_any = Arc::new(AtomicBool::new(false));
             let spy_saw = Arc::clone(&saw_any);
             let spy = std::thread::spawn(move || {
-                while !spy_done.load(Ordering::SeqCst) {
+                // Probe before checking `done` so the loop always observes
+                // once after the write completes — the installed file is then
+                // guaranteed present. Probing only while `!done` left the
+                // spy's only real window (the instant between the atomic
+                // temp+rename and `done` flipping) racy: on a loaded hosted
+                // runner the spy could exit without a single successful
+                // sighting, tripping the vacuous-test guard below.
+                loop {
                     if let Ok(md) = std::fs::metadata(&spy_path) {
                         spy_saw.store(true, Ordering::SeqCst);
                         use std::os::unix::fs::PermissionsExt;
@@ -2043,6 +2050,9 @@ mod tests {
                         if mode != 0o600 {
                             spy_flag.store(true, Ordering::SeqCst);
                         }
+                    }
+                    if spy_done.load(Ordering::SeqCst) {
+                        break;
                     }
                 }
             });
