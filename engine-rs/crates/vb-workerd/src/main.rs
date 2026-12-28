@@ -42,9 +42,13 @@ use vb_workerd::args::{parse_worker_argv, WorkerArgs};
 use vb_workerd::assembly::{
     now_iso, BalloonPlan, ChildLauncher, LaunchFacts, VmAssembly, WorkerPlan, DEFAULT_BALLOON_FLOOR_MB,
 };
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use vb_workerd::balloon::{balloon_controller, HostPressure, ProcMemInfo};
-#[cfg(not(unix))]
+#[cfg(target_os = "macos")]
+use vb_workerd::balloon::{balloon_controller, HostPressure, VmStatPressure};
+#[cfg(windows)]
+use vb_workerd::balloon::{balloon_controller, HostPressure, CimMemoryPressure};
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use vb_workerd::balloon::{balloon_controller, HostPressure, NoHostPressure};
 use vb_workerd::child::ProcChild;
 use vb_workerd::gates::{
@@ -418,16 +422,28 @@ fn self_stats() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
-/// The controller task's default host-pressure source: `/proc/meminfo` on
-/// unix (reads `MemAvailable/MemTotal` per cycle); on win32 the always-`None`
-/// source — the controller logs the warning and holds (win32 verification is
-/// banked, design §Option B).
-#[cfg(unix)]
+/// The controller task's default host-pressure source (C-17): `/proc/meminfo`
+/// on Linux, `vm_stat` + `sysctl hw.memsize` on macOS, WMI
+/// `Win32_OperatingSystem` via PowerShell on win32 — the Option B policy is
+/// identical on every OS, only the pressure input differs. An unreadable
+/// source yields `None` per cycle and the controller holds (the design's
+/// fail-closed signal).
+#[cfg(target_os = "linux")]
 fn balloon_default_pressure() -> impl HostPressure + Send + Sync + 'static {
     ProcMemInfo
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "macos")]
+fn balloon_default_pressure() -> impl HostPressure + Send + Sync + 'static {
+    VmStatPressure
+}
+
+#[cfg(windows)]
+fn balloon_default_pressure() -> impl HostPressure + Send + Sync + 'static {
+    CimMemoryPressure
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn balloon_default_pressure() -> impl HostPressure + Send + Sync + 'static {
     NoHostPressure
 }
