@@ -310,13 +310,166 @@ fn set_read_only(path: &Path) -> std::io::Result<()> {
 }
 
 /// `fs.rmSync(tmp, { recursive: true, force: true })`.
+///
+/// On Windows `remove_dir_all` fails with `PermissionDenied` on read-only
+/// files — and [`import_base`] stages exactly those (via [`set_read_only`]),
+/// so a failed staging run used to leak the whole multi-GB `.tmp-<pid>`
+/// tree (M-17). The retry clears the read-only attribute tree-wide first.
+/// On POSIX the attribute write is a no-op there (unlink consults the
+/// directory's write permission, not the file's), so the first attempt
+/// already succeeds and nothing changes.
 fn remove_dir_all_force(path: &Path) {
     match std::fs::remove_dir_all(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {
-            // A file (not a dir) at the path — remove it like rmSync would.
-            let _ = std::fs::remove_file(path);
+            // Windows read-only files block `remove_dir_all`; clear the
+            // attribute tree-wide and retry once (M-17).
+            clear_read_only_tree(path);
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    // A file (not a dir) at the path — remove it like rmSync would.
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
+    }
+}
+
+/// Walk `root` and clear the read-only attribute on every entry under it
+/// (the root itself is not touched), best-effort: unreadable members and
+/// attribute failures are skipped so the caller's retry always runs.
+/// Returns the number of entries visited — the walk is the
+/// platform-independent part under test on POSIX; on Windows the attribute
+/// write is the M-17 fix (there `remove_dir_all` fails with
+/// `PermissionDenied` on read-only files). The write is `cfg(windows)`-
+/// gated because on Unix `set_readonly(false)` rewrites the mode (it ORs
+/// the write bits back in) — a surprising side effect for entries POSIX
+/// can already delete.
+fn clear_read_only_tree(root: &Path) -> usize {
+    let mut visited = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // Unreadable or not a directory: leave it to `remove_dir_all`.
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            let path = entry.path();
+            // symlink_metadata: never follow symlinks (`remove_dir_all`
+            // does not either), so a symlinked directory cannot loop.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            #[cfg(windows)]
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    visited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clear_read_only_tree, remove_dir_all_force};
+    use std::path::{Path, PathBuf};
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vb-bin-base-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The portable read-only marking: the exact mode on unix, the std
+    /// read-only bit elsewhere (the [`super::set_read_only`] shape).
+    fn make_read_only(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn force_path_fully_removes_a_read_only_fixture() {
+        // M-17: the `.tmp-*` staging trees hold read-only base files; the
+        // force path must remove them completely. On Windows `remove_dir_all`
+        // alone fails there with PermissionDenied (the retry clears the
+        // attribute — red pre-fix, green post-fix on that platform); on
+        // POSIX 0444 files are removable and this pins that contract so the
+        // fixture cannot regress into a leak.
+        let dir = fixture_dir("m17");
+        std::fs::write(dir.join("root.qcow2"), b"x").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("inner.bin"), b"y").unwrap();
+        make_read_only(&dir.join("root.qcow2"));
+        make_read_only(&dir.join("sub").join("inner.bin"));
+        remove_dir_all_force(&dir);
+        assert!(
+            !dir.exists(),
+            "force path must remove the whole read-only tree"
+        );
+    }
+
+    #[test]
+    fn clear_read_only_tree_visits_every_nested_entry() {
+        // The walk is the platform-independent part: every file and
+        // directory under the root is visited (the attribute write itself
+        // is Windows-only — see the fn docs).
+        let dir = fixture_dir("m17-walk");
+        std::fs::write(dir.join("root.qcow2"), b"x").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("inner.bin"), b"y").unwrap();
+        assert_eq!(clear_read_only_tree(&dir), 3);
+        remove_dir_all_force(&dir);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn clear_read_only_tree_survives_a_missing_root() {
+        // rmSync-force semantics: a nonexistent path is not an error.
+        let dir = fixture_dir("m17-gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(clear_read_only_tree(&dir), 0);
+        remove_dir_all_force(&dir); // must not panic
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_read_only_tree_clears_the_attribute_on_windows() {
+        let dir = fixture_dir("m17-attr");
+        std::fs::write(dir.join("ro.bin"), b"x").unwrap();
+        make_read_only(&dir.join("ro.bin"));
+        assert!(std::fs::metadata(dir.join("ro.bin"))
+            .unwrap()
+            .permissions()
+            .readonly());
+        clear_read_only_tree(&dir);
+        assert!(
+            !std::fs::metadata(dir.join("ro.bin"))
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "the read-only attribute must be cleared before removal (M-17)"
+        );
+        remove_dir_all_force(&dir);
+        assert!(!dir.exists());
     }
 }

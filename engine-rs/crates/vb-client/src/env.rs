@@ -96,21 +96,53 @@ fn matches_provider_key(key: &[u8]) -> bool {
 }
 
 /// True when `WORKER_ENV_DENY_RE` matches `key` (either alternative).
-fn is_denied_by_pattern(key: &str) -> bool {
-    let bytes = key.as_bytes();
+///
+/// `windows` makes the match case-insensitive (M-22): Windows env names
+/// are case-insensitive at the OS level, so a mixed-case
+/// `Aws_Secret_Access_Key` IS `AWS_SECRET_ACCESS_KEY` and must be denied
+/// like its uppercase form. POSIX stays case-sensitive (the frozen
+/// oracle regex semantics).
+fn is_denied_by_pattern(key: &str, windows: bool) -> bool {
+    if windows {
+        // ASCII uppercasing: env names are ASCII by convention, and UTF-8
+        // continuation bytes (>= 0x80) never equal an ASCII pattern byte
+        // (module header), so the byte scan stays exact.
+        let upper: Vec<u8> = key.bytes().map(|b| b.to_ascii_uppercase()).collect();
+        is_denied_by_pattern_bytes(&upper)
+    } else {
+        is_denied_by_pattern_bytes(key.as_bytes())
+    }
+}
+
+/// The case-sensitive core of [`is_denied_by_pattern`] (the frozen oracle
+/// regex, byte-wise).
+fn is_denied_by_pattern_bytes(key: &[u8]) -> bool {
     DENY_WORDS
         .iter()
-        .any(|w| matches_deny_word(bytes, w.as_bytes()))
-        || matches_provider_key(bytes)
+        .any(|w| matches_deny_word(key, w.as_bytes()))
+        || matches_provider_key(key)
 }
 
 /// Copy `env` with the denylist applied (`sanitizeWorkerEnv`): exact-name
 /// denies first, then the credential pattern; everything else is kept in
 /// insertion order. Fail-safe: the patterns over-match on purpose.
-pub fn sanitize_worker_env(env: &[(String, String)]) -> Vec<(String, String)> {
+///
+/// `windows` switches both stages to case-insensitive matching (M-22):
+/// Windows env names are case-insensitive at the OS level, so
+/// `Workspace_Dir` IS `WORKSPACE_DIR` and `Openai_Api_Key` IS
+/// `OPENAI_API_KEY`. POSIX stays case-sensitive (the frozen oracle
+/// semantics).
+pub fn sanitize_worker_env(env: &[(String, String)], windows: bool) -> Vec<(String, String)> {
     env.iter()
         .filter(|(key, _)| {
-            !WORKER_ENV_DENY.contains(&key.as_str()) && !is_denied_by_pattern(key)
+            let exact_denied = if windows {
+                WORKER_ENV_DENY
+                    .iter()
+                    .any(|deny| deny.eq_ignore_ascii_case(key))
+            } else {
+                WORKER_ENV_DENY.contains(&key.as_str())
+            };
+            !exact_denied && !is_denied_by_pattern(key, windows)
         })
         .cloned()
         .collect()

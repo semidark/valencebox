@@ -156,16 +156,32 @@ fn secret_placeholders_arg(secrets: &[ResolvedSecret]) -> Option<String> {
     )
 }
 
-/// Tilde expansion for secret `fromFile` paths (oracle `resolvePath`).
+/// Tilde expansion for secret `fromFile` paths (oracle `resolvePath`,
+/// H-11 fix): only bare `~`, `~/…` and `~\…` expand — the oracle's
+/// `startsWith("~")` mis-expands `~foo`, and on Windows `~\certs\ca.pem`
+/// joins the rooted `\certs\ca.pem` onto the home dir, replacing
+/// `C:\Users\alice` with `C:\certs\ca.pem`. Trimming the leading
+/// separators after the `~/` / `~\` match keeps the remainder relative.
 fn expand_home(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix('~') {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        return home.join(rest.trim_start_matches('/'));
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    expand_home_in(raw, &home)
+}
+
+/// [`expand_home`] with the home dir injected — the test seam (the env
+/// read stays in [`expand_home`] so tests never touch the process env).
+fn expand_home_in(raw: &str, home: &Path) -> PathBuf {
+    let rest = if raw == "~" {
+        Some("")
+    } else {
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    };
+    match rest {
+        Some(rest) => home.join(rest.trim_start_matches(['/', '\\'])),
+        None => PathBuf::from(raw),
     }
-    PathBuf::from(raw)
 }
 
 /// Everything the assembly needs, resolved by the caller (gates + config).
@@ -1775,5 +1791,55 @@ mod tests {
             classify_pipe_create_error(&std::io::Error::other("x")),
             PipeCreateOutcome::Fatal
         );
+    }
+
+    // ---- H-11: tilde expansion — only `~`, `~/`, `~\` expand ----
+
+    #[test]
+    fn expand_home_only_bare_tilde_forms_expand() {
+        let home = PathBuf::from("/home/alice");
+        // Bare ~ and the ~/…/~\… forms expand onto the home dir.
+        assert_eq!(expand_home_in("~", &home), home);
+        assert_eq!(expand_home_in("~/", &home), home);
+        assert_eq!(
+            expand_home_in("~/certs/ca.pem", &home),
+            PathBuf::from("/home/alice/certs/ca.pem")
+        );
+        // The ~\ remainder is trimmed of leading separators, so it joins
+        // onto the home dir instead of replacing its root (H-11).
+        assert_eq!(
+            expand_home_in("~\\certs\\ca.pem", &home),
+            home.join("certs\\ca.pem")
+        );
+        // ~foo does NOT expand (the oracle's startsWith("~") mis-expands it).
+        assert_eq!(expand_home_in("~foo", &home), PathBuf::from("~foo"));
+        // Non-tilde paths pass through untouched.
+        assert_eq!(expand_home_in("/abs/path", &home), PathBuf::from("/abs/path"));
+        assert_eq!(expand_home_in("rel/path", &home), PathBuf::from("rel/path"));
+    }
+
+    #[test]
+    fn expand_home_backslash_form_never_leaks_a_rooted_remainder() {
+        // H-11 regression shape: pre-fix, `~\certs\ca.pem` produced
+        // `home.join("\certs\ca.pem")` — a component that starts with a
+        // separator; on Windows that replaced `C:\Users\alice` with
+        // `C:\certs\ca.pem`. Post-fix the remainder is separator-free.
+        let out = expand_home_in("~\\certs\\ca.pem", Path::new("/home/alice"));
+        assert!(
+            !out.to_string_lossy().contains("\\certs"),
+            "rooted remainder leaked: {out:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_home_windows_form_keeps_the_home_root() {
+        // The exact H-11 corruption: `~\certs\ca.pem` used to join the
+        // rooted `\certs\ca.pem` onto `C:\Users\alice`, yielding
+        // `C:\certs\ca.pem` (drive-root replacement).
+        let home = PathBuf::from("C:\\Users\\alice");
+        let out = expand_home_in("~\\certs\\ca.pem", &home);
+        assert_eq!(out, PathBuf::from("C:\\Users\\alice\\certs\\ca.pem"));
+        assert_ne!(out, PathBuf::from("C:\\certs\\ca.pem"));
     }
 }

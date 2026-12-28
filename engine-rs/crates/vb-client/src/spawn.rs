@@ -152,7 +152,9 @@ pub fn spawn_and_connect(
     opts: &SpawnAndConnectOptions<'_>,
 ) -> Result<VmClient, ClientError> {
     let argv = build_worker_argv(&opts.worker);
-    let sanitized = sanitize_worker_env(&opts.env);
+    // M-22: the worker runs on the same host as this process; on Windows
+    // env names are case-insensitive, so the denylist must match that way.
+    let sanitized = sanitize_worker_env(&opts.env, cfg!(windows));
     let spawned = spawn
         .spawn(&SpawnRequest {
             worker_binary: &opts.worker_binary,
