@@ -99,11 +99,29 @@ pub struct TransportOptions {
     pub retry: Retry,
     /// Real-time cadence of liveness ticks (default: half the ping interval).
     pub tick_interval: Duration,
-    /// Injected-time advance per tick in ms (default: 1000 — injected time
-    /// tracks real time; tests may advance faster than wall clock).
-    pub tick_step_ms: u64,
+    /// Injected-time advance per tick (M-08). `None` (default): the injected
+    /// clock tracks real time — each tick advances by the milliseconds
+    /// actually elapsed since the previous tick, so the channel's timers keep
+    /// their documented wall-clock durations (PING every 10 s, PONG timeout
+    /// 30 s, OPEN timeout 180 s) at the real `tick_interval` cadence.
+    /// `Some(step)`: a fixed injected-ms per tick — a deliberate skew for
+    /// test fast-forward (e.g. 1 s of injected time per 5 ms tick). The
+    /// pre-fix default advanced 1000 ms per 5000 ms tick, running liveness
+    /// 5x slow (PING every 50 s, PONG timeout 150 s, OPEN timeout 15 min).
+    pub tick_step_ms: Option<u64>,
     /// Deadline for every command reply (RS-04, default: 30 s).
     pub cmd_timeout: Duration,
+}
+
+impl TransportOptions {
+    /// Injected-clock advance for a tick that fired `elapsed` after the
+    /// previous tick (see [`TransportOptions::tick_step_ms`]).
+    #[must_use]
+    pub(crate) fn step_for(&self, elapsed: Duration) -> u64 {
+        self.tick_step_ms.unwrap_or_else(|| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+    }
 }
 
 impl Default for TransportOptions {
@@ -114,7 +132,8 @@ impl Default for TransportOptions {
             // elapsed interval, so this cadence keeps PING/PONG timing
             // within one tick of the oracle's 10 s timer.
             tick_interval: Duration::from_millis(PING_INTERVAL_MS / 2),
-            tick_step_ms: 1_000,
+            // Injected clock tracks real time (M-08).
+            tick_step_ms: None,
             cmd_timeout: Duration::from_secs(30),
         }
     }
@@ -537,6 +556,10 @@ async fn run_session(
     let mut ticker = interval_at(Instant::now() + opts.tick_interval, opts.tick_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut now_ms = channel.now_ms();
+    // M-08: with the default (`tick_step_ms: None`) the injected clock
+    // advances by the real time elapsed between ticks, so injected timeouts
+    // equal wall-clock timeouts; a `Some(step)` override fast-forwards it.
+    let mut last_tick = Instant::now();
 
     let end = loop {
         tokio::select! {
@@ -564,7 +587,9 @@ async fn run_session(
                 }
             }
             _ = ticker.tick() => {
-                now_ms = now_ms.saturating_add(opts.tick_step_ms);
+                let elapsed = last_tick.elapsed();
+                last_tick = Instant::now();
+                now_ms = now_ms.saturating_add(opts.step_for(elapsed));
                 channel.tick(now_ms);
                 if let Some(end) = pump_flush(channel, &out_tx, event_tx).await {
                     break end;

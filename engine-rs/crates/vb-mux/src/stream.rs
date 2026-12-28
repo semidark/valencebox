@@ -23,6 +23,13 @@ use std::collections::HashMap;
 pub const MUX_WINDOW: u32 = 256 * 1024;
 /// Receiver grants credit back in batches of at least this size.
 pub const MUX_CREDIT_BATCH: u32 = 64 * 1024;
+/// Hard cap on a stream's buffered receive bytes: one full credit window
+/// plus one maximum-size frame. A peer honoring credit accounting can never
+/// exceed the window (grants only cover drained bytes), so anything beyond
+/// `MUX_WINDOW + MAX_FRAME_PAYLOAD` is a flow-control violation; the channel
+/// resets the offending stream instead of growing the buffer without bound
+/// (H-21).
+pub const MAX_RECV_BUFFER: usize = (MUX_WINDOW + MAX_FRAME_PAYLOAD) as usize;
 
 /// Per-stream state: send credit, receive side, FIN/RESET flags.
 #[derive(Debug)]
@@ -165,6 +172,14 @@ impl Stream {
         self.recv_buffer.len()
     }
 
+    /// Whether delivering `incoming` more bytes would exceed the hard receive
+    /// cap ([`MAX_RECV_BUFFER`]). The channel checks this before
+    /// [`Stream::push_received`] and resets the offending stream (H-21).
+    #[must_use]
+    pub fn recv_overflows(&self, incoming: usize) -> bool {
+        self.recv_buffer.len().saturating_add(incoming) > MAX_RECV_BUFFER
+    }
+
     /// Mark the peer's write side as finished (FIN received). Returns
     /// `true` the first time. Granting stops with the data direction: after
     /// FIN no CREDIT is ever emitted for this stream.
@@ -199,11 +214,15 @@ impl Stream {
         self.released
     }
 
-    /// Both FINs exchanged: the stream is complete and both sides release it
-    /// without RESET.
+    /// Both FINs exchanged **and** every received byte drained by the
+    /// consumer: the stream is complete and both sides release it without
+    /// RESET. The empty-buffer requirement (C-06) prevents a `DATA`+`FIN`
+    /// batch that arrives after the local FIN from releasing the stream with
+    /// the final bytes still buffered; `MuxChannel::stream_read` re-evaluates
+    /// release once the consumer drains them.
     #[must_use]
     pub const fn exchange_complete(&self) -> bool {
-        self.fin_sent && self.fin_received
+        self.fin_sent && self.fin_received && self.recv_buffer.is_empty()
     }
 
     // ---- credit granting (receiver side) ----
@@ -282,12 +301,25 @@ impl StreamRegistry {
     /// the role's base id (oracle: `(nextId + 2) % 0x100000000 || base`).
     pub fn allocate(&mut self) -> u32 {
         let id = self.next_id;
+        let base = if self.host { 1 } else { 2 };
         // Wraps at 2^32 back to the role's base id (oracle:
-        // `(nextId + 2) % 0x100000000 || base`).
-        self.next_id = self.next_id.wrapping_add(2);
-        if self.next_id == 0 {
-            self.next_id = if self.host { 1 } else { 2 };
+        // `(nextId + 2) % 0x100000000 || base`). A wrap can land on a
+        // still-live id (M-16 low note), so skip ids already registered.
+        // Peer-opened ids carry the opposite parity (validated by
+        // `MuxChannel::handle_open`), so only this direction's own live
+        // streams can collide; sweeping the whole parity space (2^31 ids)
+        // would require more live streams than memory allows.
+        let mut next = self.next_id.wrapping_add(2);
+        loop {
+            if next == 0 {
+                next = base;
+            }
+            if !self.streams.contains_key(&next) {
+                break;
+            }
+            next = next.wrapping_add(2);
         }
+        self.next_id = next;
         self.streams.insert(id, Stream::new(id));
         id
     }
@@ -377,6 +409,45 @@ mod tests {
         guest.next_id = 0xFFFF_FFFE;
         guest.allocate();
         assert_eq!(guest.peek_next_id(), 2);
+    }
+
+    #[test]
+    fn id_allocation_wrap_skips_live_ids() {
+        // M-16 low note: a wrap onto a still-live id must not reuse it.
+        let mut host = StreamRegistry::new(true);
+        host.insert(Stream::new(1)); // live stream the wrap lands on
+        host.next_id = 0xFFFF_FFFE;
+        assert_eq!(host.allocate(), 0xFFFF_FFFE);
+        // 0xFFFF_FFFE + 2 wraps to 0 -> base 1, but id 1 is live: skip to 3.
+        assert_eq!(host.peek_next_id(), 3);
+        assert_eq!(host.allocate(), 3);
+        assert_eq!(host.len(), 3);
+    }
+
+    #[test]
+    fn recv_buffer_is_hard_capped() {
+        // H-21: the cap is one full window plus one max-size frame.
+        assert_eq!(MAX_RECV_BUFFER, (MUX_WINDOW + MAX_FRAME_PAYLOAD) as usize);
+        let mut s = Stream::new(1);
+        assert!(!s.recv_overflows(MAX_RECV_BUFFER));
+        assert!(s.recv_overflows(MAX_RECV_BUFFER + 1));
+        assert!(s.push_received(&vec![0u8; MAX_RECV_BUFFER]));
+        assert_eq!(s.buffered(), MAX_RECV_BUFFER);
+        assert!(s.recv_overflows(1));
+        assert!(!s.recv_overflows(0));
+    }
+
+    #[test]
+    fn exchange_complete_requires_drained_buffer() {
+        // C-06: both FINs are not enough — the consumer must have drained
+        // every received byte before the stream may be released.
+        let mut s = Stream::new(1);
+        s.set_fin_sent();
+        s.push_received(b"tail");
+        s.set_fin_received();
+        assert!(!s.exchange_complete(), "buffered bytes block release");
+        assert_eq!(s.drain(64), b"tail");
+        assert!(s.exchange_complete());
     }
 
     #[test]
