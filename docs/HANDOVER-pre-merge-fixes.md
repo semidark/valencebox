@@ -169,10 +169,10 @@ Status of every pre-merge remediation branch against `plan/rust-rewrite` (HEAD `
 | `fix/premerge-share-parsers` (P24) | `M-28`, `M-29` | @ `6aecd90` (merged in `9158a3e`) | **MERGED** |
 | `fix/premerge-share-http-hardening` (P23) | `H-32`, `H-33`, `M-27` | @ `ec9ed50` (merged in `e51b629`) | **MERGED** |
 | `fix/premerge-stream-done-wiring` (P22) | `H-22` consumer half (`WorkerCore::stream_done` clears the attach slot via the rpc-io teardown trail — scheduling-independent rollback of the P12 contract) | @ `7440106` (merged in `f839ef8`) | **MERGED** |
-| `fix/premerge-egress-plain-http` (P11) | `C-08`, `C-09`, `C-10`, `M-01`–`M-04` | @ `a897dde` (merged in `f7221fa` = current HEAD) | **MERGED** — branch report: `docs/HANDOVER-P11-egress-plain-http.md` |
-| `fix/premerge-mitm-certs` | `C-14` (MITM upstream OS-native root CAs) | — | in flight — 0 commits ahead at write time (branch created from `f7221fa`, worktree exists; not on `origin`) |
-| `fix/premerge-certs-atomicity` | `H-06`, `H-07` (atomic `0600` key/token writes + locked CA/leaf generation; bounded leaf validity window) | — | in flight — 2 commits ahead at last re-check (`6fcac98` deps, `0154a11` red-before-fix regressions), worktree actively receiving work |
-| `fix/premerge-ledger-sweep` | this §3/§4 refresh | — | in flight — this commit |
+| `fix/premerge-egress-plain-http` (P11) | `C-08`, `C-09`, `C-10`, `M-01`–`M-04` | @ `a897dde` (merged in `f7221fa`) | **MERGED** — branch report: `docs/HANDOVER-P11-egress-plain-http.md` |
+| `fix/premerge-mitm-certs` (C-14) | `C-14` (MITM upstream OS-native root CAs via `rustls-native-certs` 0.8.5) | @ `947f336` (merged in `ffd9a34`) | **MERGED** |
+| `fix/premerge-certs-atomicity` | `H-06`, `H-07` (atomic `0600` key/token writes + locked CA/leaf generation; bounded leaf validity window) | — | in flight — commits present, awaiting merge |
+| `fix/premerge-ledger-sweep` | this §3/§4 refresh | @ `ef415a3` (merged in `f6219e7`) | **MERGED** |
 
 Notes and corrections found while verifying:
 
