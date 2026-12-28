@@ -15,7 +15,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1000,8 +1000,9 @@ impl VmAssembly {
         };
         if let Some(ca) = ca_src {
             let dest = plan.runtime_dir.join("mitm-ca.pem");
-            std::fs::copy(&ca, &dest)?;
-            chmod(&dest, 0o600)?;
+            // H-06: atomic 0600 install (temp+rename) — a concurrent
+            // reader can never see a torn or umask-exposed CA file.
+            copy_private(&ca, &dest)?;
             mitm_ca = Some(dest);
         }
         self.mitm_ca_file = mitm_ca;
@@ -1579,9 +1580,109 @@ fn forward_scope_hex16(runtime_dir: &Path) -> String {
     digest[..16].to_string()
 }
 
+/// H-06 (docs/REVIEW-2026-12-28-pre-merge.md): write private material
+/// (proxy.token, share-config.json) with 0600 from the very first open —
+/// no default-umask window where the file exists group/other-readable —
+/// and install it via an atomic temp+rename so no reader ever observes a
+/// torn/partial target. Same pattern as the merged
+/// `vb-egress-io/src/certs.rs`; kept in-crate because the two crates share
+/// no file-write surface (no cross-crate dependency introduced).
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    std::fs::write(path, bytes)?;
-    chmod(path, 0o600)
+    atomic_write(path, bytes, 0o600)
+}
+
+/// Copy `src` to `dest` with the same atomic 0600 install as
+/// [`write_private`] (the `mitm-ca.pem` guest-CA delivery, H-06). The
+/// source is only ever read, never modified; the CA bundle is small, so
+/// buffering it and installing via one atomic rename keeps the copy
+/// semantics.
+fn copy_private(src: &Path, dest: &Path) -> io::Result<()> {
+    let bytes = std::fs::read(src)?;
+    atomic_write(dest, &bytes, 0o600)
+}
+
+/// Atomically replace `path` with `bytes` (H-06): the content goes to a
+/// unique temp file in the SAME directory — created with `create_new` and
+/// the final permission bits applied at open — is fsynced, then renamed
+/// over the target (atomic on POSIX). A concurrent or crashed writer can
+/// never leave a torn or partially written target; at worst an inert temp
+/// survives a kill. On Windows `rename` over an existing file is refused
+/// (std uses MoveFileExW without REPLACE_EXISTING), so the target is
+/// removed first on that platform only — the create_new temp + unique
+/// name still guarantee every complete file is one writer's full output.
+/// (Port of `vb-egress-io`'s `certs.rs::atomic_write`.)
+fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no parent dir for atomic write")
+    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name for atomic write"))?
+        .to_string_lossy()
+        .into_owned();
+    let (tmp, mut file) = create_temp(dir, &name, mode)?;
+    let outcome = (|| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        rename_over(&tmp, path)
+    })();
+    drop(file);
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// `rename(tmp, path)`, tolerating a pre-existing target on Windows
+/// (POSIX rename replaces the target atomically and never takes this
+/// branch).
+fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            std::fs::rename(tmp, path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Per-process unique temp-name sequence (pid + counter).
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Open a unique `.name.tmp<pid>-<seq>` file next to `dir` with
+/// `create_new` and the final mode applied at creation (unix:
+/// `OpenOptionsExt::mode`; the umask can only strip bits a freshly created
+/// file — 0600 has none to spare — and the chmod re-applies the full mode
+/// before any content is written, so the target path itself only ever
+/// appears via the rename, already 0600, H-06). `create_new` gives
+/// concurrent writers in one directory each their own temp; the first
+/// rename wins and later identical writes converge on the same content.
+fn create_temp(dir: &Path, name: &str, mode: u32) -> io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.tmp{}-{}", std::process::id(), seq));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                chmod(&candidate, mode)?;
+                return Ok((candidate, f));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file name",
+    ))
 }
 
 /// Epoch milliseconds (oracle `Date.now()`; milestone timestamps on the
@@ -1841,5 +1942,292 @@ mod tests {
         let out = expand_home_in("~\\certs\\ca.pem", &home);
         assert_eq!(out, PathBuf::from("C:\\Users\\alice\\certs\\ca.pem"));
         assert_ne!(out, PathBuf::from("C:\\certs\\ca.pem"));
+    }
+
+    // ---- H-06: atomic 0600 private writes (proxy.token, share-config,
+    //      mitm-ca.pem) — no default-umask window, no torn reads ----
+    //
+    // The pre-fix `std::fs::write` + `chmod(0600)` (and `std::fs::copy` +
+    // `chmod` for the CA) exposed every file twice: freshly created with a
+    // default-umask mode (0644 under umask 022) before the chmod, and
+    // truncate-then-stream, so a concurrent reader could observe torn
+    // content. The fix installs every private file atomically via a temp
+    // created 0600 in the same directory + rename (the merged
+    // `vb-egress-io/src/certs.rs` pattern, ported in-crate).
+
+    fn atomic_scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vb-workerd-atomic-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn no_temp_leftovers(dir: &Path) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let name = entry.expect("dir entry").file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp"), "temp file left behind: {name}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    /// H-06 (a): `write_private` output is 0600 at rest, stays 0600 across
+    /// overwrite, and the install leaves no `.tmp*` sibling behind.
+    #[test]
+    fn write_private_is_0600_with_no_temp_litter() {
+        let dir = atomic_scratch("mode");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("proxy.token");
+        write_private(&path, b"first").expect("write");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600, "private file must be 0600");
+        write_private(&path, b"second").expect("rewrite");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600, "overwritten private file must stay 0600");
+        no_temp_leftovers(&dir);
+    }
+
+    /// H-06 (a), the WINDOW claim: under a default umask (0o022), the
+    /// pre-fix path created each fresh private file 0644 (0666 & ~umask)
+    /// and only chmod'd it 0600 AFTER the payload was fully written — a
+    /// poller could observe a secret file with group/other-read bits for
+    /// the whole streaming duration. The atomic install creates the temp
+    /// 0600 from the first open, so the target path either does not exist
+    /// or is 0600. The test executes in a spawned child (`sh -c 'umask 022
+    /// && exec …'`) so the forced umask cannot race the other tests in
+    /// this process; a spy thread tight-polls the target's mode while the
+    /// write streams 32 MiB. Pre-fix the spy observes 0644; post-fix it
+    /// never can (structurally — not probabilistically).
+    #[cfg(unix)]
+    #[test]
+    fn write_private_mode_window_never_exposes_umask_mode() {
+        const CHILD_FLAG: &str = "VB_WORKERD_MODE_WINDOW_CHILD";
+        if std::env::var_os(CHILD_FLAG).is_some() {
+            // Child half: forced umask 022, one large fresh write.
+            let dir = atomic_scratch("window-child");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let path = dir.join("token");
+            let payload = vec![0x41u8; 32 * 1024 * 1024];
+            let done = Arc::new(AtomicBool::new(false));
+            let spy_done = Arc::clone(&done);
+            let spy_path = path.clone();
+            let saw_wrong_mode = Arc::new(AtomicBool::new(false));
+            let spy_flag = Arc::clone(&saw_wrong_mode);
+            let saw_any = Arc::new(AtomicBool::new(false));
+            let spy_saw = Arc::clone(&saw_any);
+            let spy = std::thread::spawn(move || {
+                while !spy_done.load(Ordering::SeqCst) {
+                    if let Ok(md) = std::fs::metadata(&spy_path) {
+                        spy_saw.store(true, Ordering::SeqCst);
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = md.permissions().mode() & 0o777;
+                        if mode != 0o600 {
+                            spy_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            write_private(&path, &payload).expect("write");
+            done.store(true, Ordering::SeqCst);
+            spy.join().expect("spy");
+            assert!(saw_any.load(Ordering::SeqCst), "spy never saw the target — vacuous test");
+            assert!(
+                !saw_wrong_mode.load(Ordering::SeqCst),
+                "observed the private file with a umask-derived (non-0600) mode"
+            );
+            assert_eq!(file_mode(&path), 0o600);
+            no_temp_leftovers(&dir);
+        } else {
+            // Parent half: re-exec the test under `umask 022` so the mode
+            // window is deterministic regardless of the ambient umask.
+            let exe = std::env::current_exe().expect("test binary");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 022 && exec \"$0\" --exact assembly::tests::write_private_mode_window_never_exposes_umask_mode --nocapture")
+                .arg(&exe)
+                .env(CHILD_FLAG, "1")
+                .status()
+                .expect("spawn mode-window child");
+            assert!(status.success(), "mode-window child failed: {status:?}");
+        }
+    }
+
+    /// H-06 (b): concurrent `write_private` calls to one target must never
+    /// present a torn/partial file to a reader — every snapshot is exactly
+    /// one writer's full payload. Pre-fix `std::fs::write` truncates the
+    /// target first and streams the payload in, so a reader observes
+    /// empty/partial files; the atomic temp+rename install wins.
+    #[test]
+    fn concurrent_write_private_never_presents_torn_content() {
+        const SIZE: usize = 1024 * 1024;
+        const N: usize = 150;
+        let dir = atomic_scratch("torn-write");
+        let path = dir.join("token");
+        let payloads: Arc<Vec<Vec<u8>>> = Arc::new(vec![
+            vec![0x41u8; SIZE], // writer 0
+            vec![0x42u8; SIZE], // writer 1
+            vec![0x43u8; SIZE], // writer 2
+        ]);
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::clone(&done);
+        let reader_payloads = Arc::clone(&payloads);
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::SeqCst) {
+                // Target briefly absent (Windows remove+rename) — the
+                // reader skips; never a partial state.
+                if let Ok(bytes) = std::fs::read(&reader_path) {
+                    let hits = reader_payloads
+                        .iter()
+                        .filter(|p| p.as_slice() == bytes.as_slice())
+                        .count();
+                    assert_eq!(
+                        hits,
+                        1,
+                        "torn snapshot: {} bytes that are not exactly one writer's full payload",
+                        bytes.len()
+                    );
+                }
+            }
+        });
+        let mut writers = Vec::new();
+        for i in 0..3 {
+            let w_path = path.clone();
+            let w_payloads = Arc::clone(&payloads);
+            writers.push(std::thread::spawn(move || {
+                for _ in 0..N {
+                    write_private(&w_path, &w_payloads[i]).unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.join().expect("writer");
+        }
+        done.store(true, Ordering::SeqCst);
+        reader.join().expect("reader");
+        // Final on-disk state: one complete payload, still 0600.
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            payloads.contains(&bytes),
+            "final content torn ({} bytes)",
+            bytes.len()
+        );
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600);
+        no_temp_leftovers(&dir);
+    }
+
+    /// H-06 (c): the `mitm-ca.pem` install produces a 0600 destination
+    /// with the complete source content and never modifies the source.
+    #[test]
+    fn copy_private_installs_0600_complete_content() {
+        let dir = atomic_scratch("copy-complete");
+        let src = dir.join("ca.pem");
+        let body =
+            b"-----BEGIN CERTIFICATE-----\nfake-ca-payload\n-----END CERTIFICATE-----\n".to_vec();
+        std::fs::write(&src, &body).unwrap();
+        let dest = dir.join("mitm-ca.pem");
+        copy_private(&src, &dest).expect("copy");
+        assert_eq!(std::fs::read(&dest).unwrap(), body, "dest content differs from source");
+        #[cfg(unix)]
+        assert_eq!(file_mode(&dest), 0o600, "copied CA must be 0600");
+        assert_eq!(std::fs::read(&src).unwrap(), body, "source was modified");
+        // Overwrite with different source content keeps 0600 + complete.
+        let body2 =
+            b"-----BEGIN CERTIFICATE-----\nsecond-ca-payload\n-----END CERTIFICATE-----\n".to_vec();
+        std::fs::write(&src, &body2).unwrap();
+        copy_private(&src, &dest).expect("recopy");
+        assert_eq!(std::fs::read(&dest).unwrap(), body2, "dest not updated");
+        #[cfg(unix)]
+        assert_eq!(file_mode(&dest), 0o600);
+        no_temp_leftovers(&dir);
+    }
+
+    /// H-06 (c), torn-copy half: while writers copy distinct sources onto
+    /// one destination, a reader must never observe a torn destination.
+    /// Pre-fix `std::fs::copy` truncates the destination and streams the
+    /// source in — empty/partial destinations are observable.
+    #[test]
+    fn concurrent_copy_private_never_presents_torn_content() {
+        const SIZE: usize = 1024 * 1024;
+        const N: usize = 150;
+        let dir = atomic_scratch("torn-copy");
+        let dest = dir.join("mitm-ca.pem");
+        let sources: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.join(format!("ca-src-{i}.pem"));
+                std::fs::write(&p, vec![0x44u8 + i as u8; SIZE]).unwrap();
+                p
+            })
+            .collect();
+        let payloads: Arc<Vec<Vec<u8>>> =
+            Arc::new(sources.iter().map(|p| std::fs::read(p).unwrap()).collect());
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::clone(&done);
+        let reader_payloads = Arc::clone(&payloads);
+        let reader_path = dest.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::SeqCst) {
+                if let Ok(bytes) = std::fs::read(&reader_path) {
+                    let hits = reader_payloads
+                        .iter()
+                        .filter(|p| p.as_slice() == bytes.as_slice())
+                        .count();
+                    assert_eq!(
+                        hits,
+                        1,
+                        "torn destination snapshot: {} bytes that are not exactly one source's full content",
+                        bytes.len()
+                    );
+                }
+            }
+        });
+        let mut writers = Vec::new();
+        for src in &sources {
+            let w_dest = dest.clone();
+            let w_src = src.clone();
+            writers.push(std::thread::spawn(move || {
+                for _ in 0..N {
+                    copy_private(&w_src, &w_dest).unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.join().expect("writer");
+        }
+        done.store(true, Ordering::SeqCst);
+        reader.join().expect("reader");
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            payloads.contains(&bytes),
+            "final destination torn ({} bytes)",
+            bytes.len()
+        );
+        #[cfg(unix)]
+        assert_eq!(file_mode(&dest), 0o600);
+        // The sources are only ever read by the copy, never modified.
+        for (i, p) in sources.iter().enumerate() {
+            assert_eq!(std::fs::read(p).unwrap(), payloads[i], "source {i} was modified");
+        }
+        no_temp_leftovers(&dir);
     }
 }
