@@ -14,6 +14,12 @@
 //   - Zero third-party dependencies; only `vb-model` (domain enums + JSON
 //     value model for fail-closed config input).
 //
+// M-06 (REVIEW-2026-12-28): this crate owns the SINGLE oracle-faithful
+// `upstreamProxy`/`upstreamNoProxy` parser stack ([`js`], [`ip`],
+// [`upstream`], [`no_proxy`]); `vb-config` delegates to it so config-load
+// and worker-boot accept exactly the same inputs (the two divergent
+// parsers were the review finding).
+//
 // Known gaps (deliberately out of scope, see PLAN M1 row and the crate report):
 //   - No production socket proxy, CONNECT/MITM TLS handling, or mux/share
 //     integration (those consume `decision::decide_request` + `secrets`).
@@ -33,6 +39,7 @@ pub mod config;
 pub mod decision;
 pub mod host;
 pub mod ip;
+pub mod js;
 pub mod no_proxy;
 pub mod policy;
 pub mod secrets;

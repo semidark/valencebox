@@ -17,10 +17,14 @@
 //!     balloon rename, UDP forwards, port ranges, forward names).
 //!   - [`balloon`]: `balloon` controller-block parsing + fail-closed
 //!     validation (Rust-only Option B feature; no oracle counterpart).
-//!   - [`upstream`]: upstream proxy chaining (`parseUpstreamProxy` WHATWG-URL
-//!     subset, `parseUpstreamNoProxy`, `matchesUpstreamNoProxy`).
+//!   - [`upstream`]: upstream proxy chaining — a thin facade over the
+//!     SINGLE oracle-faithful parser stack in `vb-egress` (M-06,
+//!     REVIEW-2026-12-28: config-load must accept exactly what the worker
+//!     boot path accepts): `parseUpstreamProxy` / `parseUpstreamNoProxy` /
+//!     `matchesUpstreamNoProxy`.
 //!   - [`defaults`]: HostConfig resolution + defaults.
-//!   - [`js`], [`ip`], [`jsonpos`], [`error`]: the JS-coercion, IP and
+//!   - [`js`], [`jsonpos`], [`error`]: the JS-coercion (Value-level
+//!     renderers; string-level helpers live in `vb_egress::js`) and
 //!     JSON-position helpers and error types they build on.
 //!
 //! Exact oracle error texts are the contract; documented divergences (WHATWG
@@ -29,7 +33,6 @@
 pub mod balloon;
 pub mod defaults;
 pub mod error;
-pub mod ip;
 pub mod js;
 pub mod jsonpos;
 pub mod load;
