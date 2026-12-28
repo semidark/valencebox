@@ -171,7 +171,8 @@ Status of every pre-merge remediation branch against `plan/rust-rewrite` (HEAD `
 | `fix/premerge-stream-done-wiring` (P22) | `H-22` consumer half (`WorkerCore::stream_done` clears the attach slot via the rpc-io teardown trail — scheduling-independent rollback of the P12 contract) | @ `7440106` (merged in `f839ef8`) | **MERGED** |
 | `fix/premerge-egress-plain-http` (P11) | `C-08`, `C-09`, `C-10`, `M-01`–`M-04` | @ `a897dde` (merged in `f7221fa`) | **MERGED** — branch report: `docs/HANDOVER-P11-egress-plain-http.md` |
 | `fix/premerge-mitm-certs` (C-14) | `C-14` (MITM upstream OS-native root CAs via `rustls-native-certs` 0.8.5) | @ `947f336` (merged in `ffd9a34`) | **MERGED** |
-| `fix/premerge-certs-atomicity` | `H-06`, `H-07` (atomic `0600` key/token writes + locked CA/leaf generation; bounded leaf validity window) | — | in flight — commits present, awaiting merge |
+| `fix/premerge-certs-atomicity` | `H-06` (vb-egress-io half), `H-07` (atomic `0600` key/token writes + locked CA/leaf generation; bounded leaf validity window) | @ `194c133` (merged in `8b1ec78`) | **MERGED** |
+| `fix/premerge-assembly-atomic-writes` | `H-06` vb-workerd half (atomic `0600` temp+rename for proxy.token/share-config/mitm-ca.pem — closes the audit's third cite) | @ `8ce0962` (merged in `5ce0853`) | **MERGED** |
 | `fix/premerge-ledger-sweep` | this §3/§4 refresh | @ `ef415a3` (merged in `f6219e7`) | **MERGED** |
 
 Notes and corrections found while verifying:
