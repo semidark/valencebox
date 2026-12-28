@@ -15,15 +15,15 @@
 #     the process model around it.
 #   - vb-mux (path) — the mux framing + channel state machine each accepted
 #     connection runs in the host role (PING/PONG liveness, stream credit).
-#   - vb-mux-io (path) — the composition partner on the other side of the
-#     `attach`/`fwd:<port>` bridge: callers wire a guest-tunnel
-#     `vb_mux_io::Transport` into the stream handler (see the lib docs
-#     bridge recipe); this crate's accept path does not dial it itself.
 #   - tokio = "=1.55.0" (spike §3.1 pin), feature-minimal, default-features
 #     off: rt, net, io-util, sync, time, macros — the same set vb-mux-io
 #     exercises. `MuxChannel` is `!Send`, so (like vb-mux-io) every
 #     connection pump runs on a dedicated OS thread with a current-thread
 #     runtime; no rt-multi-thread is needed or enabled.
+# Not a dependency (H-40): the `attach`/`fwd:<port>` bridge composition
+# with a guest-tunnel `vb-mux-io::Transport` is the caller's (vb-workerd's)
+# job — this crate's accept path never dials or names that crate, so the
+# old vb-mux-io path dep was unused and is pruned.
 [package]
 name = "vb-rpc-io"
 version.workspace = true
@@ -35,7 +35,6 @@ description = "Control-plane RPC server over worker.sock: accepts connections, r
 [dependencies]
 vb-rpc = { path = "../vb-rpc" }
 vb-mux = { path = "../vb-mux" }
-vb-mux-io = { path = "../vb-mux-io" }
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 
 [lints]

@@ -25,9 +25,6 @@
 #       macros — select! in the accept/session pumps.
 #   - vb-mux (path) — the fake mux side runs the REAL guest-role MuxChannel
 #     (HELLO, PONG, OPEN_OK, credit); no framing is re-implemented here.
-#   - vb-qmp (path) — the QMP session state machine the self-tests drive
-#     against the fake's QMP surface (and which the vb-workerd integration
-#     tests will reuse the same way).
 #   - vb-rpc (path) — the fake control-plane worker's wire contract
 #     (`ServerConfig`, the `vm.hello` params/result codec, `ATTACH_TARGET`,
 #     the `RpcSession` method-handler type): the fake serves the real RPC
@@ -37,6 +34,11 @@
 #     worker runs on `worker.sock`, so tests exercise the production
 #     transport (same server the native workerd and the vb-bin CLI tests
 #     use).
+# Dev-dependencies (H-40: pruned out of [dependencies] — the fake's src
+# never names the crate):
+#   - vb-qmp (path) — the QMP session state machine the self-tests drive
+#     against the fake's QMP surface (tests/selftest.rs; vb-workerd
+#     integration tests will depend on vb-qmp directly for the same).
 [package]
 name = "vb-workerd-testkit"
 version.workspace = true
@@ -48,9 +50,11 @@ description = "Fake QEMU + fake guest (QMP server, guest-role mux channel, seria
 [dependencies]
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 vb-mux = { path = "../vb-mux" }
-vb-qmp = { path = "../vb-qmp" }
 vb-rpc = { path = "../vb-rpc" }
 vb-rpc-io = { path = "../vb-rpc-io" }
+
+[dev-dependencies]
+vb-qmp = { path = "../vb-qmp" }
 
 [lints]
 workspace = true

@@ -19,7 +19,7 @@
 //!   (mismatch → mismatch message; no handshake → handshake-required) and
 //!   then delegated to the caller's `on_stream` callback as a duplex
 //!   [`StreamHandle`] to bridge. A typical `fwd:<port>` bridge dials the
-//!   guest tunnel with `vb-mux-io`'s [`vb_mux_io::Transport`] and pipes
+//!   guest tunnel with `vb-mux-io`'s `Transport` and pipes
 //!   bytes both ways — that composition is the caller's (vb-workerd's)
 //!   job; this crate only owns the accept side:
 //!

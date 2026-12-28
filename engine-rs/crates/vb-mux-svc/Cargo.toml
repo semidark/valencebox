@@ -17,13 +17,15 @@
 #     framing, credit and liveness stay there, this crate only routes streams.
 #   - vb-egress-io (path) — the proxy server whose injection seams adopted
 #     streams consume (`inject_transparent` + the explicit-proxy listener).
-#   - vb-share-http (path) — the share server whose loopback listener the
-#     `share` streams are bridged to (interim seam; see crate docs).
 #   - tokio: rt (spawn + #[tokio::test]), net (Unix/Tcp), io-util
 #     (AsyncRead/Write pumps), sync (bounded mpsc + Notify, RS-05), time
 #     (liveness ticks, test timeouts), macros (select!/join!/pin!).
-#   No dev-dependencies: tests hand-roll disposable Unix socket paths in
-#   the process-scoped temp dir (same pattern as vb-mux-io's tests).
+# Dev-dependencies (H-40: pruned out of [dependencies] — the library only
+# passes the share listener address through and never names the crate):
+#   - vb-share-http (path) — the real share server the integration tests
+#     bridge `share` streams into (tests/bridge.rs).
+#   Tests hand-roll disposable Unix socket paths in the process-scoped
+#   temp dir (same pattern as vb-mux-io's tests).
 [package]
 name = "vb-mux-svc"
 version.workspace = true
@@ -35,8 +37,10 @@ description = "Host-side mux service router: routes guest-initiated mux streams 
 [dependencies]
 vb-mux = { path = "../vb-mux" }
 vb-egress-io = { path = "../vb-egress-io" }
-vb-share-http = { path = "../vb-share-http" }
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[dev-dependencies]
+vb-share-http = { path = "../vb-share-http" }
 
 [lints]
 workspace = true

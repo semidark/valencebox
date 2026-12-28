@@ -50,9 +50,10 @@
 #       macros    — #[tokio::test].
 #     Deliberately NOT enabled: sync (single-owner &mut self handle by
 #     design — see above), net, fs, signal, rt-multi-thread, test-util.
-#   - vb-qemu (path) — the argv builder whose `ProcessEnv::build` output
-#     feeds `SpawnSpec.argv` (no_std+alloc; consumed as a plain path dep).
-#     Genuinely used, not just pinned: the argv-passthrough test drives
+#   - vb-qemu (dev path) — the argv builder whose `ProcessEnv::build`
+#     output feeds `SpawnSpec.argv` (no_std+alloc). H-40: moved to
+#     dev-dependencies — the library takes argv as plain `Vec<String>` and
+#     never names the crate; only the argv-passthrough test drives
 #     `profile::machine_for` / `machine_arg` / `virtio_suffix`.
 #
 # RS-07 deviation (documented): the workspace forbids `unsafe_code`, but
@@ -71,6 +72,8 @@ description = "ValenceBox adapter for the staged QEMU binary as a child process:
 
 [dependencies]
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "process", "io-util", "time", "macros"] }
+
+[dev-dependencies]
 vb-qemu = { path = "../vb-qemu" }
 
 # Documented RS-07 deviation (approved by the coordinator on integration):
