@@ -26,6 +26,9 @@
 //!   the connection bound, `Notify` + `AtomicBool` for the shutdown
 //!   broadcast (task cancellation drops losing `select!` branches, which is
 //!   what makes the drain prompt);
+//! - `tokio::task::spawn_blocking` for every blocking store call (the
+//!   dispatch and the streamed-GET reads, M-27) so disk I/O never parks a
+//!   worker thread;
 //!
 //! # Bounds and shutdown (RS-04/RS-05)
 //!
@@ -380,18 +383,60 @@ async fn serve_connection(shared: Arc<Shared>, mut stream: TcpStream, shutdown: 
         match outcome {
             ReadOutcome::Request(req) => {
                 let mode = if request_wants_close(&req) { ConnMode::Close } else { ConnMode::KeepAlive };
-                let mut response = handle_request(&shared, &req, mode);
+                // M-27: dispatch locks the share fs and runs blocking
+                // store I/O (`DiskStore` syscalls) — run it on the blocking
+                // pool so a slow disk never parks a tokio worker thread
+                // (and with it the accept loop and every other worker
+                // service sharing the runtime).
+                let dispatch = {
+                    let shared = Arc::clone(&shared);
+                    tokio::task::spawn_blocking(move || handle_request(&shared, &req, mode)).await
+                };
+                let mut response = match dispatch {
+                    Ok(response) => response,
+                    // A panicked dispatch is a store/service bug; the
+                    // connection cannot be answered — drop it (the mutex
+                    // poisoning a panic leaves is recovered on next lock).
+                    Err(_) => return,
+                };
                 // Streamed GET bodies (H3): write the head, then drain the
                 // store's reader in bounded chunks instead of buffering the
                 // whole file in memory.
-                if let Some(mut reader) = response.take_stream() {
-                    if stream.write_all(&response.head_bytes()).await.is_err() {
+                if let Some(reader) = response.take_stream() {
+                    // H-32: the head promised exactly `Content-Length`
+                    // bytes and the body must deliver exactly that many.
+                    // The share root is a live workspace — a concurrent
+                    // host-side truncation or append would otherwise
+                    // desynchronize the client's framing (extra bytes leak
+                    // into the next response, or a short body leaves the
+                    // client hanging on a keep-alive connection).
+                    let expected = response
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                        .and_then(|(_, value)| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if !matches!(
+                        write_all_or_shutdown(&mut stream, &response.head_bytes(), &shutdown).await,
+                        Ok(true)
+                    ) {
                         return;
                     }
-                    if pump_reader(&mut stream, &mut reader).await.is_err() {
+                    let sent = match pump_reader(&mut stream, reader, expected, &shutdown).await {
+                        Ok(sent) => sent,
+                        Err(_) => return,
+                    };
+                    if sent < expected {
+                        // Short body (store truncation mid-stream, or the
+                        // pump interrupted by shutdown): never keep-alive a
+                        // truncated response — the client would parse the
+                        // next response as body bytes. Close instead.
                         return;
                     }
-                } else if stream.write_all(&response.serialize()).await.is_err() {
+                } else if !matches!(
+                    write_all_or_shutdown(&mut stream, &response.serialize(), &shutdown).await,
+                    Ok(true)
+                ) {
                     return;
                 }
                 if mode == ConnMode::Close {
@@ -470,18 +515,70 @@ fn request_wants_close(req: &ParsedRequest) -> bool {
 /// (kept local: the wire layer must not grow a dependency on the adapter).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Pump a blocking reader to the socket in bounded chunks. Blocking file
-/// reads in the async task mirror the existing dispatch (the whole store
-/// call happens under a std mutex); buffered `File` reads on a local
-/// workspace are short syscall bursts.
-async fn pump_reader(stream: &mut TcpStream, reader: &mut (dyn std::io::Read + Send)) -> io::Result<()> {
-    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
+/// `write_all` that gives up when shutdown is triggered (M-27): a client
+/// that stopped reading (full TCP window) must not hang the shutdown drain.
+/// Cancelling mid-write is safe here — the caller tears the connection down
+/// either way. `Ok(true)` wrote everything; `Ok(false)` means shutdown won.
+async fn write_all_or_shutdown(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    shutdown: &ShutdownHandle,
+) -> io::Result<bool> {
+    tokio::select! {
+        written = stream.write_all(bytes) => { written?; Ok(true) }
+        _ = shutdown.wait() => Ok(false),
+    }
+}
+
+/// Pump a streamed body to the socket in bounded chunks, capped to the
+/// `Content-Length` the head promised (H-32: a concurrent host-side append
+/// must not leak bytes past the declared length). The blocking store read
+/// runs on the blocking pool (M-27: disk I/O never parks a tokio worker
+/// thread), and both the read join and the socket write honor the shutdown
+/// broadcast — a stalled disk or a stalled client cannot hang the drain
+/// (the detached blocking read finishes on its own once the store
+/// unblocks; the connection task does not wait for it). Returns the number
+/// of body bytes written; `sent < expected` means the body was truncated
+/// (short EOF or shutdown) and the caller must close the connection.
+async fn pump_reader(
+    stream: &mut TcpStream,
+    mut reader: Box<dyn std::io::Read + Send>,
+    expected: u64,
+    shutdown: &ShutdownHandle,
+) -> io::Result<u64> {
+    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut sent: u64 = 0;
     loop {
-        let n = reader.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(());
+        if sent >= expected || shutdown.is_triggered() {
+            return Ok(sent);
         }
-        stream.write_all(&chunk[..n]).await?;
+        let want = std::cmp::min(expected - sent, STREAM_CHUNK_BYTES as u64) as usize;
+        let join = tokio::task::spawn_blocking(move || {
+            let read = reader.read(&mut chunk[..want]);
+            (reader, chunk, read)
+        });
+        let (reader_, chunk_buf, read) = tokio::select! {
+            joined = join => match joined {
+                Ok(triple) => triple,
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stream reader task died",
+                    ));
+                }
+            },
+            _ = shutdown.wait() => return Ok(sent),
+        };
+        reader = reader_;
+        chunk = chunk_buf;
+        let n = read?;
+        if n == 0 {
+            return Ok(sent);
+        }
+        sent += n as u64;
+        if !write_all_or_shutdown(stream, &chunk[..n], shutdown).await? {
+            return Ok(sent);
+        }
     }
 }
 
