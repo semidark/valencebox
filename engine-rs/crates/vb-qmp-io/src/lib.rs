@@ -36,4 +36,4 @@ pub use crate::transport::{QmpTransport, DEFAULT_ATTEMPT_TIMEOUT, WRITE_BUFFER_C
 // Types carried by the public event/ack surface — re-exported so consumers
 // can name them without depending on vb-qmp/vb-model directly.
 pub use vb_model::json::Value;
-pub use vb_qmp::session::{SessionError, Settled};
+pub use vb_qmp::session::{MAX_LINE_LEN, NEGOTIATION_COMMAND, SessionError, Settled};

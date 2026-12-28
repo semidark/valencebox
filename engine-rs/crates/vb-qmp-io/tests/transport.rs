@@ -12,7 +12,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vb_qmp_io::{QmpEndpoint, QmpTransport, WRITE_BUFFER_CAP};
 // The `Transport` trait is deliberately NOT re-exported by vb-qmp-io; the
@@ -170,6 +170,59 @@ fn peer_close_surfaces_as_connection_closed() {
     tr.connect().expect("connect");
     let err = poll_read(&mut tr).unwrap_err();
     assert_eq!(err.message(), "QMP connection closed");
+    tr.close();
+    peer.join().expect("peer thread");
+}
+
+/// M-11 regression: a peer that writes a full read-chunk (4096 bytes) and
+/// closes must have every byte delivered — the EOF is reported only AFTER
+/// the bytes drained in the same read call were handed over. The old code
+/// returned the closed-connection error the moment `read` returned `Ok(0)`,
+/// dropping the message that had just arrived behind it (a trailing SHUTDOWN
+/// event lost on clean QEMU exit).
+#[test]
+fn eof_after_partial_drain_delivers_bytes_before_the_error() {
+    let path = temp_socket_path("eof-flush");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    // Exactly one READ_CHUNK (4096) bytes: a greeting line padded with a
+    // whitespace filler line, then clean close — staged before the first
+    // transport read so EOF lands in the same drain as the bytes.
+    let mut payload = String::from("{\"QMP\":{\"version\":{}}}\n");
+    payload.extend(std::iter::repeat_n(' ', 4096 - payload.len()));
+    assert_eq!(payload.len(), 4096);
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.write_all(payload.as_bytes()).expect("write payload");
+        let _ = stream.flush();
+        drop(stream); // clean EOF right behind the bytes
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect");
+    // Drain until the transport reports closure: every byte must arrive
+    // BEFORE the error, never swallowed by it.
+    let mut acc = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let err = loop {
+        match tr.read() {
+            Ok(Some(chunk)) => {
+                acc.push_str(&chunk);
+                assert!(acc.len() <= 4096, "transport invented bytes");
+            }
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "EOF never surfaced");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err.message(), "QMP connection closed");
+    assert_eq!(acc.len(), 4096, "bytes buffered at EOF were dropped (M-11)");
+    assert!(acc.starts_with("{\"QMP\":{\"version\":{}}}\n"));
+    // The EOF is sticky: the connection stays closed after delivery.
+    assert_eq!(tr.read().unwrap_err().message(), "QMP connection closed");
     tr.close();
     peer.join().expect("peer thread");
 }
