@@ -83,7 +83,7 @@ license = "AGPL-3.0-only"
 unsafe_code = "forbid"
 
 # TLS + X.509 dependency pins (RS-11 justification, spike-dependencies.md
-# §6/§9/§11). Exactly these four, used ONLY in the I/O layer
+# §6/§9/§11). Exactly these five, used ONLY in the I/O layer
 # (vb-egress-io/src/certs.rs + src/mitm.rs); pure crates stay
 # dependency-free:
 #   - rustls "=0.23.49" (default features: aws_lc_rs crypto + std) and
@@ -96,8 +96,20 @@ unsafe_code = "forbid"
 #     verified in the 0.14.12 sources), and the oracle's CA/leafs are RSA-2048.
 #   - rustls-pemfile "=2.2.0": PEM block parsing for the persisted CA/leaf
 #     files and the system trust bundle.
+#   - rustls-native-certs "=0.8.5" (C-14): OS-native upstream trust for the
+#     MITM re-encryption path — SSL_CERT_FILE/SSL_CERT_DIR override, the
+#     platform store otherwise (Unix: openssl-probe-discovered bundles;
+#     macOS: Keychain trust settings across User/Admin/System; Windows:
+#     current-user ROOT store via schannel). Constraint check against the
+#     workspace rules: MSRV 1.71 (<= the 1.93.1 pin), license Apache-2.0 OR
+#     ISC OR MIT, and its own sources are unsafe-free — RS-07's forbid
+#     scopes THIS crate's code ("not a claim that dependencies contain no
+#     unsafe code"); the platform FFI stays inside the vetted
+#     schannel/security-framework-sys wrappers, the same dependency class
+#     as the aws-lc-sys C backend already under rustls.
 [workspace.dependencies]
 rustls = "=0.23.49"
 tokio-rustls = "=0.26.6"
 rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
 rustls-pemfile = "=2.2.0"
+rustls-native-certs = "=0.8.5"
