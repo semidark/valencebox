@@ -174,6 +174,11 @@ fn commands_are_absolute_argv_and_host_free() {
     let plan = parse_manifest_file(&manifest_path()).expect("parses");
     for gate in &plan.gates {
         assert!(!gate.command.is_empty(), "gate '{}' has an empty argv", gate.name);
+        // The committed gate set is the native-Linux layout: commands spawn
+        // by unix absolute path (`/bin/sh`, `/work/checkout/…`). That shape
+        // only satisfies `is_absolute` on unix — on Windows a leading `/` is
+        // root-relative, not absolute, so this arm is unix-only (hosted CI).
+        #[cfg(unix)]
         assert!(
             Path::new(&gate.command[0]).is_absolute(),
             "gate '{}' must spawn by absolute path (env_clear removes PATH lookup)",

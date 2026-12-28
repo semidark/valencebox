@@ -85,10 +85,17 @@ impl Fix {
     fn new(tag: &str) -> Fix {
         // Unique per Fix: tests in one binary share a pid and run on parallel
         // threads, so tag+pid alone lets same-tag fixtures delete each other's
-        // tree mid-run.
+        // tree mid-run. The component stays SHORT on purpose (mirrors the
+        // attach fixture budget): hosted macOS runners report a ~49-char temp
+        // root while a unix socket bind rejects paths that reach SUN_LEN
+        // (104 on macOS). The longest fixture tag ("rematerialize", 13 chars)
+        // still keeps `…/rb-<tag>-<pid>-<n>/runtime/<vm>/worker.sock` ≤ ~99
+        // bytes on those runners — the pre-fix `vb-bin-rebuild-<tag>-…`
+        // prefix pushed it to 107 and `start` failed with "path must be
+        // shorter than SUN_LEN" (hosted CI).
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("vb-bin-rebuild-{tag}-{}-{n}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rb-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["state/vms", "state/bases", "runtime", "images", "resources"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
