@@ -12,6 +12,7 @@ documentation.
 | `HANDOVER-linux-retest.md` | Agent run-sheet for the Linux re-verification; results in checklist §7.3/§7.5. |
 | `HANDOVER-macos-reverify.md` | Agent run-sheet for the macOS leg (re-verification at the Windows-leg HEAD + TCG/HVF re-gates at the sync-stall fix); results in checklist §7.6. |
 | `HANDOVER-windows.md` | Agent run-sheet for the Windows leg (named-pipe control plane, WHPX); results in checklist §7.4. |
+| `HANDOVER-rust-rewrite.md` | Pre-implementation handover for the TS→Rust rewrite (2026-12-19/22); superseded by the merged `engine-rs/` implementation and `docs/rewrite/PLAN.md`. |
 
 Cross-references: the checklist and design cite these files; links inside this
 directory are relative and remain valid after the move.
