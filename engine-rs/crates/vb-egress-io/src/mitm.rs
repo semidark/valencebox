@@ -267,20 +267,6 @@ fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, Str
         .map_err(|_| format!("invalid upstream server name: {host}"))
 }
 
-/// `Host` header authority → bare host (port + IPv6 brackets removed).
-fn authority_to_host(authority: &str) -> String {
-    let a = authority.trim();
-    if let Some(rest) = a.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return format!("[{}]", &rest[..end]);
-        }
-    }
-    match a.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h.to_string(),
-        _ => a.to_string(),
-    }
-}
-
 /// Read a bounded HTTP/1.x head (raw bytes including `\r\n\r\n`) from
 /// `r`. `Err` on EOF-overflow or exceeding [`HEADER_LIMIT`].
 pub(crate) async fn read_head_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
@@ -613,16 +599,14 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     let body_len = content_len(&req).unwrap_or(0);
     let has_body = chunked || body_len > 0;
 
-    // 5. Route + rewrite host: the Host header wins (TS resolves the
-    //    request origin from it), else the intercepted target.
-    let host_header = req
-        .headers
-        .iter()
-        .find(|(n, _)| n == "host")
-        .map(|(_, v)| v.clone());
-    let route_host = normalize_host(
-        &host_header.as_deref().map(authority_to_host).unwrap_or_else(|| host.clone()),
-    );
+    // 5. Route + rewrite host: ALWAYS the intercepted CONNECT/tproxy target
+    //    (`MitmHandoff.host`), never the decrypted `Host:` header — matching
+    //    the TS oracle, which routes `handleMitmRequest` to `targetHost`
+    //    (`egress-proxy.ts:1328,1347`). A spoofed `Host:` header must not
+    //    redirect the dial, the SNI verify, or the secret-rewrite key to an
+    //    unapproved target (C-01); the machine re-checks the submitted
+    //    target against host/port policy as defense in depth.
+    let route_host = normalize_host(&host);
 
     // 6. Machine-blessed header rewrite (secret placeholders; 403 on a
     //    violation before any upstream bytes).
@@ -637,7 +621,11 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                 .await;
         }
     };
-    out_headers.retain(|(n, _)| n != "connection" && n != "transfer-encoding");
+    // Drop hop-by-hop headers AND any guest-supplied `Host:` — the outgoing
+    // Host header is re-emitted from the intercepted target (step 9), like
+    // Node's `https.request`, which derives the Host from `hostname:port`
+    // and ignores a conflicting header value.
+    out_headers.retain(|(n, _)| n != "connection" && n != "transfer-encoding" && n != "host");
 
     // 7. Route the decrypted request through the machine (host/port policy
     //    applies; the route accounts for upstream chaining + no_proxy).
@@ -647,6 +635,20 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     };
     let target = match route {
         MitmRoute::Allowed { target } => target,
+        // C-01 defense in depth: the machine denied the request target.
+        // Per-request denial — write the 403 over TLS and close the session;
+        // the admission slot stays held while this TLS stream is connected.
+        MitmRoute::Denied(reason) => {
+            return mitm_abort(
+                &mut tls,
+                shared,
+                id,
+                403,
+                "Forbidden",
+                &format!("Egress denied: {}\n", reason.message()),
+            )
+            .await;
+        }
         MitmRoute::Ignored => return end_session(shared, id).await,
     };
 
@@ -692,9 +694,10 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     for (name, value) in &out_headers {
         wire.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    if !out_headers.iter().any(|(n, _)| n == "host") {
-        wire.extend_from_slice(format!("host: {route_host}:{port}\r\n").as_bytes());
-    }
+    // Host is always re-emitted from the intercepted target (the guest's
+    // spoofed header was stripped in step 6) — the SNI/dial/host-key
+    // consistency C-01 requires.
+    wire.extend_from_slice(format!("host: {route_host}:{port}\r\n").as_bytes());
     if has_body {
         wire.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
