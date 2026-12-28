@@ -100,11 +100,22 @@ fn make_paths(state_root: &Path) -> Paths<'static> {
 }
 
 /// A minimal `meta.json` with a resolved-spec payload carrying memMb/balloonFloorMb.
+/// Build a valid `meta.json` fixture. The workspace path is JSON-escaped:
+/// on Windows `display()` yields `C:\Users\…`, and a raw `\U`/`\A` is an
+/// invalid JSON escape — `parse_meta` would reject the fixture
+/// (`entry.meta = None`) and every conflict/overcommit check would silently
+/// skip the VM. The suite only reached the Windows CI leg once the earlier
+/// test binaries were green (run 52389775526 was the first).
 fn meta_json(id: &str, workspace_dir: &Path, mem_mb: i64, balloon_floor_mb: i64) -> String {
+    let workspace = workspace_dir
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!(
         r#"{{"schemaVersion":1,"id":"{id}","name":"{id}","created":"2026-12-16T00:00:00Z","baseHash":"{}","guest":"x86_64","spec":{{"memMb":{mem_mb},"balloonFloorMb":{balloon_floor_mb}}},"workspaceDir":"{}","generation":"gen-x","workspaceMb":1024}}"#,
         "a".repeat(64),
-        workspace_dir.display(),
+        workspace,
     )
 }
 
