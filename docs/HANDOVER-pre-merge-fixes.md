@@ -33,22 +33,22 @@
 Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root cause, and fix direction in [`docs/REVIEW-2026-12-28-pre-merge.md`](./REVIEW-2026-12-28-pre-merge.md). Add focused regression tests for every Critical and High fix.
 
 ### Wave 1 — Security, Data-Loss & Repo Hygiene Blockers (Do First)
-- [ ] **`C-01`** MITM `Host` header routing bypasses `allowHosts`/`denyHosts` (`vb-egress-io/src/mitm.rs:618-665`, `vb-proxy/src/service.rs:413-420`). Add regression test: MITM session to allowed secret host sending `Host: blocked.example` must NOT dial `blocked.example`.
-- [ ] **`C-02`** Remove `-force /workspace` from `guest/usr/local/libexec/shutdown-flush.sh:59-60` and guard flush on `.valence-sync-marker` + existing `/root/.unison/ar*` archive.
-- [ ] **`C-03`** Fix case-insensitive WebDAV `MOVE` self/ancestor deletion (`vb-sharefs/src/service.rs:320-328`, `vb-share-fs/src/disk.rs:450-465`) using OS file identity before pre-deleting `host_to`; also fix `M-25` (`Destination` query/fragment/scheme & `Overwrite` validation) and `M-26` (atomic file→file `rename`, Windows read-only/ADS/reserved names).
+- [ ] **`C-01`** MITM `Host` header routing bypasses `allowHosts`/`denyHosts` (`vb-egress-io/src/mitm.rs:618-665`, `vb-proxy/src/service.rs:413-420`). Add regression test: MITM session to allowed secret host sending `Host: blocked.example` must NOT dial `blocked.example`. (machine half done on `fix/premerge-proxy-lifecycle` @ `08dfe2e` — unmerged, blocked on the P10 driver `MitmRoute::Denied` arm)
+- [x] **`C-02`** Remove `-force /workspace` from `guest/usr/local/libexec/shutdown-flush.sh:59-60` and guard flush on `.valence-sync-marker` + existing `/root/.unison/ar*` archive. (merged: P03 @ `a9b477c`, regression tests `7c6c5ac`)
+- [ ] **`C-03`** Fix case-insensitive WebDAV `MOVE` self/ancestor deletion (`vb-sharefs/src/service.rs:320-328`, `vb-share-fs/src/disk.rs:450-465`) using OS file identity before pre-deleting `host_to`; also fix `M-25` (`Destination` query/fragment/scheme & `Overwrite` validation) and `M-26` (atomic file→file `rename`, Windows read-only/ADS/reserved names). (in flight: `fix/premerge-share-move-safety` @ `7acfa9b`, unmerged)
 - [ ] **`C-04`** Block Windows NTFS directory junctions / mount points (`FILE_ATTRIBUTE_REPARSE_POINT`) in `vb-share-fs/src/disk.rs:141,194,269` and remove Windows directory symlinks with `remove_dir`.
-- [ ] **`C-19b`** Remove `test/mytestvm-provision/` (corporate `adesso` endpoints, personal LAN hosts/paths, vendored `searxng-mcp`).
-- [ ] **`H-04`**, **`H-05`**, **`H-06`**, **`H-07`**, **`H-16`**, **`H-18`**, **`H-19`**, **`H-21`**:
+- [x] **`C-19b`** Remove `test/mytestvm-provision/` (corporate `adesso` endpoints, personal LAN hosts/paths, vendored `searxng-mcp`). (merged: P00 @ `d2050a9` — confirmed absent from the tracked tree at `2c8b39d`)
+- [ ] **`H-04`**, **`H-05`**, **`H-06`**, **`H-07`**, **`H-16`**, **`H-18`**, **`H-19`**, **`H-21`** (partially landed — `H-18` + `H-21` merged, rest open; see §4):
   - Enforce `Host:` header policy on transparent/explicit plain HTTP (`H-04`) and strip all trailing dots in `normalize_host` (`H-05`).
   - Atomic `0600` private key/token writes + locked CA / deduplicated cached leaf generation (`H-06`) + bounded leaf validity window `[now-1d, now+365d]` (`H-07`).
   - Replace/harden `inject_transparent` loopback seam (`H-16`, peer check or `tokio::io::duplex` + async).
-  - Add `flock` lockfile to POSIX `vb-workerd/src/lock.rs` (`H-18`).
+  - Add `flock` lockfile to POSIX `vb-workerd/src/lock.rs` (`H-18`). (merged: P05 @ `4cb93e5` — safe `fs2` =0.4.3 wrapper, `unsafe_code = forbid` intact)
   - Escape commas (`,,`) in all QEMU option paths (`H-19`).
-  - Cap `vb-mux` `Stream::recv_buffer` (`H-21`).
+  - Cap `vb-mux` `Stream::recv_buffer` (`H-21`). (merged: P04 @ `3a6d126`)
 
 ### Wave 2 — Core Engine Reliability & Protocol Correctness (All OSes)
-- [ ] **`C-05`** Fix `active_connections` permanent leak in `vb-egress-io/src/session.rs:469-505` & `vb-proxy/src/service.rs` (add regression test running > `max_connections` sequential `CONNECT`/failed dials). Also fix **`H-09`** (`sessions.remove(&id)` on close).
-- [ ] **`C-06`** Fix `vb-mux` `exchange_complete()` dropping unread `recv_buffer` bytes (`vb-mux/src/stream.rs:205-207`, `channel.rs`, `vb-rpc-io`, `vb-mux-svc`). Add regression test with `DATA`+`FIN` in one read batch after local `FIN`.
+- [ ] **`C-05`** Fix `active_connections` permanent leak in `vb-egress-io/src/session.rs:469-505` & `vb-proxy/src/service.rs` (add regression test running > `max_connections` sequential `CONNECT`/failed dials). Also fix **`H-09`** (`sessions.remove(&id)` on close). (machine half done on `fix/premerge-proxy-lifecycle` @ `08dfe2e`/`823c469` — unmerged, blocked on the P10 driver `MitmRoute::Denied` arm)
+- [ ] **`C-06`** Fix `vb-mux` `exchange_complete()` dropping unread `recv_buffer` bytes (`vb-mux/src/stream.rs:205-207`, `channel.rs`, `vb-rpc-io`, `vb-mux-svc`). Add regression test with `DATA`+`FIN` in one read batch after local `FIN`. (**PARTIAL — not fully closed:** `vb-mux` core drain-before-release merged P04 @ `3a6d126`; the two consumer halves — `vb-rpc-io` `connection.rs` and `vb-mux-svc` `pump.rs` — are still in flight on `fix/premerge-rpc-backpressure` (P12) / `fix/premerge-mux-service-pump` (P13))
 - [ ] **`C-07`** Watch QEMU child exit in `vb-workerd/src/main.rs:285-289` (`select!` against `stop.wait()`), writing honest `LastExit` (`QemuExit` / clean guest shutdown) and tearing down cleanly.
 - [ ] **`C-08`**, **`C-09`**, **`C-10`**, **`M-01`**: Fix plain-HTTP forwarding (`head.rest` body prefix, preserve `?query` in `split_abs_url`, append upstream `Proxy-Authorization` *after* `rewrite_headers`, return 403 on `PlaceholderViolation`, sanitize response headers, rewrite bodies / handle chunked).
 - [ ] **`H-01`**, **`H-02`**, **`H-03`**, **`H-08`**, **`H-10`**: Fix `svc.tick()` / `connect_slot` race (`H-01`), Happy Eyeballs 100% CPU spin & stagger (`H-02`), admit before `read_head` + timeouts (`H-03`), wire `maxConnections`/`rateLimitPerMin` (`H-08`), add timeout to DNS + upstream `CONNECT` handshake (`H-10`).
@@ -60,10 +60,10 @@ Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root ca
 - [ ] **`H-24`**, **`H-25`**, **`H-29`** (Unix `UserKnownHostsFile`), **`H-30`**, **`H-31`**:
   - Wire `vb_arbitrate::check_workspace_uniqueness` into `vb create` (`H-24`) and `run_arbitration` into `vb start` (`H-25`).
   - Quote `UserKnownHostsFile` in `vb ssh` (`H-29`), verify all 3 base files + manifest in `base_image_ok` & canonicalize `staged_dir` (`H-30`), stop `vb __sshbridge` on remote EOF (`H-31`).
-- [ ] **`H-32`**, **`H-33`**, **`H-34`**, **`H-35`**, **`H-40`**:
+- [ ] **`H-32`**, **`H-33`**, **`H-34`**, **`H-35`**, **`H-40`** (partially landed — `H-35` + the `H-40` dependency half merged, rest open; see §4):
   - Bound `ShareHttpServer` streamed `GET` to `Content-Length` (`H-32`) and drain `JoinSet` (`H-33`).
-  - Make `guest-mux` port-forward `connect(2)` non-blocking (`H-34`) and fix `valencebox-egress-ready.sh` route check (`H-35`).
-  - Fix clippy errors in `vb-sharefs/src/service.rs:430` and `guest/guest-mux/src/main.rs:327,335`, and remove the 4 unused workspace dependencies (`H-40`).
+  - Make `guest-mux` port-forward `connect(2)` non-blocking (`H-34`) and fix `valencebox-egress-ready.sh` route check (`H-35`). (merged: P03 @ `d74b502`)
+  - Fix clippy errors in `vb-sharefs/src/service.rs:430` and `guest/guest-mux/src/main.rs:327,335`, and remove the 4 unused workspace dependencies (`H-40`). (deps half merged: P00 @ `9ff2f8a` — documented deviation: 3 deps moved to `[dev-dependencies]` because integration tests use them, only `vb-mux-io` pruned outright; the `vb-sharefs` clippy half already passes on that branch, the `guest-mux` `forget_non_drop` pair stays red until P14)
 
 ### Wave 3 — Windows & macOS Platform Parity
 - [ ] **`C-11`** Replace `/dev/urandom` in `vb-workerd/src/nonce.rs` with cross-platform OS CSPRNG.
@@ -81,19 +81,22 @@ Every ID below (`C-01`…`M-37`) maps directly to its exact `file:line`, root ca
   - Fix `scripts/build-qemu.sh` macOS build (`H-38`) and `scripts/build-guest.sh` atomic staging & cross-arch `binfmt` (`M-33`).
 
 ### Wave 4 — Medium Cleanup, CI/Release Pipelines, Gates & Docs
-- [ ] **`C-19c`** Add Linux, macOS, and Windows Rust CI jobs to `.github/workflows/ci.yml` and update/gate `.github/workflows/release.yml` for Rust binaries (`vb-bin`, `vb-workerd`).
+- [x] **`C-19c`** Add Linux, macOS, and Windows Rust CI jobs to `.github/workflows/ci.yml` and update/gate `.github/workflows/release.yml` for Rust binaries (`vb-bin`, `vb-workerd`). (merged: P00 @ `bef7c65` — the `ci.yml` Rust job (ubuntu-24.04/macos-latest/windows-latest, MSRV 1.93.1, `fail-fast: false`) plus the guest-mux linux leg; the `release.yml` Rust-binary gating half is still open)
 - [ ] **`H-39`** Fix `engine-rs/gates/m6-gates.json` (`share-store-disk` count, `strict-boot-native-kvm` `vb ssh`, remove hardcoded `/home/semidark` & `/tmp/opencode`) and refresh `engine-rs/gates/README.md`.
-- [ ] Address remaining Medium findings (`M-02`–`M-12`, `M-16`, `M-18`–`M-21`, `M-23`, `M-27`–`M-32`) prioritized by impact (especially `M-02` MITM `Connection: close`/`100-continue`, `M-05` JSON depth cap, `M-07` SIGTERM `mark_stopping`, `M-08` `vb-mux-io` 5× clock, `M-09` `vb-rpc-io` connection leak, `M-12` 120 s boot-stop wait, `M-19` `rebuild` clearing `stop-uncertain.json`, `M-21` `vb logs` path traversal, `M-27`–`M-32` share/guest hardening).
-- [ ] **`M-36`**, **`M-37`**: Set `engine-rs/Cargo.toml` `license = "AGPL-3.0-only"` (confirm with owner if needed) and intentional `version`; reconcile `AGENTS.md` (remove `sandbox/` contradictions, fix `flag > env`), `README.md`, `docs/howto-rust-demo-test.md`, `docs/release-pipeline.md`, and archive `docs/HANDOVER-rust-rewrite.md`.
-- [ ] Update `.gitignore` (`**/target/`) and delete any leftover local `sandbox/guest/` build directory.
+- [ ] Address remaining Medium findings (`M-02`–`M-12`, `M-16`, `M-18`–`M-21`, `M-23`, `M-27`–`M-32`) prioritized by impact (especially `M-02` MITM `Connection: close`/`100-continue`, `M-05` JSON depth cap, `M-07` SIGTERM `mark_stopping`, `M-08` `vb-mux-io` 5× clock, `M-09` `vb-rpc-io` connection leak, `M-12` 120 s boot-stop wait, `M-19` `rebuild` clearing `stop-uncertain.json`, `M-21` `vb logs` path traversal, `M-27`–`M-32` share/guest hardening). (merged so far: `M-08` P04 @ `2587b77`, `M-16` P04 @ `3a6d126`, `M-32` P03 @ `4c9cfae`; the rest are in flight or unassigned — see §4)
+- [ ] **`M-36`**, **`M-37`**: Set `engine-rs/Cargo.toml` `license = "AGPL-3.0-only"` (confirm with owner if needed) and intentional `version`; reconcile `AGENTS.md` (remove `sandbox/` contradictions, fix `flag > env`), `README.md`, `docs/howto-rust-demo-test.md`, `docs/release-pipeline.md`, and archive `docs/HANDOVER-rust-rewrite.md`. (`M-36` merged: P00 @ `d1f4be7` — `vb-egress`/`vb-hash` carry the literal AGPL too and `UNLICENSED` is gone from every tracked manifest; `M-37` version pin + the doc reconciliation still open)
+- [x] Update `.gitignore` (`**/target/`) and delete any leftover local `sandbox/guest/` build directory. (merged: P00 @ `9146059` — `**/target/` is in the tracked `.gitignore` at `2c8b39d`; no leftover `sandbox/guest/` build directory is present to delete)
 
 ---
 
 ## 3. Pre-Merge Sign-Off Checklist
 
-Before opening/merging the PR into `main`, confirm every box:
-- [ ] All `C-01`–`C-19c` blockers fixed with regression tests.
-- [ ] `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on **Linux, macOS, and Windows** in CI (`.github/workflows/ci.yml`).
-- [ ] `guest/guest-mux` tests and `clippy -D warnings` pass cleanly.
-- [ ] `git status` clean; no `test/mytestvm-provision/` or personal/corporate strings (`adesso`, `semidark`, `.lan`, `/tmp/opencode`) remain in tracked product files or gate manifests.
-- [ ] Live smoke test verified on Linux, macOS (incl. Apple Silicon), and Windows: `vb create` (on a fresh `--state-dir`), `vb start`, `vb ls`, `vb ssh`, plain HTTP + MITM HTTPS egress (>128 tunnels), host↔guest WebDAV sync (incl. guest→host `MOVE` and case-only rename), `vb stop` (verifying host workspace intact), `vb rm`.
+Before opening/merging the PR into `main`, confirm every box. As of `2c8b39d` none of them is provably satisfied yet — annotations below record what has landed and what is still missing (see §4 for the per-branch ledger):
+
+- [ ] All `C-01`–`C-19c` blockers fixed with regression tests. *(not satisfied — `C-02`/`C-19b`/`C-19c` (ci.yml half) landed, but `C-01`/`C-05`/`C-06` are partial and `C-03`/`C-04`/`C-07`–`C-19a` are still open)*
+- [ ] `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on **Linux, macOS, and Windows** in CI (`.github/workflows/ci.yml`). *(the Rust job exists since P00 @ `bef7c65` and `fix/premerge-foundation` was pushed to origin, but green-on-merged-tree is **unproven** until the hosted push results are known — do not tick this box on the strength of the job's existence)*
+- [ ] `guest/guest-mux` tests and `clippy -D warnings` pass cleanly. *(**red until P14** — the `forget_non_drop` pair at `guest/guest-mux/src/main.rs:327,335` still fails; this is the last red gate)*
+- [ ] `git status` clean; no `test/mytestvm-provision/` or personal/corporate strings (`adesso`, `semidark`, `.lan`, `/tmp/opencode`) remain in tracked product files or gate manifests. *(not satisfied — `test/mytestvm-provision/` is gone (C-19b @ `d2050a9`) and no `adesso`/`.lan` hits remain in any product file (the only ones left are inside `docs/` describing the finding and in the frozen `sandbox/` oracle), but personal paths still ship in tracked product files: `engine-rs/gates/m6-gates.json` hardcodes `/tmp/opencode` + `/home/semidark` 32× (the open `H-39` item), and `semidark` also appears as a Windows test-fixture path in `engine-rs/crates/vb-workerd/src/lock.rs:531` and `engine-rs/crates/vb-bin/tests/sshbridge_win32.rs:37`. The `repository = "…/semidark/…"` URL in `engine-rs/crates/vb-hash/Cargo.toml:29` is the real repo owner and is not a leak)*
+- [ ] Live smoke test verified on Linux, macOS (incl. Apple Silicon), and Windows: `vb create` (on a fresh `--state-dir`), `vb start`, `vb ls`, `vb ssh`, plain HTTP + MITM HTTPS egress (>128 tunnels), host↔guest WebDAV sync (incl. guest→host `MOVE` and case-only rename), `vb stop` (verifying host workspace intact), `vb rm`. *(not yet run against the merged tree)*
+
+> **Gate note:** guest-mux `clippy -D warnings` is currently red (the `forget_non_drop` pair at `main.rs:327,335`) and stays red until `fix/premerge-guest-mux-reliability` (P14) lands — it is the last red gate closing the §1 item 5 verification check list.
