@@ -579,6 +579,63 @@ fn start_already_running_exits_5() {
 }
 
 #[test]
+fn start_refuses_below_disk_floor_exit_3() {
+    // H-25: the disk-floor refusal must happen pre-spawn (oracle `verbStart`
+    // `runArbitration`), not as a slow `WorkerDidNotComeUp` exit-1 timeout
+    // after the worker was already launched.
+    let fx = Fix::new("start-diskfloor");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, "null");
+    let spawn = FakeSpawn::new("running");
+    let probe = FixedProbe {
+        free_bytes: 0,
+        total_mem_mb: 64 * 1024,
+    };
+    let out = run_with_probe(&fx.env(), &spawn, &probe, &["start", "demo"]);
+    assert_eq!(out.code, 3, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("insufficient free disk"), "stderr: {out:?}");
+    assert!(spawn.calls().is_empty(), "must not spawn the worker on refusal");
+}
+
+#[test]
+fn start_refuses_workspace_conflict_exit_4() {
+    // H-25: a workspace conflict that exists at start time (registry mutated
+    // outside `vb create`) must refuse with exit 4 pre-spawn.
+    let fx = Fix::new("start-wsconflict");
+    let ws = fx.root.join("ws").display().to_string();
+    let nested = fx.root.join("ws").join("nested").display().to_string();
+    fx.vm("demo", &ws, "null");
+    fx.vm("other", &nested, "null");
+    let spawn = FakeSpawn::new("running");
+    let out = run_with(&fx.env(), &spawn, &["start", "demo"]);
+    assert_eq!(out.code, 4, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("workspace"), "stderr: {out:?}");
+    assert!(spawn.calls().is_empty(), "must not spawn the worker on refusal");
+}
+
+#[test]
+fn start_memory_overcommit_never_refuses() {
+    // H-25: the memory-overcommit leg of the pre-spawn arbitration is a
+    // warning, never a refusal — the start still spawns. (The `warning: …`
+    // line itself rides the process stderr via `eprintln!`, which
+    // `RunOutput` does not capture; `tests/start_arbitration.rs` pins it
+    // end-to-end against the compiled binary.)
+    let fx = Fix::new("start-memwarn");
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &ws, r#"{"memMb":4096}"#);
+    let spawn = FakeSpawn::new("starting");
+    let probe = FixedProbe {
+        // Disk: 2 TiB free (≫ 10 GiB floor) — the disk leg must PASS.
+        free_bytes: 2 * 1024 * 1024 * 1024 * 1024,
+        // RAM: 64 MiB vs the 4096 MiB spec → overcommit warning.
+        total_mem_mb: 64,
+    };
+    let out = run_with_probe(&fx.env(), &spawn, &probe, &["start", "demo"]);
+    assert_eq!(out.code, 0, "overcommit must not refuse: {out:?}");
+    assert_eq!(spawn.calls().len(), 1, "the start still spawns");
+}
+
+#[test]
 fn protocol_mismatch_exits_6() {
     let fx = Fix::new("exit6");
     let ws = fx.root.join("ws").display().to_string();

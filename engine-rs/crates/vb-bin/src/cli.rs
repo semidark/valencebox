@@ -820,6 +820,46 @@ impl VmCommand for Cli<'_> {
                 eprintln!("warning: {block} — proceeding per --allow-unclean");
             }
         }
+        // H-25: pre-spawn arbitration (oracle `verbStart` → `runArbitration`,
+        // vb.ts:417-429). Without it the exit-3 (disk floor) and exit-4
+        // (workspace conflict) refusals only surface inside the worker — as a
+        // slow exit-1 `WorkerDidNotComeUp` timeout — and the memory-overcommit
+        // warning never reaches the CLI's stderr. The confirmation gate is
+        // skipped: it ran at create and `meta.json` is authoritative (oracle
+        // `skipGate: true`).
+        let spec_workspace = meta
+            .spec
+            .get("workspaceDir")
+            .and_then(Value::as_str)
+            .unwrap_or(&meta.workspace_dir);
+        let spec_i64 = |key: &str| {
+            meta.spec
+                .get(key)
+                .and_then(Value::as_f64)
+                .map(|n| n as i64)
+                .unwrap_or(0)
+        };
+        let arb = vb_arbitrate::run_arbitration(
+            &self.paths,
+            vb_arbitrate::ArbitrationInput {
+                registry: &self.registry(),
+                vm_id: id,
+                workspace_dir: Path::new(spec_workspace),
+                mem_mb: spec_i64("memMb"),
+                balloon_floor_mb: spec_i64("balloonFloorMb"),
+                overlay_actual_bytes: overlay_actual_bytes(&self.paths, id),
+                allowlist: None,
+                stdin_is_tty: self.stdin_tty,
+                yes: cmd.globals.yes,
+                confirm: None,
+                probe: Some(self.effects.probe),
+                skip_gate: true,
+            },
+        )
+        .map_err(arbitrate_err)?;
+        for w in &arb.warnings {
+            eprintln!("warning: {w}");
+        }
 
         // Launch intent: resolved workerd binary + the frozen worker argv.
         // The real spawn is behind the injected `Spawn` trait.
@@ -1428,6 +1468,26 @@ fn expand_home(path: &str) -> String {
         };
     }
     path.to_string()
+}
+
+/// The overlay's actual on-disk size for the disk-floor growth reserve
+/// (oracle `verbStart`: `imageInfo(overlay.qcow2)["actual-size"]` — any
+/// failure means 0 and the floor-only check applies). Best-effort by
+/// contract: a missing staged `qemu-img`, a missing overlay, or a failing
+/// probe never blocks a start on its own.
+fn overlay_actual_bytes(paths: &Paths<'_>, id: &str) -> u64 {
+    let Ok(qemu_img) = paths.qemu_img_path() else {
+        return 0;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return 0;
+    };
+    rt.block_on(vb_qemu_img::QemuImg::new(qemu_img).info(paths.vm_dir(id).join("overlay.qcow2")))
+        .map(|info| info.actual_size)
+        .unwrap_or(0)
 }
 
 fn create_dir_0700(path: &Path) -> Result<(), CliError> {
