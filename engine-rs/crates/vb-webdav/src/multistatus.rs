@@ -465,6 +465,27 @@ mod tests {
     }
 
     #[test]
+    fn colon_in_local_name_round_trips_without_corruption() {
+        // M-29(2): a parsed name carrying more than one ':' used to resolve
+        // to local `a:b` and serialize as `<a:b/>` — malformed XML (the "a"
+        // reads as an undeclared prefix and the "D" prefix is lost). The
+        // parser now preserves the raw name, so the serializer round-trips
+        // it verbatim.
+        let doc = crate::xml::parse::parse_document(br#"<D:a:b xmlns:D="DAV:"/>"#).expect("parses");
+        assert_eq!(doc.root.name.local, "D:a:b");
+        let ms = MultiStatus {
+            responses: vec![Response {
+                href: "/x".to_string(),
+                kind: ResponseKind::PropStats(vec![PropStat::new(
+                    200,
+                    vec![Prop::new(doc.root.name.clone(), PropValue::Empty)],
+                )]),
+            }],
+        };
+        assert!(ms.serialize().contains("<D:a:b/>"), "got {}", ms.serialize());
+    }
+
+    #[test]
     fn serialized_body_is_deterministic() {
         let mk = |i: usize| {
             MultiStatus::from_entries(&[
