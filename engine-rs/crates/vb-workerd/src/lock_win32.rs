@@ -3,6 +3,16 @@
 //! 10-round stale-rebind loop (`worker-main.ts:250-281`) over the pure
 //! [`crate::lock::PipeLockOps`] seam.
 //!
+//! H-18 equivalence: the POSIX path needs an extra `worker.lock` flock because
+//! a stale Unix socket is a filesystem entry that a racing worker can `unlink`
+//! after a rival has rebound it. There is no such stale file here — a named
+//! pipe vanishes with its server process — and `CreateNamedPipeW` with
+//! `FILE_FLAG_FIRST_PIPE_INSTANCE` is itself an atomic, process-lifetime
+//! exclusive claim on the pipe name (the handle closes on crash → the name is
+//! released). So the "exactly one binder, loser never steals the winner"
+//! guarantee H-18 adds on POSIX is already intrinsic to the win32 bind, and no
+//! lock file is required. See the "Windows" note in `crate::lock`.
+//!
 //! Everything that touches a Windows API lives in tokio's safe
 //! `named_pipe` wrapper on the pipe thread; this module only forwards
 //! commands and interprets outcomes.
