@@ -269,6 +269,16 @@ fn default_probe_answers_free_bytes() {
     let tmp = TempDir::new("disk");
     // The real probe (df stand-in) must at least answer (TS `statvfs` check).
     assert!(SystemProbe.free_bytes(tmp.path()) > 0, "real statvfs stand-in answers");
+    // C-16 regression: `vb create` arbitrates BEFORE the state dir exists —
+    // a missing tail must walk up to the nearest existing ancestor instead
+    // of failing closed with 0 (the fresh-install exit-3 blocker). On win32
+    // the CIM probe resolves by drive letter and never needed the walk.
+    let missing = tmp.path().join("not-yet").join("created");
+    assert!(!missing.exists(), "precondition: tail missing");
+    assert!(
+        SystemProbe.free_bytes(&missing) > 0,
+        "missing path probes its nearest existing ancestor"
+    );
 }
 
 // ---- memory commitment (TS lines 119-128) -----------------------------------
