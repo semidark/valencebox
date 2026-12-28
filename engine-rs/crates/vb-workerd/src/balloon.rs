@@ -122,11 +122,27 @@ fn host_pressure_pct(sample: &HostSample) -> u64 {
         .unwrap_or(0)
 }
 
-/// The QMP run loop is gone and this layer never reconnects after the first
-/// teardown: no balloon call can ever succeed again, so the controller ends
-/// with the worker instead of logging per cycle.
+/// Terminal QMP conditions for the controller: the channel can never carry a
+/// successful balloon call again, so the controller ends with the worker
+/// instead of logging per cycle.
+///
+/// `NotNegotiated` is terminal by decision (P07 handoff
+/// `review/w4-crate-api-handoff.md` §6.1 — fail-closed position): the W4-1
+/// session gate resets only on teardown or a fresh transport, and this layer
+/// never reconnects nor re-negotiates, so once the gate refuses a command it
+/// refuses every command for the channel's whole life. Assembly negotiates at
+/// boot, so this cannot occur on a healthy VM; if it ever does (a future
+/// pre-negotiation spawn path), ending is the safe and honest behaviour: the
+/// balloon stays at its last applied target (the state a Hold would leave it
+/// in), the condition is logged once instead of spamming every `poll_ms`, and
+/// no false confirmation can be recorded. A recoverable QEMU-level rejection
+/// (`IoError::Qmp`) deliberately stays non-terminal — the controller keeps
+/// cycling and re-issues (the M-14 consumer contract below).
 fn controller_over(error: &IoError) -> bool {
-    matches!(error, IoError::Shutdown | IoError::NotConnected)
+    matches!(
+        error,
+        IoError::Shutdown | IoError::NotConnected | IoError::NotNegotiated
+    )
 }
 
 /// Run one Option B controller for a VM's QMP channel. Spawned detached like
@@ -219,7 +235,15 @@ pub async fn balloon_controller<P, L>(
                         current_mb = actual.unwrap_or(current_mb);
                         continue;
                     }
+                    // H-12: burn this cycle on confirmation only. Falling
+                    // through to the policy would re-issue (possibly the same)
+                    // target and re-arm `confirm` with `misses = 0` on the
+                    // next successful `set_balloon`, resetting the bounded
+                    // retry budget — a stuck guest balloon would never reach
+                    // the give-up above (the pre-fix walk stepped down to the
+                    // floor with the budget resetting every cycle).
                     confirm = Some((target, misses));
+                    continue;
                 }
             }
         }
@@ -252,6 +276,12 @@ pub async fn balloon_controller<P, L>(
                     guest.as_ref().map_or(0, |g| g.available_mb),
                 ));
             }
+            // M-14 consumer (settled `set_balloon`, P07): `Ok(())` only on
+            // QEMU's success reply. A QEMU rejection (`IoError::Qmp`) lands in
+            // the error arm — the move is NOT applied: `current_mb` keeps the
+            // prior target, no confirmation is armed (nothing to confirm), and
+            // the policy recomputes and re-issues the same target next cycle.
+            // Only terminal QMP failures (`controller_over`) end the task.
             match qmp.set_balloon(target_mb, QMP_TIMEOUT_MS).await {
                 Ok(()) => {
                     current_mb = target_mb;

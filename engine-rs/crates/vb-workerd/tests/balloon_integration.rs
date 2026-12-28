@@ -352,6 +352,22 @@ struct Harness {
 
 impl Harness {
     fn start(peer: FakeQemu) -> Harness {
+        let h = Harness::start_raw(peer);
+        // W4-1: negotiate before the controller starts — the session gate
+        // refuses every command until qmp_capabilities settles, and the
+        // peer's catch-all arm answers it with {"return":{}}.
+        h.rt.block_on(h.io.negotiate(2_000)).expect("qmp negotiate");
+        h
+    }
+
+    /// Same plumbing WITHOUT the W4-1 negotiation: the session gate stays
+    /// closed and refuses every command with `IoError::NotNegotiated` (the
+    /// terminal-path fixture — the gate refusal never reaches the wire).
+    fn start_without_negotiation(peer: FakeQemu) -> Harness {
+        Harness::start_raw(peer)
+    }
+
+    fn start_raw(peer: FakeQemu) -> Harness {
         let port = peer.spawn();
         let endpoint = QmpEndpoint::Tcp {
             host: "127.0.0.1".to_string(),
@@ -371,10 +387,6 @@ impl Harness {
             .expect("spawn QmpIo");
         let (ev_rx, final_rx) = mirror_events(events);
         await_greeting(&ev_rx);
-        // W4-1: negotiate before the controller starts — the session gate
-        // refuses every command until qmp_capabilities settles, and the
-        // peer's catch-all arm answers it with {"return":{}}.
-        rt.block_on(io.negotiate(2_000)).expect("qmp negotiate");
         Harness {
             rt,
             io,
@@ -790,7 +802,8 @@ fn rejected_balloon_move_is_retried_not_confirmed() {
         "the same target must be re-issued every cycle"
     );
     // A QMP-level rejection does not end the controller (only
-    // Shutdown/NotConnected do): it keeps cycling after the rejections.
+    // Shutdown/NotConnected/NotNegotiated do): it keeps cycling after the
+    // rejections.
     settle();
     assert!(
         h.log_count("no move applied") >= 3,
@@ -799,4 +812,84 @@ fn rejected_balloon_move_is_retried_not_confirmed() {
     );
     h.stop();
     h.await_controller_end();
+}
+
+// 10. H-12 regression: a guest that never conforms to a target must burn the
+//     bounded retry budget — CONFIRM_RETRIES confirmation-only cycles, no
+//     re-issue — and then self-heal. Pre-fix the confirm state fell through
+//     to the policy every cycle: the re-issued move re-armed `confirm` with
+//     `misses = 0`, so under sustained reclaim pressure the controller walked
+//     3840 → 512 (14 moves, every one unconfirmed) and only gave up once the
+//     floor made the policy hold. Post-fix exactly one move precedes the
+//     give-up, and the give-up log proves the budget reached 3.
+#[test]
+fn stuck_balloon_burns_retry_budget_then_self_heals() {
+    let peer = FakeQemu::new();
+    peer.follow.store(false, Ordering::SeqCst); // query-balloon stuck at 4096
+    let mut h = Harness::start(peer.clone());
+    // Sustained reclaim pressure: unlike test 7's band hold, the policy would
+    // re-issue a move every cycle if the confirm state fell through.
+    h.run(
+        cfg(true),
+        ScriptedPressure::new(&peer, &h.log, |_, _| Some(host(RECLAIM_PCT))),
+    );
+    h.wait_for("confirmation give-up", || {
+        h.log_count("failed confirmation") >= 1
+    });
+    assert!(
+        h.logs()
+            .iter()
+            .any(|l| l.contains("failed confirmation after 3 cycles")),
+        "the budget must reach CONFIRM_RETRIES: {:?}",
+        h.logs()
+    );
+    assert_eq!(
+        peer.moves(),
+        vec![3840u64],
+        "no stepped walk before the give-up (H-12: the retry budget must not reset)"
+    );
+    h.stop();
+    h.await_controller_end();
+}
+
+// 11. P07 handoff §6.1 decision: `IoError::NotNegotiated` is terminal for the
+//     controller (fail-closed). A session that never negotiated has the W4-1
+//     gate refuse every command locally; the controller must end with one
+//     honest "QMP gone" log instead of warning every cycle — and must not
+//     sample further cycles after it ended.
+#[test]
+fn unnegotiated_session_ends_controller_once() {
+    let peer = FakeQemu::new();
+    let mut h = Harness::start_without_negotiation(peer.clone());
+    h.run(
+        cfg(true),
+        ScriptedPressure::new(&peer, &h.log, |_, _| Some(host(RECLAIM_PCT))),
+    );
+    h.wait_for("controller end on NotNegotiated", || {
+        h.log_count("controller ends") >= 1
+    });
+    assert!(
+        h.logs()
+            .iter()
+            .any(|l| l.contains("not negotiated")),
+        "the log must name the gate rejection: {:?}",
+        h.logs()
+    );
+    // The task returned: no further cycles are sampled, and the terminal
+    // error is logged exactly once.
+    let cycles_before = peer.count_lines("qom-get");
+    settle();
+    std::thread::sleep(Duration::from_millis(POLL_MS * 6));
+    assert_eq!(
+        h.log_count("controller ends"),
+        1,
+        "the terminal error is logged once: {:?}",
+        h.logs()
+    );
+    assert_eq!(
+        peer.count_lines("qom-get"),
+        cycles_before,
+        "no controller cycles after the task ended"
+    );
+    h.stop();
 }
