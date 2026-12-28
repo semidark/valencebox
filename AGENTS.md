@@ -26,6 +26,11 @@ Decided, not proposed — see `docs/rewrite/oracle-freeze-build-decoupling.md`
 
 ## Active: QEMU-backed VM (`-machine microvm`, `pc`, or `virt`)
 
+> **Annotation (2026-12-28):** the `sandbox/src/...` paths cited in this and
+> the following "Current architecture" section are frozen TS oracle
+> references; `engine-rs/` (see `engine-rs/README.md`) is the product
+> implementation of this architecture.
+
 The product runs **QEMU** (`qemu-system-x86_64` or `qemu-system-aarch64` as a
 bundled host subprocess, 64-bit guest). Current source and `sandbox/package.json`
 define implemented behavior and runnable commands; `sandbox/docs/qemu.md`
@@ -50,8 +55,10 @@ This describes selection logic, not verified boots or guaranteed runtime fallbac
 
 ## Repo shape
 
-- **Product** is entirely in `sandbox/` (TypeScript/Electron). Root has no
-  manifests; `cd sandbox` for all dev work.
+- **Product** is `engine-rs/` (Rust crates + workers) plus the `vb` CLI;
+  dev work happens there with cargo. `sandbox/` is the frozen TS oracle
+  (Electron app + golden fixtures): read-only reference, never built or run
+  (doctrine above).
 - QEMU is a **built, bundled binary** under `stage/resources/qemu/<platform>/`.
   Each OS builds its own natively (no cross-compile): `scripts/build-qemu.sh`
   (Linux via Docker, macOS native) and `scripts/build-qemu.ps1` (Windows via
@@ -109,7 +116,7 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
 - **win32 release blocker (spike F9):** Smart App Control blocks unsigned
   self-built QEMU on launch (reproduced). A win32 release needs Authenticode
   signing of the whole staged `resources/qemu/win32/` tree or a documented
-  SAC-off requirement. See `RESULTS-windows.md`.
+  SAC-off requirement. See `docs/spike-strict-portability/RESULTS-windows.md`.
 
 ## Bootstrap
 
@@ -131,12 +138,16 @@ cd engine-rs
 cargo build --release               # vb + vb-workerd in target/release/
 
 # `vb` comes from the setup.sh launcher (stage/bin/vb): baked-in staged roots,
-# debug-fallback, respects VALENCEBOX_* env overrides (engine: flag < env).
+# debug-fallback, respects VALENCEBOX_* env overrides (engine: flag > env —
+# `vb-bin/src/paths.rs` resolves global flag, then env, then default).
 vb create demo && vb start demo
 vb ssh demo                         # vm-debug key lives in stage/images/
 ```
 
 ## Build
+
+Frozen TS oracle — never build this; the Rust product builds with
+`cargo build --release` in `engine-rs/` (see Bootstrap).
 
 - `npm run build` = `tsc -p .` → `node scripts/copy-renderer.js`
   - TS is `strict`, CommonJS target
@@ -168,6 +179,8 @@ vb ssh demo                         # vm-debug key lives in stage/images/
   `npm run start:no-sandbox` instead of `npm start` (adds `--no-sandbox`).
 
 ## Testing
+
+Frozen TS oracle suites — the native gate set lives in `engine-rs/gates/`.
 
 - Umbrella `npm test` runs `test:typecheck` and the fast suites (`test:unit`,
   `test:egress`, `test:share`, `test:cli`, `test:package`); VM-dependent suites
@@ -370,10 +383,13 @@ only by the Electron shell.
   TLS verification and upstream secret echo limitations
   are documented in `sandbox/HARDENING.md`; do not promise the guest can never
   recover a secret.
-- Other config knobs per `docs/qemu.md`: `accel`, `workspaceDir`, `memMb`,
+- Other config knobs per `sandbox/docs/qemu.md`: `accel`, `workspaceDir`, `memMb`,
   `smp`, `balloonFloorMb`, `portForwards`.
 
 ## Egress proxy files
+
+Frozen TS oracle file map — the Rust implementation lives in
+`engine-rs/crates/vb-egress*` (policy) and `vb-egress-io` (proxy I/O).
 
 - `sandbox/src/core/egress-proxy.ts` — proxy server, policy checks, placeholder
   rewriting, MITM CA/leaf helpers, stream injection, upstream chaining.
@@ -435,6 +451,8 @@ only by the Electron shell.
 - `sandbox/HARDENING.md` — implementation evidence, limitations and follow-ups (not an audit).
 
 ## Key docs
+
+Oracle-era docs under `sandbox/` unless noted (frozen reference).
 
 - **`sandbox/docs/qemu.md` — current implementation summary plus historical rewrite plan.**
 - `sandbox/docs/vb-cli.md` — `vb` CLI: verbs, exit-code contract, state layout, socket trust, SSH recipes, stop semantics.

@@ -7,7 +7,9 @@ native-gate half of `docs/rewrite/worker-entry-design.md` §6. No Electron, no
 TS engine, no Node worker: every gate command is a `cargo test` of a native
 crate or a `vb`-CLI end-to-end script.
 
-This directory holds the manifest and this README only. The manifest is
+This directory holds the manifest, this README, and `m6-results.md` — a dated
+historical evidence record of an earlier operator run (its paths and counts
+describe that run, not the current manifest). The manifest is
 **authored, not executed**, by `crates/vb-accept-run/tests/m6_manifest.rs`,
 which parses it with the runner's own fail-closed loader and checks its
 structure. Nothing here boots a VM or touches `~/.local/share/valencebox`.
@@ -17,7 +19,7 @@ structure. Nothing here boots a VM or touches `~/.local/share/valencebox`.
 ```sh
 cd engine-rs
 cargo build -p vb-accept-run
-target/debug/vb-accept-run gates/m6-gates.json --summary /tmp/opencode/vb-accept-m6/summary.json
+target/debug/vb-accept-run gates/m6-gates.json --summary target/accept-evidence/m6-summary.json
 ```
 
 Exit codes (the runner's contract): `0` no FAIL/BLOCKED · `1` any FAIL ·
@@ -35,8 +37,8 @@ minimum:
 | Field | Must be true on the run host |
 | --- | --- |
 | `cwd` / `cd` targets | none to adjust — `{engineRs}`/`{repoRoot}` expand from the manifest's own location |
-| `env.PATH` | resolves `cargo`, `rustc`, `ssh`, `awk`, `sed`, `tr`, `sha256sum` |
-| `env.HOME` / `env.USER` | the cargo home that holds the pinned toolchain |
+| `env.PATH` | resolves `cargo`, `rustc`, `ssh`, `awk`, `sed`, `tr`, `sha256sum` (the gate preamble additionally prepends `$HOME/.cargo/bin`, so a rustup install is found without editing the manifest) |
+| `env.HOME` / `env.USER` | not declared — each gate script derives them from the runner account (`getent passwd "$(id -u)"` / `id -un`) and exports them, so no personal path is baked into the manifest |
 | `engineDigest` | digest of the engine entry actually under test |
 | `toolVersions` | the versions the run really used |
 | `baseline` | the commit/dirty state really measured |
@@ -59,9 +61,14 @@ executes a command containing a literal placeholder. Identity fields
 describe the run, not the checkout, and are never invented.
 
 The runner **clears the child environment** (`env_clear()` + exactly the
-manifest's `env`), so every gate declares the `PATH`/`HOME` it needs and every
-`command[0]` is an absolute path (`/bin/sh`). That is also why no gate may rely
-on an inherited `PATH`.
+manifest's `env`), so no gate may rely on an inherited `PATH`, and every
+`command[0]` is an absolute path (`/bin/sh`). Because a cleared env cannot
+carry the runner account's real `HOME`/`USER` without hardcoding them, every
+gate command begins with a fixed preamble that re-derives them at run time —
+`HOME=$(getent passwd "$(id -u)" | cut -d: -f6); USER=$(id -un);
+PATH="$HOME/.cargo/bin:$PATH"; export HOME USER PATH;` — and the manifest's
+`env` blocks declare only host-neutral keys (`PATH`, `TERM`, `LANG`,
+`CARGO_TERM_COLOR`).
 
 ### Identity fields are operator-declared — refresh them per run
 
@@ -110,6 +117,9 @@ stale is a worse record than one that BLOCKS.
 command exits 0, every declared marker is present in the combined output, and
 no skip wording appears — all of which was verified while authoring this
 manifest by running each command under the runner's `env_clear` conditions.
+**Re-verified 2026-12-28** (P21 remediation) on the merged tree: all 15 cargo
+gates PASS and the two live gates BLOCK on un-staged `stage/` assets — runner
+exit 2 — on Ubuntu 24.04 with cargo/rustc 1.93.1.
 
 | Gate | Command | Disposition today |
 | --- | --- | --- |
@@ -120,22 +130,23 @@ manifest by running each command under the runner's `env_clear` conditions.
 | `worker-lock-and-boot-lifecycle` | `cargo test -p vb-workerd` | PASS |
 | `mux-tunnel-service` | `cargo test -p vb-mux-svc` | PASS |
 | `rpc-control-plane` | `cargo test -p vb-rpc-io` | PASS |
-| `egress-policy-pure` | `cargo test -p vb-egress` | PASS |
-| `egress-proxy-live` | `cargo test -p vb-egress-io` | PASS |
+| `egress-policy-pure` | `cargo test -p vb-egress --test policy --test secrets --test config` | PASS (scoped, see hazard 1) |
+| `egress-proxy-live` | `cargo test -p vb-egress-io --test e2e` | PASS (scoped, see hazard 1) |
 | `share-webdav-protocol` | `cargo test -p vb-share` | PASS |
 | `share-store-memory` | `cargo test -p vb-sharefs` | PASS |
 | `share-store-disk` | `cargo test -p vb-share-fs --quiet` | PASS (see `--quiet` note) |
 | `share-http-server` | `cargo test -p vb-share-http` | PASS |
 | `cli-contract-refusals` | `cargo test -p vb-cli` | PASS |
-| `cli-blackbox-refusals` | `cargo test -p vb-bin` | PASS |
+| `cli-blackbox-refusals` | `cargo test -p vb-bin --test cli` | PASS (scoped, see hazard 1) |
 | `strict-boot-native-kvm` | native `vb` end-to-end on disposable scratch | **BLOCKED** |
 | `multi-vm-isolation-4x` | four simultaneous VMs on disposable scratch | **BLOCKED** |
 
-The two live gates BLOCK because their required prerequisites are not staged:
-`engine-rs/target/release/vb-bin` and, decisively,
-`engine-rs/target/release/vb-workerd`. `vb-workerd` is still a library — there
-is no native worker entry, and `vb-bin`'s real launcher still spawns the Node
-worker (`vb-bin/src/spawn.rs`, `NodeWorkerSpawn`). Per PLAN §4 a missing
+The two live gates BLOCK only when their required prerequisites are not
+staged: the QEMU/images tree under `stage/` and
+`engine-rs/target/release/{vb-bin,vb-workerd}`. Both native binaries exist
+(`vb-workerd` is a real binary now, spawned by `vb-bin/src/spawn.rs` — the
+Node worker path is gone), so on a host that has run `scripts/setup.sh` and
+`cargo build --release` they execute for real. Per PLAN §4 a missing
 prerequisite **blocks**; it is never a PASS and never an N/A.
 
 ### Common prerequisites (every gate)
@@ -159,14 +170,14 @@ completion. Source file of each named test:
 | `worker-lock-and-boot-lifecycle` | `vb-workerd/tests/lock.rs` (bind/second-acquire/stale-reap), `tests/assembly.rs` (fake-QEMU happy boot, grace-timeout), `tests/gates.rs` (base-hash refusal) |
 | `mux-tunnel-service` | `vb-mux-svc/tests/bridge.rs` (HELLO readiness, proxy injection, tproxy stream, unknown-target refusal) |
 | `rpc-control-plane` | `vb-rpc-io/src/tests.rs` (hello/roundtrip, nonce gate, protocol-mismatch-keeps-stop, stream bridge) |
-| `egress-policy-pure` | `vb-egress/tests/policy.rs`, `tests/secrets.rs`, `tests/config.rs` (auth→host→port precedence, allowlist deny, placeholder rewrite authorization, fail-closed knobs) |
-| `egress-proxy-live` | `vb-egress-io/tests/e2e.rs` (407 no-token, 403 denied host, CONNECT echo, tproxy, upstream chaining) |
+| `egress-policy-pure` | `vb-egress/tests/policy.rs`, `tests/secrets.rs`, `tests/config.rs` (auth→host→port precedence, allowlist deny, placeholder rewrite authorization, fail-closed knobs) — the gate runs exactly these three binaries (hazard 1) |
+| `egress-proxy-live` | `vb-egress-io/tests/e2e.rs` (407 no-token, 403 denied host, CONNECT echo, tproxy, upstream chaining) — the gate runs exactly this binary (hazard 1) |
 | `share-webdav-protocol` | `vb-share/src/policy.rs`, `src/path.rs`, `src/auth.rs` (auth-before-path, traversal/NUL refusal, token auth) |
 | `share-store-memory` | `vb-sharefs/src/service.rs`, `src/store.rs` (traversal containment, symlink refusals) |
 | `share-store-disk` | summary line only — see the `--quiet` note below |
 | `share-http-server` | `vb-share-http/tests/e2e.rs` (207 PROPFIND, 401 challenge, PUT/GET round-trip), `tests/store_parity.rs` (mem/disk store parity) |
 | `cli-contract-refusals` | `vb-cli/src/exit.rs` (exit-code contract vs the TS `EXIT` object), `src/command.rs` (unknown-verb refusal), `src/messages.rs` (workspace conflict → 4, running rebuild/rm refusals), `src/usage.rs` (help shape) |
-| `cli-blackbox-refusals` | `vb-bin/tests/cli.rs` (start already-running → 5, base mismatch → 2, protocol mismatch → 6, rm refusal, ssh debug-key refusal) |
+| `cli-blackbox-refusals` | `vb-bin/tests/cli.rs` (start already-running → 5, base mismatch → 2, protocol mismatch → 6, rm refusal, ssh debug-key refusal) — the gate runs exactly this binary (hazard 1) |
 | `strict-boot-native-kvm` | `VB-BOOT …` lines echoed by the gate script itself, each only after its assertion passed |
 | `multi-vm-isolation-4x` | `VB-ISO …` lines echoed by the gate script itself |
 
@@ -178,7 +189,7 @@ provably prints, and why the counts in `share-store-disk` are explicit.
 ## The live gates in detail
 
 Both run against a **disposable** scratch state dir created with `mktemp -d`
-under `$VB_ACCEPT_STATE` (`/tmp/opencode/vb-accept-m6/scratch`), exported as
+under `$VB_ACCEPT_STATE` (`{engineRs}/target/accept-scratch`), exported as
 `VALENCEBOX_STATE_DIR` / `VALENCEBOX_RESOURCES_ROOT` / `VALENCEBOX_IMAGES_ROOT`
 / `VALENCEBOX_RUNTIME_DIR`, and removed by an `EXIT`/`INT`/`TERM` trap.
 `scratchDisposable: true` records that; the runner has already written
@@ -216,9 +227,10 @@ Failure paths print `VB-BOOT FAIL <scenario>` instead, which deliberately does
 **not** contain the success marker, so a failed scenario can never satisfy it by
 substring match.
 
-Guest assertions ride the mux SSH forward: the ProxyCommand is taken from
-`vb ssh gate-strict` itself, so the gate exercises the native
-`vb __sshbridge` path rather than a hand-rolled socket.
+Guest assertions ride the mux SSH forward through `vb ssh gate-strict -- <cmd>`:
+`vb ssh` spawns `ssh` itself (with the native `vb __sshbridge` ProxyCommand
+wired in internally) and forwards everything after `--` to the guest, so the
+gate exercises the native bridge path rather than a hand-rolled socket.
 
 **Effective settings are self-enforcing.** PLAN §4 forbids substituting
 requested for effective settings, so the gate does not take `ACCEL=kvm` on
@@ -270,27 +282,41 @@ manifest test asserts this native Linux set declares none.
 
 1. **The standard skip recognizer false-positives on test names.** It matches
    `SKIP`/`SKIPPED` as case-insensitive substrings of any output line, and
-   libtest echoes every test name. Two suites contain passing tests whose names
-   embed the word: `vb-share-fs::disk::tests::non_utf8_names_are_skipped_in_list`
-   and `vb-registry::registry::tests::reconcile_worker_live_skipped_never_killed`.
-   Their unfiltered output can therefore never PASS a required gate.
-   `share-store-disk` works around it with `cargo test --quiet`, which suppresses
-   the per-test lines; its markers are then the count-bearing summary line
-   `test result: ok. 12 passed; 0 failed; 0 ignored`, so **adding or removing a
+   libtest echoes every test name. Suites containing passing tests whose names
+   embed the word can therefore never PASS a required gate on their unfiltered
+   output. Known instances:
+   `vb-share-fs::disk::tests::non_utf8_names_are_skipped_in_list`,
+   `vb-registry::registry::tests::reconcile_worker_live_skipped_never_killed`,
+   and — merged after the manifest was authored, caught by the 2026-12-28
+   re-verification — `vb-egress/tests/no_proxy.rs::m06_empty_entries_are_skipped`,
+   `vb-egress-io/src/dial.rs::dial_addrs_blackhole_budget_stagger_boundary_terminates_and_skips`
+   and `vb-bin/tests/create_confirm.rs::yes_skips_the_gate_for_outside_workspace`.
+   Two mitigations are used, both inside the manifest. `share-store-disk` runs
+   `cargo test --quiet`, which suppresses the per-test lines; its markers are
+   then the count-bearing summary line
+   `test result: ok. 25 passed; 0 failed; 0 ignored`, so **adding or removing a
    test in `vb-share-fs` fails this gate until the manifest is updated** — that
-   is deliberate fail-closed behaviour, not an accident. The proper fixes live
-   outside this work item: anchor the recognizer to line-initial skip wording
-   (or whole-word matching) in `vb-accept`, or rename the two tests.
-   `vb-registry` is consequently not gated here.
+   is deliberate fail-closed behaviour, not an accident.
+   `egress-policy-pure`, `egress-proxy-live` and `cli-blackbox-refusals`
+   instead scope their command to exactly the test binaries that print their
+   named markers (`--test policy --test secrets --test config`, `--test e2e`,
+   `--test cli`), which keeps the named-scenario evidence intact and simply
+   never runs the sibling binary holding the skip-named test; the excluded
+   binaries stay covered by CI's `cargo test --workspace`.
+   The proper fix lives outside this directory: anchor the recognizer to
+   line-initial skip wording (or whole-word matching) in `vb-accept`, or rename
+   the offending tests. `vb-registry` is consequently not gated here.
 2. **`cargo test -p vb-client` does not compile in the current worktree**
    (`SpawnAndConnectOptions` no longer has `node_binary`/`exec_path`/
    `under_electron`/`windows`; `WorkerArgs` has no `worker_entry`;
    `spawn_and_connect` arity changed in `crates/vb-client/src/tests.rs`). It is
    mid-refactor toward the native worker entry, so it is deliberately not gated;
    add a `client-spawn-contract` gate once it is green.
-3. **`vb ssh` prints two lines** (`ProxyCommand=…` then a ready-made `ssh …`
-   invocation). The boot gate strips the first line rather than re-deriving the
-   ProxyCommand, so the native bridge string stays under test.
+3. **`vb ssh` no longer prints a ProxyCommand line.** It spawns `ssh` itself
+   (the `vb __sshbridge` ProxyCommand is wired in internally) and passes
+   arguments after `--` through to the guest, so the boot gate drives guest
+   assertions via `vb ssh <vm> -- <cmd>` instead of parsing and re-invoking a
+   printed command string. The native bridge path stays under test either way.
 4. **Timeouts lose partial output** (documented runner gap: `wait_with_output`
    owns the pipes). The live gates are given 30 and 60 minutes so a slow KVM
    host fails on an assertion rather than on the deadline.

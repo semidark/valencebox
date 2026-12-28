@@ -528,8 +528,8 @@ mod tests {
         // case-insensitive; the oracle lowercases the whole runtime dir).
         assert_eq!(pipe_scope_hex16(r"C:\State\Runtime\Vm-1"), "81a601f9fea1bd72");
         assert_eq!(
-            pipe_scope_hex16(r"c:\users\semidark\appdata\roaming\valencebox\runtime\vm-42"),
-            "944d356ef059090b"
+            pipe_scope_hex16(r"c:\users\tester\appdata\roaming\valencebox\runtime\vm-42"),
+            "52b0fe132a8e1a83"
         );
         // The digest always satisfies the ownership model's shape rule.
         assert!(vb_worker::ownership::is_hex16(&pipe_scope_hex16("/tmp/x")));

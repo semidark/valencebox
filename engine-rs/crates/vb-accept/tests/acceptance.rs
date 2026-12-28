@@ -53,7 +53,7 @@ fn report() -> RunReport {
         captured_output: "test result: ok. 4 passed; 0 failed".into(),
         artifacts: vec![Artifact {
             name: "serial.log".into(),
-            location: "/tmp/opencode/run-m6-001/serial.log".into(),
+            location: "/tmp/vb-accept/run-m6-001/serial.log".into(),
             preserved: true,
         }],
         evidence_handling: EvidenceHandling {

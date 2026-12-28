@@ -34,9 +34,9 @@ fn addr01_scope_digest_matches_worker_vectors() {
     );
     assert_eq!(
         forward_scope_hex16(Path::new(
-            r"c:\users\semidark\appdata\roaming\valencebox\runtime\vm-42"
+            r"c:\users\tester\appdata\roaming\valencebox\runtime\vm-42"
         )),
-        "944d356ef059090b"
+        "52b0fe132a8e1a83"
     );
 }
 

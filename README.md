@@ -11,6 +11,14 @@ your host, and reaches the network only through a policy you control. Not a
 container, not an emulated toy: a real VM on your real hardware, doing real
 work.
 
+> **Engine status (2026-12):** the engine is now **native Rust** — the `vb`
+> CLI (`vb-bin`) and the per-VM worker (`vb-workerd`) built from
+> [`engine-rs/`](engine-rs/), no Node runtime involved. Releases ship both
+> the native binary archives (`valencebox-<tag>-<platform>-rust.tar.gz`) and
+> the Electron-era v0.1.x directory packages described below. The TypeScript
+> engine under `sandbox/` is a frozen reference implementation. The Node 24
+> requirement below applies **only** to the v0.1.x Electron packages.
+
 ## Why ValenceBox is cool
 
 **1. The guest has no NIC — ever, on any platform.** The VM boots with *no
@@ -60,6 +68,13 @@ Grab the archive for your OS from the
 | Windows (x64) | `valencebox-<tag>-win-x64.zip` | Explorer or `tar -xf` |
 | macOS (arm64) | `valencebox-<tag>-mac-arm64.tar.gz` | `tar xzf …` |
 
+Each release additionally carries `valencebox-<tag>-<platform>-rust.tar.gz`
+— the native `vb-bin` + `vb-workerd` binaries. They need the staged QEMU and
+guest images beside them (`resources/` and `images/` next to the binaries,
+or `VALENCEBOX_RESOURCES_ROOT` / `VALENCEBOX_IMAGES_ROOT`); the easiest fully
+staged native install today is `bash scripts/setup.sh --install` from a
+checkout (see Building from source).
+
 Requirements: **system Node.js 24 LTS** (see below). Packages don't install
 `vb` on your PATH — point a shell alias at the bundled CLI:
 
@@ -89,9 +104,10 @@ codes, SSH recipes, state layout — in
 
 ## Requirements
 
-- **Node.js 24 LTS** — a hard requirement, stated plainly: release packages
-  deliberately bundle no Node runtime, and the engine refuses anything other
-  than Node 24 (`engine-strict`). Without it, `vb` won't run.
+- **Node.js 24 LTS** — required by the v0.1.x Electron-era packages only:
+  those packages deliberately bundle no Node runtime, and the TS engine
+  refuses anything other than Node 24 (`engine-strict`). The native Rust
+  archives need no Node at all.
 - **macOS:** the app is ad-hoc signed only (not notarized), so clear
   Gatekeeper quarantine on first run:
   `xattr -dr com.apple.quarantine mac-arm64`.
@@ -136,7 +152,16 @@ debug keys are dev-only and never shipped.
 
 Possible, and fully documented — but it's a real build: guest images come
 from Docker builds, and QEMU is compiled from pinned sources per platform
-(no system-QEMU fallback). Start at
+(no system-QEMU fallback). The supported path is one command from a repo
+checkout (bash + cargo + Docker, no Node):
+
+```sh
+bash scripts/setup.sh --install   # builds QEMU + guest images + the Rust
+                                  # engine, then installs the `vb` launcher
+```
+
+The Rust engine itself is a plain `cargo build --release` in
+[`engine-rs/`](engine-rs/). The Electron-era build docs stay in
 [`sandbox/README.md`](sandbox/README.md), with
 [`sandbox/docs/build-from-source.md`](sandbox/docs/build-from-source.md) for
 per-platform build prerequisites and

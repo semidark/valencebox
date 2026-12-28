@@ -1,5 +1,11 @@
 # HANDOVER — TypeScript → Rust rewrite (core first, then GUI)
 
+> **Superseded — archived 2026-12-28.** The rewrite planned here has since
+> been implemented and merged: the Rust product lives in `engine-rs/` and the
+> live plan is `docs/rewrite/PLAN.md`. Kept for provenance only; the repo
+> state below describes 2026-12-22 (author's worktree paths included), not
+> today.
+
 - **Created:** 2026-12-19; **baseline refreshed:** 2026-12-22.
 - **Repo state:** worktree `/home/semidark/Projects/valencebox-plan-rust-rewrite`, branch `plan/rust-rewrite`. Fetched `origin/main` at `1f70bc5` ("Merge pull request #17 from semidark/fix/release-win-zip-transport") was merged without conflicts in `b069f1f`. Before this refresh, the branch had one plan commit and lacked 41 commits from main. Original recon was against `3325546`; those measurements and contracts are superseded below.
 - **Backup:** branch `backup/plan-rust-rewrite-before-main-20261222` preserves the pre-merge plan tip `cefa417`. The merge preserves published history; no rebase or force-push was used.

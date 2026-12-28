@@ -21,6 +21,11 @@
 #   standard runners have no KVM/VMX. See the runbook for the manual gates.
 # - All three packages ship UNSIGNED today (mac ad-hoc only, win unsigned —
 #   spike F9/SAC open, mac not notarized). See CODE_SIGNING.md.
+# - Each package leg also builds the native Rust engine binaries (`vb-bin`,
+#   `vb-workerd`, C-19c) with the same MSRV pin as the ci.yml Rust job and
+#   uploads them as `valencebox-<tag>-<platform>-rust.tar.gz` release assets.
+#   Fail-closed: a missing binary fails the leg, and the publish job's
+#   `ls valencebox-*` refuses an incomplete asset set.
 # - Working directories are explicit per step: npm scripts and the P0
 #   validators run from sandbox/; the build scripts (scripts/build-qemu.sh,
 #   scripts/build-guest.sh) run from the repo root and stage into stage/.
@@ -155,6 +160,31 @@ jobs:
           compression-level: 0
           retention-days: 1
           overwrite: true
+      # ---- Rust engine binaries (C-19c): the release ships the native vb
+      # CLI + worker beside the Electron package. MSRV pin mirrors the ci.yml
+      # Rust job; the explicit test -f lines fail the leg closed if cargo
+      # produced no binaries (publish's `ls valencebox-*` is the second net).
+      - name: Rust toolchain (MSRV pin)
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Build Rust binaries
+        working-directory: engine-rs
+        run: cargo build --release -p vb-bin -p vb-workerd
+      - name: Archive Rust binaries
+        working-directory: .
+        run: |
+          test -f engine-rs/target/release/vb-bin
+          test -f engine-rs/target/release/vb-workerd
+          mkdir -p rust-bin
+          cp engine-rs/target/release/vb-bin engine-rs/target/release/vb-workerd rust-bin/
+          tar czf "valencebox-${RELEASE_TAG}-linux-x64-rust.tar.gz" -C rust-bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-linux-x64
+          path: valencebox-*-linux-x64-rust.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
 
   # ---------------------------------------------------------------- win-x64 --
   # Unsigned by design (spike F9 / Smart App Control blocker is OPEN — see
@@ -245,6 +275,30 @@ jobs:
           compression-level: 0
           retention-days: 1
           overwrite: true
+      # ---- Rust engine binaries (C-19c): see the linux-x64 leg for the
+      # rationale. Copy-Item throws on a missing source, so the archive step
+      # is fail-closed the same way the explicit `test -f` is on unix.
+      - name: Rust toolchain (MSRV pin)
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Build Rust binaries
+        working-directory: engine-rs
+        run: cargo build --release -p vb-bin -p vb-workerd
+      - name: Archive Rust binaries
+        working-directory: .
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force rust-bin | Out-Null
+          Copy-Item engine-rs\target\release\vb-bin.exe rust-bin\
+          Copy-Item engine-rs\target\release\vb-workerd.exe rust-bin\
+          tar -czf "valencebox-$env:RELEASE_TAG-win-x64-rust.tar.gz" -C rust-bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-win-x64
+          path: valencebox-*-win-x64-rust.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
 
   # -------------------------------------------------------------- mac-arm64 --
   # macos-latest is now a free M1 (arm64) runner for public repos — the native
@@ -306,6 +360,28 @@ jobs:
         with:
           name: package-mac-arm64
           path: sandbox/release/valencebox-*-mac-arm64.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+      # ---- Rust engine binaries (C-19c): see the linux-x64 leg.
+      - name: Rust toolchain (MSRV pin)
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Build Rust binaries
+        working-directory: engine-rs
+        run: cargo build --release -p vb-bin -p vb-workerd
+      - name: Archive Rust binaries
+        working-directory: .
+        run: |
+          test -f engine-rs/target/release/vb-bin
+          test -f engine-rs/target/release/vb-workerd
+          mkdir -p rust-bin
+          cp engine-rs/target/release/vb-bin engine-rs/target/release/vb-workerd rust-bin/
+          tar czf "valencebox-${RELEASE_TAG}-mac-arm64-rust.tar.gz" -C rust-bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-mac-arm64
+          path: valencebox-*-mac-arm64-rust.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
