@@ -15,7 +15,7 @@ name = "vb-egress"
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.93.1"
-license = "UNLICENSED"
+license = "AGPL-3.0-only"
 description = "ValenceBox transport-independent egress policy/proxy codec and policy-decision library"
 
 [dependencies]

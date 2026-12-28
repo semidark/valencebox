@@ -68,12 +68,13 @@ members = [
 ]
 
 [workspace.package]
+# Intentional pre-release version, pending release-packaging review (M-36).
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.93.1"
-# Private rewrite worktree; the exact distribution license is a separate
-# decision, so this is an explicit placeholder, not a claimed FOSS license.
-license = "UNLICENSED"
+# Matches the repo LICENSE (AGPL-3.0-only); the old UNLICENSED placeholder
+# contradicted it (M-36).
+license = "AGPL-3.0-only"
 
 # Workspace-level static lint enforcement. Members opt in via `[lints]
 # workspace = true`. Rust error-level attribution of `unsafe_code` is the

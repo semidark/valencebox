@@ -24,7 +24,7 @@ name = "vb-hash"
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.93.1"
-license = "UNLICENSED"
+license = "AGPL-3.0-only"
 description = "Hash-compatible port of ValenceBox config-generation (spec.ts configGenerationOf) and base-hash (registry.ts computeBaseHash) boundaries."
 repository = "https://github.com/semidark/valencebox-plan-rust-rewrite"
 
