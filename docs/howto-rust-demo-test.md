@@ -19,7 +19,7 @@ flow; all scratch is disposable.
 
 ```fish
 # fish, from the repo root
-cd ~/Projects/valencebox-plan-rust-rewrite
+cd ~/Projects/valencebox        # your checkout of the repo
 docker info >/dev/null && echo "docker OK"   # need Docker for both builds
 ```
 
@@ -57,7 +57,7 @@ Repeat `build-guest.sh --arch arm64` if you also want the aarch64 guest
 ## 2. Build the Rust engine
 
 ```fish
-cd ~/Projects/valencebox-plan-rust-rewrite/engine-rs
+cd ~/Projects/valencebox/engine-rs
 cargo build --release     # vb + vb-workerd in target/release/
 ```
 
@@ -122,7 +122,8 @@ vb ssh demo -- 'for i in 1 2 3 4 5 6; do curl -s --noproxy "*" \
   http://archive.ubuntu.com/ubuntu/dists/noble/InRelease; done'
 
 # balloon controller silent-green (fresh guest stats, no error spam):
-grep -c "stats unavailable" /tmp/opencode/mytest/runtime/demo/worker.log  # expect 0
+grep -c "stats unavailable" ~/.local/share/valencebox/runtime/demo/worker.log  # expect 0
+# (adjust the path if you set VALENCEBOX_STATE_DIR / a custom --state-dir)
 ```
 
 ## 6. Known expectations (not bugs)
@@ -138,8 +139,9 @@ grep -c "stats unavailable" /tmp/opencode/mytest/runtime/demo/worker.log  # expe
 
 ## 7. Old-asset cleanup (already done on 2026-12-25, for reference)
 
-Backup: `/tmp/opencode/backup-old-build/` (old `sandbox/images` +
-`sandbox/resources/qemu/linux`). Delete the live copies whenever:
+Backup: a disposable scratch copy of the old `sandbox/images` +
+`sandbox/resources/qemu/linux` trees (kept outside the repo on the author's
+machine at the time; since deleted). Delete the live copies whenever:
 
 ```fish
 rm -rf sandbox/images sandbox/resources/qemu/linux

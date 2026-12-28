@@ -2,8 +2,11 @@
 
 Companion to `.github/workflows/release.yml`. Scope: P0 **directory packages**
 (ordinary unpacked files, no installers, no auto-updates) published to GitHub
-Releases. Deeper packaging context: `sandbox/docs/packaging.md`; signing
-policy: `CODE_SIGNING.md`.
+Releases. Since C-19c every package leg also builds the native Rust engine
+(`vb-bin` + `vb-workerd` from `engine-rs/`) and ships it as
+`valencebox-<tag>-<platform>-rust.tar.gz`, so a release carries both the
+Electron-era package and the native binaries. Deeper packaging context:
+`sandbox/docs/packaging.md`; signing policy: `CODE_SIGNING.md`.
 
 ## Honest signing status (read this first)
 
@@ -38,7 +41,8 @@ inserted once certificates exist (win: package → sign → regenerate
    leg is slowest on 3-core M1 runners). Job cap is 6 h; legs are set to 360
    min.
 4. When all legs pass, the `publish` job creates a **draft** release with the
-   three archives + `SHA256SUMS.txt`, then flips it **public** automatically.
+   six archives (three platform packages + three native Rust binary
+   tarballs) + `SHA256SUMS.txt`, then flips it **public** automatically.
 
 ### What CI does (5 jobs)
 
@@ -55,9 +59,16 @@ inserted once certificates exist (win: package → sign → regenerate
   platform mismatch), then runs `npm run build` → `package:check` →
   `package:dir` → `package:verify` → `test:package:smoke` and uploads the
   archive. Every validator is exit-code-gated: a failed gate fails the leg.
-- **publish** (needs all legs): downloads the three package artifacts, unwraps
+  Each leg then installs the MSRV-pinned Rust toolchain (same pin as the
+  ci.yml rust job), runs `cargo build --release -p vb-bin -p vb-workerd` in
+  `engine-rs/`, and uploads the binaries as
+  `valencebox-<tag>-<platform>-rust.tar.gz` — fail-closed: a missing binary
+  fails the leg.
+- **publish** (needs all legs): downloads every `valencebox-*` artifact (the
+  three package archives and the three Rust binary tarballs), unwraps
   the Windows transport wrapper back into the distributable zip, computes
-  `SHA256SUMS.txt`, publishes via `softprops/action-gh-release` (draft →
+  `SHA256SUMS.txt` over all of them, publishes via
+  `softprops/action-gh-release` (draft →
   public). A failed leg means no release is created.
 
 ### Manual post-steps (always, after the release is public)
@@ -148,8 +159,9 @@ draft). See `scripts/release/README.md`.
 
 ## What this pipeline deliberately does NOT do
 
-- No installers, no auto-updates, no bundled Node (workers need system
-  Node 24 — see `sandbox/docs/packaging.md`).
+- No installers, no auto-updates, no bundled Node (the Node requirement is
+  Electron-era only: v0.1.x workers need system Node 24 — see
+  `sandbox/docs/packaging.md`; the native Rust binaries need no runtime).
 - No boot/VM tests in CI (no KVM on standard runners; gates are manual).
 - No signing yet (SignPath hook points are marked in the workflow).
 - No cross-compilation: three native legs, by construction.
