@@ -27,6 +27,5 @@ sandbox/build/
 sandbox/release/
 sandbox/resources/qemu/*
 
-# Rust build artifacts 
-**/target/debug
-**/target/release
+# Rust build artifacts (whole dir: cargo also writes .rustc_info.json, CACHEDIR.TAG, fingerprints)
+**/target/
