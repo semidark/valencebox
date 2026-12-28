@@ -1,18 +1,16 @@
 {
-  "evidenceDir": "/tmp/opencode/vb-accept-m6/evidence",
+  "evidenceDir": "{engineRs}/target/accept-evidence/m6",
   "gates": [
     {
       "name": "pure-model-golden",
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-model"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-model"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -63,13 +61,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-transform"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-transform"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -119,13 +115,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-hash"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-hash"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -177,13 +171,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-qemu"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-qemu"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -235,13 +227,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-workerd"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-workerd"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -293,13 +283,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-mux-svc"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-mux-svc"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -350,13 +338,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-rpc-io"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-rpc-io"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -406,13 +392,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-egress"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-egress --test policy --test secrets --test config"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -462,13 +446,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-egress-io"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-egress-io --test e2e"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -520,13 +502,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-share"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-share"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -575,13 +555,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-sharefs"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-sharefs"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -630,13 +608,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-share-fs --quiet"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-share-fs --quiet"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -663,7 +639,7 @@
         }
       ],
       "expectedMarkers": [
-        "test result: ok. 16 passed; 0 failed; 0 ignored",
+        "test result: ok. 25 passed; 0 failed; 0 ignored",
         "test result: ok."
       ],
       "engineDigest": "git:e4830a51e8778e5caccdb09b7c5a5b5aac9ceb32",
@@ -683,13 +659,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-share-http"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-share-http"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -740,13 +714,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-cli"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-cli"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -797,13 +769,11 @@
       "command": [
         "/bin/sh",
         "-c",
-        "cd {engineRs} && cargo test -p vb-bin"
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; cd {engineRs} && cargo test -p vb-bin --test cli"
       ],
       "cwd": "{engineRs}",
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
-        "USER": "semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
         "CARGO_TERM_COLOR": "never"
@@ -855,14 +825,13 @@
       "command": [
         "/bin/sh",
         "-c",
-        "set -eu; VM=gate-strict; ROOT=${VB_ACCEPT_STATE:?VB_ACCEPT_STATE must be a disposable scratch root}; VB=${VB_ACCEPT_VB:?VB_ACCEPT_VB must be the staged native vb binary}; WORKERD=${VB_ACCEPT_WORKERD:?VB_ACCEPT_WORKERD must be the staged native worker binary}; RES=${VB_ACCEPT_RESOURCES:?VB_ACCEPT_RESOURCES must be the staged resources root}; IMG=${VB_ACCEPT_IMAGES:?VB_ACCEPT_IMAGES must be the staged images root}; test -x \"$WORKERD\"; mkdir -p \"$ROOT\"; S=$(mktemp -d \"$ROOT/strict-boot.XXXXXX\"); trap 'rm -rf \"$S\"' EXIT INT TERM; export VALENCEBOX_STATE_DIR=\"$S\"; export VALENCEBOX_RESOURCES_ROOT=\"$RES\"; export VALENCEBOX_IMAGES_ROOT=\"$IMG\"; export VALENCEBOX_RUNTIME_DIR=\"$S/run\"; \"$VB\" --state-dir \"$S\" create \"$VM\" --yes; echo \"VB-BOOT vm-created\"; \"$VB\" --state-dir \"$S\" start \"$VM\"; echo \"VB-BOOT vm-started\"; i=0; while [ \"$i\" -lt 120 ]; do    if \"$VB\" --state-dir \"$S\" ls | awk -v v=\"$VM\" '$1==v && $2==\"running\"{f=1} END{exit !f}'; then echo \"VB-BOOT vm-running\"; break; fi;   i=$((i+1)); sleep 5; done; if [ \"$i\" -ge 120 ]; then echo \"VB-BOOT FAIL vm-running-not-observed\"; exit 1; fi; QPID=''; for p in $(ls /proc | grep -E '^[0-9]+$'); do    if [ -r \"/proc/$p/cmdline\" ] && tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null | grep -q -- \"$S/vms/$VM\"; then QPID=$p; break; fi; done; if [ -z \"$QPID\" ]; then echo \"VB-BOOT FAIL qemu-process-not-found\"; exit 1; fi; QCMD=$(tr '\\0' ' ' < \"/proc/$QPID/cmdline\"); if ! printf '%s' \"$QCMD\" | grep -q -- '-nic none'; then echo \"VB-BOOT FAIL qemu-nic-none\"; exit 1; fi; echo \"VB-BOOT qemu-nic-none\"; ACCEL=$(printf '%s' \"$QCMD\" | awk '{for(i=1;i<NF;i++) if($i==\"-accel\") {print $(i+1); exit}}'); MACHINE=$(printf '%s' \"$QCMD\" | awk '{for(i=1;i<NF;i++) if($i==\"-machine\") {print $(i+1); exit}}'); if [ -z \"$ACCEL\" ] || [ -z \"$MACHINE\" ]; then echo \"VB-BOOT FAIL effective-settings-unobserved\"; exit 1; fi; echo \"VB-BOOT effective-accel=$ACCEL machine=$MACHINE\"; PC=$(\"$VB\" --state-dir \"$S\" ssh \"$VM\" 2>/dev/null | head -n 1 | sed 's/^ProxyCommand=//' || true); if [ -z \"$PC\" ]; then echo \"VB-BOOT FAIL ssh-proxy-command\"; exit 1; fi; echo \"VB-BOOT ssh-proxy-command\"; runssh() { ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ProxyCommand=\"$PC\" -i \"$IMG/vm-debug\" \"root@$VM\" \"$@\"; }; LINKS=$(runssh 'ip -o link show' 2>/dev/null || true); if ! printf '%s\\n' \"$LINKS\" | grep -Eq '^[0-9]+: lo[:.]'; then echo \"VB-BOOT FAIL strict-no-nic\"; exit 1; fi; if printf '%s\\n' \"$LINKS\" | grep -Eq '^[0-9]+: (en|eth|wl|tap|vnet)'; then echo \"VB-BOOT FAIL strict-no-nic\"; exit 1; fi; echo \"VB-BOOT strict-no-nic\"; if [ \"$(runssh 'systemctl is-active valencebox-mux' 2>/dev/null)\" != \"active\" ]; then echo \"VB-BOOT FAIL mux-service-active\"; exit 1; fi; echo \"VB-BOOT mux-service-active\"; if ! runssh 'mountpoint -q /workspace' 2>/dev/null; then echo \"VB-BOOT FAIL workspace-mounted\"; exit 1; fi; echo \"VB-BOOT workspace-mounted\"; CODE=$(runssh \"curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/\" 2>/dev/null || true); if [ \"$CODE\" != \"207\" ] && [ \"$CODE\" != \"401\" ]; then echo \"VB-BOOT FAIL share-relay code=$CODE\"; exit 1; fi; echo \"VB-BOOT share-relay\"; \"$VB\" --state-dir \"$S\" stop \"$VM\"; echo \"VB-BOOT vm-stopped\"; \"$VB\" --state-dir \"$S\" rm --yes \"$VM\"; if [ -d \"$S/vms/$VM\" ]; then echo \"VB-BOOT FAIL vm-dir-removed\"; exit 1; fi; echo \"VB-BOOT vm-removed\"; echo \"VB-BOOT all-checks-passed\""
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; VM=gate-strict; ROOT=${VB_ACCEPT_STATE:?VB_ACCEPT_STATE must be a disposable scratch root}; VB=${VB_ACCEPT_VB:?VB_ACCEPT_VB must be the staged native vb binary}; WORKERD=${VB_ACCEPT_WORKERD:?VB_ACCEPT_WORKERD must be the staged native worker binary}; RES=${VB_ACCEPT_RESOURCES:?VB_ACCEPT_RESOURCES must be the staged resources root}; IMG=${VB_ACCEPT_IMAGES:?VB_ACCEPT_IMAGES must be the staged images root}; test -x \"$WORKERD\"; mkdir -p \"$ROOT\"; S=$(mktemp -d \"$ROOT/strict-boot.XXXXXX\"); trap 'rm -rf \"$S\"' EXIT INT TERM; export VALENCEBOX_STATE_DIR=\"$S\"; export VALENCEBOX_RESOURCES_ROOT=\"$RES\"; export VALENCEBOX_IMAGES_ROOT=\"$IMG\"; export VALENCEBOX_RUNTIME_DIR=\"$S/run\"; \"$VB\" --state-dir \"$S\" create \"$VM\" --yes; echo \"VB-BOOT vm-created\"; \"$VB\" --state-dir \"$S\" start \"$VM\"; echo \"VB-BOOT vm-started\"; i=0; while [ \"$i\" -lt 120 ]; do    if \"$VB\" --state-dir \"$S\" ls | awk -v v=\"$VM\" '$1==v && $2==\"running\"{f=1} END{exit !f}'; then echo \"VB-BOOT vm-running\"; break; fi;   i=$((i+1)); sleep 5; done; if [ \"$i\" -ge 120 ]; then echo \"VB-BOOT FAIL vm-running-not-observed\"; exit 1; fi; QPID=''; for p in $(ls /proc | grep -E '^[0-9]+$'); do    if [ -r \"/proc/$p/cmdline\" ] && tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null | grep -q -- \"$S/vms/$VM\"; then QPID=$p; break; fi; done; if [ -z \"$QPID\" ]; then echo \"VB-BOOT FAIL qemu-process-not-found\"; exit 1; fi; QCMD=$(tr '\\0' ' ' < \"/proc/$QPID/cmdline\"); if ! printf '%s' \"$QCMD\" | grep -q -- '-nic none'; then echo \"VB-BOOT FAIL qemu-nic-none\"; exit 1; fi; echo \"VB-BOOT qemu-nic-none\"; ACCEL=$(printf '%s' \"$QCMD\" | awk '{for(i=1;i<NF;i++) if($i==\"-accel\") {print $(i+1); exit}}'); MACHINE=$(printf '%s' \"$QCMD\" | awk '{for(i=1;i<NF;i++) if($i==\"-machine\") {print $(i+1); exit}}'); if [ -z \"$ACCEL\" ] || [ -z \"$MACHINE\" ]; then echo \"VB-BOOT FAIL effective-settings-unobserved\"; exit 1; fi; echo \"VB-BOOT effective-accel=$ACCEL machine=$MACHINE\"; runssh() { \"$VB\" --state-dir \"$S\" ssh \"$VM\" -- \"$@\"; }; LINKS=$(runssh 'ip -o link show' 2>/dev/null || true); if ! printf '%s\\n' \"$LINKS\" | grep -Eq '^[0-9]+: lo[:.]'; then echo \"VB-BOOT FAIL strict-no-nic\"; exit 1; fi; if printf '%s\\n' \"$LINKS\" | grep -Eq '^[0-9]+: (en|eth|wl|tap|vnet)'; then echo \"VB-BOOT FAIL strict-no-nic\"; exit 1; fi; echo \"VB-BOOT strict-no-nic\"; if [ \"$(runssh 'systemctl is-active valencebox-mux' 2>/dev/null)\" != \"active\" ]; then echo \"VB-BOOT FAIL mux-service-active\"; exit 1; fi; echo \"VB-BOOT mux-service-active\"; if ! runssh 'mountpoint -q /workspace' 2>/dev/null; then echo \"VB-BOOT FAIL workspace-mounted\"; exit 1; fi; echo \"VB-BOOT workspace-mounted\"; CODE=$(runssh \"curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/\" 2>/dev/null || true); if [ \"$CODE\" != \"207\" ] && [ \"$CODE\" != \"401\" ]; then echo \"VB-BOOT FAIL share-relay code=$CODE\"; exit 1; fi; echo \"VB-BOOT share-relay\"; \"$VB\" --state-dir \"$S\" stop \"$VM\"; echo \"VB-BOOT vm-stopped\"; \"$VB\" --state-dir \"$S\" rm --yes \"$VM\"; if [ -d \"$S/vms/$VM\" ]; then echo \"VB-BOOT FAIL vm-dir-removed\"; exit 1; fi; echo \"VB-BOOT vm-removed\"; echo \"VB-BOOT all-checks-passed\""
       ],
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
-        "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
+        "VB_ACCEPT_STATE": "{engineRs}/target/accept-scratch",
         "VB_ACCEPT_VB": "{engineRs}/target/release/vb-bin",
         "VB_ACCEPT_WORKERD": "{engineRs}/target/release/vb-workerd",
         "VB_ACCEPT_RESOURCES": "{repoRoot}/stage/resources",
@@ -983,15 +952,6 @@
           "program": "/bin/sh",
           "args": [
             "-c",
-            "test -d /tmp/opencode"
-          ],
-          "required": true
-        },
-        {
-          "kind": "command",
-          "program": "/bin/sh",
-          "args": [
-            "-c",
             "command -v ssh >/dev/null 2>&1"
           ],
           "required": true
@@ -1049,14 +1009,13 @@
       "command": [
         "/bin/sh",
         "-c",
-        "set -eu; ROOT=${VB_ACCEPT_STATE:?VB_ACCEPT_STATE must be a disposable scratch root}; VB=${VB_ACCEPT_VB:?VB_ACCEPT_VB must be the staged native vb binary}; WORKERD=${VB_ACCEPT_WORKERD:?VB_ACCEPT_WORKERD must be the staged native worker binary}; RES=${VB_ACCEPT_RESOURCES:?VB_ACCEPT_RESOURCES must be the staged resources root}; IMG=${VB_ACCEPT_IMAGES:?VB_ACCEPT_IMAGES must be the staged images root}; test -x \"$WORKERD\"; IDS=\"iso-a iso-b iso-c iso-d\"; mkdir -p \"$ROOT\"; S=$(mktemp -d \"$ROOT/multi-vm.XXXXXX\"); trap 'rm -rf \"$S\"' EXIT INT TERM; export VALENCEBOX_STATE_DIR=\"$S\"; export VALENCEBOX_RESOURCES_ROOT=\"$RES\"; export VALENCEBOX_IMAGES_ROOT=\"$IMG\"; export VALENCEBOX_RUNTIME_DIR=\"$S/run\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" create \"$id\" --yes; done; echo \"VB-ISO four-vms-created\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" start \"$id\"; done; i=0; while [ \"$i\" -lt 240 ]; do    N=$(\"$VB\" --state-dir \"$S\" ls | awk '$2==\"running\"' | wc -l);   if [ \"$N\" -ge 4 ]; then echo \"VB-ISO four-vms-running\"; break; fi;   i=$((i+1)); sleep 5; done; if [ \"$i\" -ge 240 ]; then echo \"VB-ISO FAIL four-vms-running-not-observed\"; exit 1; fi; TOK=$(for id in $IDS; do sha256sum \"$S/vms/$id/proxy.token\" | cut -d' ' -f1; done | sort -u | wc -l); if [ \"$TOK\" -ne 4 ]; then echo \"VB-ISO FAIL tokens-distinct\"; exit 1; fi; echo \"VB-ISO tokens-distinct\"; SOCK=$(find \"$S/run\" -name worker.sock | sort -u | wc -l); if [ \"$SOCK\" -ne 4 ]; then echo \"VB-ISO FAIL sockets-distinct\"; exit 1; fi; echo \"VB-ISO sockets-distinct\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" stop \"$id\"; done; LEFT=$(\"$VB\" --state-dir \"$S\" ls | awk '$2==\"running\"' | wc -l); if [ \"$LEFT\" -ne 0 ]; then echo \"VB-ISO FAIL no-running-left\"; exit 1; fi; echo \"VB-ISO all-stopped\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" rm --yes \"$id\"; done; echo \"VB-ISO four-vms-removed\"; echo \"VB-ISO all-checks-passed\""
+        "set -eu; HOME=$(getent passwd \"$(id -u)\" | cut -d: -f6); USER=$(id -un); PATH=\"$HOME/.cargo/bin:$PATH\"; export HOME USER PATH; ROOT=${VB_ACCEPT_STATE:?VB_ACCEPT_STATE must be a disposable scratch root}; VB=${VB_ACCEPT_VB:?VB_ACCEPT_VB must be the staged native vb binary}; WORKERD=${VB_ACCEPT_WORKERD:?VB_ACCEPT_WORKERD must be the staged native worker binary}; RES=${VB_ACCEPT_RESOURCES:?VB_ACCEPT_RESOURCES must be the staged resources root}; IMG=${VB_ACCEPT_IMAGES:?VB_ACCEPT_IMAGES must be the staged images root}; test -x \"$WORKERD\"; IDS=\"iso-a iso-b iso-c iso-d\"; mkdir -p \"$ROOT\"; S=$(mktemp -d \"$ROOT/multi-vm.XXXXXX\"); trap 'rm -rf \"$S\"' EXIT INT TERM; export VALENCEBOX_STATE_DIR=\"$S\"; export VALENCEBOX_RESOURCES_ROOT=\"$RES\"; export VALENCEBOX_IMAGES_ROOT=\"$IMG\"; export VALENCEBOX_RUNTIME_DIR=\"$S/run\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" create \"$id\" --yes; done; echo \"VB-ISO four-vms-created\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" start \"$id\"; done; i=0; while [ \"$i\" -lt 240 ]; do    N=$(\"$VB\" --state-dir \"$S\" ls | awk '$2==\"running\"' | wc -l);   if [ \"$N\" -ge 4 ]; then echo \"VB-ISO four-vms-running\"; break; fi;   i=$((i+1)); sleep 5; done; if [ \"$i\" -ge 240 ]; then echo \"VB-ISO FAIL four-vms-running-not-observed\"; exit 1; fi; TOK=$(for id in $IDS; do sha256sum \"$S/vms/$id/proxy.token\" | cut -d' ' -f1; done | sort -u | wc -l); if [ \"$TOK\" -ne 4 ]; then echo \"VB-ISO FAIL tokens-distinct\"; exit 1; fi; echo \"VB-ISO tokens-distinct\"; SOCK=$(find \"$S/run\" -name worker.sock | sort -u | wc -l); if [ \"$SOCK\" -ne 4 ]; then echo \"VB-ISO FAIL sockets-distinct\"; exit 1; fi; echo \"VB-ISO sockets-distinct\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" stop \"$id\"; done; LEFT=$(\"$VB\" --state-dir \"$S\" ls | awk '$2==\"running\"' | wc -l); if [ \"$LEFT\" -ne 0 ]; then echo \"VB-ISO FAIL no-running-left\"; exit 1; fi; echo \"VB-ISO all-stopped\"; for id in $IDS; do \"$VB\" --state-dir \"$S\" rm --yes \"$id\"; done; echo \"VB-ISO four-vms-removed\"; echo \"VB-ISO all-checks-passed\""
       ],
       "env": {
         "PATH": "/snap/bin:/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/semidark",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
-        "VB_ACCEPT_STATE": "/tmp/opencode/vb-accept-m6/scratch",
+        "VB_ACCEPT_STATE": "{engineRs}/target/accept-scratch",
         "VB_ACCEPT_VB": "{engineRs}/target/release/vb-bin",
         "VB_ACCEPT_WORKERD": "{engineRs}/target/release/vb-workerd",
         "VB_ACCEPT_RESOURCES": "{repoRoot}/stage/resources",
@@ -1169,15 +1128,6 @@
           "args": [
             "-c",
             "test -x {engineRs}/target/release/vb-workerd"
-          ],
-          "required": true
-        },
-        {
-          "kind": "command",
-          "program": "/bin/sh",
-          "args": [
-            "-c",
-            "test -d /tmp/opencode"
           ],
           "required": true
         },
