@@ -584,3 +584,348 @@ fn read_self_stats() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+/// H-22 consumer-half regression suite: the single-attach slot reserved by
+/// [`WorkerCore::stream_gate`] must be released by the
+/// [`WorkerCore::stream_done`] teardown trail when the transport ends a
+/// bridged stream — even when the attach bridge task never moved a byte —
+/// and the normal path (bridge task runs, guard clears on clean end) must
+/// keep working. Drives the REAL ControlServer over a Unix socket with the
+/// same options `vb-workerd/src/main.rs` assembles (§4 wiring), mirroring
+/// the `vb-rpc-io` end-to-end harness (hand-rolled blocking mux client,
+/// fakes only — no QEMU, no live state).
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::{broadcast, mpsc, watch};
+    use vb_mux::{Frame, FrameDecoder, FrameType};
+    use vb_rpc::json::{self, Value};
+    use vb_rpc::{RpcRequest, ServerConfig, PROTOCOL_VERSION};
+    use vb_rpc_io::{ControlServer, ControlServerOptions, MethodRegistry};
+
+    use super::{EgressSummary, WorkerCmd, WorkerCore};
+    use crate::child::ChildHandle;
+    use crate::conditions::ConditionSink;
+
+    const ATTACH: &str = "attach";
+    const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Effectively disables liveness pings for the (fast) test connections
+    /// (mirrors `vb-rpc-io`'s NO_TICK).
+    const NO_TICK: Duration = Duration::from_secs(3600);
+
+    static SOCK_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let n = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("vb-workerd-rpc-{tag}-{}-{n}", std::process::id()))
+    }
+
+    /// A [`WorkerCore`] with dummy slots: no child, no bridge, live but
+    /// silent serial channels (the tests only observe the attach slot and
+    /// optionally one forwarded byte), and an unheld `serial_in` receiver
+    /// the caller may use to drain bridge output.
+    fn test_core() -> (Arc<WorkerCore>, mpsc::Receiver<Vec<u8>>) {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+        let (_hello_tx, hello_rx) = watch::channel(false);
+        let (serial_tx, _serial_fanout) = broadcast::channel(64);
+        let (serial_in, serial_out) = mpsc::channel(64);
+        let core = Arc::new(WorkerCore::new(
+            PathBuf::from("."),
+            Arc::new(Mutex::new(None::<ChildHandle>)),
+            Arc::new(Mutex::new(None)),
+            hello_rx,
+            serial_tx,
+            serial_in,
+            cmd_tx,
+            EgressSummary {
+                policy: vb_model::domain::EgressPolicy::None,
+                allow_count: 0,
+                deny_count: 0,
+                allow_all: false,
+            },
+            Arc::new(ConditionSink::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(None)),
+        ));
+        (core, serial_out)
+    }
+
+    /// The §4 RPC-surface wiring mirroring `vb-workerd/src/main.rs`:
+    /// [`WorkerCore::stream_gate`] + [`WorkerCore::stream_handler`] + the
+    /// H-22 [`WorkerCore::stream_done`] rollback trail. The suite drives
+    /// exactly these options so the regression pins the production wiring.
+    fn server_opts(core: &Arc<WorkerCore>) -> ControlServerOptions {
+        let config =
+            ServerConfig::new(PROTOCOL_VERSION, "vb-workerd-test", std::process::id() as i64);
+        let mut opts =
+            ControlServerOptions::new(config, Arc::clone(core) as Arc<dyn MethodRegistry>);
+        opts.stream_gate = Some(WorkerCore::stream_gate(core));
+        opts.on_stream = Some(WorkerCore::stream_handler(core));
+        opts.stream_done = Some(WorkerCore::stream_done(core));
+        opts.tick_interval = NO_TICK;
+        opts
+    }
+
+    /// Bind `worker.sock` and start the control server; returns the socket
+    /// path and the running handle.
+    fn spawn_server(core: &Arc<WorkerCore>) -> (PathBuf, vb_rpc_io::ControlServerHandle) {
+        let dir = test_dir("attach-slot");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("worker.sock");
+        let listener =
+            tokio::net::UnixListener::bind(&path).expect("bind worker.sock");
+        let handle = ControlServer::spawn(listener, server_opts(core)).expect("spawn control server");
+        (path, handle)
+    }
+
+    /// Blocking guest-role mux client (the `vb-rpc-io` harness shape):
+    /// HELLO on connect, even stream ids, one `attach` stream at a time.
+    struct TestClient {
+        sock: StdUnixStream,
+        decoder: FrameDecoder,
+        next_id: u32,
+        pending: VecDeque<Frame>,
+    }
+
+    impl TestClient {
+        fn connect(path: &Path) -> TestClient {
+            let sock = StdUnixStream::connect(path).expect("client connect");
+            sock.set_read_timeout(Some(CALL_TIMEOUT)).expect("read timeout");
+            let mut client = TestClient {
+                sock,
+                decoder: FrameDecoder::new(),
+                next_id: 2,
+                pending: VecDeque::new(),
+            };
+            client.send(Frame::new(FrameType::Hello.value(), 0, b"1".to_vec()));
+            client
+        }
+
+        fn send(&mut self, frame: Frame) {
+            self.sock.write_all(&frame.to_bytes()).expect("write frame");
+        }
+
+        fn alloc_id(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id += 2;
+            id
+        }
+
+        /// One blocking socket read, decoded into frames (panics on timeout
+        /// or EOF).
+        fn read_frames(&mut self) -> Vec<Frame> {
+            let mut buf = [0u8; 8192];
+            match self.sock.read(&mut buf) {
+                Ok(0) => panic!("server closed the connection"),
+                Ok(n) => self.decoder.push(&buf[..n]).expect("frame decode"),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    panic!("timed out waiting for frames");
+                }
+                Err(err) => panic!("client read error: {err}"),
+            }
+        }
+
+        fn wait_for(&mut self, pred: impl Fn(&Frame) -> bool) -> Frame {
+            loop {
+                if let Some(i) = self.pending.iter().position(&pred) {
+                    return self.pending.remove(i).unwrap();
+                }
+                let fresh = self.read_frames();
+                self.pending.extend(fresh);
+            }
+        }
+
+        fn open_target(&mut self, target: &str) -> u32 {
+            let id = self.alloc_id();
+            self.send(Frame::new(
+                FrameType::Open.value(),
+                id,
+                target.as_bytes().to_vec(),
+            ));
+            id
+        }
+
+        /// `vm.hello` on a fresh `rpc` stream (the guest-role handshake;
+        /// without it the server refuses every other target). No auth nonce
+        /// is configured on the test server.
+        fn hello(&mut self) -> Value {
+            let id = self.alloc_id();
+            self.send(Frame::new(FrameType::Open.value(), id, b"rpc".to_vec()));
+            let mut line = RpcRequest::encode(f64::from(id), "vm.hello", Some(&Value::Obj(vec![(
+                "protocolVersion".to_string(),
+                Value::Number(PROTOCOL_VERSION as f64),
+            )])), None);
+            line.push('\n');
+            self.send(Frame::new(FrameType::Data.value(), id, line.into_bytes()));
+            self.send(Frame::control(FrameType::Fin.value(), id));
+            let frame =
+                self.wait_for(|f| f.frame_type == FrameType::Data.value() && f.stream_id == id);
+            let payload = String::from_utf8_lossy(&frame.payload).into_owned();
+            let response = json::parse(payload.trim()).expect("response json");
+            self.send(Frame::control(FrameType::Reset.value(), id));
+            response
+        }
+
+        fn expect_open_ok(&mut self, id: u32) {
+            self.wait_for(|f| f.frame_type == FrameType::OpenOk.value() && f.stream_id == id);
+        }
+
+        fn expect_open_fail(&mut self, id: u32) -> String {
+            let frame = self
+                .wait_for(|f| f.frame_type == FrameType::OpenFail.value() && f.stream_id == id);
+            String::from_utf8_lossy(&frame.payload).into_owned()
+        }
+    }
+
+    /// Blocking wait (server runs on its own threads, so sleeping the test
+    /// thread cannot starve it) for a condition that the server sets.
+    fn wait_until(cond: impl Fn() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// (a) The H-22 consumer-side regression: an attach stream is accepted
+    /// through the real ControlServer (gate passes, slot reserved), then the
+    /// transport dies WITHOUT the bridge task ever moving a byte. The
+    /// stream_done trail must roll the slot back, and a second attach OPEN
+    /// on a fresh connection must be accepted.
+    #[tokio::test]
+    async fn attach_slot_released_when_transport_dies_before_bridge_runs() {
+        let (core, _serial_out) = test_core();
+        let (path, handle) = spawn_server(&core);
+
+        // Client 1: handshake, then open the attach stream; the gate
+        // reserves the slot.
+        let mut client1 = TestClient::connect(&path);
+        assert!(matches!(client1.hello().get("ok"), Some(Value::Bool(true))));
+        let id1 = client1.open_target(ATTACH);
+        client1.expect_open_ok(id1);
+        assert!(
+            core.attach_active.load(Ordering::SeqCst),
+            "gate must reserve the attach slot synchronously"
+        );
+
+        // While the first bridge holds the slot, a concurrent attach OPEN
+        // is refused with the oracle's single-attach message (the gate).
+        let mut probe = TestClient::connect(&path);
+        assert!(matches!(probe.hello().get("ok"), Some(Value::Bool(true))));
+        let probe_id = probe.open_target(ATTACH);
+        let message = probe.expect_open_fail(probe_id);
+        assert!(
+            message.contains("already attached"),
+            "single-attach refusal message: {message:?}"
+        );
+        drop(probe);
+
+        // The transport side ends immediately: no DATA, no FIN, no RESET —
+        // the peer just disappears. The bridge task never moves a byte.
+        drop(client1);
+        wait_until(
+            || !core.attach_active.load(Ordering::SeqCst),
+            "attach slot release after transport death",
+        );
+
+        // Client 2: a second attach OPEN must be accepted (not refused with
+        // "already attached (single-attach v1…)").
+        let mut client2 = TestClient::connect(&path);
+        assert!(matches!(client2.hello().get("ok"), Some(Value::Bool(true))));
+        let id2 = client2.open_target(ATTACH);
+        client2.expect_open_ok(id2);
+        assert!(
+            core.attach_active.load(Ordering::SeqCst),
+            "second attach must re-reserve the slot"
+        );
+
+        // Tear down cleanly: drop client 2, wait for the slot to drain, stop.
+        drop(client2);
+        wait_until(
+            || !core.attach_active.load(Ordering::SeqCst),
+            "attach slot release after client 2 disconnect",
+        );
+        handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+    }
+
+    /// (b) The normal path pinned: the attach bridge task runs to
+    /// completion on a clean end (data flows, both sides FIN) and its
+    /// [`AttachGuard`] frees the slot; the stream_done trail's idempotent
+    /// second clear must not disturb anything.
+    #[tokio::test]
+    async fn attach_slot_guard_releases_on_clean_bridge_end() {
+        let (core, mut serial_out) = test_core();
+        let (path, handle) = spawn_server(&core);
+
+        let mut client = TestClient::connect(&path);
+        assert!(matches!(client.hello().get("ok"), Some(Value::Bool(true))));
+        let id = client.open_target(ATTACH);
+        client.expect_open_ok(id);
+
+        // The bridge moves a byte: client -> guest serial input.
+        client.send(Frame::new(FrameType::Data.value(), id, b"x".to_vec()));
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), serial_out.recv())
+            .await
+            .expect("bridge must forward the byte")
+            .expect("serial_in sender must stay alive");
+        assert_eq!(forwarded, b"x");
+
+        // Clean end: the client FINs; the pump drains and reports EOF, the
+        // bridge half-closes and its guard releases the slot.
+        client.send(Frame::control(FrameType::Fin.value(), id));
+        client.wait_for(|f| f.frame_type == FrameType::Fin.value() && f.stream_id == id);
+        wait_until(
+            || !core.attach_active.load(Ordering::SeqCst),
+            "attach slot release after clean bridge end",
+        );
+
+        // A second attach OPEN is accepted afterwards.
+        let mut client2 = TestClient::connect(&path);
+        assert!(matches!(client2.hello().get("ok"), Some(Value::Bool(true))));
+        let id2 = client2.open_target(ATTACH);
+        client2.expect_open_ok(id2);
+        drop(client2);
+        wait_until(
+            || !core.attach_active.load(Ordering::SeqCst),
+            "attach slot release after client 2 disconnect",
+        );
+        handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+    }
+
+    /// The factory contract: `stream_done` rolls back ONLY the attach
+    /// target (the target that reserved the slot); `fwd:<port>` targets
+    /// (no gate reservation) are ignored, and the clear is idempotent.
+    #[test]
+    fn stream_done_factory_clears_attach_slot_only_for_attach_target() {
+        let (core, _serial_out) = test_core();
+        let done = WorkerCore::stream_done(&core);
+
+        // A fwd target must not touch the attach slot…
+        core.attach_active.store(true, Ordering::SeqCst);
+        done(1, "fwd:2222");
+        assert!(
+            core.attach_active.load(Ordering::SeqCst),
+            "fwd teardown must not clear the attach slot"
+        );
+
+        // …the attach target must, and clearing twice is harmless.
+        done(2, ATTACH);
+        assert!(!core.attach_active.load(Ordering::SeqCst));
+        done(3, ATTACH);
+        assert!(!core.attach_active.load(Ordering::SeqCst));
+    }
+}
