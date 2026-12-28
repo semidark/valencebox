@@ -199,8 +199,9 @@ fi
 
 # ---- phase 3: install the launcher ------------------------------------------
 # Self-locating (survives the ~/.local/bin symlink), bakes the staged roots so
-# a plain `vb` works in any shell/terminal. Env overrides still win (CLI
-# flag < env in the engine, so we only pass flags when the env var is unset).
+# a plain `vb` works in any shell/terminal. Engine precedence is flag > env >
+# default (see vb-bin/src/paths.rs), so the launcher passes a flag ONLY when
+# the env var is unset — any VALENCEBOX_* override reaches vb intact.
 mkdir -p "$ROOT/stage/bin"
 {
     printf '%s\n' '#!/bin/sh'
@@ -221,7 +222,7 @@ mkdir -p "$ROOT/stage/bin"
     printf '%s\n' 'BIN="$ROOT/engine-rs/target/release/vb-bin"'
     printf '%s\n' '[ -x "$BIN" ] || BIN="$ROOT/engine-rs/target/debug/vb-bin"'
     printf '%s\n' '[ -x "$BIN" ] || { echo "vb: engine-rs binary not built — run scripts/setup.sh" >&2; exit 1; }'
-    printf '%s\n' '# Staged roots are baked in; explicit VALENCEBOX_* env still wins (engine: flag < env).'
+    printf '%s\n' '# Staged roots are baked in; flags only when the env var is unset (engine: flag > env).'
     printf '%s\n' '[ -n "${VALENCEBOX_RESOURCES_ROOT:-}" ] || set -- --resources-root "$ROOT/stage/resources" "$@"'
     printf '%s\n' '[ -n "${VALENCEBOX_IMAGES_ROOT:-}" ] || set -- --images-root "$ROOT/stage/images" "$@"'
     printf '%s\n' 'exec "$BIN" "$@"'
