@@ -459,7 +459,9 @@ mod tests {
 
     /// stdin EOF full-closes the pipe (no client-side half-close exists —
     /// the oracle's `sock.end()` on a pipe is a full close too), and the
-    /// worker's server side must see it: ERROR_BROKEN_PIPE on read.
+    /// worker's server side must see it: the peer close surfaces as
+    /// `ERROR_BROKEN_PIPE` on read, or as an EOF (`Ok(0)`) on hosts whose
+    /// driver reports the full close that way.
     #[test]
     fn pipe_bridge_stdin_eof_full_closes_and_server_sees_it() {
         let broken = Arc::new(Mutex::new(None));
@@ -467,8 +469,12 @@ mod tests {
         let (name, server_thread, ready) =
             spawn_server("stdin-eof", move |mut server| async move {
                 let mut buf = [0u8; 16];
-                let err = server.read(&mut buf).await.unwrap_err();
-                *broken_for_server.lock().unwrap() = err.raw_os_error();
+                let close_seen = match server.read(&mut buf).await {
+                    Err(e) => e.raw_os_error() == Some(ERROR_BROKEN_PIPE),
+                    Ok(0) => true, // peer full close surfaced as EOF
+                    Ok(n) => panic!("unexpected {n} bytes after the client full close"),
+                };
+                *broken_for_server.lock().unwrap() = Some(close_seen);
             });
         ready
             .recv_timeout(BOUND)
@@ -489,8 +495,8 @@ mod tests {
         server_thread.join().expect("server thread");
         assert_eq!(
             *broken.lock().unwrap(),
-            Some(ERROR_BROKEN_PIPE),
-            "the server side must see ERROR_BROKEN_PIPE after the client close"
+            Some(true),
+            "the server side must observe the client full close (ERROR_BROKEN_PIPE or EOF)"
         );
     }
 

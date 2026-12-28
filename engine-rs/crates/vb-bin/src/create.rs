@@ -10,8 +10,10 @@
 //! (the oracle uses `Date.now()` + `crypto.randomBytes`); the seed volume
 //! serial comes from [`random_bytes`].
 
+use std::cell::Cell;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vb_qemu_img::QemuImg;
 use vb_registry::meta::VmMeta;
@@ -62,8 +64,22 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+// Per-thread LCG state for the non-unix fallback: seeded once from
+// time ^ pid ^ a global counter (so parallel threads' first draws diverge),
+// then ADVANCED per byte, so consecutive draws differ even within the same
+// millisecond. (The previous per-call re-seed returned identical bytes for
+// two calls in the same millisecond — caught by `random_bytes_are_distinct`
+// on the Windows CI leg.)
+thread_local! {
+    static FALLBACK_STATE: Cell<u64> = const { Cell::new(0) };
+}
+
+// Advances each seeding so two threads drawing at the same millisecond do
+// not derive identical streams from `epoch_ms ^ pid`.
+static FALLBACK_SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// `crypto.randomBytes(n)`: the OS CSPRNG. On unix this is `/dev/urandom`;
-/// elsewhere (unsupported targets) it degrades to a time/pid-derived
+/// elsewhere (unsupported targets) it degrades to a time/pid/thread-derived
 /// pseudo-sequence — the create path only uses it for the boot generation
 /// and the FAT volume serial, but the fallback is documented, not silent.
 pub fn random_bytes(n: usize) -> Vec<u8> {
@@ -77,15 +93,22 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
             }
         }
     }
-    // Fallback (non-unix or urandom unavailable): time ^ pid, expanded by
-    // repeated squaring. NOT cryptographically strong.
-    let mut state = epoch_ms() ^ (u64::from(std::process::id()) << 32);
-    (0..n)
-        .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) as u8
-        })
-        .collect()
+    // Fallback (non-unix or urandom unavailable): a pseudo-sequence started
+    // from time ^ pid ^ a per-thread counter. NOT cryptographically strong.
+    let seed = epoch_ms()
+        ^ (u64::from(std::process::id()) << 32)
+        ^ FALLBACK_SEED_COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    FALLBACK_STATE.with(|slot| {
+        let mut state = if slot.get() == 0 { seed } else { slot.get() };
+        let out: Vec<u8> = (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect();
+        slot.set(state);
+        out
+    })
 }
 
 /// Lowercase base-36 rendering of an integer (`Number.prototype.toString(36)`).
@@ -438,6 +461,10 @@ mod tests {
         assert_ne!(random_bytes(16), random_bytes(16));
     }
 
+    /// Lexical collapse on a posix-shaped absolute path (the win32 drive
+    /// prefix variant lives in its `#[cfg(windows)]` sibling below — on a
+    /// Windows host `/s/...` is drive-relative, not absolute).
+    #[cfg(unix)]
     #[test]
     fn resolve_lexical_collapses_dots_on_absolute_paths() {
         assert_eq!(
