@@ -17,8 +17,14 @@ Before=workspace-sync.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# No ExecStop: /workspace is a rebuildable cache of the canonical host dir,
+# and the final flush (shutdown-flush.service, ordered after this unit) has
+# already run by the time this stops. Leaving the ext4 mount attached until
+# the kernel tears it down at poweroff loses nothing (reviewer's verdict:
+# the old `ExecStop=umount /workspace` was dead code — the mount is tracked
+# via /proc/self/mountinfo and handled by umount.target at shutdown), and
+# removing it eliminates a stop-time umount that could race the flush.
 ExecStart=/usr/local/libexec/mount-share.sh
-ExecStop=/bin/sh -c 'umount /workspace 2>/dev/null || true'
 
 [Install]
 WantedBy=multi-user.target
