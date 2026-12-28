@@ -15,6 +15,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use vb_registry::store::{QemuProcess, RegistryStore, StoreError, TmpRoot};
@@ -24,6 +25,18 @@ use vb_registry::store::{QemuProcess, RegistryStore, StoreError, TmpRoot};
 const KILL_TERM_BUDGET: Duration = Duration::from_secs(15);
 const KILL_POLL: Duration = Duration::from_millis(100);
 const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// The three normalized base files (oracle `baseFiles`, mirrored by
+/// `vb-hash::base::BASE_FILES` / `vb-bin`'s `base_files`): a content-addressed
+/// base dir is only attestable with all three plus `base-manifest.json`.
+const BASE_FILES: [&str; 3] = ["root.qcow2", "vmlinuz.bin", "initramfs.bin"];
+
+/// Per-process monotonic counter for `last-exit.tmp-*` names (M-23): a bare
+/// PID collides when the same process writes twice, so the temp name is
+/// `<final>.tmp-<pid>-<seq>` — unique within the process and across the pid
+/// space. The doctor tmp sweep only scans top-level `vms/`/`bases/` entries,
+/// so this nested name is never swept.
+static LAST_EXIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `worker.sock` connect probe (fail-closed: any error means unreachable).
 fn socket_connects(path: &Path) -> bool {
@@ -221,23 +234,83 @@ fn pid_liveness(pid: i64) -> Option<bool> {
 /// Best-effort delivery of one signal to a worker/qemu pid via the platform
 /// `kill` tool (no libc dependency): `sig` is `TERM` or `KILL`. win32 has no
 /// SIGTERM equivalent — both spell `taskkill /F` (the only portable stop).
+///
+/// M-20: a pid that exited between the caller's liveness probe and this
+/// signal is success, not an error — `vb rm --force` must not abort on a
+/// worker that died one tick earlier. The proof of "already gone" is
+/// platform-specific: Linux `/proc` liveness, win32 `taskkill`'s
+/// process-not-found exit code, and the `kill` tool's ESRCH text elsewhere.
 fn signal(pid: i64, sig: &str) -> Result<(), StoreError> {
-    let status = if cfg!(windows) {
+    #[cfg(windows)]
+    let out = {
+        // `/T` kills the whole process tree (M-20): a worker's QEMU child
+        // must not survive the worker as an orphaned process.
         Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status()
-    } else {
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()
+    };
+    #[cfg(not(windows))]
+    let out = {
         // util-linux/procps `kill` need the signal spelled with a leading
         // dash (`kill -TERM <pid>`); the bare name is rejected.
         Command::new("kill")
             .args([format!("-{sig}"), pid.to_string()])
-            .status()
+            .output()
     };
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(StoreError::Io(format!("kill {pid} (SIG{sig}) failed: exit {s}"))),
-        Err(e) => Err(StoreError::Io(format!("kill {pid} (SIG{sig}): {e}"))),
+    let out = out.map_err(|e| StoreError::Io(format!("kill {pid} (SIG{sig}): {e}")))?;
+    if out.status.success() {
+        return Ok(());
     }
+    // Already-exited race (M-20): when the target can be PROVEN gone
+    // (`pid_liveness == Some(false)`, Linux `/proc`), the ESRCH is success.
+    if pid_liveness(pid) == Some(false) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if out.status.code() == Some(128) {
+        // taskkill's process-not-found exit code; no liveness probe exists on
+        // win32, so the tool's own verdict is the proof.
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    if is_esrch_text(&out.stderr) {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr);
+    let detail = detail.trim();
+    Err(StoreError::Io(if detail.is_empty() {
+        format!("kill {pid} (SIG{sig}) failed: exit {}", out.status)
+    } else {
+        format!("kill {pid} (SIG{sig}) failed: exit {}: {detail}", out.status)
+    }))
+}
+
+/// True when the platform `kill` tool's stderr is the ESRCH errno text
+/// ("No such process" — the fixed errno(3) message of the Linux and macOS
+/// `kill` tools; this crate has no libc, so the text is the portable ESRCH
+/// probe). Only consulted after a failed signal.
+#[cfg(not(windows))]
+fn is_esrch_text(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("No such process")
+}
+
+/// Write `json` to `tmp`, fsync it, then atomically rename onto `final_path`
+/// (oracle `writeFileAtomic`). M-23: the fsync before the publish means a
+/// crash cannot leave a zero-length or partial `last-exit`; the parent-dir
+/// fsync is best-effort (unix only — Windows cannot open a directory for
+/// fsync, hence "where feasible").
+fn write_tmp_and_publish(state: &Path, final_path: &Path, tmp: &Path, json: &str) -> Result<(), StoreError> {
+    let mut file = std::fs::File::create(tmp).map_err(|e| StoreError::Io(format!("{tmp:?}: {e}")))?;
+    file.write_all(json.as_bytes())
+        .map_err(|e| StoreError::Io(format!("{tmp:?}: {e}")))?;
+    file.sync_all().map_err(|e| StoreError::Io(format!("{tmp:?} sync: {e}")))?;
+    drop(file);
+    std::fs::rename(tmp, final_path).map_err(|e| StoreError::Io(format!("{final_path:?}: {e}")))?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(state) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Poll `alive` every [`KILL_POLL`] until it reports false or `budget`
@@ -334,12 +407,36 @@ impl RegistryStore for FsRegistryStore {
     }
 
     fn base_image_ok(&self, hash: &str) -> Result<(), String> {
-        let root = self.state_dir.join("bases").join(hash).join("root.qcow2");
-        if root.exists() {
-            Ok(())
-        } else {
-            Err(format!("base image {} missing", root.display()))
+        let dir = self.state_dir.join("bases").join(hash);
+        // H-30: the old gate only probed `root.qcow2.exists()` — a partial or
+        // tampered base (missing kernel/initramfs, no manifest) passed. Verify
+        // every staged file exists as a regular file AND is readable, then
+        // require the manifest to self-attest the requested hash (oracle
+        // `verifyBaseImage`: `manifest.hash !== hash` refuses).
+        for name in BASE_FILES {
+            let path = dir.join(name);
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("base image {} missing ({name}): {e}", dir.display()))?;
+            if !meta.is_file() {
+                return Err(format!("base image {} is not a regular file ({name})", dir.display()));
+            }
+            std::fs::File::open(&path)
+                .map_err(|e| format!("base image {} unreadable ({name}): {e}", dir.display()))?;
         }
+        let manifest = dir.join("base-manifest.json");
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("base manifest unreadable in {}: {e}", dir.display()))?;
+        let attested = vb_model::json::parse(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("hash")
+                    .and_then(vb_model::json::Value::as_str)
+                    .map(str::to_string)
+            });
+        if attested.as_deref() != Some(hash) {
+            return Err(format!("base manifest hash mismatch in {}", dir.display()));
+        }
+        Ok(())
     }
 
     fn pid_alive(&self, pid: i64) -> bool {
@@ -386,11 +483,19 @@ impl RegistryStore for FsRegistryStore {
         let Ok(arg_abs) = std::fs::canonicalize(arg) else {
             return false;
         };
-        let name = match arg_abs.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => return false,
+        let Some(name) = arg_abs.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            return false;
         };
-        arg_abs == Path::new(staged_dir).join(name)
+        // H-30: canonicalize the staged dir too. The arg arrives from a live
+        // process's argv and is canonicalized here, so a staged dir given
+        // through a symlink (`/var` → `/private/var` on macOS) or a verbatim
+        // Windows path (`\\?\`) would never equal the canonicalized arg. Both
+        // sides must be canonical before the join (oracle compares
+        // realpath(argv[0]) to the realpath'd staged dir).
+        let Ok(staged_abs) = std::fs::canonicalize(staged_dir) else {
+            return false;
+        };
+        arg_abs == staged_abs.join(name)
     }
 
     /// Oracle `killWorker` (`registry.ts:996-1016`): SIGTERM → bounded wait
@@ -461,13 +566,19 @@ impl RegistryStore for FsRegistryStore {
         let state = self.vm_dir(id).join("state");
         std::fs::create_dir_all(&state).map_err(|e| StoreError::Io(format!("{state:?}: {e}")))?;
         let final_path = state.join("last-exit");
-        // Atomic publish: tmp file + rename (oracle `writeFileAtomic`).
-        let tmp = state.join(format!("last-exit.tmp-{}", std::process::id()));
-        let mut file = std::fs::File::create(&tmp).map_err(|e| StoreError::Io(format!("{tmp:?}: {e}")))?;
-        file.write_all(json.as_bytes())
-            .map_err(|e| StoreError::Io(format!("{tmp:?}: {e}")))?;
-        drop(file);
-        std::fs::rename(&tmp, &final_path).map_err(|e| StoreError::Io(format!("{final_path:?}: {e}")))
+        // Unique temp name (M-23): pid + per-process counter, so two racing
+        // writers can never share a temp name.
+        let tmp = state.join(format!(
+            "last-exit.tmp-{}-{}",
+            std::process::id(),
+            LAST_EXIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = write_tmp_and_publish(&state, &final_path, &tmp, json);
+        if result.is_err() {
+            // M-23: a failed publish must never leak the temp file.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     fn check_overlay(&self, id: &str, repair: bool) -> Result<String, String> {
@@ -657,6 +768,141 @@ mod tests {
             "pidfile fallback must reap the child"
         );
         let _ = std::fs::remove_dir_all(&runtime_root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_already_exited_pid_is_success_not_abort() {
+        // M-20 regression: the worker/qemu died between the caller's liveness
+        // probe and the signal. `signal` must report Ok (the pid is provably
+        // gone), not the ESRCH error that aborts `vb rm --force`.
+        let pid = spawn_detached_sleeper();
+        assert!(pid_alive(pid), "precondition: sleeper alive");
+        signal(pid, "KILL").expect("first kill ok");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid), "sleeper must be reaped");
+        // Already gone: this is the ESRCH race — success, not abort.
+        signal(pid, "KILL").expect("already-exited pid must be Ok");
+    }
+
+    #[test]
+    fn base_image_ok_requires_all_files_and_manifest() {
+        // H-30 regression: the attestation gate must reject a base that is
+        // missing ANY of the three staged files, the manifest, or whose
+        // manifest does not self-attest the requested hash.
+        let root = std::env::temp_dir().join(format!("vb-fs-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hash = "a".repeat(64);
+        let dir = root.join("bases").join(&hash);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in BASE_FILES {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(dir.join("base-manifest.json"), format!(r#"{{"hash":"{hash}"}}"#)).unwrap();
+        let store = FsRegistryStore::new(&root, &root, None, None);
+        assert!(
+            store.base_image_ok(&hash).is_ok(),
+            "complete base must attest: {:?}",
+            store.base_image_ok(&hash)
+        );
+
+        // Manifest missing (the regression): must fail attestation.
+        std::fs::remove_file(dir.join("base-manifest.json")).unwrap();
+        assert!(
+            store.base_image_ok(&hash).is_err(),
+            "manifest-missing base must fail attestation"
+        );
+        std::fs::write(dir.join("base-manifest.json"), format!(r#"{{"hash":"{hash}"}}"#)).unwrap();
+
+        // One of the three base files missing: must fail.
+        std::fs::remove_file(dir.join("vmlinuz.bin")).unwrap();
+        assert!(
+            store.base_image_ok(&hash).is_err(),
+            "file-missing base must fail attestation"
+        );
+        std::fs::write(dir.join("vmlinuz.bin"), b"x").unwrap();
+
+        // Manifest that does not self-attest the requested hash: must fail.
+        std::fs::write(dir.join("base-manifest.json"), r#"{"hash":"deadbeef"}"#).unwrap();
+        assert!(
+            store.base_image_ok(&hash).is_err(),
+            "hash-mismatch manifest must fail attestation"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_qemu_arg_matches_through_symlink() {
+        // H-30 regression: the arg (a live process's argv) is canonicalized
+        // here; the staged dir given through a symlink must canonicalize to
+        // the same real path (the macOS `/var` → `/private/var` shape).
+        let root = std::env::temp_dir().join(format!("vb-fs-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real-staged");
+        let sym = root.join("sym-staged");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        std::fs::write(real.join("qemu-system-x86_64"), b"x").unwrap();
+        let store = FsRegistryStore::new(&root, &root, None, None);
+        let arg = format!("{}/qemu-system-x86_64", sym.display());
+        let staged = sym.display().to_string();
+        assert!(
+            store.arg_is_staged_qemu(&arg, &staged),
+            "canonicalized staged dir must match the canonicalized arg"
+        );
+        // A foreign absolute path is still refused.
+        let foreign = std::env::temp_dir().join("vb-fs-staged-foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        assert!(!store.arg_is_staged_qemu("/bin/ls", &staged));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&foreign);
+    }
+
+    #[test]
+    fn write_last_exit_publishes_and_leaves_no_tmp() {
+        // M-23 regression: write → read back, no `.tmp` leak.
+        let root = std::env::temp_dir().join(format!("vb-fs-lastexit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = FsRegistryStore::new(&root, &root, None, None);
+        let json = "{\"status\":\"stopped\",\"reason\":\"stop-requested\"}";
+        store.write_last_exit("vm", json).expect("write_last_exit ok");
+        let state = root.join("vms").join("vm").join("state");
+        assert_eq!(std::fs::read_to_string(state.join("last-exit")).unwrap(), json);
+        let tmps = tmp_names(&state);
+        assert!(tmps.is_empty(), "no .tmp file may survive the publish: {tmps:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_last_exit_failed_rename_leaves_no_tmp() {
+        // M-23 regression: a failed publish must not leak the temp file.
+        // Poison: `last-exit` exists as a DIRECTORY, so the atomic rename
+        // (regular file → existing dir) fails with EISDIR on every platform.
+        let root = std::env::temp_dir().join(format!("vb-fs-lastexit-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("vms").join("vm").join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(state.join("last-exit")).unwrap();
+        let store = FsRegistryStore::new(&root, &root, None, None);
+        let result = store.write_last_exit("vm", "{}");
+        assert!(result.is_err(), "rename onto a directory must fail");
+        let tmps = tmp_names(&state);
+        assert!(tmps.is_empty(), "failed rename leaked temps: {tmps:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// File names under `dir` (test helper for the tmp-leak assertions).
+    fn tmp_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("state dir readable")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect()
     }
 
     #[test]

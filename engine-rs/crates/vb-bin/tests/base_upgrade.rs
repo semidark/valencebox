@@ -67,9 +67,11 @@ impl Fix {
         self.state_dir().join("vms").join(id)
     }
 
-    /// A registered VM on `BASE_HASH` with the base image present (the
+    /// A registered VM on `BASE_HASH` with a complete, attestable base (the
     /// attestation half of the start gate passes; only the upgrade hint can
-    /// refuse).
+    /// refuse). H-30: the store gate now requires ALL three staged files plus
+    /// a `base-manifest.json` that self-attests the hash — an incomplete base
+    /// would refuse before the hint is ever reached.
     fn vm(&self, id: &str, workspace: &str) {
         self.vm_guest(id, workspace, "x86_64");
     }
@@ -93,6 +95,13 @@ impl Fix {
         let base = self.bases_dir().join(BASE_HASH);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("root.qcow2"), "fake-base").unwrap();
+        std::fs::write(base.join("vmlinuz.bin"), "fake-kernel").unwrap();
+        std::fs::write(base.join("initramfs.bin"), "fake-initramfs").unwrap();
+        std::fs::write(
+            base.join("base-manifest.json"),
+            format!("{{\"hash\":\"{BASE_HASH}\"}}"),
+        )
+        .unwrap();
     }
 
     /// Write `<dir>/base-manifest.json` with the given raw JSON body.
@@ -363,9 +372,11 @@ fn start_arm64_suffix_free_manifest_still_refuses() {
 
 #[test]
 fn start_base_upgrade_hint_falls_back_to_hash12_labels() {
-    // Neither manifest carries a `version`: both sides render as hash12
-    // (prev falls back to the registered hash when the base manifest is
-    // unreadable, exactly like the worker gate).
+    // Neither manifest carries a `version`: both sides render as hash12. The
+    // prev side falls back to the registered hash (the H-30 store gate refuses
+    // an unattested base first, so an *unreadable* base manifest is no longer
+    // reachable here without --allow-base-mismatch; the versionless-manifest
+    // fallback renders the same hash12 label).
     let fx = Fix::new("upgrade12");
     let ws = fx.root.join("ws").display().to_string();
     fx.vm("demo", &ws);
