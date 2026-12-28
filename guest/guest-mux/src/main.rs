@@ -1269,11 +1269,34 @@ static POWEROFF_ARMED: AtomicBool = AtomicBool::new(false);
 /// transient unit runs the poweroff independently of this service's lifecycle.
 /// `--no-block` returns immediately so nothing lingers to be reaped.
 fn poweroff_now() {
+    let launched = fire_once(&POWEROFF_ARMED, |prog, args| {
+        std::process::Command::new(prog).args(args).spawn().map(|_| ())
+    });
+    if !launched {
+        eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+    }
+}
+
+/// Fire the poweroff exactly once (M-31). Returns `true` if a mechanism was
+/// launched (the guard stays armed), `false` if every candidate failed (the
+/// guard is released so a later trigger may retry).
+///
+/// The guard is armed up front and is NOT released between candidates: falling
+/// back from `systemd-run` to `systemctl` must not re-open the duplicate-
+/// poweroff race, because the first caller is still actively trying to shut the
+/// guest down. Only when every candidate fails is the guard released.
+///
+/// `spawn` is injected so the fallback/exactly-once logic is unit-testable
+/// without invoking a real `systemctl`.
+fn fire_once(
+    armed: &AtomicBool,
+    mut spawn: impl FnMut(&str, &[&str]) -> io::Result<()>,
+) -> bool {
     // Fire exactly once: a second concurrent trigger would race the first on
     // the shared transient unit and break the shutdown transaction.
-    if POWEROFF_ARMED.swap(true, Ordering::SeqCst) {
+    if armed.swap(true, Ordering::SeqCst) {
         eprintln!("valencebox-mux: poweroff already initiated — ignoring duplicate trigger");
-        return;
+        return true;
     }
     let candidates: [(&str, &[&str]); 2] = [
         (
@@ -1283,17 +1306,14 @@ fn poweroff_now() {
         ("/usr/bin/systemctl", &["--no-block", "poweroff"]),
     ];
     for (prog, args) in candidates {
-        match std::process::Command::new(prog).args(args).spawn() {
-            Ok(_) => return,
-            Err(_) => {
-                // The chosen mechanism is unavailable; allow a later trigger to
-                // retry rather than leaving the guard armed with no poweroff.
-                POWEROFF_ARMED.store(false, Ordering::SeqCst);
-                continue;
-            }
+        if spawn(prog, args).is_ok() {
+            return true;
         }
+        // This mechanism is unavailable; stay armed and try the next one.
     }
-    eprintln!("valencebox-mux: poweroff FAILED — no poweroff mechanism found");
+    // Nothing launched — release the guard so a later trigger can retry.
+    armed.store(false, Ordering::SeqCst);
+    false
 }
 
 /// Tunnel-loss action (item 30). v1: "poweroff" runs the host's shutdown
@@ -1423,5 +1443,55 @@ mod tests {
             unsafe { sys::close(fd) };
         }
         assert!(elapsed < std::time::Duration::from_millis(500));
+    }
+
+    // ---- M-31: poweroff exactly-once across the fallback ----
+
+    /// When `systemd-run` is unavailable and the code falls back to `systemctl`,
+    /// the guard must stay armed (so a concurrent duplicate trigger is still
+    /// suppressed) and the poweroff must fire exactly once. The old code released
+    /// the guard on the first failed candidate, re-opening the duplicate-poweroff
+    /// race.
+    #[test]
+    fn poweroff_fallback_keeps_armed_and_fires_once() {
+        let armed = AtomicBool::new(false);
+        let mut attempts: Vec<String> = Vec::new();
+        // First candidate fails, second succeeds — the fallback path.
+        let launched = fire_once(&armed, |prog, _args| {
+            attempts.push(prog.to_string());
+            if prog.contains("systemd-run") {
+                Err(io::Error::from_raw_os_error(2)) // ENOENT-style
+            } else {
+                Ok(())
+            }
+        });
+        assert!(launched, "fallback to systemctl must launch the poweroff");
+        assert_eq!(
+            attempts,
+            vec!["/usr/bin/systemd-run".to_string(), "/usr/bin/systemctl".to_string()],
+            "must try systemd-run then fall back to systemctl"
+        );
+        assert!(armed.load(Ordering::SeqCst), "guard stays armed across the fallback");
+
+        // A second trigger is a no-op: it must not spawn anything again.
+        let mut second: Vec<String> = Vec::new();
+        let launched2 = fire_once(&armed, |prog, _args| {
+            second.push(prog.to_string());
+            Ok(())
+        });
+        assert!(launched2, "duplicate trigger reports already-initiated");
+        assert!(second.is_empty(), "duplicate trigger must not spawn a second poweroff");
+    }
+
+    /// If every candidate fails, the guard is released so a later trigger can
+    /// retry (rather than being permanently stuck armed with no poweroff).
+    #[test]
+    fn poweroff_releases_guard_when_all_candidates_fail() {
+        let armed = AtomicBool::new(false);
+        let launched = fire_once(&armed, |_prog, _args| {
+            Err(io::Error::from_raw_os_error(2))
+        });
+        assert!(!launched, "no mechanism launched");
+        assert!(!armed.load(Ordering::SeqCst), "guard released so a later trigger may retry");
     }
 }
