@@ -28,7 +28,9 @@ use crate::marker::BootMarker;
 
 /// A live QEMU process observation (`registry.ts` `QemuProcess`). `uid` is
 /// `None` where the platform probe cannot tell (Linux reads `/proc/<pid>` —
-/// absent on error; macOS/Windows still supply it).
+/// absent on error; macOS supplies it from `ps -o uid=`; the win32 WMI probe
+/// cannot — `uid` stays `None` there, and the uid guard then sees two unknown
+/// sides, which is not "foreign").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QemuProcess {
     pub pid: u32,
@@ -39,24 +41,30 @@ pub struct QemuProcess {
     pub args: Vec<String>,
 }
 
+/// Final path element across BOTH separators (`/` POSIX, `\` win32 —
+/// including canonical/verbatim `\\?\` paths). H-20: the basename must be
+/// extracted BEFORE any suffix handling, or dots in parent dirs
+/// (`C:\Users\j.doe\...`) are mistaken for the `.exe` split point.
+fn path_basename(arg: &str) -> &str {
+    arg.rsplit(['/', '\\']).next().unwrap_or("")
+}
+
 /// True when `arg` looks like a QEMU binary name — the pure part of
 /// `QEMU_ARG_RE` `/(^|[\\/])qemu-system-[a-z0-9_]+(\.exe)?$/`: the final path
 /// element is `qemu-system-<arch>` with an optional `.exe` suffix.
 pub fn is_qemu_binary_arg(arg: &str) -> bool {
-    let stem = match arg.split_once('.') {
-        Some((stem, "exe")) => stem,
-        _ => arg,
-    };
-    match stem.rsplit(['/', '\\']).next() {
-        Some(base) => {
-            base.starts_with("qemu-system-")
-                && base.len() > "qemu-system-".len()
-                && base["qemu-system-".len()..]
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        }
-        None => false,
-    }
+    // H-20: basename first, THEN the optional `.exe`. The old
+    // `arg.split_once('.')` split on the first dot ANYWHERE, so a dotted
+    // parent dir (`C:\Users\j.doe\stage\qemu-system-x86_64.exe`) consumed
+    // the split before the basename existed and the charset check rejected
+    // the still-`.exe`-attached name.
+    let base = path_basename(arg);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    base.starts_with("qemu-system-")
+        && base.len() > "qemu-system-".len()
+        && base["qemu-system-".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// First-match owner lookup: `registry.ts:799` `entries.find((e) =>
@@ -83,13 +91,36 @@ pub fn is_staged_binary_arg(arg: &str, staged_dir: Option<&str>, resolved: Optio
         Some(s) => s,
         None => return false,
     };
+    if staged.is_empty() {
+        return false;
+    }
     match resolved {
         Some(r) => {
-            let basename = arg.rsplit(['/', '\\']).next().unwrap_or("");
-            r == format!("{staged}/{basename}")
+            let basename = path_basename(arg);
+            // H-20: separator-agnostic equality. The canonicalized staged dir
+            // and the injected realpath carry native separators (`\` on
+            // win32, including inside `\\?\` verbatim prefixes), so the
+            // literal `format!("{staged}/{basename}")` join never matched
+            // there. Compare `/`-and-`\`-split components instead.
+            staged_path_eq(staged, basename, r)
         }
         None => false,
     }
+}
+
+/// `staged_dir + basename == resolved`, compared component-wise across both
+/// separators (H-20): empty components are dropped (leading `//`, `\\?\`
+/// verbatim prefixes, trailing separators), so the comparison is the pure
+/// stand-in for the oracle's `path.join(stagedDir, path.basename(a)) ===
+/// realpath(a)` on native-canonicalized inputs.
+fn staged_path_eq(staged_dir: &str, basename: &str, resolved: &str) -> bool {
+    let mut it = resolved.split(['/', '\\']).filter(|c| !c.is_empty());
+    for comp in staged_dir.split(['/', '\\']).filter(|c| !c.is_empty()) {
+        if it.next() != Some(comp) {
+            return false;
+        }
+    }
+    it.next() == Some(basename) && it.next().is_none()
 }
 
 /// `path.isAbsolute`: POSIX leading `/`, win32 leading `\` or `<drive>:`.
@@ -398,6 +429,71 @@ mod tests {
             "qemu-system-x86_64",
             Some("/staged"),
             Some("/staged/qemu-system-x86_64")
+        ));
+    }
+
+    #[test]
+    fn qemu_binary_arg_windows_paths_with_dots_and_backslashes() {
+        // H-20 regression: the basename must be extracted across
+        // `['/', '\\']` BEFORE the `.exe` suffix is considered — dots in
+        // parent dirs (`j.doe`) used to consume the `split_once('.')` split
+        // and the backslash-joined name was then rejected.
+        assert!(is_qemu_binary_arg(r"C:\Users\j.doe\stage\qemu-system-x86_64.exe"));
+        assert!(is_qemu_binary_arg(r"C:\j.doe\qemu-system-aarch64.exe"));
+        assert!(is_qemu_binary_arg("/opt/j.doe/qemu-system-x86_64"));
+        assert!(is_qemu_binary_arg(r"dir.exe\qemu-system-x86_64.exe"));
+        assert!(is_qemu_binary_arg(r"\\?\C:\j.doe\stage\qemu-system-x86_64.exe"));
+        // Still rejected: a second `.exe` (only one optional suffix),
+        // non-lowercase arch, empty arch part.
+        assert!(!is_qemu_binary_arg("qemu-system-x86_64.exe.exe"));
+        assert!(!is_qemu_binary_arg(r"C:\j.doe\qemu-system-X86.exe"));
+        assert!(!is_qemu_binary_arg(r"C:\j.doe\qemu-system-.exe"));
+    }
+
+    #[test]
+    fn staged_binary_arg_is_separator_agnostic() {
+        // H-20 regression: win32 canonical paths use `\` (and `\\?\`
+        // verbatim prefixes); the old literal `{staged}/{basename}` join
+        // never matched them.
+        assert!(is_staged_binary_arg(
+            r"C:\stage\qemu-system-x86_64.exe",
+            Some(r"C:\stage"),
+            Some(r"C:\stage\qemu-system-x86_64.exe")
+        ));
+        assert!(is_staged_binary_arg(
+            r"\\?\C:\stage\qemu-system-x86_64.exe",
+            Some(r"\\?\C:\stage"),
+            Some(r"\\?\C:\stage\qemu-system-x86_64.exe")
+        ));
+        // Mixed separators between the two injected sides still compare
+        // equal (component-wise); a trailing sep on the staged dir is
+        // tolerated; a root staged dir matches a root-level file.
+        assert!(is_staged_binary_arg(
+            r"C:\stage\qemu-system-x86_64.exe",
+            Some("C:/stage"),
+            Some(r"C:\stage\qemu-system-x86_64.exe")
+        ));
+        assert!(is_staged_binary_arg(
+            "/staged/qemu-system-x86_64",
+            Some("/staged/"),
+            Some("/staged/qemu-system-x86_64")
+        ));
+        assert!(is_staged_binary_arg(
+            "/qemu-system-x86_64",
+            Some("/"),
+            Some("/qemu-system-x86_64")
+        ));
+        // A resolved path outside the staged dir still fails.
+        assert!(!is_staged_binary_arg(
+            r"C:\stage\qemu-system-x86_64.exe",
+            Some(r"C:\stage"),
+            Some(r"C:\other\qemu-system-x86_64.exe")
+        ));
+        // An empty staged dir is not a directory: refuse.
+        assert!(!is_staged_binary_arg(
+            "/qemu-system-x86_64",
+            Some(""),
+            Some("/qemu-system-x86_64")
         ));
     }
 
