@@ -128,6 +128,139 @@ fn spawn_origin(body: &'static str) -> u16 {
     port
 }
 
+/// Fake plain-HTTP origin with a caller-chosen complete response.
+fn spawn_origin_with_response(resp: &'static str) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in l.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    port
+}
+
+/// One request as recorded by the origin: (head, decoded body).
+type RecordedRequest = (String, Vec<u8>);
+
+/// Recording plain-HTTP origin: reads the request head and its body to the
+/// HTTP framing boundary (Content-Length or chunked, trailers dropped),
+/// records `(head, decoded body)`, answers `200 OK\nOK`, and counts accepts.
+/// Returning the counter lets a test prove NO request ever reached the
+/// origin (fail-closed statuses must not dial).
+struct RecordingOrigin {
+    port: u16,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    accepts: Arc<AtomicUsize>,
+}
+
+fn spawn_recording_origin() -> RecordingOrigin {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let (req_t, acc_t) = (Arc::clone(&requests), Arc::clone(&accepts));
+    thread::spawn(move || {
+        for stream in l.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let requests = Arc::clone(&req_t);
+            let accepts = Arc::clone(&acc_t);
+            thread::spawn(move || {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 65536];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let head_len = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("head end") + 4;
+                let head = String::from_utf8_lossy(&buf[..head_len]).to_string();
+                let lower = head.to_ascii_lowercase();
+                let chunked = lower.contains("transfer-encoding:") && lower.contains("chunked");
+                let clen = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = buf[head_len..].to_vec();
+                if chunked {
+                    // Read until the terminating 0-chunk is present.
+                    let complete = |body: &[u8]| -> bool {
+                        let mut rest = body;
+                        loop {
+                            let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+                                return false;
+                            };
+                            let Ok(size) = usize::from_str_radix(
+                                std::str::from_utf8(&rest[..crlf]).unwrap_or("").trim(),
+                                16,
+                            ) else {
+                                return false;
+                            };
+                            if size == 0 {
+                                return rest.len() >= crlf + 4;
+                            }
+                            if rest.len() < crlf + 2 + size + 2 {
+                                return false;
+                            }
+                            rest = &rest[crlf + 2 + size + 2..];
+                        }
+                    };
+                    while !complete(&body) {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    // De-chunk (trailers dropped, like every upstream path).
+                    let mut decoded: Vec<u8> = Vec::new();
+                    let mut rest: &[u8] = &body;
+                    loop {
+                        let crlf = rest.windows(2).position(|w| w == b"\r\n").expect("chunk line");
+                        let size = usize::from_str_radix(
+                            std::str::from_utf8(&rest[..crlf]).unwrap_or("").trim(),
+                            16,
+                        )
+                        .expect("hex size");
+                        if size == 0 {
+                            break;
+                        }
+                        decoded.extend_from_slice(&rest[crlf + 2..crlf + 2 + size]);
+                        rest = &rest[crlf + 2 + size + 2..];
+                    }
+                    body = decoded;
+                } else {
+                    while body.len() < clen {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    body.truncate(clen);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                requests.lock().unwrap().push((head, body));
+            });
+        }
+    });
+    RecordingOrigin { port, requests, accepts }
+}
+
 /// Fake upstream corporate proxy: records each request head and, for
 /// `CONNECT`, answers 200 and echoes the tunnel payload itself (the test
 /// target is a non-loopback hostname, so the proxy chain — not the fake's
@@ -175,6 +308,11 @@ fn spawn_fake_upstream() -> FakeUpstream {
                             }
                         }
                     }
+                } else {
+                    // Plain-HTTP through the chain (C-10): answer the
+                    // absolute-form request so the forward completes.
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nchained");
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
             });
         }
@@ -727,6 +865,430 @@ fn transparent_peek_timeout_drives_tick_dial() {
     // The raw tunnel relays in both directions afterwards.
     write_all(&client, b"post-peek");
     assert_eq!(read_exact_n(&mut client, 9), b"post-peek");
+    drop(client);
+    server.shutdown();
+}
+
+// ---- P11 regression tests (C-08/C-09/C-10/M-01/M-03/M-04) -------------------
+
+/// C-09: an absolute-form target's query string must survive the forward
+/// (the old `split_abs_url` truncated at `?`, silently dropping `?q=1`).
+#[test]
+fn explicit_forward_preserves_query_string() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!(
+            "GET http://127.0.0.1:{}/search?q=1&x=2 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            origin.port, origin.port
+        )
+        .as_bytes(),
+    );
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    let seen = wait_until(|| !origin.requests.lock().unwrap().is_empty());
+    assert!(seen, "origin never saw the request");
+    let (head, _) = origin.requests.lock().unwrap().first().unwrap().clone();
+    assert_eq!(
+        head.lines().next().unwrap(),
+        format!("GET /search?q=1&x=2 HTTP/1.1"),
+        "query must reach the origin, got: {head}"
+    );
+    server.shutdown();
+}
+
+/// C-08: a request body that arrives in the SAME segment as the head must
+/// be re-spliced into the upstream body stream (the old driver dropped the
+/// head-over-read bytes and hung on the first body read).
+#[test]
+fn explicit_forward_splices_body_bytes_that_arrived_with_the_head() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    let body = b"payload-1234567890".to_vec();
+    // ONE write: head + body together — the head read over-reads the body
+    // into `rest`.
+    write_all(
+        &client,
+        format!(
+            "POST http://127.0.0.1:{}/up HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: {AUTH}\r\nContent-Length: {}\r\n\r\n",
+            origin.port,
+            origin.port,
+            body.len()
+        )
+        .as_bytes(),
+    );
+    client.write_all(&body).unwrap();
+    client.flush().unwrap();
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    let seen = wait_until(|| !origin.requests.lock().unwrap().is_empty());
+    assert!(seen, "origin never saw the request");
+    let (head, recorded) = origin.requests.lock().unwrap().first().unwrap().clone();
+    assert!(head.starts_with("POST /up HTTP/1.1"), "got: {head}");
+    assert_eq!(recorded, body, "origin must receive the complete body");
+    server.shutdown();
+}
+
+/// C-08 (transparent twin): the peek/head-read body bytes are spliced on
+/// the tproxy path too.
+#[test]
+fn transparent_forward_splices_body_bytes_that_arrived_with_the_head() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let injected = relay.accept().unwrap().0;
+    server
+        .inject_transparent(injected, &format!("tproxy:127.0.0.1:{}", origin.port))
+        .unwrap();
+    let body = b"tp-spliced-body".to_vec();
+    write_all(
+        &client,
+        format!(
+            "POST /up HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
+            origin.port,
+            body.len()
+        )
+        .as_bytes(),
+    );
+    client.write_all(&body).unwrap();
+    client.flush().unwrap();
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    let seen = wait_until(|| !origin.requests.lock().unwrap().is_empty());
+    assert!(seen, "origin never saw the request");
+    let (_head, recorded) = origin.requests.lock().unwrap().first().unwrap().clone();
+    assert_eq!(recorded, body, "origin must receive the complete body");
+    drop(client);
+    server.shutdown();
+}
+
+/// C-08 (chunked twin): a guest chunked body is de-framed and re-framed
+/// upstream; the origin must see the decoded payload.
+#[test]
+fn explicit_forward_dechunks_guest_chunked_body() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    let body = b"chunked-payload-abcdef".to_vec();
+    let wire_body = format!(
+        "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Dropped: t\r\n\r\n",
+        5,
+        String::from_utf8_lossy(&body[..5]),
+        body.len() - 5,
+        String::from_utf8_lossy(&body[5..])
+    );
+    write_all(
+        &client,
+        format!(
+            "POST http://127.0.0.1:{}/up HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: {AUTH}\r\nTransfer-Encoding: chunked\r\n\r\n",
+            origin.port, origin.port
+        )
+        .as_bytes(),
+    );
+    client.write_all(wire_body.as_bytes()).unwrap();
+    client.flush().unwrap();
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    let seen = wait_until(|| !origin.requests.lock().unwrap().is_empty());
+    assert!(seen, "origin never saw the request");
+    let (head, recorded) = origin.requests.lock().unwrap().first().unwrap().clone();
+    assert_eq!(recorded, body, "origin must receive the de-chunked payload");
+    // The reframed body is still chunked upstream, with the guest's trailer
+    // dropped.
+    assert!(
+        head.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+        "must be re-framed chunked upstream, got: {head}"
+    );
+    assert!(!head.to_ascii_lowercase().contains("x-dropped"), "trailer leaked: {head}");
+    server.shutdown();
+}
+
+/// M-01: with no `Host:` header, the proxy synthesizes one from the TARGET
+/// authority (host:port), so the origin can route and the host never
+/// defaults to the listener/dial address.
+#[test]
+fn explicit_forward_synthesizes_host_from_target_authority() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!(
+            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            origin.port
+        )
+        .as_bytes(),
+    );
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    let seen = wait_until(|| !origin.requests.lock().unwrap().is_empty());
+    assert!(seen, "origin never saw the request");
+    let (head, _) = origin.requests.lock().unwrap().first().unwrap().clone();
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("host: 127.0.0.1:{}", origin.port)),
+        "synthesized Host must carry the target authority, got: {head}"
+    );
+    server.shutdown();
+}
+
+/// C-10 + M-01 (chained): the upstream proxy's `Proxy-Authorization` is
+/// appended AFTER the rewrite gate (which strips proxy headers), and the
+/// synthesized `Host:` names the TARGET, never the upstream proxy address.
+#[test]
+fn chained_forward_appends_upstream_auth_and_synthesizes_target_host() {
+    let up = spawn_fake_upstream();
+    let mut cfg = base_cfg();
+    cfg.policy.allow_hosts.push("chained.example".to_string());
+    cfg.upstream = Some(parse_upstream_proxy(&format!("http://user:pass@127.0.0.1:{}", up.port)).unwrap());
+    let server = ProxyServer::start(cfg).unwrap();
+    let mut client = client_to(server.local_addr());
+    // No Host header: the proxy must synthesize `chained.example:80` (the
+    // target authority), not the upstream proxy's address.
+    write_all(
+        &client,
+        format!(
+            "GET http://chained.example/path?q=1 HTTP/1.1\r\nProxy-Authorization: {AUTH}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    assert!(got.contains("chained"), "got: {got}");
+    let seen = wait_until(|| !up.heads.lock().unwrap().is_empty());
+    assert!(seen, "upstream proxy never saw the request");
+    let head = up.heads.lock().unwrap().first().unwrap().clone();
+    assert!(
+        head.starts_with("GET http://chained.example:80/path?q=1 HTTP/1.1"),
+        "absolute-form + query to the chain, got: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("proxy-authorization: basic dxnlcjpwyxnz"),
+        "upstream credentials must survive the rewrite gate, got: {head}"
+    );
+    assert!(
+        !head.contains(AUTH),
+        "the guest's own proxy-authorization must be stripped, got: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase().contains("host: chained.example:80"),
+        "synthesized Host must be the TARGET authority, got: {head}"
+    );
+    server.shutdown();
+}
+
+/// M-01 (plain path): the forwarded response is sanitized — HSTS/HPKP/
+/// Expect-CT stripped on the plain path too — keep-alive framing headers
+/// removed, and `Connection: close` injected (one response per relay).
+#[test]
+fn plain_forward_response_is_sanitized_with_connection_close() {
+    let origin = spawn_origin_with_response(
+        "HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=1\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!(
+            "GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nProxy-Authorization: {AUTH}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let got = read_to_eof(&mut client);
+    let lower = got.to_ascii_lowercase();
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "got: {got}");
+    assert!(lower.contains("connection: close"), "Connection: close must be injected, got: {got}");
+    assert!(!lower.contains("strict-transport-security"), "HSTS must be stripped: {got}");
+    assert!(!lower.contains("keep-alive"), "keep-alive framing must be stripped: {got}");
+    assert!(!lower.contains("proxy-connection"), "proxy-connection must be stripped: {got}");
+    assert!(got.ends_with("hello"), "body must be relayed intact, got: {got}");
+    server.shutdown();
+}
+
+/// M-03: conflicting duplicate Content-Length headers fail closed with 400
+/// before any upstream byte (the old driver forwarded them with
+/// `has_body = false`).
+#[test]
+fn conflicting_content_length_is_fail_closed_400() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!(
+            "POST http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: {AUTH}\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\nhello!?",
+            origin.port, origin.port
+        )
+        .as_bytes(),
+    );
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 400 Bad Request"), "got: {got}");
+    assert!(got.contains("conflicting content-length"), "got: {got}");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(origin.accepts.load(Ordering::SeqCst), 0, "no upstream may be dialed");
+    server.shutdown();
+}
+
+/// M-03: a port that overflows u16 in the target must be 400, not silently
+/// coerced to the default port.
+#[test]
+fn port_overflow_in_target_is_400() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!(
+            "GET http://127.0.0.1:99999/x HTTP/1.1\r\nHost: 127.0.0.1:99999\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+        )
+        .as_bytes(),
+    );
+    let got = read_to_eof(&mut client);
+    assert!(got.starts_with("HTTP/1.1 400 Bad Request"), "got: {got}");
+    assert!(got.contains("invalid port"), "got: {got}");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(origin.accepts.load(Ordering::SeqCst), 0, "no upstream may be dialed");
+    server.shutdown();
+}
+
+/// M-03: a bare `\r` inside a request/header line must never reach an
+/// upstream (the old parser kept it in the header value — an embedded-CRLF
+/// smuggling vector). The session fails closed: the connection ends with no
+/// response and no upstream accept.
+#[test]
+fn bare_cr_in_request_head_never_reaches_upstream() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!(
+            "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bad: a\rb\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            origin.port, origin.port
+        )
+        .as_bytes(),
+    );
+    // Half-close: the proxy sees EOF, must not forward anything.
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let got = read_to_eof(&mut client);
+    assert!(!got.contains("HTTP/1.1 200"), "must not be answered, got: {got:?}");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(origin.accepts.load(Ordering::SeqCst), 0, "no upstream may be dialed");
+    server.shutdown();
+}
+
+/// M-04 (client→upstream): a tunnel whose upstream read side stalls must
+/// not be torn down on momentary backpressure. The old `TokioDuplex::write`
+/// destroyed the stream when the 64-frame pump queue filled; the new
+/// relay stalls the client reads and waits for the pump to drain, so the
+/// full blast still reaches the origin.
+#[test]
+fn tunnel_survives_slow_upstream_reader() {
+    let total = 12 * 1024 * 1024;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let got = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&got);
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in l.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let t = Arc::clone(&t);
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            t.fetch_add(n, Ordering::SeqCst);
+                            // Throttle: ~1.3 MiB/s max — far slower than the
+                            // client wants to blast.
+                            thread::sleep(Duration::from_millis(3));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    // The blast can legitimately park the client for seconds behind the
+    // stall; give the write side a long timeout.
+    client.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
+    write_all(&client, connect_line(&format!("127.0.0.1:{port}"), true).as_bytes());
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 200"), "got: {head}");
+    let chunk = vec![0xabu8; 64 * 1024];
+    let mut sent = 0usize;
+    while sent < total {
+        let n = (total - sent).min(chunk.len());
+        client.write_all(&chunk[..n]).unwrap();
+        sent += n;
+    }
+    // Keep the connection open (closing it would tear the tunnel down by
+    // design); poll until the slow origin has consumed everything.
+    let drained = wait_until_timeout(
+        || got.load(Ordering::SeqCst) >= total,
+        Duration::from_secs(60),
+    );
+    assert!(drained, "origin received {}/{} bytes; the tunnel must not be torn down on backpressure", got.load(Ordering::SeqCst), total);
+    drop(client);
+    server.shutdown();
+}
+
+/// M-04 (upstream→client): the mirror direction — the client is not reading
+/// while the upstream blasts; the relay stalls upstream consumption instead
+/// of destroying the tunnel, and the client still receives every byte once
+/// it starts reading.
+#[test]
+fn tunnel_survives_slow_client_reader() {
+    let total = 12 * 1024 * 1024;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in l.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let chunk = vec![0x42u8; 64 * 1024];
+                let mut sent = 0usize;
+                while sent < total {
+                    match stream.write_all(&chunk) {
+                        Ok(()) => sent += chunk.len(),
+                        Err(_) => return,
+                    }
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                // Drain until the peer closes.
+                let mut buf = [0u8; 4096];
+                while stream.read(&mut buf).is_ok() {}
+            });
+        }
+    });
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut client = client_to(server.local_addr());
+    write_all(&client, connect_line(&format!("127.0.0.1:{port}"), true).as_bytes());
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 200"), "got: {head}");
+    // Don't read for a while: the client-side pump queue saturates and the
+    // old driver destroyed the tunnel.
+    thread::sleep(Duration::from_millis(300));
+    let mut got = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match client.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+        if got >= total {
+            break;
+        }
+    }
+    assert_eq!(got, total, "client must receive the full blast, not an early EOF");
     drop(client);
     server.shutdown();
 }
