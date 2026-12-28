@@ -231,3 +231,374 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::PublicKeyData as _;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const DAY: i64 = 86_400;
+    /// The issued leaf window [now − 1d, now + 365d] is day-granular
+    /// (UTC-midnight bounds), so observed slack is at most one extra day.
+    const MIN_NB_SLACK: i64 = 2 * DAY;
+    const MAX_NA_SLACK: i64 = 366 * DAY;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vb-egress-certs-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn now_ts() -> i64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn first_cert_der(pem: &str) -> Vec<u8> {
+        let mut cursor = BufReader::new(pem.as_bytes());
+        let der = rustls_pemfile::certs(&mut cursor)
+            .next()
+            .expect("pem contains a certificate")
+            .expect("parse certificate");
+        der.as_ref().to_vec()
+    }
+
+    /// Is the on-disk `.pem`/`.key` pair consistent — the certificate's
+    /// embedded public key must equal the private key's public half
+    /// (torn-write detection, H-06). Test-local (uses only public rcgen /
+    /// x509-parser APIs) so it works against the pre-fix code too.
+    fn pair_matches(cert_der: &[u8], key_pem: &str) -> bool {
+        let Ok(key) = KeyPair::from_pem(key_pem) else {
+            return false;
+        };
+        let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+            return false;
+        };
+        let Ok(spki) = rcgen::SubjectPublicKeyInfo::from_der(cert.public_key().raw) else {
+            return false;
+        };
+        spki.der_bytes() == key.public_key_raw()
+    }
+
+    /// Sign a leaf for `host` under `ca` with an arbitrary validity window
+    /// (test-only; mirrors the production leaf extension set).
+    fn sign_leaf_with(
+        ca: &MitmCa,
+        host: &str,
+        nb: (i32, u8, u8),
+        na: (i32, u8, u8),
+    ) -> (String, String) {
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let mut params = CertificateParams::new(Vec::new()).expect("leaf params");
+        params.distinguished_name.push(DnType::CommonName, normalize_host(host));
+        params.not_before = date_time_ymd(nb.0, nb.1, nb.2);
+        params.not_after = date_time_ymd(na.0, na.1, na.2);
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.subject_alt_names = vec![SanType::DnsName(
+            rcgen::string::Ia5String::try_from(normalize_host(host)).expect("dns san"),
+        )];
+        let cert = params
+            .signed_by(&key_pair, &Issuer::new(ca_dn_params(), ca.key_pair.as_ref()))
+            .expect("sign leaf");
+        (cert.pem(), key_pair.serialize_pem())
+    }
+
+    fn cache_files(cache_dir: &Path, host: &str) -> (PathBuf, PathBuf) {
+        let hash = vb_hash::sha256_hex(normalize_host(host).as_bytes());
+        (
+            cache_dir.join(format!("{hash}.pem")),
+            cache_dir.join(format!("{hash}.key")),
+        )
+    }
+
+    fn no_temp_leftovers(dir: &Path) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let name = entry.expect("dir entry").file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp"), "temp file left behind: {name}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    // ---------------------------------------------------------------- H-07
+
+    /// H-07: the generated leaf must carry a bounded validity window
+    /// [now − 1 day, now + 365 days] (rcgen's 1975→4096 default would be a
+    /// 2,121-year leaf). Pre-fix the window assertions fail.
+    #[test]
+    fn leaf_cert_carries_bounded_validity_window() {
+        let dir = scratch("leaf-window");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        let material = generate_leaf("api.example.com", &ca, &cache).expect("leaf");
+        let (_, cert) = x509_parser::parse_x509_certificate(&material.cert_der).expect("parse leaf");
+        let v = cert.validity();
+        let now = now_ts();
+        let nb = v.not_before.timestamp();
+        let na = v.not_after.timestamp();
+        assert!(nb <= now, "not_before {nb} is in the future (now {now})");
+        assert!(now <= na, "not_after {na} already expired (now {now})");
+        assert!(
+            now - nb <= MIN_NB_SLACK,
+            "not_before too far back: {}s (window is now − 1d)",
+            now - nb
+        );
+        assert!(
+            na - now <= MAX_NA_SLACK,
+            "not_after too far ahead: {}s (window is now + 365d)",
+            na - now
+        );
+        // The persisted copy must carry the same bounded window (the
+        // reloaded material is what guests actually see).
+        let cert_pem = std::fs::read_to_string(cache_files(&cache, "api.example.com").0).unwrap();
+        let cached = first_cert_der(&cert_pem);
+        let (_, ccert) = x509_parser::parse_x509_certificate(&cached).expect("parse cached");
+        let cn = ccert.validity().not_after.timestamp();
+        assert!(cn >= now, "persisted leaf not_after {cn} expired");
+        assert!(cn - now <= MAX_NA_SLACK);
+    }
+
+    /// H-07: a cached leaf whose expiry has passed must regenerate instead
+    /// of being reused. Pre-fix the expired material is served back.
+    #[test]
+    fn expired_cached_leaf_is_not_reused() {
+        let dir = scratch("leaf-expired");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        let first = generate_leaf("api.example.com", &ca, &cache).expect("leaf");
+        // Replace the cache entry with an expired leaf (signed by the same
+        // CA, so only the window is wrong — like a leaf cached before a
+        // long VM downtime / clock jump).
+        let (cert_pem, key_pem) = sign_leaf_with(&ca, "api.example.com", (2020, 1, 1), (2021, 1, 1));
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        std::fs::write(&cp, cert_pem).unwrap();
+        std::fs::write(&kp, key_pem).unwrap();
+
+        let second = generate_leaf("api.example.com", &ca, &cache).expect("regenerated leaf");
+        let (_, cert) = x509_parser::parse_x509_certificate(&second.cert_der).expect("parse");
+        let nb = cert.validity().not_before.timestamp();
+        let now = now_ts();
+        assert!(
+            now - nb <= MIN_NB_SLACK,
+            "expired cached leaf was NOT regenerated (not_before {}s in the past)",
+            now - nb
+        );
+        // A regeneration mints a new key pair, so the material must differ.
+        assert_ne!(second.cert_der, first.cert_der, "expired leaf material reused");
+    }
+
+    /// H-07: a pre-fix cache entry with the rcgen default (1975→4096, the
+    /// reported 2,121-year window) lies outside the current window and must
+    /// regenerate.
+    #[test]
+    fn pre_fix_unlimited_leaf_is_not_reused() {
+        let dir = scratch("leaf-1975");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        let (cert_pem, key_pem) = sign_leaf_with(&ca, "api.example.com", (1975, 1, 1), (4096, 1, 1));
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&cp, cert_pem).unwrap();
+        std::fs::write(&kp, key_pem).unwrap();
+
+        let material = generate_leaf("api.example.com", &ca, &cache).expect("regenerated leaf");
+        let (_, cert) = x509_parser::parse_x509_certificate(&material.cert_der).expect("parse");
+        let v = cert.validity();
+        let now = now_ts();
+        assert!(
+            now - v.not_before.timestamp() <= MIN_NB_SLACK,
+            "pre-fix 1975 leaf NOT regenerated"
+        );
+        assert!(
+            v.not_after.timestamp() - now <= MAX_NA_SLACK,
+            "pre-fix 4096 leaf NOT regenerated"
+        );
+    }
+
+    // ---------------------------------------------------------------- H-06
+
+    /// H-06: parallel first-time generations for the same host must share
+    /// one result — identical material, one disk write, consistent on-disk
+    /// state. Pre-fix every thread mints its own leaf and returns it.
+    #[test]
+    fn parallel_generate_leaf_same_host_yields_identical_material() {
+        let dir = scratch("leaf-dedup");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        const N: usize = 8;
+        let barrier = Arc::new(Barrier::new(N));
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let b = Arc::clone(&barrier);
+            let ca = ca.clone();
+            let cache = cache.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                generate_leaf("api.example.com", &ca, &cache).expect("leaf")
+            }));
+        }
+        let materials: Vec<LeafMaterial> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect();
+        let first = &materials[0];
+        for m in &materials[1..] {
+            assert_eq!(m.cert_der, first.cert_der, "parallel leaves diverge (multiple generations?)");
+            assert_eq!(m.key_der, first.key_der, "parallel leaf keys diverge");
+        }
+        // The on-disk pair is the shared material, and no temp litter remains.
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        let on_disk_cert = first_cert_der(&std::fs::read_to_string(&cp).unwrap());
+        assert_eq!(on_disk_cert, first.cert_der, "on-disk leaf is not the shared material");
+        let on_disk_key = std::fs::read_to_string(&kp).unwrap();
+        assert!(pair_matches(&first.cert_der, &on_disk_key), "on-disk leaf pair inconsistent");
+        no_temp_leftovers(&cache);
+    }
+
+    /// H-06: N concurrent `ensure_ca` calls (fresh dir, as two racing
+    /// workers/threads would hit it) must yield one consistent CA pair and
+    /// no partial files.
+    #[test]
+    fn concurrent_ensure_ca_yields_one_consistent_pair() {
+        let dir = scratch("ca-concurrent");
+        const N: usize = 8;
+        let barrier = Arc::new(Barrier::new(N));
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let b = Arc::clone(&barrier);
+            let d = dir.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                ensure_ca(&d).expect("ca")
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread");
+        }
+        // Final on-disk state: a parseable, self-consistent pair.
+        let cert_pem = std::fs::read_to_string(dir.join("mitm-ca-cert.pem")).unwrap();
+        let key_pem = std::fs::read_to_string(dir.join("mitm-ca-key.pem")).unwrap();
+        assert!(
+            pair_matches(&first_cert_der(&cert_pem), &key_pem),
+            "concurrent ensure_ca left a mismatched .pem/.key pair"
+        );
+        no_temp_leftovers(&dir);
+    }
+
+    /// H-06: a torn CA pair (parseable files whose halves do not match —
+    /// exactly what the pre-fix interleaved `fs::write` crashes left
+    /// behind) must be detected and regenerated, not silently reused.
+    /// Pre-fix the mismatched pair is loaded as the CA.
+    #[test]
+    fn torn_ca_pair_is_detected_and_regenerated() {
+        let dir = scratch("ca-torn");
+        let _ = ensure_ca(&dir).expect("ca");
+        // Simulate a torn write: keep the old cert, overwrite the key with
+        // a different valid key (both files parse — the old code's failure
+        // mode was silent mismatch, not parse failure).
+        let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("other key");
+        let key_path = dir.join("mitm-ca-key.pem");
+        std::fs::write(&key_path, other.serialize_pem()).unwrap();
+
+        let ca = ensure_ca(&dir).expect("ca after torn pair");
+        let key_pem = std::fs::read_to_string(&key_path).unwrap();
+        let cert_pem = std::fs::read_to_string(dir.join("mitm-ca-cert.pem")).unwrap();
+        assert!(
+            pair_matches(&first_cert_der(&cert_pem), &key_pem),
+            "torn CA pair was not regenerated — mismatched pair persisted"
+        );
+        // The returned CA corresponds to what is on disk (reload, not the
+        // in-memory clone) and is genuinely fresh.
+        assert_eq!(ca.key_pair.serialize_pem(), key_pem, "returned CA must match the on-disk pair");
+        assert_ne!(ca.key_pair.serialize_pem(), other.serialize_pem(), "torn key reused as the CA");
+    }
+
+    /// H-06: the CA store and leaf cache directories are 0700 and private
+    /// key material is 0600 at rest. Pre-fix the dirs are 0755.
+    #[test]
+    fn ca_store_dirs_are_0700_and_keys_0600() {
+        let dir = scratch("ca-modes");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        generate_leaf("api.example.com", &ca, &cache).expect("leaf");
+        #[cfg(unix)]
+        {
+            assert_eq!(file_mode(&dir), 0o700, "CA dir must be 0700");
+            assert_eq!(file_mode(&cache), 0o700, "leaf cache dir must be 0700");
+            assert_eq!(file_mode(&dir.join("mitm-ca-key.pem")), 0o600, "CA key must be 0600");
+            let (_, kp) = cache_files(&cache, "api.example.com");
+            assert_eq!(file_mode(&kp), 0o600, "leaf key must be 0600");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, cache);
+        }
+    }
+
+    /// H-06: `write_private` output is 0600 from creation and survives
+    /// overwrite (the atomic rename must keep the private mode); a failed
+    /// write never leaves a partial target or temp litter.
+    #[test]
+    fn write_private_is_0600_and_failures_leave_no_partials() {
+        let dir = scratch("write-private");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("token");
+        write_private(&path, b"first").expect("write");
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600, "private file must be 0600");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        // Overwrite keeps 0600 (the temp the rename installs is private).
+        write_private(&path, b"second").expect("rewrite");
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600, "overwritten private file must stay 0600");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+
+        #[cfg(unix)]
+        {
+            // Simulate a crash/write failure: the directory becomes
+            // unwritable mid-write. The existing file must survive intact
+            // and no temp may remain. (No-ops the assertions when running
+            // as root — chmod 0500 does not bind root.)
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let result = write_private(&path, b"third");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if let Err(e) = &result {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "expected EACCES, got {e}");
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    b"second",
+                    "failed write must not touch the target"
+                );
+            }
+        }
+        no_temp_leftovers(&dir);
+    }
+}
