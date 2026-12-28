@@ -104,11 +104,13 @@ for tool in cargo; do
     has "$tool" || MISSING="$MISSING $tool"
 done
 if [ "$FAST" = 0 ]; then
-    # long builds need docker (linux guest images + qemu) or brew (darwin qemu)
-    case "$PLATFORM" in
-        linux) has docker || MISSING="$MISSING docker" ;;
-        darwin) has brew || MISSING="$MISSING brew" ;;
-    esac
+    # Guest images always need docker (build-guest.sh, on every platform —
+    # H-37: darwin used to pass preflight without it and then fail 60-120 min
+    # into the QEMU build). darwin QEMU builds additionally need brew.
+    has docker || MISSING="$MISSING docker"
+    if [ "$PLATFORM" = "darwin" ]; then
+        has brew || MISSING="$MISSING brew"
+    fi
 fi
 if [ -n "$MISSING" ]; then
     die "missing prerequisites:$MISSING (install then re-run)" 2
@@ -121,9 +123,18 @@ run_rust_build() {
 }
 
 needs_rust_build() {
-    # stale iff any .rs under engine-rs is newer than the release vb-bin
+    # stale iff any source under engine-rs is newer than the release vb-bin.
+    # H-37: `find -quit` is a BSD-only primary — GNU find errors out (the
+    # error was swallowed by 2>/dev/null), the pipeline saw no output and
+    # needs_rust_build() was always false, silently skipping rebuilds.
+    # `head -n 1` is portable. Sources = *.rs + the workspace manifests
+    # (H-37: Cargo.toml/Cargo.lock changes — e.g. a new dependency — used to
+    # be ignored; *.rs already covers every crate including vb-workerd).
+    # engine-rs/target is pruned: build outputs are never inputs.
     [ -x "$VB_RELEASE" ] || return 0
-    find "$ROOT/engine-rs" -name '*.rs' -newer "$VB_RELEASE" -print -quit 2>/dev/null | grep -q .
+    find "$ROOT/engine-rs" \( -path "$ROOT/engine-rs/target" -prune \) -o \
+        \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+        -newer "$VB_RELEASE" -print | head -n 1 | grep -q .
 }
 
 if [ "$FAST" = 0 ] && needs_rust_build; then
@@ -151,11 +162,19 @@ artifact_dir() {
 
 needs_artifacts() {
     # need QEMU binary + guest kernel/rootfs + the debug key (build-guest.sh
-    # generates it) — missing any => not ready
+    # generates it) — missing any => not ready.
+    # H-37: build-guest.sh suffixes images with -arm64 for arm64 targets
+    # (its default --arch is the HOST arch). The old un-suffixed checks never
+    # matched on Apple Silicon, so needs_artifacts() was always true and the
+    # script demanded (or ran) a full rebuild every single time.
     qemu=$(artifact_dir)
     [ -x "$qemu/qemu-system-x86_64" ] || [ -x "$qemu/qemu-system-aarch64" ] || return 0
-    [ -f "$STAGE_IMAGES/root.qcow2" ] || return 0
-    [ -f "$STAGE_IMAGES/vmlinuz.bin" ] || return 0
+    case "$(uname -m 2>/dev/null)" in
+        aarch64|arm64) img_suffix="-arm64" ;;
+        *) img_suffix="" ;;
+    esac
+    [ -f "$STAGE_IMAGES/root${img_suffix}.qcow2" ] || return 0
+    [ -f "$STAGE_IMAGES/vmlinuz${img_suffix}.bin" ] || return 0
     [ -f "$STAGE_IMAGES/vm-debug" ] || return 0
     return 1
 }
