@@ -353,3 +353,250 @@ fn active_connection_counter_never_underflows() {
     server.shutdown();
     drop(echo_thread);
 }
+
+/// C-02 regression: byte-exact FIFO through a live CONNECT tunnel under
+/// sustained pump saturation.
+///
+/// The old duplex parked full-queue writes in detached `spawn_local` tasks,
+/// and a later write's `try_send` could overtake a parked chunk once the
+/// pump freed a slot — reordering any burst larger than the 64-command
+/// queue. Each direction here pushes 4 MiB in 2048-byte index-tagged chunks
+/// (`copy_chunk` = 4 KiB ⇒ ~1000 commands per direction ≫ depth 64) into a
+/// deliberately throttled peer, so both pumps saturate for most of the
+/// transfer. The receiver must see the chunks in exact order (and the
+/// `STREAM_QUEUE`-deep stall must never wedge the tunnel).
+#[test]
+fn tunnel_stream_is_byte_exact_under_saturation() {
+    const CHUNK: usize = 2048;
+    const N: usize = 2048; // 4 MiB per direction
+    const TOTAL: usize = CHUNK * N;
+
+    let make_chunk = |i: usize| -> Vec<u8> {
+        let mut c = vec![0xA5u8; CHUNK];
+        c[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        c[16] = (i & 0xFF) as u8;
+        c
+    };
+    let chunks_in_order = |got: &[u8]| -> bool {
+        if got.len() != TOTAL {
+            return false;
+        }
+        for i in 0..N {
+            let c = &got[i * CHUNK..(i + 1) * CHUNK];
+            if c[..8] != (i as u64).to_be_bytes() || c[16] != (i & 0xFF) as u8 {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Origin: read the client's 4 MiB slowly (2 KiB per 2 ms ⇒ the upstream
+    // pump queue saturates), verify the order, then write its own 4 MiB back
+    // for the client to verify under the same throttle.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_port = listener.local_addr().unwrap().port();
+    let origin_bad = Arc::new(AtomicBool::new(false));
+    let bad = Arc::clone(&origin_bad);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let bad = Arc::clone(&bad);
+            thread::spawn(move || {
+                let mut got = Vec::with_capacity(TOTAL);
+                let mut tmp = [0u8; 2048];
+                while got.len() < TOTAL {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&tmp[..n]),
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                if !chunks_in_order(&got) {
+                    bad.store(true, Ordering::SeqCst);
+                    return;
+                }
+                for i in 0..N {
+                    if stream.write_all(&make_chunk(i)).is_err() {
+                        return;
+                    }
+                }
+                let _ = stream.flush();
+                // Keep the write side open until the client closes.
+                let mut sink = [0u8; 64];
+                while let Ok(n) = stream.read(&mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = base_cfg();
+    cfg.copy_chunk = 4096;
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let mut client = TcpStream::connect(server.local_addr()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    client
+        .write_all(
+            format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: {AUTH}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut head = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = client.read(&mut tmp).expect("200 head");
+        assert!(n > 0, "proxy closed before the 200 head");
+        head.extend_from_slice(&tmp[..n]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "tunnel rejected: {}", String::from_utf8_lossy(&head));
+
+    // Burst the client→origin direction: the relay pushes ~1000 duplex
+    // commands while the pump is blocked behind the throttled origin.
+    for i in 0..N {
+        client.write_all(&make_chunk(i)).unwrap();
+    }
+    client.flush().unwrap();
+
+    // Throttled read of the origin→client direction: the client pump
+    // saturates the same way while the origin streams.
+    let mut got = Vec::with_capacity(TOTAL);
+    let mut rbuf = [0u8; 4096];
+    while got.len() < TOTAL {
+        match client.read(&mut rbuf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&rbuf[..n]),
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(got.len() == TOTAL, "server→client stream ended early: {} of {TOTAL} bytes", got.len());
+    assert!(chunks_in_order(&got), "server→client bytes arrived reordered or garbled");
+
+    // Drain the rest of the client→origin direction (the origin finished
+    // reading during the reverse phase; nothing else is pending), then let
+    // the client close and confirm the origin saw the same stream.
+    drop(client);
+    assert!(
+        !origin_bad.load(Ordering::SeqCst),
+        "client→server bytes arrived reordered or garbled"
+    );
+    assert_eq!(wait_until_zero(&server), 0, "tunnel slot must be released");
+    server.shutdown();
+}
+
+/// C-03 regression: the source-side stall must never lose its wakeup.
+///
+/// Each round bursts 512 KiB (128 duplex commands, `copy_chunk` = 4 KiB)
+/// into a tunnel whose peer drains it at a steady 4 KiB/ms, then lets the
+/// pump run completely dry before the next round. The relay parks on
+/// `drained.notified()` while `pending >= STREAM_QUEUE`; if that wake is
+/// lost (a `notify_waiters` racing the park), the relay stalls forever with
+/// an idle pump and the next round's echo never comes back. `notify_one`
+/// stores a permit, so the parked arm always wakes. Eight rounds × one
+/// dry-out per round give the old race many chances to fire; a breach here
+/// means the relay wedged.
+#[test]
+fn burst_drain_cycles_never_lose_the_stall_wakeup() {
+    const ROUND_BYTES: usize = 512 * 1024;
+    const CHUNK: usize = 4096;
+    const CHUNKS_PER_ROUND: usize = ROUND_BYTES / CHUNK;
+    const ROUNDS: usize = 8;
+    const ROUND_TIMEOUT: Duration = Duration::from_secs(20);
+
+    // Origin: for each round, echo exactly ROUND_BYTES back while reading
+    // them at 4 KiB/ms (so the upstream pump queue saturates mid-round and
+    // runs fully dry at the round boundary).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            thread::spawn(move || {
+                let mut tmp = [0u8; CHUNK];
+                for _ in 0..ROUNDS {
+                    let mut remaining = ROUND_BYTES;
+                    while remaining > 0 {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if stream.write_all(&tmp[..n]).is_err() {
+                                    return;
+                                }
+                                remaining -= n;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = stream.flush();
+                }
+                // The client closes after the last round.
+                let mut sink = [0u8; 64];
+                while let Ok(n) = stream.read(&mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = base_cfg();
+    cfg.copy_chunk = CHUNK;
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let mut client = TcpStream::connect(server.local_addr()).unwrap();
+    client.set_read_timeout(Some(ROUND_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(ROUND_TIMEOUT)).unwrap();
+    client
+        .write_all(
+            format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: {AUTH}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut head = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = client.read(&mut tmp).expect("200 head");
+        assert!(n > 0, "proxy closed before the 200 head");
+        head.extend_from_slice(&tmp[..n]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "tunnel rejected: {}", String::from_utf8_lossy(&head));
+
+    let round_payload = |round: usize| -> Vec<u8> {
+        let mut p = Vec::with_capacity(ROUND_BYTES);
+        for c in 0..CHUNKS_PER_ROUND {
+            let mut chunk = vec![0x5Au8; CHUNK];
+            chunk[..8].copy_from_slice(&(round as u64).to_be_bytes());
+            chunk[8..12].copy_from_slice(&(c as u32).to_be_bytes());
+            p.extend_from_slice(&chunk);
+        }
+        p
+    };
+
+    for round in 0..ROUNDS {
+        let sent = round_payload(round);
+        client.write_all(&sent).unwrap();
+        client.flush().unwrap();
+
+        let mut got = Vec::with_capacity(ROUND_BYTES);
+        let mut rbuf = vec![0u8; CHUNK];
+        while got.len() < ROUND_BYTES {
+            match client.read(&mut rbuf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&rbuf[..n]),
+            }
+        }
+        assert_eq!(got, sent, "round {round}: echoed bytes differ from sent");
+
+        // Let the pipeline fully drain so the next round starts from an idle
+        // pump — the dry-out boundary is where a lost wakeup strands the
+        // relay (the per-read timeout above turns a wedge into this assert).
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    drop(client);
+    assert_eq!(wait_until_zero(&server), 0, "tunnel slot must be released");
+    server.shutdown();
+}

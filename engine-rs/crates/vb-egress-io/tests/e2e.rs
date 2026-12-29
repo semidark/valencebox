@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use vb_egress::secrets::ResolvedSecret;
 use vb_egress_io::{parse_upstream_proxy, EgressPolicy, EgressPolicyConfig, ProxyConfig, ProxyServer};
 
 const AUTH: &str = "Basic eDpzZWtyZXQ="; // "x:sekret"
@@ -72,6 +73,20 @@ fn client_to(addr: std::net::SocketAddr) -> TcpStream {
     s.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
     s.set_write_timeout(Some(READ_TIMEOUT)).unwrap();
     s
+}
+
+/// Mux-style injection seam: the accepted end is injected into the proxy as
+/// a transparent (tproxy) session; the connected end is the guest-side
+/// client.
+fn inject(server: &ProxyServer, target: &str) -> TcpStream {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(READ_TIMEOUT)).unwrap();
+    let injected = relay.accept().unwrap().0;
+    server.inject_transparent(injected, target).expect("inject");
+    drop(relay);
+    client
 }
 
 /// Fake origin/echo server: echoes every byte back until the peer closes.
@@ -328,6 +343,19 @@ fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
         thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Poll `server.active_connections()` until it reaches zero (bounded); returns
+/// the final count so callers can assert on the leak value.
+fn wait_until_zero_or_report(server: &ProxyServer) -> usize {
+    for _ in 0..200 {
+        let n = server.active_connections();
+        if n == 0 {
+            return 0;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    server.active_connections()
 }
 
 fn connect_line(target: &str, auth: bool) -> String {
@@ -649,7 +677,443 @@ fn dial_failure_returns_502() {
     server.shutdown();
 }
 
-// ---- H-01 / H-03 / H-04 ---- ------------------------------------------------
+/// C-01: every `tunnel_relay` exit path must report BOTH sides to the
+/// machine (`maybe_join` requires client_gone && upstream_gone), or every
+/// completed tunnel permanently leaks one admission slot and `max_connections`
+/// eventually bricks all egress with 503. With `max_connections = 1`, three
+/// sequential tunnels (interleaving client-closes-first and
+/// upstream-closes-first) must all succeed with the counter returning to
+/// zero between them.
+#[test]
+fn sequential_tunnels_release_the_admission_slot() {
+    // Close-first origins, one connection per tunnel:
+    // - client_close_origin: echoes `ok` after one byte, then stays open
+    //   until the proxy tears the tunnel down (client-closes-first path);
+    // - upstream_close_origin: closes its side immediately after accept
+    //   (upstream-closes-first path).
+    let spawn_close_origin = |upstream_closes_first: bool| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                thread::spawn(move || {
+                    if upstream_closes_first {
+                        // Upstream closes first (UpEvent::Closed path).
+                        // No read: the client never sends a handshake byte.
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    } else {
+                        let mut buf = [0u8; 256];
+                        let _ = stream.read(&mut buf); // one byte
+                        let _ = stream.write_all(b"ok");
+                        let mut tmp = [0u8; 64];
+                        while let Ok(n) = stream.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    };
+    let client_close_origin = spawn_close_origin(false);
+    let upstream_close_origin = spawn_close_origin(true);
+    let mut cfg = base_cfg();
+    cfg.max_connections = 1;
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let run_tunnel = |origin: u16, client_closes_first: bool| {
+        let mut client = client_to(server.local_addr());
+        write_all(&client, connect_line(&format!("127.0.0.1:{origin}"), true).as_bytes());
+        let head = read_head(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200"), "tunnel #{origin} rejected: {head}");
+        if !client_closes_first {
+            // Upstream closes first: the client must see EOF with no body.
+            // A short read timeout turns a genuinely missing close into an
+            // error (never a false EOF), so only Ok(0) counts.
+            client.set_read_timeout(Some(Duration::from_millis(2000))).unwrap();
+            let mut buf = [0u8; 64];
+            let mut eof = false;
+            for _ in 0..30 {
+                match client.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break, // connection reset also ends the tunnel
+                }
+            }
+            assert!(eof, "upstream-close tunnel must end with client EOF");
+            drop(client);
+        } else {
+            // Client closes first (the origin echoes `ok` after one byte).
+            write_all(&client, b"x");
+            assert_eq!(read_exact_n(&mut client, 2), b"ok");
+            drop(client);
+        }
+        // The slot must be released before the next tunnel is attempted.
+        assert_eq!(
+            wait_until_zero_or_report(&server),
+            0,
+            "admission slot leaked after tunnel #{origin} completed"
+        );
+    };
+
+    run_tunnel(client_close_origin, true);
+    run_tunnel(upstream_close_origin, false);
+    run_tunnel(client_close_origin, true);
+    server.shutdown();
+}
+
+// ---- C-04 ---- -------------------------------------------------------------
+
+/// C-04: a host containing `@ \ / ? # %` (or whitespace/control chars) must
+/// fail closed with 400 BEFORE any dial or secret rewrite. The TS-era URL
+/// parser stripped `@` userinfo and treated `\` as a path separator, so
+/// `foo@evil.com` / `evil.com\@allowed.com` reached policy as a literal
+/// string — and since DNS resolution ignores userinfo, such a target could
+/// bypass a `denyHosts: ["evil.com"]` rule.
+#[test]
+fn forbidden_host_chars_fail_closed_before_dial() {
+    let (_, accepts) = spawn_counting_echo();
+    let secret = ResolvedSecret {
+        env: "TOKEN".to_string(),
+        value: "sekret-value".to_string(),
+        placeholder: "PSBX-TOKEN".to_string(),
+        hosts: vec!["evil.com".to_string()],
+    };
+    let mut cfg = base_cfg();
+    cfg.secrets = vec![secret];
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let assert_400 = |request: &str| {
+        let mut client = client_to(server.local_addr());
+        write_all(&client, request.as_bytes());
+        let head = read_head(&mut client);
+        assert!(head.starts_with("HTTP/1.1 400"), "expected 400 for {request:?}, got: {head}");
+        drop(client);
+    };
+
+    // `@`-userinfo smuggling: policy host would be the literal string, the
+    // resolution host would be evil.com.
+    assert_400("GET http://foo@evil.com/ HTTP/1.1\r\nHost: foo@evil.com\r\n\r\n");
+    // Backslash-as-path-separator smuggling (WHATWG treats `\` as `/`).
+    assert_400("GET http://evil.com\\allowed.com/ HTTP/1.1\r\nHost: evil.com\\allowed.com\r\n\r\n");
+    // Percent-encoding, fragment, query in the authority.
+    assert_400("GET http://evil.com%2eallowed.com/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    // CONNECT targets get the same gate.
+    assert_400("CONNECT foo@evil.com:443 HTTP/1.1\r\nHost: foo@evil.com\r\n\r\n");
+    // Control char in the host.
+    assert_400("GET http://evil.com\tallowed.com/ HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    // None of the above may reach the origin (no dial → nothing for the
+    // secret rewriter to touch).
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "forbidden-host request reached the origin (dial should never happen)"
+    );
+    server.shutdown();
+}
+
+/// M-01: a `PlaceholderViolation` detected mid-stream on a MULTI-chunk
+/// Content-Length body must answer `403 Forbidden`, not be masked by the
+/// "client ended before body completed" 502 (the violation leaves
+/// `remaining > 0` — the pre-fix code checked the leftover-bytes path
+/// first).
+#[test]
+fn content_length_violation_in_multi_chunk_body_is_403_not_502() {
+    let (origin, _) = spawn_counting_echo();
+    let secret = ResolvedSecret {
+        env: "TOKEN".to_string(),
+        value: "sekret-value".to_string(),
+        placeholder: "PSBX-TOKEN".to_string(),
+        hosts: vec!["evil.example".to_string()], // NOT 127.0.0.1 → violation
+    };
+    let mut cfg = base_cfg();
+    cfg.secrets = vec![secret];
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let mut c = client_to(server.local_addr());
+    // Declared length exceeds the bytes we send before the response arrives:
+    // the violating read (containing the placeholder) never completes the
+    // body, so `remaining > 0` holds when the rewriter trips.
+    let declared = 9000usize;
+    let mut first = format!(
+        "POST http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nProxy-Authorization: {AUTH}\r\nContent-Length: {declared}\r\n\r\n"
+    )
+    .into_bytes();
+    first.extend_from_slice(&[b'A'; 4096]);
+    write_all(&c, &first);
+    thread::sleep(Duration::from_millis(50));
+    write_all(&c, &[b'A'; 4096]);
+    thread::sleep(Duration::from_millis(50));
+    // Third segment: placeholder appears with ~780 declared bytes still
+    // outstanding — the rewriter trips on this push with remaining > 0.
+    let mut third = b"AAAA".repeat(25);
+    third.extend_from_slice(b"PSBX-TOKEN");
+    write_all(&c, &third);
+    thread::sleep(Duration::from_millis(150));
+
+    // Read the full response (the 403 closes the connection): head + body
+    // in one buffer (`read_head` would discard over-read body bytes).
+    let mut resp = String::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        match c.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => resp.push_str(&String::from_utf8_lossy(&tmp[..n])),
+        }
+    }
+    assert!(resp.starts_with("HTTP/1.1 403"), "violation must be 403, got: {resp}");
+    assert!(
+        resp.contains("secret placeholder(s) not authorized"),
+        "403 body must name the violation, got: {resp}"
+    );
+    server.shutdown();
+}
+
+// ---- M-02 ---- ------------------------------------------------------------
+
+/// R2-M02: the transparent plain-HTTP head read carries ONE whole-head
+/// deadline. A client dripping one byte per read (every read inside the old
+/// per-read 15 s window) must still be closed at the whole-head bound; the
+/// session (and its admission slot) cannot be held open indefinitely by a
+/// trickling peer.
+#[test]
+fn transparent_trickling_client_closed_by_whole_head_deadline() {
+    let (origin, _) = spawn_counting_echo();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut c = inject(&server, &format!("tproxy:127.0.0.1:{origin}"));
+    // Read probes must not block for inject()'s 5 s default: 2 s keeps each
+    // probe tight while still well under the drip interval.
+    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    // Enough for the peek to dispatch plain HTTP ("GET " + "/" prefix),
+    // never a complete head.
+    write_all(&c, b"GET /x HTT");
+
+    let start = std::time::Instant::now();
+    let mut closed = false;
+    while start.elapsed() < Duration::from_secs(30) && !closed {
+        thread::sleep(Duration::from_secs(5));
+        // Keep the head "alive" (never completing it). A write error just
+        // means the server already closed on us.
+        if c.write_all(b"P").is_err() {
+            closed = true;
+            break;
+        }
+        // A closed socket answers the next read immediately (a local read
+        // timeout only means the server is STILL waiting for head bytes).
+        let mut tmp = [0u8; 16];
+        match c.read(&mut tmp) {
+            Ok(0) => closed = true,
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => closed = true,
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(closed, "trickling head never released the session");
+    assert!(
+        elapsed >= Duration::from_secs(12),
+        "closed too early ({elapsed:?}) — before the whole-head deadline"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "closed too late ({elapsed:?}) — whole-head deadline missed"
+    );
+    server.shutdown();
+}
+
+// ---- M-03 ---- ------------------------------------------------------------
+
+/// R2-M03: unsupported request framing must be refused BEFORE any dial —
+/// a non-chunked `Transfer-Encoding` is 501, and `Transfer-Encoding:
+/// chunked` + `Content-Length` is a 400 conflict (RFC 7230 §3.3.3). The
+/// origin must never see an accept.
+#[test]
+fn unsupported_transfer_encoding_and_cl_conflict_rejected_before_dial() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+
+    // Non-chunked Transfer-Encoding → 501 (explicit path).
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!(
+            "POST http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: gzip\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            port = origin.port
+        )
+        .as_bytes(),
+    );
+    let head = read_head(&mut c);
+    assert!(head.starts_with("HTTP/1.1 501"), "non-chunked TE must 501, got: {head}");
+    drop(c);
+
+    // Transfer-Encoding: chunked + Content-Length → 400 (explicit path).
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!(
+            "POST http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            port = origin.port
+        )
+        .as_bytes(),
+    );
+    let head = read_head(&mut c);
+    assert!(head.starts_with("HTTP/1.1 400"), "TE+CL must 400, got: {head}");
+    drop(c);
+
+    // Same conflict on the transparent (tproxy) path.
+    let mut t = inject(&server, &format!("tproxy:127.0.0.1:{}", origin.port));
+    t.write_all(b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n")
+        .unwrap();
+    let head = read_head(&mut t);
+    assert!(head.starts_with("HTTP/1.1 400"), "transparent TE+CL must 400, got: {head}");
+    drop(t);
+
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        origin.accepts.load(Ordering::SeqCst),
+        0,
+        "rejected framing reached the origin"
+    );
+    server.shutdown();
+}
+
+/// R2-M03: a request WITHOUT `Host:` gets one synthesized from the target
+/// authority — with the non-default port kept (the default-port omission
+/// is unit-tested in `forward::m03_tests`).
+#[test]
+fn synthesized_host_carries_the_authority_port() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!(
+            "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            port = origin.port
+        )
+        .as_bytes(),
+    );
+    let _ = read_to_eof(&mut c);
+    let reqs = origin.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "origin saw exactly one request");
+    let head = reqs[0].0.to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("host: 127.0.0.1:{}", origin.port)),
+        "synthesized Host must carry the non-default port, got: {head}"
+    );
+    server.shutdown();
+}
+
+// ---- H-01 ---- -------------------------------------------------------------
+
+/// R2-H01: duplicate `Host:` headers are malformed (RFC 7230 §5.4) and must
+/// be 400 before any routing; and the explicit H-04 host-mismatch gate must
+/// run AFTER Proxy-Authorization so unauthenticated clients cannot probe
+/// host policy (they get 407, not 403).
+#[test]
+fn duplicate_host_headers_rejected_and_host_policy_not_probed() {
+    let (origin, accepts) = spawn_counting_echo();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let auth = |h: String| format!("{h}\r\nProxy-Authorization: {AUTH}\r\n\r\n");
+
+    // Duplicate Host: → 400 across every explicit shape.
+    // Absolute-form target.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        auth(format!(
+            "GET http://127.0.0.1:{origin}/x HTTP/1.1\r\nHost: a.example\r\nHost: b.example"
+        ))
+        .as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "absolute-form dup Host: got: {head}");
+    drop(client);
+
+    // Origin-form target.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        auth("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example".to_string()).as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "origin-form dup Host: got: {head}");
+    drop(client);
+
+    // CONNECT target.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!("CONNECT 127.0.0.1:{origin} HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nProxy-Authorization: {AUTH}\r\n\r\n").as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "CONNECT dup Host: got: {head}");
+    drop(client);
+
+    // Transparent (tproxy) plain-HTTP path.
+    let mut client = inject(&server, &format!("tproxy:127.0.0.1:{origin}"));
+    client
+        .write_all("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n".to_string().as_bytes())
+        .unwrap();
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "transparent dup Host: got: {head}");
+    drop(client);
+
+    // None of the duplicate-host requests may dial.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "duplicate-Host request reached the origin"
+    );
+
+    // H-04 ordering: no credentials → 407 (never 403, so host policy cannot
+    // be probed unauthenticated)…
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!("GET http://127.0.0.1:{origin}/x HTTP/1.1\r\nHost: blocked.example\r\n\r\n").as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(
+        head.starts_with("HTTP/1.1 407"),
+        "unauthenticated host probe must get 407, got: {head}"
+    );
+    drop(client);
+
+    // …and with valid credentials the mismatched Host: is refused 403.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!("GET http://127.0.0.1:{origin}/x HTTP/1.1\r\nHost: blocked.example\r\nProxy-Authorization: {AUTH}\r\n\r\n").as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 403"), "authenticated mismatched Host: got: {head}");
+    drop(client);
+
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "host-mismatch request reached the origin"
+    );
+    server.shutdown();
+}
+
+// ---- H-03 ---- -------------------------------------------------------------
 
 /// Read until EOF (the proxy writes `Connection: close` responses and ends).
 fn read_to_eof(s: &mut TcpStream) -> String {
@@ -758,10 +1222,23 @@ fn explicit_silent_client_releases_slot_after_head_timeout() {
 fn explicit_spoofed_host_header_blocked_by_policy() {
     let origin = spawn_origin("ok");
     let server = ProxyServer::start(base_cfg()).unwrap();
+    // H-01: the host-policy gate runs after Proxy-Authorization — without
+    // credentials the probe answer is 407, never 403.
+    let mut noauth = client_to(server.local_addr());
+    write_all(
+        &noauth,
+        format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n").as_bytes(),
+    );
+    let got = read_to_eof(&mut noauth);
+    assert!(got.starts_with("HTTP/1.1 407"), "unauthenticated probe must be 407, got: {got}");
+    // Authenticated: the mismatched Host is refused 403 before any dial.
     let mut c = client_to(server.local_addr());
     write_all(
         &c,
-        format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n").as_bytes(),
+        format!(
+            "GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\nProxy-Authorization: {AUTH}\r\n\r\n"
+        )
+        .as_bytes(),
     );
     let got = read_to_eof(&mut c);
     assert!(got.starts_with("HTTP/1.1 403 Forbidden"), "got: {got}");
@@ -1077,8 +1554,8 @@ fn chained_forward_appends_upstream_auth_and_synthesizes_target_host() {
         "the guest's own proxy-authorization must be stripped, got: {head}"
     );
     assert!(
-        head.to_ascii_lowercase().contains("host: chained.example:80"),
-        "synthesized Host must be the TARGET authority, got: {head}"
+        head.to_ascii_lowercase().contains("host: chained.example"),
+        "synthesized Host must be the TARGET authority (M-03: default :80 omitted), got: {head}"
     );
     server.shutdown();
 }

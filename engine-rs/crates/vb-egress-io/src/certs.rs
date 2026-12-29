@@ -82,6 +82,10 @@ const DAY_SECS: i64 = 86_400;
 #[derive(Clone)]
 pub(crate) struct MitmCa {
     key_pair: Arc<KeyPair>,
+    /// The CA certificate DER (H-04): the AKI/SKI issuer check on cached
+    /// leaves must compare against the CURRENT CA certificate, not just the
+    /// key — a rotated CA mints a new key with the SAME fixed DN.
+    cert_der: Vec<u8>,
 }
 
 /// Issued leaf material for one normalized host (DER forms ready for
@@ -160,7 +164,7 @@ fn try_load_ca(cert_path: &Path, key_path: &Path) -> io::Result<Option<MitmCa>> 
     if !cert_matches_key(&cert_der, &key_pair) {
         return Ok(None);
     }
-    Ok(Some(MitmCa { key_pair: Arc::new(key_pair) }))
+    Ok(Some(MitmCa { key_pair: Arc::new(key_pair), cert_der }))
 }
 
 /// First certificate in a PEM file as DER; `InvalidData` when none.
@@ -194,9 +198,12 @@ fn cert_matches_key(cert_der: &[u8], key_pair: &KeyPair) -> bool {
 /// H-06: in-flight dedup — concurrent callers for the same host share one
 /// generation and one on-disk write (the per-host process lock below); the
 /// losers reload the winner's files, so every caller receives identical
-/// material. H-07: the leaf's validity window is `[now − 1d, now + 365d]`
-/// and a cached entry outside the current window (expired, future-dated,
-/// or a pre-fix 1975→4096 leaf) regenerates instead of being reused.
+/// material. H-04: the same serialisation is enforced across processes
+/// with a flock on the shared `certs/` dir (one cache dir is shared by
+/// every VM worker). H-07: the leaf's validity window is `[now − 1d,
+/// now + 365d]` and a cached entry outside the current window (expired,
+/// future-dated, or a pre-fix 1975→4096 leaf), signed by a rotated CA, or
+/// corrupt regenerates instead of being reused.
 pub(crate) fn generate_leaf(host: &str, ca: &MitmCa, cache_dir: &Path) -> io::Result<LeafMaterial> {
     std::fs::create_dir_all(cache_dir)?;
     chmod(cache_dir, 0o700)?;
@@ -210,10 +217,18 @@ pub(crate) fn generate_leaf(host: &str, ca: &MitmCa, cache_dir: &Path) -> io::Re
     // second generation + write.
     let lock_key = format!("leaf:{hash}");
     run_generated(lock_key, || {
+        // H-04: cross-process serialisation — the certs/ dir is shared
+        // across every VM worker on the host, and two processes would
+        // otherwise interleave generate+rename and hand back mismatched
+        // pairs (the CA path's H-06 fix, applied to leaves). The flock is
+        // taken INSIDE the per-host process lock: two fds for the same
+        // file conflict under flock(2), so a second thread in this process
+        // would otherwise deadlock on itself.
+        let _flock = dir_flock(cache_dir, "leaf")?;
         if cert_path.is_file() && key_path.is_file() {
-            // `try_load_leaf` returns `Ok(None)` for an out-of-window or
-            // inconsistent cache entry — regenerate it below.
-            if let Some(material) = try_load_leaf(&cert_path, &key_path)? {
+            // `try_load_leaf` returns `Ok(None)` for an out-of-window,
+            // wrong-CA, or unreadable cache entry — regenerate it below.
+            if let Some(material) = try_load_leaf(&cert_path, &key_path, ca)? {
                 return Ok(material);
             }
         }
@@ -223,40 +238,64 @@ pub(crate) fn generate_leaf(host: &str, ca: &MitmCa, cache_dir: &Path) -> io::Re
         // Reload: the returned material is the persisted pair (the single
         // source of truth; on-disk wins over in-memory), and the window +
         // pair checks run once more as the final guard.
-        try_load_leaf(&cert_path, &key_path)?.ok_or_else(|| {
+        try_load_leaf(&cert_path, &key_path, ca)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "freshly written leaf failed the cache check")
         })
     })
 }
 
-/// Load a cached leaf entry ONLY when it is reusable (H-06/H-07): it must
-/// parse, the certificate's validity window must be inside the current
-/// `[now − 1d, now + 365d]` cache window, and the key must match the cert.
-/// `Ok(None)` = entry present but stale or inconsistent — the caller
-/// regenerates.
-fn try_load_leaf(cert_path: &Path, key_path: &Path) -> io::Result<Option<LeafMaterial>> {
-    let cert_pem = std::fs::read_to_string(cert_path)?;
-    let key_pem = std::fs::read_to_string(key_path)?;
+/// Load a cached leaf entry ONLY when it is reusable (H-06/H-07/H-04): it
+/// must parse, the certificate's validity window must be inside the current
+/// `[now − 1d, now + 365d]` cache window, the key must match the cert, and
+/// the leaf must be signed by the CURRENT CA. `Ok(None)` = entry present
+/// but stale, inconsistent, or **corrupt** — the caller regenerates. A
+/// broken cache file is a rebuildable leaf, never a hard error (H-04: a
+/// corrupt entry must not brick MITM with a permanent 502).
+fn try_load_leaf(
+    cert_path: &Path,
+    key_path: &Path,
+    ca: &MitmCa,
+) -> io::Result<Option<LeafMaterial>> {
+    let (cert_pem, key_pem) = match (std::fs::read_to_string(cert_path), std::fs::read_to_string(key_path))
+    {
+        (Ok(c), Ok(k)) => (c, k),
+        // Unreadable (truncated by a crash, removed by another process,
+        // permission race): regenerate under the flock.
+        _ => return Ok(None),
+    };
     let mut cursor = BufReader::new(cert_pem.as_bytes());
-    let cert_der = rustls_pemfile::certs(&mut cursor)
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "leaf PEM contains no certificate"))??;
-    let key_pair = KeyPair::from_pem(&key_pem).map_err(io_error)?;
-    if !leaf_in_cache_window(&cert_der) || !cert_matches_key(&cert_der, &key_pair) {
+    let cert_der = match rustls_pemfile::certs(&mut cursor).next() {
+        Some(Ok(der)) => der.as_ref().to_vec(),
+        _ => return Ok(None),
+    };
+    let key_pair = match KeyPair::from_pem(&key_pem) {
+        Ok(k) => k,
+        Err(_) => return Ok(None),
+    };
+    if !leaf_reusable(&cert_der, ca) || !cert_matches_key(&cert_der, &key_pair) {
         return Ok(None);
     }
     Ok(Some(LeafMaterial {
-        cert_der: cert_der.as_ref().to_vec(),
+        cert_der,
         key_der: key_pair.serialize_der(),
     }))
 }
 
+/// Is the cached leaf reusable as-is? (H-04, used by the on-disk loader
+/// and the in-memory `RealMitmLeafProvider` alike): inside the issued-leaf
+/// window AND signed by the current CA.
+pub(crate) fn leaf_reusable(cert_der: &[u8], ca: &MitmCa) -> bool {
+    leaf_in_cache_window(cert_der) && leaf_matches_ca(cert_der, ca)
+}
+
 /// Is the certificate currently inside the issued-leaf window
-/// `[now − 1d, now + 365d]`? Reuse requires BOTH bounds inside the current
-/// window, with one day of slack for the UTC-midnight day-granular bounds
-/// (a leaf minted today has `not_before` at yesterday's midnight, up to
-/// ~2 days before `now`). An expired leaf, a future-dated leaf, or a
-/// pre-fix unlimited leaf (1975→4096) all regenerate (H-07).
+/// `[now − 1d, now + 365d]`? Reuse requires the current time inside the
+/// leaf's own validity bounds AND a total span at most the issued window
+/// (H-04: the pre-fix pair of one-sided checks expired valid leaves after
+/// 24–48 h — a 365-day leaf minted 3 days ago has `now − nb ≈ 4 d`, which
+/// tripped the `now − nb ≤ 2 d` side check and regenerated every two days,
+/// churning keys + on-disk writes forever). An expired leaf, a future-dated
+/// leaf, or a pre-fix unlimited leaf (1975→4096) all regenerate (H-07).
 fn leaf_in_cache_window(cert_der: &[u8]) -> bool {
     let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
         return false;
@@ -267,8 +306,40 @@ fn leaf_in_cache_window(cert_der: &[u8]) -> bool {
     let na = validity.not_after.timestamp();
     nb <= now
         && now <= na
-        && now - nb <= (LEAF_NOT_BEFORE_SKEW_DAYS + 1) * DAY_SECS
-        && na - now <= (LEAF_VALIDITY_DAYS + 1) * DAY_SECS
+        && na.saturating_sub(nb) <= (LEAF_VALIDITY_DAYS + LEAF_NOT_BEFORE_SKEW_DAYS + 1) * DAY_SECS
+}
+
+/// Is `leaf_der` signed by the CURRENT CA? (H-04): the leaf's issuer DN
+/// must equal the CA's subject DN, and the leaf's AuthorityKeyIdentifier
+/// must equal the CA's SubjectKeyIdentifier. Both derive from the CA key
+/// (rcgen's SHA-256 key-id method writes the CA SKI and mirrors it into
+/// every leaf's AKI), so a rotated CA — same fixed DN, NEW key — fails the
+/// AKI arm and the stale leaf regenerates (CA-rotation self-heal). Fails
+/// closed (false) when either certificate does not parse or the key-ids
+/// are absent.
+fn leaf_matches_ca(leaf_der: &[u8], ca: &MitmCa) -> bool {
+    use x509_parser::extensions::ParsedExtension;
+    let Ok((_, leaf)) = x509_parser::parse_x509_certificate(leaf_der) else {
+        return false;
+    };
+    let Ok((_, ca_cert)) = x509_parser::parse_x509_certificate(&ca.cert_der) else {
+        return false;
+    };
+    if leaf.issuer().as_raw() != ca_cert.subject().as_raw() {
+        return false;
+    }
+    let aki = leaf.extensions().iter().find_map(|e| match e.parsed_extension() {
+        ParsedExtension::AuthorityKeyIdentifier(a) => a.key_identifier.as_ref().map(|k| k.0.to_vec()),
+        _ => None,
+    });
+    let ski = ca_cert.extensions().iter().find_map(|e| match e.parsed_extension() {
+        ParsedExtension::SubjectKeyIdentifier(k) => Some(k.0.to_vec()),
+        _ => None,
+    });
+    match (aki, ski) {
+        (Some(a), Some(s)) => a == s,
+        _ => false,
+    }
 }
 
 /// Generate (not yet persisted) a leaf for `normalized` signed by `ca`
@@ -293,6 +364,10 @@ fn issue_leaf(
         KeyUsagePurpose::KeyEncipherment,
     ];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // H-04: the leaf must carry its AuthorityKeyIdentifier (rcgen's default
+    // is `false`) — the AKI ↔ CA-SKI comparison is what makes a rotated CA
+    // invalidate stale leaves. Pre-H-04 cache entries regenerate once.
+    params.use_authority_key_identifier_extension = true;
     params.subject_alt_names = if let Some(ip) = ip_literal(normalized) {
         vec![SanType::IpAddress(ip)]
     } else {
@@ -398,13 +473,16 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         .to_string_lossy()
         .into_owned();
     let (tmp, mut file) = create_temp(dir, &name, mode)?;
-    let outcome = (|| {
+    let write_result = (|| {
         use std::io::Write as _;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        rename_over(&tmp, path)
+        file.sync_all()
     })();
+    // H-04: close the temp handle BEFORE the rename — on Windows an open
+    // handle on the source path makes MoveFileExW fail with
+    // ERROR_SHARING_VIOLATION.
     drop(file);
+    let outcome = write_result.and_then(|_| rename_over(&tmp, path));
     if outcome.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -553,6 +631,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -627,6 +706,8 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        // H-04: AKI must be present for the leaf↔CA affinity check.
+        params.use_authority_key_identifier_extension = true;
         params.subject_alt_names = vec![SanType::DnsName(
             rcgen::string::Ia5String::try_from(normalize_host(host)).expect("dns san"),
         )];
@@ -750,6 +831,165 @@ mod tests {
             v.not_after.timestamp() - now <= MAX_NA_SLACK,
             "pre-fix 4096 leaf NOT regenerated"
         );
+    }
+
+    // ---------------------------------------------------------------- H-04
+
+    /// H-04: the leaf window check must judge the TOTAL span
+    /// `na − nb ≤ 367 d`, not one-sided slack. The pre-fix checks expired a
+    /// perfectly valid 365-day leaf after 24–48 h (a leaf minted 3 days
+    /// ago has `now − nb ≈ 4 d` > the 2-day not-before slack and was
+    /// regenerated every two days, churning keys + disk writes forever).
+    /// This cached entry is mid-life and reusable: it must be served back
+    /// byte-identically.
+    #[test]
+    fn mid_life_full_span_leaf_is_reused_not_reissued() {
+        let dir = scratch("leaf-midlife");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        // Plant a leaf minted ~3 days ago: nb = today − 4 d (grid), na =
+        // today + 362 d — the issued window shape, but now − nb ≈ 4 d
+        // trips the pre-fix one-sided not-before check.
+        let (cert_pem, key_pem) = sign_leaf_with(
+            &ca,
+            "api.example.com",
+            civil_y_m_d(now_days() - 4),
+            civil_y_m_d(now_days() + 362),
+        );
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        std::fs::create_dir_all(&cache).unwrap();
+        let planted_der = first_cert_der(&cert_pem);
+        std::fs::write(&cp, cert_pem).unwrap();
+        std::fs::write(&kp, key_pem).unwrap();
+
+        let second = generate_leaf("api.example.com", &ca, &cache).expect("reused leaf");
+        assert_eq!(
+            second.cert_der, planted_der,
+            "mid-life full-span leaf must be REUSED, not reissued (24–48 h expiry bug)"
+        );
+    }
+
+    /// H-04: a leaf with a legal-looking one-sided window but an OVER-WIDE
+    /// total span (nb = now − 200 d, na = now + 200 d — 400 days) must
+    /// regenerate: it is not an issued leaf of this store's shape.
+    #[test]
+    fn over_wide_total_span_leaf_is_not_reused() {
+        let dir = scratch("leaf-widespan");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        let (cert_pem, key_pem) = sign_leaf_with(
+            &ca,
+            "api.example.com",
+            civil_y_m_d(now_days() - 200),
+            civil_y_m_d(now_days() + 200),
+        );
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        std::fs::create_dir_all(&cache).unwrap();
+        let planted = first_cert_der(&cert_pem);
+        std::fs::write(&cp, cert_pem).unwrap();
+        std::fs::write(&kp, key_pem).unwrap();
+
+        let material = generate_leaf("api.example.com", &ca, &cache).expect("regenerated leaf");
+        assert_ne!(
+            material.cert_der, planted,
+            "over-wide leaf must regenerate"
+        );
+        let (_, cert) = x509_parser::parse_x509_certificate(&material.cert_der).unwrap();
+        let v = cert.validity();
+        let now = now_ts();
+        assert!(
+            v.not_after.timestamp() - now <= MAX_NA_SLACK,
+            "regenerated leaf must carry the issued window"
+        );
+    }
+
+    /// H-04: CA rotation — a cached leaf signed by the OLD CA (same fixed
+    /// DN, different key) must regenerate. The AKI/SKI comparison is the
+    /// only signal that survives the unchanged DN.
+    #[test]
+    fn rotated_ca_invalidates_cached_leaf() {
+        let dir = scratch("leaf-rotation");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        generate_leaf("api.example.com", &ca, &cache).expect("leaf");
+        // A second CA with the SAME DN (the fixed "ValenceBox MITM CA"
+        // subject) but a fresh key — exactly what a rotation writes into a
+        // new state dir while the old cache dir is still around.
+        let rotated = ensure_ca(&scratch("leaf-rotation-ca2")).expect("rotated ca");
+        let ((nb_y, nb_mo, nb_d), (na_y, na_mo, na_d)) = leaf_validity();
+        let (rot_cert, rot_key) =
+            sign_leaf_with(&rotated, "api.example.com", (nb_y, nb_mo, nb_d), (na_y, na_mo, na_d));
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        let planted = first_cert_der(&rot_cert);
+        std::fs::write(&cp, rot_cert).unwrap();
+        std::fs::write(&kp, rot_key).unwrap();
+
+        let material = generate_leaf("api.example.com", &ca, &cache).expect("regenerated leaf");
+        assert_ne!(
+            material.cert_der, planted,
+            "stale-CA leaf must NOT be reused after rotation"
+        );
+        // The regenerated material must be signed by the CURRENT CA.
+        assert!(leaf_matches_ca(&material.cert_der, &ca), "regenerated leaf must match the current CA");
+    }
+
+    /// H-04: a corrupt cached leaf file (truncated garbage in a cache dir
+    /// shared across VM workers) must regenerate, not hard-error — a
+    /// broken cache entry is a rebuildable leaf, never a permanent 502.
+    #[test]
+    fn corrupt_cached_leaf_regenerates_instead_of_hard_error() {
+        let dir = scratch("leaf-corrupt");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        let (cp, kp) = cache_files(&cache, "api.example.com");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&cp, b"not a pem at all\x00\x01\x02").unwrap();
+        std::fs::write(&kp, b"also not a key").unwrap();
+
+        let material = generate_leaf("api.example.com", &ca, &cache).expect("regenerated leaf");
+        let (_, cert) = x509_parser::parse_x509_certificate(&material.cert_der).expect("parse leaf");
+        assert!(cert.validity().not_after.timestamp() >= now_ts(), "regenerated leaf must be fresh");
+        // And a half-torn pair: valid key, garbage cert.
+        let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+        std::fs::write(&kp, other.serialize_pem()).unwrap();
+        std::fs::write(&cp, b"\x30\x03\x02\x01\x00").unwrap();
+        let material = generate_leaf("api.example.com", &ca, &cache).expect("regenerated leaf again");
+        assert!(leaf_matches_ca(&material.cert_der, &ca), "second regeneration must match the CA");
+    }
+
+    /// H-04: `generate_leaf` takes the cross-process `certs/` flock — a
+    /// second process (a thread here; flock(2) treats independent fds as
+    /// independent holders, same as another process) must block until the
+    /// holder releases.
+    #[test]
+    fn generate_leaf_takes_the_cache_flock() {
+        let dir = scratch("leaf-flock");
+        let ca = ensure_ca(&dir).expect("ca");
+        let cache = dir.join("certs");
+        std::fs::create_dir_all(&cache).unwrap();
+        let held = dir_flock(&cache, "leaf").expect("hold the leaf flock");
+        let (ca2, cache2) = (ca.clone(), cache.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let d2 = Arc::clone(&done);
+        let t = thread::spawn(move || {
+            generate_leaf("blocked.example.com", &ca2, &cache2).expect("leaf");
+            d2.store(true, Ordering::SeqCst);
+        });
+        thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "generate_leaf must block on the cross-process flock while it is held"
+        );
+        drop(held);
+        t.join().expect("generation thread");
+        assert!(done.load(Ordering::SeqCst), "generate_leaf completes once the flock is free");
+    }
+
+    /// Days-since-epoch → (y, m, d) via the module's civil calendar (same
+    /// conversion the production windows use), for test leaf windows.
+    fn civil_y_m_d(days: i64) -> (i32, u8, u8) {
+        let (y, m, d) = civil_from_days(days);
+        (y as i32, m as u8, d as u8)
     }
 
     // ---------------------------------------------------------------- H-06

@@ -58,6 +58,7 @@ use vb_egress::secrets::{sanitize_response_headers, PlaceholderViolation, Stream
 use vb_proxy::{CloseCause, ForwardSpec, LeafStatus, MitmLeafProvider, MitmRoute, SessionId};
 
 use crate::certs::generate_leaf;
+use crate::certs::leaf_reusable;
 use crate::certs::LeafMaterial;
 use crate::certs::MitmCa;
 use crate::dial::dial_target;
@@ -69,6 +70,10 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on reading a decrypted request head / upstream response head
 /// (fail-closed; slow peers never hold a session past this).
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// M-02: bound on ONE guest request-body read (the body may legitimately
+/// trickle for minutes, so per-read, not whole-body — a STALLED guest
+/// still releases the session, and a stopping server aborts the wait).
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Leaf generation outcome (delivered through the one-shot slot).
 pub(crate) type LeafResult = Result<LeafMaterial, String>;
@@ -82,6 +87,61 @@ pub(crate) struct PendingLeaf {
 
 pub(crate) type LeafSlot = Arc<StdMutex<Option<PendingLeaf>>>;
 
+/// One in-flight leaf generation for a host (H-04 in-memory coalescing):
+/// the first miss spawns the generating thread; concurrent misses park on
+/// this cell and clone the winner's result instead of spawning one thread
+/// per connection. The cell is dropped once every waiter is done.
+struct InFlightLeaf {
+    result: StdMutex<Option<LeafResult>>,
+    done: std::sync::Condvar,
+}
+
+impl InFlightLeaf {
+    fn new() -> InFlightLeaf {
+        InFlightLeaf {
+            result: StdMutex::new(None),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    /// The winner publishes its outcome once (later waiters simply clone).
+    fn publish(&self, result: &LeafResult) {
+        let mut slot = self.result.lock().expect("inflight result");
+        if slot.is_none() {
+            *slot = Some(result.clone());
+        }
+        self.done.notify_all();
+    }
+
+    /// Follower wait: blocks until the winner publishes, or a generous
+    /// timeout if the winner thread died mid-generation (then the caller
+    /// falls back to its own generation — the per-host on-disk lock
+    /// deduplicates).
+    fn await_result(&self) -> LeafResult {
+        let mut slot = self.result.lock().expect("inflight result");
+        let (guard, _to) = self
+            .done
+            .wait_timeout_while(slot, std::time::Duration::from_secs(15), |slot| slot.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        slot = guard;
+        match &*slot {
+            Some(r) => r.clone(),
+            None => Err("leaf generation did not complete in time".to_string()),
+        }
+    }
+}
+
+/// H-04 cache entry: material plus FIFO insertion order for the cap.
+struct CachedLeaf {
+    material: Arc<LeafMaterial>,
+    seq: u64,
+}
+
+/// H-04: in-memory leaf cache cap (a busy host fan-out of distinct SNI
+/// hosts must not grow the map without bound; 512 entries is far beyond
+/// any realistic distinct-host working set per worker).
+const LEAF_CACHE_CAP: usize = 512;
+
 /// The injected leaf actor: answers `Pending` and generates the host leaf on
 /// a `std::thread` (key generation is blocking crypto; keeping
 /// it off the proxy thread keeps accept/relay latency flat). The CA and the
@@ -89,15 +149,23 @@ pub(crate) type LeafSlot = Arc<StdMutex<Option<PendingLeaf>>>;
 /// back over the oneshot. An in-memory cache keyed by normalized host
 /// (M-02) means repeated connections to the same host reuse the material
 /// without spawning one OS thread per connection — only a genuine first
-/// generation for a host (or a restart) hits the thread + disk.
+/// generation for a host (or a restart) hits the thread + disk. H-04: every
+/// in-memory hit is re-validated against the issued window AND the current
+/// CA (expired or rotated-CA entries regenerate), the cache is capped
+/// (FIFO), and concurrent misses for one host are coalesced in memory.
 pub(crate) struct RealMitmLeafProvider {
     slot: LeafSlot,
     cache_dir: PathBuf,
     ca: MitmCa,
-    /// In-memory leaf material cache (normalized host → material). The
+    /// In-memory leaf material cache (normalized host → entry). The
     /// on-disk `certs/` cache remains the deduplicating authority across
-    /// restarts; this entry avoids re-reading/regenerating per connection.
-    cache: Arc<StdMutex<HashMap<String, Arc<LeafMaterial>>>>,
+    /// restarts; this map avoids re-reading/regenerating per connection.
+    cache: Arc<StdMutex<HashMap<String, CachedLeaf>>>,
+    /// FIFO sequence counter for the cache cap eviction.
+    seq: Arc<std::sync::atomic::AtomicU64>,
+    /// H-04: hosts currently being generated (coalescing, see
+    /// [`InFlightLeaf`]).
+    inflight: Arc<StdMutex<HashMap<String, Arc<InFlightLeaf>>>>,
 }
 
 impl RealMitmLeafProvider {
@@ -107,6 +175,8 @@ impl RealMitmLeafProvider {
             cache_dir,
             ca,
             cache: Arc::new(StdMutex::new(HashMap::new())),
+            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            inflight: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 }
@@ -121,26 +191,77 @@ impl MitmLeafProvider for RealMitmLeafProvider {
         // M-02: in-memory cache hit — deliver synchronously through the
         // one-shot (the machine still sees `Pending` and the session driver
         // receives the material on its leaf channel; no thread, no disk).
-        if let Some(material) = self.cache.lock().expect("leaf cache").get(&normalized) {
-            let _ = pending.outcome_tx.send(Ok((**material).clone()));
-            return LeafStatus::Pending;
+        // H-04: the hit is only valid while the material is still inside
+        // the issued window AND signed by the current CA; a stale entry is
+        // dropped and regenerated.
+        {
+            let mut cache = self.cache.lock().expect("leaf cache");
+            if let Some(entry) = cache.get(&normalized) {
+                if leaf_reusable(&entry.material.cert_der, &self.ca) {
+                    let _ = pending.outcome_tx.send(Ok((*entry.material).clone()));
+                    return LeafStatus::Pending;
+                }
+                cache.remove(&normalized);
+            }
         }
+        // H-04: coalesce concurrent misses — the first caller for a host
+        // becomes the generating thread; followers park on its result cell.
+        let cell = {
+            let mut inflight = self.inflight.lock().expect("inflight");
+            match inflight.get(&normalized) {
+                Some(c) => (false, Arc::clone(c)),
+                None => {
+                    let c = Arc::new(InFlightLeaf::new());
+                    inflight.insert(normalized.clone(), Arc::clone(&c));
+                    (true, c)
+                }
+            }
+        };
+        let (start_generation, cell) = cell;
         let cache_dir = self.cache_dir.clone();
         let ca = self.ca.clone();
         let cache = Arc::clone(&self.cache);
-        std::thread::spawn(move || {
-            let result = generate_leaf(&host, &ca, &cache_dir)
-                .map_err(|e| format!("leaf generation failed: {e}"));
-            // Populate the in-memory cache on success (last writer wins for
-            // the first-time race; the on-disk file cache is the authority).
-            if let Ok(material) = &result {
-                cache
-                    .lock()
-                    .expect("leaf cache")
-                    .insert(normalized, Arc::new(material.clone()));
-            }
-            let _ = pending.outcome_tx.send(result);
-        });
+        let seq = Arc::clone(&self.seq);
+        let inflight = Arc::clone(&self.inflight);
+        if start_generation {
+            std::thread::spawn(move || {
+                let result = generate_leaf(&host, &ca, &cache_dir)
+                    .map_err(|e| format!("leaf generation failed: {e}"));
+                // Publish first (followers wake with the outcome), then
+                // fill the caches (a follower's own next lookup hits), and
+                // finally deregister — a miss arriving between insert and
+                // deregister still finds the entry.
+                cell.publish(&result);
+                if let Ok(material) = &result {
+                    let entry = CachedLeaf {
+                        material: Arc::new(material.clone()),
+                        seq: seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    };
+                    let mut cache = cache.lock().expect("leaf cache");
+                    cache.insert(normalized.clone(), entry);
+                    // H-04 cap: evict oldest entries (FIFO by insertion
+                    // seq) until the map is back under the cap.
+                    while cache.len() > LEAF_CACHE_CAP {
+                        if let Some(oldest) = cache
+                            .iter()
+                            .min_by_key(|(_, e)| e.seq)
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                inflight.lock().expect("inflight").remove(&normalized);
+                let _ = pending.outcome_tx.send(result);
+            });
+        } else {
+            std::thread::spawn(move || {
+                let result = cell.await_result();
+                let _ = pending.outcome_tx.send(result);
+            });
+        }
         LeafStatus::Pending
     }
 }
@@ -159,7 +280,7 @@ impl MitmLeafProvider for MitmUnavailable {
 /// so `run_mitm` stays under clippy's argument budget).
 pub(crate) struct MitmHandoff {
     pub(crate) rr: OwnedReadHalf,
-    pub(crate) tx: mpsc::Sender<StreamCmd>,
+    pub(crate) tx: mpsc::UnboundedSender<StreamCmd>,
     /// Normalized intercepted host (machine's `SessionKind::Mitm` target).
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -312,6 +433,12 @@ fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, Str
         .map_err(|_| format!("invalid upstream server name: {host}"))
 }
 
+/// H-02: an upstream may legally send a long chain of interim 1xx heads
+/// (`Expect: 100-continue` handshakes); more than this many, or more than
+/// `HEADER_LIMIT` cumulative bytes of interims+final head, is treated as an
+/// endless-interim DoS and fails closed (502).
+const MAX_INTERIM_HEADS: usize = 8;
+
 /// Read a bounded HTTP/1.x head (raw bytes including `\r\n\r\n`) from
 /// `r`. `Err` on EOF-overflow or exceeding [`HEADER_LIMIT`].
 pub(crate) async fn read_head_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
@@ -407,6 +534,12 @@ pub(crate) fn render_response(
 /// the final head, and the raw bytes consumed (interims + final head +
 /// body prefix — for the machine's byte accounting). `Err` on malformed
 /// framing or EOF before a complete final head.
+///
+/// H-02: interim heads are bounded. An upstream that dribbles `100
+/// Continue` (or any 1xx) forever must not grow the raw/rendered buffer
+/// without bound — the count is capped at [`MAX_INTERIM_HEADS`] and the
+/// cumulative bytes consumed at `HEADER_LIMIT`, failing closed (the callers
+/// render the error as 502).
 pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<(ResponseHead, Vec<ResponseHead>, Vec<u8>, Vec<u8>), String> {
@@ -419,6 +552,9 @@ pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
         };
         if is_interim_status(&rh.status_line) {
             interims.push(rh);
+            if interims.len() > MAX_INTERIM_HEADS {
+                return Err(format!("too many interim responses (>{MAX_INTERIM_HEADS})"));
+            }
             let end = find_header_end(&buf).ok_or("malformed upstream response")?;
             buf.drain(..end);
             // Top the buffer back up until the next full head is present.
@@ -436,6 +572,11 @@ pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
                 }
                 raw.extend_from_slice(&tmp[..n]);
                 buf.extend_from_slice(&tmp[..n]);
+                // H-02: cumulative cap across interims — each read grows
+                // `raw`, and every byte is later re-rendered to the guest.
+                if raw.len() > HEADER_LIMIT {
+                    return Err("response heads exceed the 64 KiB limit".to_string());
+                }
             }
             continue;
         }
@@ -480,9 +621,9 @@ pub(crate) async fn write_https_error<W: AsyncWrite + Unpin>(w: &mut W, status: 
 /// Ask the write pump to flush everything queued (the machine's `200
 /// Connection Established`) and hand the owned write half back for the TLS
 /// takeover.
-async fn take_write_half(tx: &mpsc::Sender<StreamCmd>) -> Option<OwnedWriteHalf> {
+async fn take_write_half(tx: &mpsc::UnboundedSender<StreamCmd>) -> Option<OwnedWriteHalf> {
     let (half_tx, half_rx) = oneshot::channel();
-    if tx.send(StreamCmd::FlushTake(half_tx)).await.is_err() {
+    if tx.send(StreamCmd::FlushTake(half_tx)).is_err() {
         return None;
     }
     match tokio::time::timeout(TLS_TIMEOUT, half_rx).await {
@@ -739,20 +880,32 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
 
     // 4. Framing: Content-Length-framed and chunked guest bodies are both
     //    relayed (the oracle pipes both — Node's parser de-chunks the
-    //    guest framing before `req.pipe`). Declaring both framings at once
-    //    is unparseable (Node's parser reports the same conflict): fail
-    //    closed with the pre-support refusal class.
+    //    guest framing before `req.pipe`). M-03: any `Transfer-Encoding`
+    //    other than a chunked-only coding is unsupported (501, RFC 7230
+    //    §3.3.1), and declaring both framings at once is unparseable
+    //    (Node's parser reports the same conflict): fail closed 400.
     let chunked = req
         .headers
         .iter()
-        .any(|(n, v)| n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
-    if chunked && req.headers.iter().any(|(n, _)| n == "content-length") {
+        .any(|(n, v)| n == "transfer-encoding" && v.trim().eq_ignore_ascii_case("chunked"));
+    if !chunked && req.headers.iter().any(|(n, _)| n == "transfer-encoding") {
         return mitm_abort(
             &mut tls,
             shared,
             id,
             501,
             "Not Implemented",
+            "unsupported transfer-encoding\n",
+        )
+        .await;
+    }
+    if chunked && req.headers.iter().any(|(n, _)| n == "content-length") {
+        return mitm_abort(
+            &mut tls,
+            shared,
+            id,
+            400,
+            "Bad Request",
             "request declares both content-length and transfer-encoding: chunked\n",
         )
         .await;
@@ -869,8 +1022,9 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     }
     // Host is always re-emitted from the intercepted target (the guest's
     // spoofed header was stripped in step 6) — the SNI/dial/host-key
-    // consistency C-01 requires.
-    wire.extend_from_slice(format!("host: {route_host}:{port}\r\n").as_bytes());
+    // consistency C-01 requires. M-03: the default port (`:443`) is
+    // omitted, matching the oracle.
+    wire.extend_from_slice(format!("host: {}\r\n", crate::forward::authority_host(&route_host, port)).as_bytes());
     if has_body {
         wire.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
@@ -892,10 +1046,19 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
         // guest chunk boundaries are not preserved upstream.
         let mut parser = ChunkedBodyParser::new(req.rest.clone());
         loop {
-            let window = match parser.next_payload(&mut tls, buf.len()).await {
-                Ok(Some(w)) => w,
-                Ok(None) => break,
-                Err(ChunkedError::Malformed(msg)) => {
+            // M-02: every body read races the per-read bound AND proxy
+            // shutdown (a stalled guest or a stopping server releases this
+            // session instead of holding the shutdown grace).
+            let window = match wait_or_stopped(
+                shared,
+                BODY_READ_TIMEOUT,
+                parser.next_payload(&mut tls, buf.len()),
+            )
+            .await
+            {
+                Wait::Value(Ok(Some(w))) => w,
+                Wait::Value(Ok(None)) => break,
+                Wait::Value(Err(ChunkedError::Malformed(msg))) => {
                     return mitm_abort(
                         &mut tls,
                         shared,
@@ -906,7 +1069,7 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                     )
                     .await;
                 }
-                Err(ChunkedError::Eof) => {
+                Wait::Value(Err(ChunkedError::Eof)) => {
                     // Client ended before the terminating 0-chunk: abort
                     // upstream (mirrors the Content-Length close case).
                     return mitm_abort(
@@ -916,6 +1079,19 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                         502,
                         "Bad Gateway",
                         "Bad Gateway: client closed before the request body completed\n",
+                    )
+                    .await;
+                }
+                Wait::Timeout | Wait::Stopped => {
+                    // M-02: the guest stalled mid-body or the server is
+                    // stopping — never spin on a dead reader.
+                    return mitm_abort(
+                        &mut tls,
+                        shared,
+                        id,
+                        502,
+                        "Bad Gateway",
+                        "Bad Gateway: request body read timed out\n",
                     )
                     .await;
                 }
@@ -959,9 +1135,23 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                 prefix_used += take;
                 take
             } else {
-                match tls.read(&mut buf[..want]).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
+                // M-02: one bounded read racing shutdown (see the chunked
+                // path above).
+                match wait_or_stopped(shared, BODY_READ_TIMEOUT, tls.read(&mut buf[..want])).await
+                {
+                    Wait::Value(Ok(0)) | Wait::Value(Err(_)) => break,
+                    Wait::Value(Ok(n)) => n,
+                    Wait::Timeout | Wait::Stopped => {
+                        return mitm_abort(
+                            &mut tls,
+                            shared,
+                            id,
+                            502,
+                            "Bad Gateway",
+                            "Bad Gateway: request body read timed out\n",
+                        )
+                        .await;
+                    }
                 }
             };
             remaining -= n as u64;
@@ -991,6 +1181,23 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                 pending.clear();
             }
         }
+        // M-01: the placeholder-violation check runs BEFORE the
+        // incomplete-body 502 — a multi-chunk Content-Length body that
+        // trips the rewriter must answer 403, not be masked by the
+        // leftover-bytes error (the violating push leaves `remaining > 0`).
+        // The upstream connection is dropped without its terminating chunk
+        // (abort), so no partial body is trusted by the origin.
+        if let Some(violation) = violation {
+            return mitm_abort(
+                &mut tls,
+                shared,
+                id,
+                403,
+                "Forbidden",
+                &format!("Forbidden: {violation}\n"),
+            )
+            .await;
+        }
         if remaining > 0 {
             // Client ended before the declared body completed: abort upstream.
             return mitm_abort(
@@ -1005,8 +1212,7 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
         }
     }
     if let Some(violation) = violation {
-        // The upstream connection is dropped without its terminating
-        // chunk (abort), so no partial body is trusted by the origin.
+        // Chunked-guest path: the violation was recorded mid de-chunking.
         return mitm_abort(&mut tls, shared, id, 403, "Forbidden", &format!("Forbidden: {violation}\n")).await;
     }
     if has_body {
@@ -1277,6 +1483,44 @@ mod response_head_tests {
         assert!(!is_interim_status("garbage"));
     }
 
+    /// H-02: an upstream dribbling interim 1xx heads forever must fail
+    /// closed — more than `MAX_INTERIM_HEADS` of them is an endless-interim
+    /// DoS, not a legitimate response.
+    #[tokio::test]
+    async fn endless_interim_chain_fails_closed() {
+        let mut wire = Vec::new();
+        for _ in 0..(MAX_INTERIM_HEADS + 1) {
+            wire.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut r = Seeded(wire, 8192);
+        let err = match read_final_response_head(&mut r).await {
+            Ok(_) => panic!("endless interims must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err.contains("too many interim"), "got: {err}");
+    }
+
+    /// H-02: even under the interim count, the CUMULATIVE bytes consumed
+    /// (which are re-rendered to the guest) are capped at `HEADER_LIMIT`.
+    #[tokio::test]
+    async fn interim_chain_bytes_are_cumulatively_capped() {
+        let mut wire = Vec::new();
+        let big = "X-Filler: ".repeat(HEADER_LIMIT / MAX_INTERIM_HEADS / 10); // ~8 KiB per head
+        for _ in 0..MAX_INTERIM_HEADS {
+            wire.extend_from_slice(format!("HTTP/1.1 100 Continue\r\n{big}\r\n\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        // 8 heads × ~8.2 KiB > 64 KiB: the cumulative cap must trip before
+        // the final head is reached.
+        let mut r = Seeded(wire, 16 * 1024);
+        let err = match read_final_response_head(&mut r).await {
+            Ok(_) => panic!("the interim chain must hit the cumulative byte cap"),
+            Err(e) => e,
+        };
+        assert!(err.contains("64 KiB"), "got: {err}");
+    }
+
     /// M-02 rendering: `Connection: close` is injected on the final head
     /// (one response per TLS connection) and keep-alive framing headers are
     /// dropped; interims are rendered bare.
@@ -1366,6 +1610,185 @@ mod leaf_cache_tests {
 
     fn cache_key(host: &str) -> String {
         vb_hash::sha256_hex(normalize_host(host).as_bytes())
+    }
+
+    /// H-04: an in-memory cache entry whose material is NOT signed by the
+    /// provider's current CA (rotated/foreign CA) must be dropped and
+    /// regenerated — never served.
+    #[test]
+    fn cached_wrong_ca_entry_is_regenerated() {
+        let dir = std::env::temp_dir().join(format!(
+            "vb-egress-io-leaf-wrongca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let ca = crate::certs::ensure_ca(&dir).expect("CA");
+        let cache_dir = dir.join("certs");
+        let slot: LeafSlot = Arc::new(StdMutex::new(None));
+        let mut provider = RealMitmLeafProvider::new(slot.clone(), cache_dir.clone(), ca);
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+
+        // Plant a leaf minted under a DIFFERENT CA (fresh scratch dir) into
+        // the in-memory cache: the per-hit CA check must reject it.
+        let other_dir = std::env::temp_dir().join(format!(
+            "vb-egress-io-leaf-wrongca-other-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let other_ca = crate::certs::ensure_ca(&other_dir).expect("other CA");
+        let foreign = crate::certs::generate_leaf(
+            "wrongca.example.com",
+            &other_ca,
+            &other_dir.join("certs"),
+        )
+        .expect("foreign leaf");
+        provider.cache.lock().expect("cache").insert(
+            normalize_host("wrongca.example.com").to_string(),
+            CachedLeaf {
+                material: Arc::new(foreign.clone()),
+                seq: 0,
+            },
+        );
+
+        let (tx, mut rx) = oneshot::channel();
+        *slot.lock().expect("slot") = Some(PendingLeaf { outcome_tx: tx });
+        let status = provider.leaf("wrongca.example.com", 443);
+        assert!(matches!(status, LeafStatus::Pending));
+        let got = recv_blocking(&mut rx).expect("regenerated material");
+        assert_ne!(
+            got.cert_der, foreign.cert_der,
+            "wrong-CA in-memory entry must NOT be served"
+        );
+        assert!(
+            crate::certs::leaf_reusable(&got.cert_der, &provider.ca),
+            "regenerated material must be signed by the CURRENT CA"
+        );
+        // The stale entry was dropped and the fresh one inserted.
+        let cache = provider.cache.lock().expect("cache");
+        let entry = cache.get(&normalize_host("wrongca.example.com").to_string()).expect("fresh entry");
+        assert_eq!(entry.material.cert_der, got.cert_der);
+    }
+
+    /// H-04: the in-memory cache is capped (FIFO): past `LEAF_CACHE_CAP`
+    /// entries the oldest are evicted, and the newest generation survives.
+    #[test]
+    fn leaf_cache_is_capped_fifo() {
+        let dir = std::env::temp_dir().join(format!(
+            "vb-egress-io-leaf-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let ca = crate::certs::ensure_ca(&dir).expect("CA");
+        let cache_dir = dir.join("certs");
+        let slot: LeafSlot = Arc::new(StdMutex::new(None));
+        let mut provider = RealMitmLeafProvider::new(slot.clone(), cache_dir.clone(), ca);
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+
+        // Preload past the cap with dummy entries (oldest first). Their
+        // seqs stay below the real counter, so the real generation below
+        // is never the eviction victim.
+        provider
+            .seq
+            .store((LEAF_CACHE_CAP + 16) as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut cache = provider.cache.lock().expect("cache");
+        let dummy = Arc::new(LeafMaterial { cert_der: Vec::new(), key_der: Vec::new() });
+        for i in 0..LEAF_CACHE_CAP + 8 {
+            cache.insert(
+                format!("old-{i}.example.com"),
+                CachedLeaf { material: Arc::clone(&dummy), seq: i as u64 },
+            );
+        }
+        drop(cache);
+
+        // One real miss: drives the insert-side eviction.
+        let (tx, mut rx) = oneshot::channel();
+        *slot.lock().expect("slot") = Some(PendingLeaf { outcome_tx: tx });
+        assert!(matches!(provider.leaf("fresh.example.com", 443), LeafStatus::Pending));
+        recv_blocking(&mut rx).expect("fresh material");
+
+        let cache = provider.cache.lock().expect("cache");
+        assert_eq!(cache.len(), LEAF_CACHE_CAP, "cache must be trimmed to the cap");
+        assert!(
+            cache.contains_key(&normalize_host("fresh.example.com").to_string()),
+            "the newest entry must survive eviction"
+        );
+        assert!(
+            !cache.contains_key("old-0.example.com") && !cache.contains_key("old-7.example.com"),
+            "the OLDEST preloaded entries must be evicted"
+        );
+    }
+
+    /// H-04: concurrent first-time misses for the SAME host coalesce in
+    /// memory — every caller receives the winner's material, the in-flight
+    /// cell is deregistered, and nothing deadlocks even when 8 callers
+    /// arrive while generation is still under way.
+    #[test]
+    fn concurrent_misses_coalesce_to_identical_material() {
+        let dir = std::env::temp_dir().join(format!(
+            "vb-egress-io-leaf-coalesce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let ca = crate::certs::ensure_ca(&dir).expect("CA");
+        let cache_dir = dir.join("certs");
+        let provider = Arc::new(StdMutex::new(RealMitmLeafProvider::new(
+            Arc::new(StdMutex::new(None)),
+            cache_dir,
+            ca,
+        )));
+
+        const N: usize = 8;
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let provider = Arc::clone(&provider);
+            handles.push(std::thread::spawn(move || {
+                // The pending-leaf handoff must be atomic with leaf() (as
+                // the session driver does under the service lock), or a
+                // racer may steal a peer's one-shot.
+                let (status, mut rx) = {
+                    let mut provider = provider.lock().expect("provider");
+                    let (tx, rx) = oneshot::channel();
+                    provider
+                        .slot
+                        .lock()
+                        .expect("slot")
+                        .replace(PendingLeaf { outcome_tx: tx });
+                    (provider.leaf("coalesce.example.com", 443), rx)
+                };
+                assert!(matches!(status, LeafStatus::Pending));
+                recv_blocking(&mut rx).expect("coalesced material")
+            }));
+        }
+        let mut materials = Vec::new();
+        for h in handles {
+            materials.push(h.join().expect("caller thread"));
+        }
+        let first = &materials[0].cert_der;
+        for m in &materials[1..] {
+            assert_eq!(&m.cert_der, first, "all coalesced callers must receive identical material");
+        }
+        // The in-flight cell is deregistered once generation completes.
+        let provider = provider.lock().expect("provider");
+        assert!(
+            provider.inflight.lock().expect("inflight").is_empty(),
+            "in-flight entry must be removed after generation"
+        );
+        assert!(provider.cache.lock().expect("cache").contains_key("coalesce.example.com"));
     }
 }
 

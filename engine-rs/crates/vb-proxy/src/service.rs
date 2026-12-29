@@ -540,6 +540,15 @@ impl EgressProxyService {
     /// dial. A client EOF during the peek window is the peer of a timeout —
     /// the driver reports it via [`Self::client_closed`] (peek **abort**), the
     /// session joins and no dial action is ever emitted for it.
+    /// H-03: refresh the injected clock without ticking. The driver holds the
+    /// service lock around `submit_request`/`submit_transparent`; a session
+    /// whose peek deadline/rate window elapsed while the driver was waiting
+    /// (head read, MITM handshake) must be judged against the CURRENT time,
+    /// not the stale `now_ms` from the last housekeeping beat.
+    pub fn advance_clock(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
     pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
         self.now_ms = now_ms;
         let due: Vec<SessionId> = self
@@ -698,7 +707,16 @@ impl EgressProxyService {
         }
         match self.leaf.leaf(host, port) {
             LeafStatus::Ready(leaf) => self.mitm_ready(id, host, port, leaf),
-            LeafStatus::Pending | LeafStatus::Failed(_) => Action::None,
+            LeafStatus::Failed(msg) => {
+                // C-01: a failed leaf must NOT leave the session parked in
+                // `MitmPreparing` forever — fail closed exactly like
+                // `start_mitm` (502 explicit / bare destroy transparent) so
+                // the admission slot is released.
+                let transport = self.sessions.get(&id).map(|s| s.transport).unwrap_or(Transport::Explicit);
+                self.fail_leaf(id, msg, transport);
+                Action::None
+            }
+            LeafStatus::Pending => Action::None,
         }
     }
 

@@ -29,6 +29,11 @@ use vb_egress::secrets::{sanitize_response_headers, PlaceholderViolation, Stream
 use vb_proxy::dial::DialTarget;
 use vb_proxy::EgressProxyService;
 
+/// M-02: bound on ONE request-body read/write in the plain-forward driver
+/// (the body may legitimately trickle, so per-operation, not whole-body; a
+/// STALLED guest or origin still releases the session).
+const BODY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 use crate::config::ProxyConfig;
 use crate::mitm::{
     chunk_frame, render_response, ChunkedBodyParser, ChunkedError, ResponseHead, Unshift,
@@ -88,10 +93,25 @@ enum BodyFraming {
 /// placeholder must be rewritten, so its length cannot be reused upstream:
 /// those (and every chunked guest body) go through the chunked re-frame.
 fn body_framing(fq: &ForwardReq<'_>, cfg: &ProxyConfig) -> Result<BodyFraming, ForwardError> {
-    let chunked_guest = fq
+    // M-03: any `Transfer-Encoding` other than a chunked-only coding is
+    // unsupported framing (RFC 7230 §3.3.1 — only `chunked` may be the
+    // final coding, and hop-by-hop codings are never relayed). Fail-closed
+    // 501 BEFORE any dial.
+    let te = fq
         .headers
         .iter()
-        .any(|(n, v)| n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+        .any(|(n, v)| n == "transfer-encoding" && v.trim().eq_ignore_ascii_case("chunked"));
+    if !te
+        && fq
+            .headers
+            .iter()
+            .any(|(n, _)| n == "transfer-encoding")
+    {
+        return Err(ForwardError::not_implemented(
+            "unsupported transfer-encoding",
+        ));
+    }
+    let chunked_guest = te;
     if chunked_guest && fq.content_len.is_some() {
         // RFC 7230 §3.3.3: a message must not declare both framings
         // (Node's parser rejects the same conflict; fail-closed).
@@ -111,6 +131,17 @@ fn body_framing(fq: &ForwardReq<'_>, cfg: &ProxyConfig) -> Result<BodyFraming, F
     }
 }
 
+/// M-03: a synthesized `Host:` omits the scheme's default port (`:443` /
+/// `:80`) — RFC 7230 §5.4 treats an empty port as the default, and the
+/// oracle's Host synthesis omits it.
+pub(crate) fn authority_host(host: &str, port: u16) -> String {
+    if port == 80 || port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Execute one forward exchange. On success the upstream has reached EOF and
 /// the response was relayed to the client queue (which the caller's write
 /// pump drains). Errors carry the status the client must see
@@ -123,7 +154,7 @@ pub(crate) async fn forward_plain<R>(
     fq: &ForwardReq<'_>,
     rest: Vec<u8>,
     client_read: &mut R,
-    client_tx: &tokio::sync::mpsc::Sender<StreamCmd>,
+    client_tx: &tokio::sync::mpsc::UnboundedSender<StreamCmd>,
     cfg: &ProxyConfig,
 ) -> Result<(), ForwardError>
 where
@@ -136,13 +167,21 @@ where
     let (dial_host, dial_port, request_path, upstream_auth, policy_host, host_authority) = match target
     {
         DialTarget::Direct { host, port } => {
-            (host.clone(), *port, fq.path.to_string(), None, host.clone(), format!("{host}:{port}"))
+            (host.clone(), *port, fq.path.to_string(), None, host.clone(), authority_host(host, *port))
         }
         DialTarget::ViaUpstream {
             target_host,
             target_port,
             upstream,
         } => {
+            // C-04: `target_host` is spliced verbatim into the absolute-form
+            // request line sent to the chained upstream proxy, which parses
+            // it as a URL — `@`/`\`/`?` there would reroute the request to a
+            // different authority than the one policy blessed. The policy
+            // host (`target_host`) must 400 here, before any dial.
+            if crate::session::host_has_forbidden_chars(target_host) {
+                return Err(ForwardError::bad_request("invalid host in request target"));
+            }
             let path = if fq.path.starts_with('/') {
                 fq.path.to_string()
             } else {
@@ -154,7 +193,7 @@ where
                 format!("http://{target_host}:{target_port}{path}"),
                 upstream.auth_header.clone(),
                 target_host.clone(),
-                format!("{target_host}:{target_port}"),
+                authority_host(target_host, *target_port),
             )
         }
     };
@@ -181,7 +220,7 @@ where
         let svc = service.lock().await;
         svc.rewrite_headers(&headers, &policy_host)
     }
-    .map_err(|v| ForwardError::forbidden(format!("placeholder violation: {v:?}")))?;
+    .map_err(|v| ForwardError::forbidden(format!("placeholder violation: {v}")))?;
 
     // 2. The upstream proxy's `Proxy-Authorization` is appended AFTER the
     //    rewrite gate (C-10): `rewrite_headers` strips proxy headers, so
@@ -190,14 +229,16 @@ where
         rewritten.push(("proxy-authorization".to_string(), auth.clone()));
     }
 
-    // 3. Dial only after the gate: a 403 never touches the network.
+    // 3. Body framing FIRST (M-03): a malformed framing (non-chunked
+    //    `Transfer-Encoding` / TE+CL conflicts) must 501/400 BEFORE any
+    //    dial, so a rejected request never touches the network.
+    let framing = body_framing(fq, cfg)?;
+
+    // 4. Dial only after the gate: a 403/501/400 never touches the network.
     let mut upstream = crate::dial::dial_host_port(&dial_host, dial_port, cfg.dial_timeout)
         .await
         .map_err(ForwardError::bad_gateway)?;
 
-    // 4. Body framing (chunked guest bodies de-framed; rewrite-able bodies
-    //    re-framed as chunked because the rewritten length differs).
-    let framing = body_framing(fq, cfg)?;
     if matches!(framing, BodyFraming::Rewrite(_)) {
         rewritten.retain(|(n, _)| n != "content-length" && n != "transfer-encoding");
     }
@@ -227,9 +268,11 @@ where
             let mut buf = vec![0u8; cfg.copy_chunk];
             while remaining > 0 {
                 let want = std::cmp::min(remaining, buf.len() as u64) as usize;
-                let n = client
-                    .read(&mut buf[..want])
+                // M-02: a stalled guest body read must not hold this session
+                // (and its admission slot + the shutdown grace) forever.
+                let n = tokio::time::timeout(BODY_IO_TIMEOUT, client.read(&mut buf[..want]))
                     .await
+                    .map_err(|_| ForwardError::bad_gateway("client body read timed out"))?
                     .map_err(|e| ForwardError::bad_gateway(format!("client body read failed: {e}")))?;
                 if n == 0 {
                     return Err(ForwardError::bad_gateway(
@@ -240,9 +283,11 @@ where
                     let mut svc = service.lock().await;
                     svc.push_client_bytes(id, &buf[..n]);
                 }
-                upstream
-                    .write_all(&buf[..n])
+                // M-02: an origin that stops draining the upload must not
+                // hold this session forever either.
+                tokio::time::timeout(BODY_IO_TIMEOUT, upstream.write_all(&buf[..n]))
                     .await
+                    .map_err(|_| ForwardError::bad_gateway("upstream body write timed out"))?
                     .map_err(|e| ForwardError::bad_gateway(format!("upstream body write failed: {e}")))?;
                 remaining -= n as u64;
             }
@@ -300,7 +345,6 @@ where
     out.extend_from_slice(&final_bytes);
     client_tx
         .send(StreamCmd::Data(out))
-        .await
         .map_err(|_| ForwardError::bad_gateway("client write pump gone"))?;
 
     let mut buf = vec![0u8; cfg.copy_chunk];
@@ -318,10 +362,9 @@ where
         }
         client_tx
             .send(StreamCmd::Data(buf[..n].to_vec()))
-            .await
             .map_err(|_| ForwardError::bad_gateway("client write pump gone"))?;
     }
-    let _ = client_tx.send(StreamCmd::End).await;
+    let _ = client_tx.send(StreamCmd::End);
     Ok(())
 }
 
@@ -335,9 +378,11 @@ async fn write_pending_frame(
     if !pending.is_empty() {
         let frame = chunk_frame(pending);
         pending.clear();
-        upstream
-            .write_all(&frame)
+        // M-02: an origin that stops draining the upload must not hold the
+        // session (or the shutdown grace) forever.
+        tokio::time::timeout(BODY_IO_TIMEOUT, upstream.write_all(&frame))
             .await
+            .map_err(|_| ForwardError::bad_gateway("upstream body write timed out"))?
             .map_err(|e| ForwardError::bad_gateway(format!("upstream closed during the request body: {e}")))?;
     }
     Ok(())
@@ -373,18 +418,28 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
         // head-over-read body bytes (`rest`) seed the parser.
         let mut parser = ChunkedBodyParser::new(rest);
         loop {
-            let window = match parser.next_payload(client_read, buf.len()).await {
-                Ok(Some(w)) => w,
-                Ok(None) => break,
-                Err(ChunkedError::Malformed(msg)) => {
+            // M-02: a stalled guest body read must not hold this session
+            // (and its admission slot + the shutdown grace) forever.
+            let window = match tokio::time::timeout(
+                BODY_IO_TIMEOUT,
+                parser.next_payload(client_read, buf.len()),
+            )
+            .await
+            {
+                Ok(Ok(Some(w))) => w,
+                Ok(Ok(None)) => break,
+                Ok(Err(ChunkedError::Malformed(msg))) => {
                     return Err(ForwardError::not_implemented(format!(
                         "malformed chunked request body: {msg}"
                     )));
                 }
-                Err(ChunkedError::Eof) => {
+                Ok(Err(ChunkedError::Eof)) => {
                     return Err(ForwardError::bad_gateway(
                         "client closed before the request body completed",
                     ));
+                }
+                Err(_) => {
+                    return Err(ForwardError::bad_gateway("client body read timed out"));
                 }
             };
             {
@@ -410,9 +465,15 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
         let mut client = Unshift::new(rest, client_read);
         while remaining > 0 {
             let want = std::cmp::min(remaining, buf.len() as u64) as usize;
-            let n = match client.read(&mut buf[..want]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            // M-02: a stalled guest body read must not hold this session
+            // (and its admission slot + the shutdown grace) forever.
+            let n = match tokio::time::timeout(BODY_IO_TIMEOUT, client.read(&mut buf[..want])).await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => n,
+                Err(_) => {
+                    return Err(ForwardError::bad_gateway("client body read timed out"));
+                }
             };
             remaining -= n as u64;
             {
@@ -430,6 +491,15 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
                 write_pending_frame(&mut pending, upstream).await?;
             }
         }
+        // M-01: the placeholder-violation check runs BEFORE the
+        // incomplete-body 502 — a multi-chunk Content-Length body that
+        // trips the rewriter must answer 403, not be masked by the
+        // leftover-bytes error (the violating push leaves `remaining > 0`).
+        // The upstream connection is dropped without its terminating chunk
+        // (abort), so no partial body is trusted by the origin.
+        if let Some(violation) = violation {
+            return Err(ForwardError::forbidden(format!("Forbidden: {violation}")));
+        }
         if remaining > 0 {
             // Client ended before the declared body completed: abort upstream.
             return Err(ForwardError::bad_gateway(
@@ -438,9 +508,8 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
         }
     }
     if let Some(violation) = violation {
-        // The upstream connection is dropped without its terminating
-        // chunk (abort), so no partial body is trusted by the origin.
-        return Err(ForwardError::forbidden(format!("Forbidden: {violation:?}")));
+        // Chunked-guest path: the violation was recorded mid de-chunking.
+        return Err(ForwardError::forbidden(format!("Forbidden: {violation}")));
     }
     rewriter.finish(&mut pending);
     write_pending_frame(&mut pending, upstream).await?;
@@ -479,4 +548,19 @@ fn render_final_head(rh: &ResponseHead, body_prefix: &[u8]) -> Vec<u8> {
     let mut out = render_response(rh, &clean, Some(("connection", "close")));
     out.extend_from_slice(body_prefix);
     out
+}
+
+#[cfg(test)]
+mod m03_tests {
+    use super::authority_host;
+
+    /// M-03: synthesized `Host:` authorities drop the scheme's default
+    /// port (`:80`/`:443`) but keep every other port.
+    #[test]
+    fn synthesized_host_omits_default_ports() {
+        assert_eq!(authority_host("example.com", 80), "example.com");
+        assert_eq!(authority_host("example.com", 443), "example.com");
+        assert_eq!(authority_host("example.com", 8080), "example.com:8080");
+        assert_eq!(authority_host("127.0.0.1", 2222), "127.0.0.1:2222");
+    }
 }

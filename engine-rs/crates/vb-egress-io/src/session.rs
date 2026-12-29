@@ -47,7 +47,9 @@ pub(crate) const HEADER_LIMIT: usize = 64 * 1024;
 pub(crate) const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Transparent peek window (`egress-proxy.ts` `peekTimer`).
 const PEEK_WINDOW: Duration = Duration::from_millis(150);
-/// Stream queue depth per direction (bounded copies; see `stream.rs`).
+/// Stall threshold for the per-direction write-pump queues (C-02): the
+/// session relay stops feeding a direction while its pump has this many
+/// commands pending (the pump itself is unbounded; see `stream.rs`).
 const STREAM_QUEUE: usize = 64;
 /// How long a session waits for the injected leaf actor before
 /// failing (the CA/leaf generation runs on a spawned std::thread).
@@ -195,19 +197,16 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 pub(crate) fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
     let end = find_header_end(buf)?;
     let head = &buf[..end - 4];
-    let lines = head
-        .split(|b| *b == b'\n')
-        .map(|line| {
-            if let Some(pos) = line.iter().position(|b| *b == b'\r') {
-                if pos != line.len() - 1 {
-                    return None;
-                }
-            }
-            Some(if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let mut lines = lines.into_iter();
-    let request_line = lines.next()?;
+    let mut lines = head.split(|b| *b == b'\n').peekable();
+    let mut request_line = lines.next()?;
+    // The request line must not contain a bare `\r` either (a trailing CR
+    // from its CRLF is stripped; any interior CR is request smuggling).
+    if let Some(pos) = request_line.iter().position(|b| *b == b'\r') {
+        if pos != request_line.len() - 1 {
+            return None;
+        }
+        request_line = &request_line[..request_line.len() - 1];
+    }
     let mut parts = request_line.split(|b| *b == b' ');
     let method = String::from_utf8_lossy(parts.next()?).trim().to_string();
     let target = String::from_utf8_lossy(parts.next()?).trim().to_string();
@@ -215,14 +214,37 @@ pub(crate) fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
         return None;
     }
     let mut headers = Vec::new();
-    for line in lines {
+    while let Some(line) = lines.next() {
+        let is_last = lines.peek().is_none();
+        // M-03: header lines must end CRLF (RFC 7230 §3.5) — a bare-LF
+        // line (with or without content) is invalid framing and a known
+        // request-smuggling shape. The split's trailing empty item (the
+        // `\n` of the final CRLF) is the terminator artifact, not a line,
+        // and the FINAL header line's `\r` is consumed by the terminator
+        // itself — so only non-final lines are required to carry it.
+        let ends_cr = line.last() == Some(&b'\r');
+        let line = if ends_cr { &line[..line.len() - 1] } else { line };
+        if line.contains(&b'\r') {
+            return None; // stray interior CR — smuggling shape
+        }
         if line.is_empty() {
-            continue;
+            if is_last {
+                break; // terminator artifact
+            }
+            return None; // bare-LF blank line
+        }
+        if !is_last && !ends_cr {
+            return None; // bare-LF header line
         }
         let colon = line.iter().position(|b| *b == b':')?;
-        let name = String::from_utf8_lossy(&line[..colon]).trim().to_ascii_lowercase();
+        let raw_name = String::from_utf8_lossy(&line[..colon]);
+        let name = raw_name.trim();
+        // M-03: an empty header name (`: value`) is malformed.
+        if name.is_empty() {
+            return None;
+        }
         let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_string();
-        headers.push((name, value));
+        headers.push((name.to_ascii_lowercase(), value));
     }
     Some((ReqHead { method, target, headers, rest: buf[end..].to_vec() }, end))
 }
@@ -248,6 +270,14 @@ async fn read_head(r: &mut OwnedReadHalf) -> Option<ReqHead> {
 
 fn header<'a>(head: &'a ReqHead, name: &str) -> Option<&'a str> {
     head.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+}
+
+/// How many headers with this (lowercased) name are present. RFC 7230 §5.4:
+/// a request with more than one `Host:` field is malformed — the ambiguity
+/// lets a second value bypass policy checks that only look at the first
+/// (H-01), so it must be refused, not forwarded verbatim.
+fn count_headers(head: &ReqHead, name: &str) -> usize {
+    head.headers.iter().filter(|(n, _)| n == name).count()
 }
 
 /// Parse the request's declared Content-Length. `Ok(None)` when absent;
@@ -302,6 +332,26 @@ fn split_hostport(raw: &str, default_port: u16) -> Result<(String, u16), ()> {
     }
 }
 
+/// C-04: fail-closed host validation. A host containing any of the WHATWG
+/// "forbidden host code points" that can survive authority splitting —
+/// `@ \ / ? # %`, whitespace, control chars, DEL, non-ASCII — must be 400.
+/// (Mirror of `vb-egress::upstream::forbidden_host_char`, minus `:` and
+/// brackets, which the host/port splitter has already consumed.)
+///
+/// The TS-era URL parser stripped `@` userinfo and treated `\` as a
+/// separator, but this driver splits authorities verbatim, so without this
+/// check `foo@evil.com` (or `evil.com\@allowed.com`) would reach policy as
+/// a literal string — and hosts resolve by DNS ignoring userinfo, letting
+/// such a target bypass a `denyHosts: ["evil.com"]` rule.
+pub(crate) fn host_has_forbidden_chars(host: &str) -> bool {
+    host.chars().any(|c| {
+        (c as u32) <= 0x20
+            || c == '\u{7f}'
+            || !c.is_ascii()
+            || matches!(c, '%' | '#' | '/' | '?' | '@' | '\\' | '<' | '>' | '^' | '|')
+    })
+}
+
 /// `authority-and-path` (after `http://`) → (authority, origin-form path).
 /// C-09: the path preserves the `?query` (a `GET http://host/search?q=1`
 /// must forward `q=1`, matching the oracle's `pathname + search`); only the
@@ -350,9 +400,23 @@ enum Classified {
 }
 
 fn classify_explicit(head: &ReqHead) -> Classified {
+    // H-01: RFC 7230 §5.4 — more than one `Host:` makes the request
+    // malformed before any routing or policy logic (a duplicate could name
+    // an allowed second value while the first is denied, or vice versa).
+    if count_headers(head, "host") > 1 {
+        return Classified::Bad { status: 400, body: "multiple host headers\n".to_string() };
+    }
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return match parse_connect_target(&head.target) {
-            Ok((host, port)) => Classified::Connect { host, port },
+            Ok((host, port)) => {
+                if host_has_forbidden_chars(&host) {
+                    // C-04: `CONNECT foo@evil.com:443` must be 400 — the
+                    // resolution host and the policy host would differ.
+                    Classified::Bad { status: 400, body: "invalid host in CONNECT target\n".to_string() }
+                } else {
+                    Classified::Connect { host, port }
+                }
+            }
             Err(e) => Classified::Bad { status: 400, body: format!("invalid CONNECT target: {e:?}\n") },
         };
     }
@@ -369,6 +433,10 @@ fn classify_explicit(head: &ReqHead) -> Classified {
         let host = normalize_host(&host);
         if host.is_empty() {
             return Classified::Bad { status: 400, body: "invalid request target\n".to_string() };
+        }
+        if host_has_forbidden_chars(&host) {
+            // C-04: `http://foo@evil.com/`, `http://evil.com\@allowed.com/`.
+            return Classified::Bad { status: 400, body: "invalid host in request target\n".to_string() };
         }
         return Classified::Forward { host, port, path };
     }
@@ -391,6 +459,10 @@ fn classify_explicit(head: &ReqHead) -> Classified {
         if host.is_empty() {
             return Classified::Bad { status: 403, body: "Egress denied: no host header\n".to_string() };
         }
+        if host_has_forbidden_chars(&host) {
+            // C-04: userinfo/backslash smuggling via the Host header.
+            return Classified::Bad { status: 400, body: "invalid host in host header\n".to_string() };
+        }
         return Classified::Forward { host, port, path: head.target.clone() };
     }
     Classified::Bad { status: 400, body: "unsupported request target\n".to_string() }
@@ -404,21 +476,25 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
-    let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-    // M-04: the client write pump's drain signal — the relay stalls upstream
-    // consumption while this pump's queue is saturated and wakes on it.
+    let (tx, rx) = mpsc::unbounded_channel::<StreamCmd>();
+    // C-02: the client write pump's depth counter + drain signal. The relay
+    // stalls upstream consumption while this pump has STREAM_QUEUE commands
+    // pending and wakes on `client_drained` (the unbounded channel's
+    // capacity is infinite, so only the shared counter can measure depth).
+    let client_pending = Arc::new(AtomicUsize::new(0));
     let client_drained = Arc::new(Notify::new());
-    spawn_write_pump(wh, rx, Arc::clone(&client_drained));
+    spawn_write_pump(wh, rx, Arc::clone(&client_pending), Arc::clone(&client_drained));
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
     let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
     // M-04: the upstream write pump's queue + drain signal. The channel is
-    // created here so the relay can inspect `up_write_tx.capacity()` before
-    // the dial lands; the receiver is moved into the pump when the dial
-    // outcome arrives.
-    let (up_write_tx, up_write_rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
+    // created here so the relay can inspect the shared pending counter
+    // before the dial lands; the receiver is moved into the pump when the
+    // dial outcome arrives.
+    let (up_write_tx, up_write_rx) = mpsc::unbounded_channel::<StreamCmd>();
+    let up_pending = Arc::new(AtomicUsize::new(0));
     let up_drained = Arc::new(Notify::new());
-    let duplex = TokioDuplex::new(tx.clone());
+    let duplex = TokioDuplex::new(tx.clone(), Arc::clone(&client_pending));
     let id: SessionId = {
         let mut svc = shared.service.lock().await;
         match svc.accept(Transport::Explicit, peer, Box::new(duplex)) {
@@ -440,31 +516,7 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
         }
     };
 
-    let mut classified = classify_explicit(&head);
-    // H-04 (explicit): an absolute-form target with a `Host:` header naming
-    // a DIFFERENT host must not smuggle an unapproved target into the
-    // route (TS `handleRequest` host-header check). Fail closed with the
-    // standard deny body when the mismatched header host is not allowed by
-    // policy; an allowed mismatch is tolerated and the URL authority still
-    // routes (no header-driven redirection — TS's `isIpAddress` reroute is
-    // intentionally not reproduced; see the H-04 deviation note).
-    if let Classified::Forward { host, .. } = &classified {
-        if let Some(hdr) = header(&head, "host") {
-            let hdr_host = normalize_host(hdr);
-            if hdr_host != *host {
-                let allowed = {
-                    let svc = shared.service.lock().await;
-                    svc.host_allowed(&hdr_host)
-                };
-                if !allowed {
-                    classified = Classified::Bad {
-                        status: 403,
-                        body: format!("Egress denied: host '{hdr_host}' is not allowed\n"),
-                    };
-                }
-            }
-        }
-    }
+    let classified = classify_explicit(&head);
 
     let (req, forward_path, mitm_host, mitm_port) = match classified {
         Classified::Bad { status, body } => {
@@ -473,8 +525,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                 501 => "Not Implemented",
                 _ => "Bad Request",
             };
-            let _ = tx.send(StreamCmd::Data(raw_response(status, reason, &body))).await;
-            let _ = tx.send(StreamCmd::End).await;
+            let _ = tx.send(StreamCmd::Data(raw_response(status, reason, &body)));
+            let _ = tx.send(StreamCmd::End);
             // H-03 join: the connection was already admitted above.
             let mut svc = shared.service.lock().await;
             svc.client_closed(id, CloseCause::End);
@@ -487,10 +539,15 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
             (ProxyRequest::Connect { host, port }, String::new(), target.0, target.1)
         }
         Classified::Forward { host, port, path } => {
-            (ProxyRequest::ForwardHttp { host, port }, path, String::new(), 0)
+            let target = (host.clone(), port);
+            (ProxyRequest::ForwardHttp { host, port }, path, target.0, target.1)
         }
     };
     let auth = header(&head, "proxy-authorization").map(str::to_string);
+    let out_host = match &req {
+        ProxyRequest::Connect { host, .. } | ProxyRequest::ForwardHttp { host, .. } => Some(host.as_str()),
+        ProxyRequest::Transparent { .. } => None,
+    };
     let outcome = {
         let mut svc = shared.service.lock().await;
         // Both one-shot slots are primed: exactly one of dial/leaf fires
@@ -498,13 +555,49 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
         // interleave because the whole call happens under one lock hold).
         *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx });
         *shared.leaf_slot.lock().expect("leaf slot") = Some(PendingLeaf { outcome_tx: leaf_tx });
+        // H-03: judge against the current clock (a long head read may have
+        // elapsed rate windows or peek deadlines since the last beat).
+        svc.advance_clock(shared.now_ms());
         let outcome = svc.submit_request(id, &req, auth.as_deref());
         let _ = shared.connect_slot.lock().expect("connect slot").take();
         let _ = shared.leaf_slot.lock().expect("leaf slot").take();
         outcome
     };
     match outcome {
-        SubmitOutcome::Allowed { action } => match action {
+        SubmitOutcome::Allowed { action } => {
+            // H-01: the H-04 host-mismatch gate runs AFTER the machine's
+            // Proxy-Authorization (407) and rate-limit (429) checks — an
+            // unauthenticated client must not be able to probe host policy.
+            // A forward request with a `Host:` header naming a DIFFERENT
+            // host than the route authority is refused unless policy allows
+            // it (TS `handleRequest` host-header check; an allowed mismatch
+            // is tolerated and the URL authority still routes — no
+            // header-driven redirection). CONNECT keeps the TS oracle
+            // behavior: only the CONNECT authority is policy-checked.
+            if matches!(req, ProxyRequest::ForwardHttp { .. }) {
+                if let (Some(out_host), Some(hdr)) = (out_host, header(&head, "host")) {
+                    let hdr_host = normalize_host(hdr);
+                    if !hdr_host.is_empty() && hdr_host != out_host {
+                        let allowed = {
+                            let svc = shared.service.lock().await;
+                            svc.host_allowed(&hdr_host)
+                        };
+                        if !allowed {
+                            let _ = tx.send(StreamCmd::Data(raw_response(
+                                403,
+                                "Forbidden",
+                                &format!("Egress denied: host '{hdr_host}' is not allowed\n"),
+                            )));
+                            let _ = tx.send(StreamCmd::End);
+                            let mut svc = shared.service.lock().await;
+                            svc.client_closed(id, CloseCause::End);
+                            svc.upstream_closed(id, CloseCause::End);
+                            return;
+                        }
+                    }
+                }
+            }
+            match action {
             Action::Forward { target, .. } => {
                 // M-03: invalid or conflicting Content-Length headers are
                 // fail-closed 400 before any upstream byte (the old driver
@@ -513,9 +606,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                     Ok(v) => v,
                     Err(msg) => {
                         let _ = tx
-                            .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))))
-                            .await;
-                        let _ = tx.send(StreamCmd::End).await;
+                            .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))));
+                        let _ = tx.send(StreamCmd::End);
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         svc.upstream_closed(id, CloseCause::End);
@@ -547,9 +639,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                             err.status,
                             err.reason,
                             &format!("{}\n", err.message),
-                        )))
-                        .await;
-                    let _ = tx.send(StreamCmd::End).await;
+                        )));
+                    let _ = tx.send(StreamCmd::End);
                 }
                 let mut svc = shared.service.lock().await;
                 svc.client_closed(id, CloseCause::End);
@@ -596,15 +687,17 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                         up_rx,
                         up_tx,
                         up_write_tx,
+                        up_pending,
                         Some(up_write_rx),
                         client_drained,
                         up_drained,
-                        tx.clone(),
+                        client_pending,
                     )
                     .await;
                 }
             }
-        },
+            }
+        }
         _ => {
             // Denied / rate-limited / ignored: the machine wrote the response
             // (or destroyed the stream); join the session slot.
@@ -623,7 +716,7 @@ async fn await_leaf_and_run(
     id: SessionId,
     leaf_rx: oneshot::Receiver<LeafResult>,
     rr: OwnedReadHalf,
-    tx: mpsc::Sender<StreamCmd>,
+    tx: mpsc::UnboundedSender<StreamCmd>,
     host: &str,
     port: u16,
 ) {
@@ -687,16 +780,15 @@ async fn await_leaf_and_run(
 /// machine back to the client duplex; either side's close ends the session.
 ///
 /// M-04 backpressure: a write pump whose queue saturates
-/// (`capacity() == 0`) now parks bytes in detached awaited sends instead of
-/// destroying the tunnel (`stream.rs`), so this relay adds the SOURCE-side
-/// throttle that bound memory: while the upstream pump queue is saturated
-/// it stops reading the client (`stall_upstream`, waking on `up_drained`),
-/// and while the client pump queue is saturated it stops consuming upstream
-/// events (`stall_client`, waking on `client_drained`). The pump notifies
-/// after every command and on exit; a stall set at saturation (64 queued
-/// commands) therefore always sees further drain notifies, and the flags
-/// flip back as the queue empties. Both directions keep flowing; neither
-/// ever aborts on momentary backpressure.
+/// (pending depth reaches `STREAM_QUEUE`) back-pressures at the SOURCE side
+/// instead of destroying the tunnel (`stream.rs`): while the upstream pump
+/// has `STREAM_QUEUE` commands pending it stops reading the client
+/// (`stall_upstream`, waking on `up_drained`), and while the client pump is
+/// saturated it stops consuming upstream events (`stall_client`, waking on
+/// `client_drained`). The pump notifies after every command and on exit; a
+/// stall set at saturation therefore always sees further drain notifies, and
+/// the flags flip back as the queues empty. Both directions keep flowing;
+/// neither ever aborts on momentary backpressure.
 #[allow(clippy::too_many_arguments)]
 async fn tunnel_relay(
     shared: &Rc<Shared>,
@@ -705,21 +797,28 @@ async fn tunnel_relay(
     mut outcome_rx: mpsc::Receiver<DialResult>,
     mut up_rx: mpsc::Receiver<UpEvent>,
     up_tx: mpsc::Sender<UpEvent>,
-    up_write_tx: mpsc::Sender<StreamCmd>,
+    up_write_tx: mpsc::UnboundedSender<StreamCmd>,
+    up_pending: Arc<AtomicUsize>,
     // `Option` so the outcome arm can move it into the pump once (a
     // `select!` arm body may be recompiled across loop iterations).
-    mut up_write_rx: Option<mpsc::Receiver<StreamCmd>>,
+    mut up_write_rx: Option<mpsc::UnboundedReceiver<StreamCmd>>,
     client_drained: Arc<Notify>,
     up_drained: Arc<Notify>,
-    client_tx: mpsc::Sender<StreamCmd>,
+    client_pending: Arc<AtomicUsize>,
 ) {
     let mut outcome_pending = true;
     let mut up_open = true;
-    // M-04: per-direction stall flags ("the X pump queue is saturated").
-    let mut stall_client = false;
-    let mut stall_upstream = false;
     let mut buf = vec![0u8; shared.cfg.copy_chunk];
     loop {
+        // C-01: the stall flags are recomputed from LIVE queue depth at the
+        // top of every iteration — this is the authoritative stall state, so
+        // the notified arms below carry no storage. `up_drained` /
+        // `client_drained` notify_one() stores a permit, so saturation is
+        // never raced into a lost-wakeup park; a drain that emptied the
+        // queue WHILE a stall was set clears the flag here even when every
+        // notification already fired, and a dead pump clears it too.
+        let stall_upstream = up_pending.load(Ordering::SeqCst) >= STREAM_QUEUE;
+        let stall_client = client_pending.load(Ordering::SeqCst) >= STREAM_QUEUE;
         tokio::select! {
             outcome = outcome_rx.recv(), if outcome_pending => {
                 outcome_pending = false;
@@ -731,10 +830,10 @@ async fn tunnel_relay(
                         // and carries this session's `up_drained` signal.
                         let (ur, uw) = stream.into_split();
                         let urx = up_write_rx.take().expect("dial outcome arrives once");
-                        spawn_write_pump(uw, urx, Arc::clone(&up_drained));
+                        spawn_write_pump(uw, urx, Arc::clone(&up_pending), Arc::clone(&up_drained));
                         spawn_upstream_read_pump(ur, up_tx.clone(), shared.cfg.copy_chunk);
                         let mut svc = shared.service.lock().await;
-                        svc.dial_outcome(id, Ok(Box::new(TokioDuplex::new(up_write_tx.clone()))));
+                        svc.dial_outcome(id, Ok(Box::new(TokioDuplex::new(up_write_tx.clone(), Arc::clone(&up_pending)))));
                         if !prefill.is_empty() {
                             svc.push_upstream_bytes(id, &prefill);
                         }
@@ -742,31 +841,44 @@ async fn tunnel_relay(
                     Some(Err(msg)) => {
                         let mut svc = shared.service.lock().await;
                         svc.dial_outcome(id, Err(msg)); // 502 written (explicit)
+                        // The machine's fail_500 already released the slot;
+                        // report both sides so a late join cannot strand it.
+                        svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
                         return;
                     }
-                    None => return,
+                    None => {
+                        // Dial channel closed before any outcome (shutdown /
+                        // slot torn down). Join both sides so the session can
+                        // never park in Authorized forever (C-01).
+                        let mut svc = shared.service.lock().await;
+                        svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
+                        return;
+                    }
                 }
             }
             n = rr.read(&mut buf), if !stall_upstream => {
                 match n {
                     Ok(0) | Err(_) => {
+                        // Client EOF/error: join BOTH sides (C-01) — reporting
+                        // only `client_closed` leaves the session in `Closing`
+                        // forever (upstream_gone is still false), leaking the
+                        // slot and the upstream pumps.
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
                         return;
                     }
                     Ok(n) => {
                         let mut svc = shared.service.lock().await;
                         svc.push_client_bytes(id, &buf[..n]);
-                        // M-04: upstream write pump saturated — throttle the
-                        // client read until `up_drained` fires.
-                        if up_write_tx.capacity() == 0 {
-                            stall_upstream = true;
-                        }
                     }
                 }
             }
             _ = up_drained.notified(), if stall_upstream => {
-                stall_upstream = false;
+                // Drain signal: wake and let the loop-top recompute
+                // re-evaluate the stall from live depth.
             }
             ev = up_rx.recv(), if up_open && !stall_client => {
                 up_open = matches!(ev, Some(UpEvent::Bytes(_)));
@@ -774,22 +886,23 @@ async fn tunnel_relay(
                     Some(UpEvent::Bytes(b)) => {
                         let mut svc = shared.service.lock().await;
                         svc.push_upstream_bytes(id, &b);
-                        // M-04: client write pump saturated — throttle the
-                        // upstream consumption until `client_drained` fires.
-                        if client_tx.capacity() == 0 {
-                            stall_client = true;
-                        }
                     }
                     Some(UpEvent::Closed) | None => {
                         // TS: upstream close destroys the client socket too.
+                        // Join BOTH sides (C-01): the machine's `maybe_join`
+                        // needs client_gone && upstream_gone, so a relay exit
+                        // that reports only one side would strand the
+                        // admission slot forever.
                         let mut svc = shared.service.lock().await;
                         svc.upstream_closed(id, CloseCause::End);
+                        svc.client_closed(id, CloseCause::End);
                         return;
                     }
                 }
             }
             _ = client_drained.notified(), if stall_client => {
-                stall_client = false;
+                // Drain signal: wake and let the loop-top recompute
+                // re-evaluate the stall from live depth.
             }
         }
     }
@@ -818,21 +931,24 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
-    let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-    // M-04: the client write pump's drain signal — the relay stalls upstream
-    // consumption while this pump's queue is saturated and wakes on it.
+    let (tx, rx) = mpsc::unbounded_channel::<StreamCmd>();
+    // M-04: the client write pump's depth counter + drain signal — the relay
+    // stalls upstream consumption while this pump has STREAM_QUEUE commands
+    // pending and wakes on it.
+    let client_pending = Arc::new(AtomicUsize::new(0));
     let client_drained = Arc::new(Notify::new());
-    spawn_write_pump(wh, rx, Arc::clone(&client_drained));
+    spawn_write_pump(wh, rx, Arc::clone(&client_pending), Arc::clone(&client_drained));
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
     let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
     // M-04: the upstream write pump's queue + drain signal. The channel is
-    // created here so the relay can inspect `up_write_tx.capacity()` before
-    // the dial lands; the receiver is moved into the pump when the dial
-    // outcome arrives.
-    let (up_write_tx, up_write_rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
+    // created here so the relay can inspect the shared pending counter
+    // before the dial lands; the receiver is moved into the pump when the
+    // dial outcome arrives.
+    let (up_write_tx, up_write_rx) = mpsc::unbounded_channel::<StreamCmd>();
+    let up_pending = Arc::new(AtomicUsize::new(0));
     let up_drained = Arc::new(Notify::new());
-    let duplex = TokioDuplex::new(tx.clone());
+    let duplex = TokioDuplex::new(tx.clone(), Arc::clone(&client_pending));
     let id: SessionId = {
         let mut svc = shared.service.lock().await;
         match svc.accept(Transport::Transparent, peer, Box::new(duplex)) {
@@ -848,6 +964,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let outcome = {
         let mut svc = shared.service.lock().await;
         *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
+        // H-03: refresh the machine clock before the peek window opens.
+        svc.advance_clock(shared.now_ms());
         let outcome = svc.submit_transparent(id, host.clone(), port);
         let _ = shared.connect_slot.lock().expect("connect slot").take();
         outcome
@@ -913,6 +1031,12 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                 _ => unreachable!("Forward dispatch only follows a Bytes peek"),
             };
             let mut tmp = [0u8; 8192];
+            // M-02: ONE whole-head budget — the deadline is computed once,
+            // and every continuation read races the REMAINING time against
+            // proxy shutdown. The pre-fix per-read 15 s timeout let a
+            // trickling client drip one byte per read and hold the session
+            // (and its admission slot) open indefinitely.
+            let deadline = tokio::time::Instant::now() + HEAD_READ_TIMEOUT;
             let head = loop {
                 if let Some((h, _)) = parse_head(&acc) {
                     break h;
@@ -922,15 +1046,26 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                     svc.client_closed(id, CloseCause::Error);
                     return;
                 }
-                match tokio::time::timeout(HEAD_READ_TIMEOUT, rr.read(&mut tmp)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match wait_or_stopped(&shared, remaining, rr.read(&mut tmp)).await {
+                    Wait::Value(Ok(0)) | Wait::Value(Err(_)) | Wait::Timeout | Wait::Stopped => {
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         return;
                     }
-                    Ok(Ok(n)) => acc.extend_from_slice(&tmp[..n]),
+                    Wait::Value(Ok(n)) => acc.extend_from_slice(&tmp[..n]),
                 }
             };
+            // H-01: RFC 7230 §5.4 — a duplicate `Host:` is malformed before
+            // any policy routing (transparent path).
+            if count_headers(&head, "host") > 1 {
+                let _ = tx
+                    .send(StreamCmd::Data(raw_response(400, "Bad Request", "multiple host headers\n")));
+                let _ = tx.send(StreamCmd::End);
+                let mut svc = shared.service.lock().await;
+                svc.client_closed(id, CloseCause::End);
+                return;
+            }
             // H-04 (transparent): a `Host:` header naming a DIFFERENT host
             // than the tproxy target must not smuggle an unapproved target
             // into the route (TS `handleTransparentHttpRequest` check). Fail
@@ -951,9 +1086,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                                 403,
                                 "Forbidden",
                                 &format!("Egress denied: host '{hdr_host}' is not allowed\n"),
-                            )))
-                            .await;
-                        let _ = tx.send(StreamCmd::End).await;
+                            )));
+                        let _ = tx.send(StreamCmd::End);
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         return;
@@ -968,9 +1102,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                 Ok(v) => v,
                 Err(msg) => {
                     let _ = tx
-                        .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))))
-                        .await;
-                    let _ = tx.send(StreamCmd::End).await;
+                        .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))));
+                    let _ = tx.send(StreamCmd::End);
                     let mut svc = shared.service.lock().await;
                     svc.client_closed(id, CloseCause::End);
                     svc.upstream_closed(id, CloseCause::End);
@@ -1002,9 +1135,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                         err.status,
                         err.reason,
                         &format!("{}\n", err.message),
-                    )))
-                    .await;
-                let _ = tx.send(StreamCmd::End).await;
+                    )));
+                let _ = tx.send(StreamCmd::End);
             }
             let mut svc = shared.service.lock().await;
             svc.client_closed(id, CloseCause::End);
@@ -1033,10 +1165,11 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                     up_rx,
                     up_tx,
                     up_write_tx,
+                    up_pending,
                     Some(up_write_rx),
                     client_drained,
                     up_drained,
-                    tx.clone(),
+                    client_pending,
                 )
                 .await;
             }
@@ -1086,6 +1219,25 @@ mod parse_tests {
             }
             assert!(parse_head(wire.as_bytes()).is_none(), "case {i} must fail: {wire:?}");
         }
+    }
+
+    /// M-03: bare-LF lines (anywhere in the header block) and empty header
+    /// names are invalid framing — the old parser accepted both (a known
+    /// request-smuggling shape). The LF-only REQUEST line stays parseable
+    /// (classic HTTP tolerated it, covered in
+    /// `parse_head_rejects_bare_cr_mid_line`).
+    #[test]
+    fn parse_head_rejects_bare_lf_lines_and_empty_names() {
+        // CRLF twin of the first case parses.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\r\nFoo: y\r\n\r\n".as_slice()).is_some());
+        // Bare-LF on a non-final header line.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\nFoo: y\r\n\r\n".as_slice()).is_none());
+        // Bare-LF on the final header line.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\n\r\n\r\n".as_slice()).is_none());
+        // Bare-LF BLANK line between headers.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\r\n\nFoo: y\r\n\r\n".as_slice()).is_none());
+        // Empty header name (`: value`).
+        assert!(parse_head(b"GET /p HTTP/1.1\r\n: v\r\n\r\n".as_slice()).is_none());
     }
 
     #[test]
