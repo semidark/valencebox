@@ -21,7 +21,12 @@
 //! The tests below pin both halves: foreign qemus ARE listed while the
 //! registry is non-empty, and are suppressed once it is empty.
 
-use std::path::{Path, PathBuf};
+// `Path` is only used by the linux-cfg'd helpers below (`vb`, 
+// `add_never_booted_vm`); a macos/win32 clippy build must not see it as an
+// unused import (hosted macos run 52443156718, `-D warnings`).
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use vb_bin::envio::MapEnv;
 

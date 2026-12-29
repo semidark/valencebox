@@ -1646,7 +1646,9 @@ mod tests {
         // walk would have deleted the TARGET's contents (C-04).
         std::fs::create_dir(tmp.path().join("dir")).expect("mkdir");
         symlink_dir(outside.path(), tmp.path().join("dir").join("j")).expect("junction inside");
-        assert!(store.delete(&sp(&["dir"])).is_ok());
+        store
+            .delete(&sp(&["dir"]))
+            .unwrap_or_else(|e| panic!("delete dir with junction litter failed: {e:?}"));
         assert_eq!(store.kind(&sp(&["dir"])), None);
         assert_eq!(
             std::fs::read(outside.path().join("secret.txt")).expect("read"),
@@ -1696,9 +1698,12 @@ mod tests {
         assert_eq!(store.read(&sp(&["normal.txt"])).unwrap(), b"ok");
         assert!(store.write_file(&sp(&["conman.txt"]), b"ok").is_ok());
         assert!(store.write_file(&sp(&[".meta"]), b"ok").is_ok());
+        // list() is byte-ordered (names.sort(); dot sorts before letters) —
+        // hosted windows run 52443156718 caught this fixture expecting
+        // CREATION order; the product's deterministic order is the contract.
         assert_eq!(
             store.list(&StorePath::root()),
-            Ok(vec![sp(&["normal.txt"]), sp(&["conman.txt"]), sp(&[".meta"])])
+            Ok(vec![sp(&[".meta"]), sp(&["conman.txt"]), sp(&["normal.txt"])])
         );
     }
 
