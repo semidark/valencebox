@@ -15,9 +15,10 @@
 //! - attributes with `"` or `'` quoting (whitespace around `=` allowed, per
 //!   the spec); `xmlns`/`xmlns:p` declarations with full prefix-tracking
 //!   (multiple prefixes bound to `DAV:` — davfs2 uses both `D:` and `ns0:` —
-//!   resolve to the same [`crate::QName`]); a name with more than one `:` is
-//!   not a valid prefix:local pair and is preserved verbatim (round-trip
-//!   stable, never serialized as a corrupted `<a:b/>`);
+//!   resolve to the same [`crate::QName`]); a name with more than one `:`,
+//!   an empty prefix or an empty local is not a valid prefix:local pair and
+//!   is rejected (R2-M13 — never preserved for the serializer to emit as
+//!   ill-formed `<D:a:b xmlns=""/>`);
 //! - text with entity references (`&lt; &gt; &amp; &quot; &apos;`, decimal
 //!   and hex character references; a `&#0;` NUL reference is rejected);
 //! - `<![CDATA[…]]>`; comments and PIs are skipped;

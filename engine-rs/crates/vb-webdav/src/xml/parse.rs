@@ -81,14 +81,15 @@ impl Namespaces {
 /// (xml2js would keep it unnamespaced; refusing is the strict choice).
 fn resolve_name(raw: &str, namespaces: &Namespaces) -> Result<QName, WebdavCodecError> {
     if let Some((prefix, local)) = raw.split_once(':') {
-        if local.contains(':') {
-            // M-29(2): more than one ':' is not a valid prefix:local pair
-            // (XML Names carry at most one ':'). Keep the raw name intact —
-            // the textual prefix is preserved and the serializer round-trips
-            // the name — instead of resolving to a local `a:b` that would
-            // serialize as a corrupted `<a:b/>`. The namespace resolves via
-            // the default binding.
-            return Ok(name_via_default(raw, namespaces));
+        // M-29(2)/R2-M13: a qualified name is exactly ONE prefix:local pair
+        // of non-empty XML Names. More than one ':' (`<D:a:b/>`), an empty
+        // prefix (`:a`) or an empty local (`D:`) is not well-formed —
+        // refuse (malformed → 400) instead of keeping the raw text: the
+        // old preserve-verbatim behaviour let Prop::write emit ill-formed
+        // `<D:a:b xmlns=""/>` (a name carrying a second ':' is invalid
+        // XML, whatever the serializer claims to round-trip).
+        if prefix.is_empty() || local.is_empty() || local.contains(':') {
+            return Err(WebdavCodecError::malformed("invalid qualified name"));
         }
         match namespaces.lookup(prefix) {
             Some("") => Ok(QName {
@@ -559,20 +560,27 @@ mod tests {
     }
 
     #[test]
-    fn multi_colon_name_preserves_prefix() {
-        // M-29(2): `<D:a:b/>` is not a valid prefix:local pair (XML Names
-        // carry at most one ':'). The parser keeps the raw name intact — the
-        // textual prefix is preserved and serialization round-trips —
-        // instead of resolving to a local `a:b` that the serializer emits
-        // as a corrupted `<a:b/>`.
-        let el = root(r#"<D:a:b xmlns:D="DAV:"/>"#).unwrap();
-        assert_eq!(el.name.local, "D:a:b");
-        // The multi-colon name is not a pair, so the namespace resolves via
-        // the default binding (here: none declared → no namespace).
-        assert_eq!(el.name.namespace, None);
-        // A default xmlns still applies to the preserved name.
-        let el = root(r#"<D:a:b xmlns="urn:other"/>"#).unwrap();
-        assert_eq!(el.name, QName::in_ns("urn:other", "D:a:b"));
+    fn invalid_qualified_names_are_rejected() {
+        // M-29(2)/R2-M13: a qualified name is one non-empty prefix:local
+        // pair. Multi-colon names, an empty prefix or an empty local are
+        // not well-formed and must fail closed (400) — never be preserved
+        // for Prop::write to emit as ill-formed `<D:a:b xmlns=""/>`.
+        for input in [
+            "<D:a:b xmlns:D=\"DAV:\"/>",
+            "<D:a:b/>",
+            "<a:b:c xmlns:a=\"DAV:\"/>",
+            "<:a xmlns=\"DAV:\"/>",
+            "<D: xmlns:D=\"DAV:\"/>",
+            "<:/>",
+        ] {
+            let err = parse(input).unwrap_err();
+            assert_eq!(err.message(), "invalid qualified name", "input {input:?}");
+        }
+        // A legal single-colon pair is unaffected (and the default binding
+        // still applies to unprefixed names).
+        let el = root("<D:propfind xmlns:D=\"DAV:\"><prop/></D:propfind>").unwrap();
+        assert_eq!(el.name.namespace.as_deref(), Some("DAV:"));
+        assert_eq!(el.name.local, "propfind");
     }
 
     #[test]
