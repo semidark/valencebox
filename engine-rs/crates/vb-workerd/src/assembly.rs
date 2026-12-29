@@ -80,6 +80,32 @@ pub fn is_login_line(line: &[u8]) -> bool {
     line.windows(b"login:".len()).any(|w| w == b"login:")
 }
 
+/// Chunk-boundary-tolerant login scan over the serial fan-out. The oracle
+/// regexed the WHOLE accumulated serial log (`vm-manager.ts` `_serialLog`);
+/// the serial hub here broadcasts per-read chunks and the win32 TCP serial
+/// transport delivers them 1 byte at a time, so `login:` straddles chunk
+/// boundaries on every boot. Carries the last `login:`.len()-1 bytes into
+/// the next chunk so a split prompt still matches — chunk-local matching
+/// missed it and every win32 boot burned the full 240 s boot deadline.
+#[derive(Default)]
+pub struct LoginScan {
+    tail: Vec<u8>,
+}
+
+impl LoginScan {
+    /// Feed one serial chunk; returns true once `login:` has been seen.
+    pub fn login_chunk(&mut self, bytes: &[u8]) -> bool {
+        self.tail.extend_from_slice(bytes);
+        let hit = is_login_line(&self.tail);
+        let keep = b"login:".len() - 1;
+        if self.tail.len() > keep {
+            let start = self.tail.len() - keep;
+            self.tail.drain(..start);
+        }
+        hit
+    }
+}
+
 /// Resolve configured secrets to concrete values with generated placeholders
 /// (`egress-proxy.ts` `resolveSecrets`; runs at pre-spawn so a bad source
 /// fails the boot before QEMU starts). Priority: `value` > `fromFile`
@@ -742,9 +768,18 @@ impl VmAssembly {
             };
             let login = async move {
                 let mut seen = false;
+                let mut scan = LoginScan::default();
                 while !seen {
                     match serial_rx.recv().await {
-                        Ok(bytes) => seen = is_login_line(&bytes),
+                        // The oracle regexed the WHOLE accumulated serial log
+                        // (`vm-manager.ts` `_serialLog`); the serial hub here
+                        // fans out per-read chunks (win32 TCP delivers 1 byte
+                        // at a time), so `login:` routinely straddles chunk
+                        // boundaries. `LoginScan` carries the overlap window
+                        // across chunks — chunk-local matching missed the
+                        // prompt on win32 and every boot burned the full
+                        // 240 s deadline.
+                        Ok(bytes) => seen = scan.login_chunk(&bytes),
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(_) => break,
                     }
@@ -1751,6 +1786,43 @@ mod tests {
         assert!(is_login_line(b"login:"));
         assert!(!is_login_line(b"Login incorrect")); // case-sensitive regex
         assert!(!is_login_line(b"ubuntu boot"));
+    }
+
+    #[test]
+    fn login_scan_matches_when_prompt_straddles_chunks() {
+        // win32 serial fan-out delivers 1 byte per chunk: the prompt must
+        // still be detected (the bug that burned the full boot deadline).
+        let stream = b"Ubuntu 24.04.5 LTS demo ttyS0\r\n\r\ndemo login: root\r\n";
+        let mut scan = LoginScan::default();
+        let mut hit_at = None;
+        for (i, b) in stream.iter().enumerate() {
+            if scan.login_chunk(std::slice::from_ref(b)) {
+                hit_at = Some(i);
+                break;
+            }
+        }
+        // Matched exactly when the final ':' of "login:" arrived.
+        let want = stream.windows(6).position(|w| w == b"login:").unwrap() + 5;
+        assert_eq!(hit_at, Some(want));
+    }
+
+    #[test]
+    fn login_scan_matches_at_every_split_point() {
+        let stream: &[u8] = b"demo login: root";
+        for split in 1..stream.len() {
+            let mut scan = LoginScan::default();
+            let a = scan.login_chunk(&stream[..split]);
+            let b = scan.login_chunk(&stream[split..]);
+            assert!(a || b, "no match with split at {split}");
+        }
+    }
+
+    #[test]
+    fn login_scan_no_false_positive_across_chunks() {
+        let mut scan = LoginScan::default();
+        assert!(!scan.login_chunk(b"Login inc"));
+        assert!(!scan.login_chunk(b"orrect\r\n"));
+        assert!(!scan.login_chunk(b"booting ubuntu"));
     }
 
     #[test]
