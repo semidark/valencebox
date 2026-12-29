@@ -79,6 +79,20 @@ fn mem_store() -> MemStore {
 }
 
 fn pin_mtime(path: &Path) {
+    // Windows requires FILE_WRITE_ATTRIBUTES on the handle for SetFileTime —
+    // a read-only open fails with ERROR_ACCESS_DENIED (hosted windows run
+    // 52453906892). Unix tolerates a read-only fd (futimens), and the unix
+    // directory-pinning loop below RELIES on File::open(dir) working — a
+    // write-open of a directory is EISDIR — so the split stays exact.
+    #[cfg(windows)]
+    let file = {
+        use std::fs::OpenOptions;
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for set_times")
+    };
+    #[cfg(not(windows))]
     let file = File::open(path).expect("open for set_times");
     file.set_times(
         std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(MTIME)),
