@@ -22,11 +22,15 @@ use vb_rpc::{ATTACH_TARGET, RPC_TARGET};
 use vb_workerd_testkit::{FakeWorker, BUSY_MESSAGE, FAKE_PID, NONCE};
 
 /// Process-scoped disposable fixture roots (same pattern as the QMP
-/// self-tests).
+/// self-tests). The `vbtk-` prefix is intentionally short: on a macos
+/// runner the ~50-char `/var/folders/.../T/` temp root plus the
+/// `<tag>/testvm/worker.sock` suffix must stay under SUN_LEN 104 — the
+/// previous `vb-workerd-testkit-attach-<pid>-<n>` prefix pushed the bind
+/// path to 107 (hosted macos run 52424564963).
 fn tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "vb-workerd-testkit-attach-{}-{}",
+        "vbtk-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));

@@ -427,16 +427,15 @@ mod tests {
         let p = make_paths(&ctx, &fs);
 
         let err = p.qemu_binary_path(None).unwrap_err();
-        assert_eq!(
-            err,
-            PathsError::QemuBinaryNotFound {
-                expected: qemu_dir(Platform::Linux).join("qemu-system-x86_64")
-            }
-        );
-        // Message names the staged dir — never a $PATH fallback.
-        assert!(err.to_string().starts_with(
-            "QEMU binary not found at /opt/vb/resources/qemu/linux/qemu-system-x86_64."
-        ));
+        let expected = qemu_dir(Platform::Linux).join("qemu-system-x86_64");
+        assert_eq!(err, PathsError::QemuBinaryNotFound { expected: expected.clone() });
+        // Message names the staged dir — never a $PATH fallback. Assert
+        // against the same constructed path (rendered host-natively: the
+        // hardcoded POSIX literal `/opt/vb/...` broke on win32 where
+        // `display()` uses `\`).
+        assert!(err
+            .to_string()
+            .starts_with(&format!("QEMU binary not found at {}.", expected.display())));
 
         let err = p.qemu_binary_path(Some(GuestArch::Aarch64)).unwrap_err();
         assert_eq!(
@@ -501,15 +500,12 @@ mod tests {
         let fs = FakeFs::default();
         let p = make_paths(&ctx, &fs);
         let err = p.qemu_img_path().unwrap_err();
-        assert_eq!(
-            err,
-            PathsError::QemuImgNotFound {
-                expected: qemu_dir(Platform::Linux).join("qemu-img")
-            }
-        );
-        assert!(err.to_string().starts_with(
-            "qemu-img not found at /opt/vb/resources/qemu/linux/qemu-img.\nValenceBox does not use a system-installed qemu-img."
-        ));
+        let expected = qemu_dir(Platform::Linux).join("qemu-img");
+        assert_eq!(err, PathsError::QemuImgNotFound { expected: expected.clone() });
+        assert!(err.to_string().starts_with(&format!(
+            "qemu-img not found at {}.\nValenceBox does not use a system-installed qemu-img.",
+            expected.display()
+        )));
 
         let bin = qemu_dir(Platform::Linux).join("qemu-img");
         let fs = FakeFs::default().with(bin.clone());
@@ -523,15 +519,12 @@ mod tests {
         let fs = FakeFs::default();
         let p = make_paths(&ctx, &fs);
         let err = p.firmware_dir().unwrap_err();
-        assert_eq!(
-            err,
-            PathsError::FirmwareDirMissing {
-                dir: qemu_dir(Platform::Linux).join("pc-bios")
-            }
-        );
-        assert!(err.to_string().starts_with(
-            "QEMU firmware directory not found at /opt/vb/resources/qemu/linux/pc-bios.\n"
-        ));
+        let expected = qemu_dir(Platform::Linux).join("pc-bios");
+        assert_eq!(err, PathsError::FirmwareDirMissing { dir: expected.clone() });
+        assert!(err.to_string().starts_with(&format!(
+            "QEMU firmware directory not found at {}.\n",
+            expected.display()
+        )));
 
         let dir = qemu_dir(Platform::Linux).join("pc-bios");
         let fs = FakeFs::default().with(dir.clone());
