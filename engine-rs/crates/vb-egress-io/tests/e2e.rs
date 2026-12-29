@@ -893,7 +893,7 @@ fn explicit_forward_preserves_query_string() {
     let (head, _) = origin.requests.lock().unwrap().first().unwrap().clone();
     assert_eq!(
         head.lines().next().unwrap(),
-        format!("GET /search?q=1&x=2 HTTP/1.1"),
+        "GET /search?q=1&x=2 HTTP/1.1",
         "query must reach the origin, got: {head}"
     );
     server.shutdown();
