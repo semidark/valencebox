@@ -312,6 +312,12 @@ fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, Str
         .map_err(|_| format!("invalid upstream server name: {host}"))
 }
 
+/// H-02: an upstream may legally send a long chain of interim 1xx heads
+/// (`Expect: 100-continue` handshakes); more than this many, or more than
+/// `HEADER_LIMIT` cumulative bytes of interims+final head, is treated as an
+/// endless-interim DoS and fails closed (502).
+const MAX_INTERIM_HEADS: usize = 8;
+
 /// Read a bounded HTTP/1.x head (raw bytes including `\r\n\r\n`) from
 /// `r`. `Err` on EOF-overflow or exceeding [`HEADER_LIMIT`].
 pub(crate) async fn read_head_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
@@ -407,6 +413,12 @@ pub(crate) fn render_response(
 /// the final head, and the raw bytes consumed (interims + final head +
 /// body prefix — for the machine's byte accounting). `Err` on malformed
 /// framing or EOF before a complete final head.
+///
+/// H-02: interim heads are bounded. An upstream that dribbles `100
+/// Continue` (or any 1xx) forever must not grow the raw/rendered buffer
+/// without bound — the count is capped at [`MAX_INTERIM_HEADS`] and the
+/// cumulative bytes consumed at `HEADER_LIMIT`, failing closed (the callers
+/// render the error as 502).
 pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<(ResponseHead, Vec<ResponseHead>, Vec<u8>, Vec<u8>), String> {
@@ -419,6 +431,9 @@ pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
         };
         if is_interim_status(&rh.status_line) {
             interims.push(rh);
+            if interims.len() > MAX_INTERIM_HEADS {
+                return Err(format!("too many interim responses (>{MAX_INTERIM_HEADS})"));
+            }
             let end = find_header_end(&buf).ok_or("malformed upstream response")?;
             buf.drain(..end);
             // Top the buffer back up until the next full head is present.
@@ -436,6 +451,11 @@ pub(crate) async fn read_final_response_head<R: AsyncRead + Unpin>(
                 }
                 raw.extend_from_slice(&tmp[..n]);
                 buf.extend_from_slice(&tmp[..n]);
+                // H-02: cumulative cap across interims — each read grows
+                // `raw`, and every byte is later re-rendered to the guest.
+                if raw.len() > HEADER_LIMIT {
+                    return Err("response heads exceed the 64 KiB limit".to_string());
+                }
             }
             continue;
         }
@@ -1275,6 +1295,44 @@ mod response_head_tests {
         assert!(!is_interim_status("HTTP/1.1 101 Switching Protocols"));
         assert!(!is_interim_status("HTTP/1.1 200 OK"));
         assert!(!is_interim_status("garbage"));
+    }
+
+    /// H-02: an upstream dribbling interim 1xx heads forever must fail
+    /// closed — more than `MAX_INTERIM_HEADS` of them is an endless-interim
+    /// DoS, not a legitimate response.
+    #[tokio::test]
+    async fn endless_interim_chain_fails_closed() {
+        let mut wire = Vec::new();
+        for _ in 0..(MAX_INTERIM_HEADS + 1) {
+            wire.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut r = Seeded(wire, 8192);
+        let err = match read_final_response_head(&mut r).await {
+            Ok(_) => panic!("endless interims must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err.contains("too many interim"), "got: {err}");
+    }
+
+    /// H-02: even under the interim count, the CUMULATIVE bytes consumed
+    /// (which are re-rendered to the guest) are capped at `HEADER_LIMIT`.
+    #[tokio::test]
+    async fn interim_chain_bytes_are_cumulatively_capped() {
+        let mut wire = Vec::new();
+        let big = "X-Filler: ".repeat(HEADER_LIMIT / MAX_INTERIM_HEADS / 10); // ~8 KiB per head
+        for _ in 0..MAX_INTERIM_HEADS {
+            wire.extend_from_slice(format!("HTTP/1.1 100 Continue\r\n{big}\r\n\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        // 8 heads × ~8.2 KiB > 64 KiB: the cumulative cap must trip before
+        // the final head is reached.
+        let mut r = Seeded(wire, 16 * 1024);
+        let err = match read_final_response_head(&mut r).await {
+            Ok(_) => panic!("the interim chain must hit the cumulative byte cap"),
+            Err(e) => e,
+        };
+        assert!(err.contains("64 KiB"), "got: {err}");
     }
 
     /// M-02 rendering: `Connection: close` is injected on the final head
