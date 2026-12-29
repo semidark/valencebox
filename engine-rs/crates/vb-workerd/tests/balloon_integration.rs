@@ -635,7 +635,16 @@ fn host_pressure_read_failure_holds_without_balloon_calls() {
         peer.moves().is_empty(),
         "no balloon call without a host sample"
     );
+    // The "host pressure unavailable" log line precedes the cycle's qom-get
+    // (balloon.rs step 1 before step 2), so the 3rd log line can land before
+    // the 3rd poll is recorded — same flake shape as test 3 above (hosted
+    // macos run 52487582608). Settle so the in-flight cycle completes.
+    settle();
     assert!(peer.count_lines("qom-get") >= 3, "controller keeps polling");
+    assert!(
+        peer.moves().is_empty(),
+        "still no balloon call after settling"
+    );
     h.stop();
     h.await_controller_end();
 }
