@@ -152,10 +152,24 @@ impl ChildHandle {
             return Some(exit);
         }
         let mut rx = self.exit_rx.clone();
-        tokio::time::timeout(timeout, rx.wait_for(Option::is_some))
-            .await
-            .ok()
-            .and_then(|_| self.exit())
+        // R2-M08: `changed()` (not `wait_for` — the watch `Ref` guard it
+        // hands back is not `Send` and needed discarding before any
+        // await anyway). Neither version may fast-fail on a closed
+        // channel: the supervisor retiring without publishing (all
+        // handles dropped, aborted task) used to spin the caller's wait
+        // loop at 100% CPU.
+        let outcome = tokio::time::timeout(timeout, rx.changed()).await;
+        if let Ok(Ok(())) = outcome.as_ref() {
+            return self.exit();
+        }
+        if outcome.is_ok() {
+            // The watch closed with no exit published: nothing will ever
+            // publish. Gap the closed channel with a full-slice sleep so
+            // the call still honors `timeout` (`None` on expiry; the
+            // caller re-checks and re-slices) but can never fast-fail.
+            tokio::time::sleep(timeout).await;
+        }
+        None
     }
 
     /// Force-kill and await the exit (the oracle's `forceStop` + final wait).
@@ -269,5 +283,37 @@ mod tests {
         let handle = ChildHandle::spawn(Box::new(child));
         assert_eq!(handle.wait_exit(Duration::from_millis(30)).await, None);
         assert!(handle.running());
+    }
+
+    /// R2-M08 regression: a supervisor that died without publishing (its
+    /// `watch::Sender` dropped — aborted task) must not make `wait_exit`
+    /// busy-loop. Pre-fix, a closed watch resolves `wait_for` immediately,
+    /// so `wait_exit` returned `None` in microseconds — the caller's wait
+    /// loop (`VmAssembly::wait_child_exit`) spun at 100% CPU forever.
+    /// Post-fix the closed channel sleeps out the slice before returning
+    /// `None` (the contract is preserved: `None` on expiry, bounded CPU).
+    ///
+    /// Note the explicit `drop(exit_tx)`: a `let` binding lives until the
+    /// end of the enclosing scope, so just binding the sender (even as
+    /// `_exit_tx`) would keep the channel OPEN for the whole test — the
+    /// wait would then be bounded by the outer timeout either way and the
+    /// test could not distinguish the fast-fail from the fix.
+    #[tokio::test]
+    async fn closed_supervisor_watch_sleeps_out_the_slice_instead_of_hot_spinning() {
+        // No supervisor: the sender is dropped immediately, the child
+        // never dies (nothing will ever publish an exit).
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<ChildCmd>();
+        let (exit_tx, exit_rx) = watch::channel(None::<ChildExit>);
+        drop(exit_tx);
+        let handle = ChildHandle { cmd_tx, exit_rx };
+        let slice = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let exit = handle.wait_exit(slice).await;
+        assert_eq!(exit, None, "no exit can ever be published");
+        assert!(
+            started.elapsed() >= slice / 2,
+            "a closed watch must not fast-fail: wait_exit returned after {:?}",
+            started.elapsed()
+        );
     }
 }
