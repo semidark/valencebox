@@ -252,6 +252,14 @@ fn header<'a>(head: &'a ReqHead, name: &str) -> Option<&'a str> {
     head.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
 }
 
+/// How many headers with this (lowercased) name are present. RFC 7230 §5.4:
+/// a request with more than one `Host:` field is malformed — the ambiguity
+/// lets a second value bypass policy checks that only look at the first
+/// (H-01), so it must be refused, not forwarded verbatim.
+fn count_headers(head: &ReqHead, name: &str) -> usize {
+    head.headers.iter().filter(|(n, _)| n == name).count()
+}
+
 /// Parse the request's declared Content-Length. `Ok(None)` when absent;
 /// `Ok(Some(n))` when every `content-length` header agrees on a well-formed
 /// decimal value. `Err` on an unparseable value or on conflicting
@@ -372,6 +380,12 @@ enum Classified {
 }
 
 fn classify_explicit(head: &ReqHead) -> Classified {
+    // H-01: RFC 7230 §5.4 — more than one `Host:` makes the request
+    // malformed before any routing or policy logic (a duplicate could name
+    // an allowed second value while the first is denied, or vice versa).
+    if count_headers(head, "host") > 1 {
+        return Classified::Bad { status: 400, body: "multiple host headers\n".to_string() };
+    }
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return match parse_connect_target(&head.target) {
             Ok((host, port)) => {
@@ -482,31 +496,7 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
         }
     };
 
-    let mut classified = classify_explicit(&head);
-    // H-04 (explicit): an absolute-form target with a `Host:` header naming
-    // a DIFFERENT host must not smuggle an unapproved target into the
-    // route (TS `handleRequest` host-header check). Fail closed with the
-    // standard deny body when the mismatched header host is not allowed by
-    // policy; an allowed mismatch is tolerated and the URL authority still
-    // routes (no header-driven redirection — TS's `isIpAddress` reroute is
-    // intentionally not reproduced; see the H-04 deviation note).
-    if let Classified::Forward { host, .. } = &classified {
-        if let Some(hdr) = header(&head, "host") {
-            let hdr_host = normalize_host(hdr);
-            if hdr_host != *host {
-                let allowed = {
-                    let svc = shared.service.lock().await;
-                    svc.host_allowed(&hdr_host)
-                };
-                if !allowed {
-                    classified = Classified::Bad {
-                        status: 403,
-                        body: format!("Egress denied: host '{hdr_host}' is not allowed\n"),
-                    };
-                }
-            }
-        }
-    }
+    let classified = classify_explicit(&head);
 
     let (req, forward_path, mitm_host, mitm_port) = match classified {
         Classified::Bad { status, body } => {
@@ -529,10 +519,15 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
             (ProxyRequest::Connect { host, port }, String::new(), target.0, target.1)
         }
         Classified::Forward { host, port, path } => {
-            (ProxyRequest::ForwardHttp { host, port }, path, String::new(), 0)
+            let target = (host.clone(), port);
+            (ProxyRequest::ForwardHttp { host, port }, path, target.0, target.1)
         }
     };
     let auth = header(&head, "proxy-authorization").map(str::to_string);
+    let out_host = match &req {
+        ProxyRequest::Connect { host, .. } | ProxyRequest::ForwardHttp { host, .. } => Some(host.as_str()),
+        ProxyRequest::Transparent { .. } => None,
+    };
     let outcome = {
         let mut svc = shared.service.lock().await;
         // Both one-shot slots are primed: exactly one of dial/leaf fires
@@ -546,7 +541,40 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
         outcome
     };
     match outcome {
-        SubmitOutcome::Allowed { action } => match action {
+        SubmitOutcome::Allowed { action } => {
+            // H-01: the H-04 host-mismatch gate runs AFTER the machine's
+            // Proxy-Authorization (407) and rate-limit (429) checks — an
+            // unauthenticated client must not be able to probe host policy.
+            // A forward request with a `Host:` header naming a DIFFERENT
+            // host than the route authority is refused unless policy allows
+            // it (TS `handleRequest` host-header check; an allowed mismatch
+            // is tolerated and the URL authority still routes — no
+            // header-driven redirection). CONNECT keeps the TS oracle
+            // behavior: only the CONNECT authority is policy-checked.
+            if matches!(req, ProxyRequest::ForwardHttp { .. }) {
+                if let (Some(out_host), Some(hdr)) = (out_host, header(&head, "host")) {
+                    let hdr_host = normalize_host(hdr);
+                    if !hdr_host.is_empty() && hdr_host != out_host {
+                        let allowed = {
+                            let svc = shared.service.lock().await;
+                            svc.host_allowed(&hdr_host)
+                        };
+                        if !allowed {
+                            let _ = tx.send(StreamCmd::Data(raw_response(
+                                403,
+                                "Forbidden",
+                                &format!("Egress denied: host '{hdr_host}' is not allowed\n"),
+                            )));
+                            let _ = tx.send(StreamCmd::End);
+                            let mut svc = shared.service.lock().await;
+                            svc.client_closed(id, CloseCause::End);
+                            svc.upstream_closed(id, CloseCause::End);
+                            return;
+                        }
+                    }
+                }
+            }
+            match action {
             Action::Forward { target, .. } => {
                 // M-03: invalid or conflicting Content-Length headers are
                 // fail-closed 400 before any upstream byte (the old driver
@@ -645,7 +673,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                     .await;
                 }
             }
-        },
+            }
+        }
         _ => {
             // Denied / rate-limited / ignored: the machine wrote the response
             // (or destroyed the stream); join the session slot.
@@ -995,6 +1024,16 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                     Ok(Ok(n)) => acc.extend_from_slice(&tmp[..n]),
                 }
             };
+            // H-01: RFC 7230 §5.4 — a duplicate `Host:` is malformed before
+            // any policy routing (transparent path).
+            if count_headers(&head, "host") > 1 {
+                let _ = tx
+                    .send(StreamCmd::Data(raw_response(400, "Bad Request", "multiple host headers\n")));
+                let _ = tx.send(StreamCmd::End);
+                let mut svc = shared.service.lock().await;
+                svc.client_closed(id, CloseCause::End);
+                return;
+            }
             // H-04 (transparent): a `Host:` header naming a DIFFERENT host
             // than the tproxy target must not smuggle an unapproved target
             // into the route (TS `handleTransparentHttpRequest` check). Fail

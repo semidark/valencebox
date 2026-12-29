@@ -75,6 +75,20 @@ fn client_to(addr: std::net::SocketAddr) -> TcpStream {
     s
 }
 
+/// Mux-style injection seam: the accepted end is injected into the proxy as
+/// a transparent (tproxy) session; the connected end is the guest-side
+/// client.
+fn inject(server: &ProxyServer, target: &str) -> TcpStream {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(READ_TIMEOUT)).unwrap();
+    let injected = relay.accept().unwrap().0;
+    server.inject_transparent(injected, target).expect("inject");
+    drop(relay);
+    client
+}
+
 /// Fake origin/echo server: echoes every byte back until the peer closes.
 /// Returns its port.
 fn spawn_echo() -> u16 {
@@ -710,7 +724,7 @@ fn sequential_tunnels_release_the_admission_slot() {
     cfg.max_connections = 1;
     let server = ProxyServer::start(cfg).unwrap();
 
-    let mut run_tunnel = |origin: u16, client_closes_first: bool| {
+    let run_tunnel = |origin: u16, client_closes_first: bool| {
         let mut client = client_to(server.local_addr());
         write_all(&client, connect_line(&format!("127.0.0.1:{origin}"), true).as_bytes());
         let head = read_head(&mut client);
@@ -767,7 +781,7 @@ fn sequential_tunnels_release_the_admission_slot() {
 /// bypass a `denyHosts: ["evil.com"]` rule.
 #[test]
 fn forbidden_host_chars_fail_closed_before_dial() {
-    let (origin, accepts) = spawn_counting_echo();
+    let (_, accepts) = spawn_counting_echo();
     let secret = ResolvedSecret {
         env: "TOKEN".to_string(),
         value: "sekret-value".to_string(),
@@ -778,7 +792,7 @@ fn forbidden_host_chars_fail_closed_before_dial() {
     cfg.secrets = vec![secret];
     let server = ProxyServer::start(cfg).unwrap();
 
-    let mut assert_400 = |request: &str| {
+    let assert_400 = |request: &str| {
         let mut client = client_to(server.local_addr());
         write_all(&client, request.as_bytes());
         let head = read_head(&mut client);
@@ -809,7 +823,102 @@ fn forbidden_host_chars_fail_closed_before_dial() {
     server.shutdown();
 }
 
-// ---- H-01 / H-03 / H-04 ---- ------------------------------------------------
+// ---- H-01 ---- -------------------------------------------------------------
+
+/// R2-H01: duplicate `Host:` headers are malformed (RFC 7230 §5.4) and must
+/// be 400 before any routing; and the explicit H-04 host-mismatch gate must
+/// run AFTER Proxy-Authorization so unauthenticated clients cannot probe
+/// host policy (they get 407, not 403).
+#[test]
+fn duplicate_host_headers_rejected_and_host_policy_not_probed() {
+    let (origin, accepts) = spawn_counting_echo();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let auth = |h: String| format!("{h}\r\nProxy-Authorization: {AUTH}\r\n\r\n");
+
+    // Duplicate Host: → 400 across every explicit shape.
+    // Absolute-form target.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        auth(format!(
+            "GET http://127.0.0.1:{origin}/x HTTP/1.1\r\nHost: a.example\r\nHost: b.example"
+        ))
+        .as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "absolute-form dup Host: got: {head}");
+    drop(client);
+
+    // Origin-form target.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        auth(format!("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example")).as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "origin-form dup Host: got: {head}");
+    drop(client);
+
+    // CONNECT target.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!("CONNECT 127.0.0.1:{origin} HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nProxy-Authorization: {AUTH}\r\n\r\n").as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "CONNECT dup Host: got: {head}");
+    drop(client);
+
+    // Transparent (tproxy) plain-HTTP path.
+    let mut client = inject(&server, &format!("tproxy:127.0.0.1:{origin}"));
+    client
+        .write_all(format!("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n").as_bytes())
+        .unwrap();
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 400"), "transparent dup Host: got: {head}");
+    drop(client);
+
+    // None of the duplicate-host requests may dial.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "duplicate-Host request reached the origin"
+    );
+
+    // H-04 ordering: no credentials → 407 (never 403, so host policy cannot
+    // be probed unauthenticated)…
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!("GET http://127.0.0.1:{origin}/x HTTP/1.1\r\nHost: blocked.example\r\n\r\n").as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(
+        head.starts_with("HTTP/1.1 407"),
+        "unauthenticated host probe must get 407, got: {head}"
+    );
+    drop(client);
+
+    // …and with valid credentials the mismatched Host: is refused 403.
+    let mut client = client_to(server.local_addr());
+    write_all(
+        &client,
+        format!("GET http://127.0.0.1:{origin}/x HTTP/1.1\r\nHost: blocked.example\r\nProxy-Authorization: {AUTH}\r\n\r\n").as_bytes(),
+    );
+    let head = read_head(&mut client);
+    assert!(head.starts_with("HTTP/1.1 403"), "authenticated mismatched Host: got: {head}");
+    drop(client);
+
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "host-mismatch request reached the origin"
+    );
+    server.shutdown();
+}
+
+// ---- H-03 ---- -------------------------------------------------------------
 
 /// Read until EOF (the proxy writes `Connection: close` responses and ends).
 fn read_to_eof(s: &mut TcpStream) -> String {
@@ -918,10 +1027,23 @@ fn explicit_silent_client_releases_slot_after_head_timeout() {
 fn explicit_spoofed_host_header_blocked_by_policy() {
     let origin = spawn_origin("ok");
     let server = ProxyServer::start(base_cfg()).unwrap();
+    // H-01: the host-policy gate runs after Proxy-Authorization — without
+    // credentials the probe answer is 407, never 403.
+    let mut noauth = client_to(server.local_addr());
+    write_all(
+        &noauth,
+        format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n").as_bytes(),
+    );
+    let got = read_to_eof(&mut noauth);
+    assert!(got.starts_with("HTTP/1.1 407"), "unauthenticated probe must be 407, got: {got}");
+    // Authenticated: the mismatched Host is refused 403 before any dial.
     let mut c = client_to(server.local_addr());
     write_all(
         &c,
-        format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n").as_bytes(),
+        format!(
+            "GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: evil.example\r\nProxy-Authorization: {AUTH}\r\n\r\n"
+        )
+        .as_bytes(),
     );
     let got = read_to_eof(&mut c);
     assert!(got.starts_with("HTTP/1.1 403 Forbidden"), "got: {got}");
