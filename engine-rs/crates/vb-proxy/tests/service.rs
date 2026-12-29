@@ -691,6 +691,34 @@ fn transparent_peek_deadline_returns_dial_action_without_dialing() {
     assert_eq!(h.connect.borrow().dials.len(), 0);
 }
 
+/// H-03: `advance_clock` refreshes the machine clock without ticking — a
+/// driver that submits a transparent session after a long wait (head read)
+/// must open the peek window against the CURRENT time, so the deadline
+/// cannot fire early on a stale clock.
+#[test]
+fn advance_clock_refreshes_peek_window_origin() {
+    let mut h = harness(basic_policy(), vec![], false, 4, None, vec![]);
+    h.svc.tick(1000); // last housekeeping beat
+    let c = FakeDuplex::new();
+    let id = match h.svc.accept(Transport::Transparent, "10.0.0.1".to_string(), Box::new(c.clone())) {
+        Acceptance::Admitted(id) => id,
+        _ => panic!(),
+    };
+    // A full second passed while the driver waited; the stale machine clock
+    // would have opened the window at 1000 + window and fired it already.
+    h.svc.advance_clock(10000);
+    h.svc.submit_transparent(id, "example.com".to_string(), 22);
+    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Peeking);
+
+    // The window starts at the refreshed time: nothing due one ms before it…
+    assert!(h.svc.tick(10000 + 150 - 1).is_empty());
+    assert_eq!(h.svc.session_view(id).unwrap().phase, SessionPhase::Peeking);
+    // …and the dial surfaces exactly at it.
+    let actions = h.svc.tick(10000 + 150);
+    assert_eq!(actions.len(), 1, "peek window must fire at the refreshed deadline");
+    assert!(h.connect.borrow().dials.is_empty(), "tick must not dial through the connect actor");
+}
+
 #[test]
 fn transparent_tls_secret_host_goes_mitm_via_leaf() {
     let secret = ResolvedSecret {

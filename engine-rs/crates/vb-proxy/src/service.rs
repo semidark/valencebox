@@ -540,6 +540,15 @@ impl EgressProxyService {
     /// dial. A client EOF during the peek window is the peer of a timeout —
     /// the driver reports it via [`Self::client_closed`] (peek **abort**), the
     /// session joins and no dial action is ever emitted for it.
+    /// H-03: refresh the injected clock without ticking. The driver holds the
+    /// service lock around `submit_request`/`submit_transparent`; a session
+    /// whose peek deadline/rate window elapsed while the driver was waiting
+    /// (head read, MITM handshake) must be judged against the CURRENT time,
+    /// not the stale `now_ms` from the last housekeeping beat.
+    pub fn advance_clock(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
     pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
         self.now_ms = now_ms;
         let due: Vec<SessionId> = self

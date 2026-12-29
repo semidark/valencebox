@@ -535,6 +535,9 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
         // interleave because the whole call happens under one lock hold).
         *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx });
         *shared.leaf_slot.lock().expect("leaf slot") = Some(PendingLeaf { outcome_tx: leaf_tx });
+        // H-03: judge against the current clock (a long head read may have
+        // elapsed rate windows or peek deadlines since the last beat).
+        svc.advance_clock(shared.now_ms());
         let outcome = svc.submit_request(id, &req, auth.as_deref());
         let _ = shared.connect_slot.lock().expect("connect slot").take();
         let _ = shared.leaf_slot.lock().expect("leaf slot").take();
@@ -941,6 +944,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let outcome = {
         let mut svc = shared.service.lock().await;
         *shared.connect_slot.lock().expect("connect slot") = Some(PendingDial { outcome_tx: outcome_tx.clone() });
+        // H-03: refresh the machine clock before the peek window opens.
+        svc.advance_clock(shared.now_ms());
         let outcome = svc.submit_transparent(id, host.clone(), port);
         let _ = shared.connect_slot.lock().expect("connect slot").take();
         outcome
