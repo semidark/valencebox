@@ -354,24 +354,10 @@ impl DiskStore {
                 Err(err) if err.kind() == ErrorKind::NotFound => return Err(StoreError::NotFound),
                 Err(_) => return Err(StoreError::Forbidden),
                 Ok(meta) if meta.is_symlink() || is_reparse_point(&meta) => {
-                    // Unlink the link itself, never follow it (C-04): a
-                    // Windows directory junction is a dir-kind reparse point
-                    // and needs a link-unlink — `read_dir` on it would have
-                    // walked INTO the target and deleted its contents.
-                    if meta.is_dir() {
-                        // `remove_dir_all` on a top-level reparse point
-                        // unlinks the LINK (std's documented symlink safety:
-                        // FILE_FLAG_OPEN_REPARSE_POINT + FileDispositionInfo),
-                        // it does NOT recurse into the target. Plain
-                        // `remove_dir` can resolve through the link and, on
-                        // Windows, refuse a non-empty TARGET with
-                        // ERROR_DIR_NOT_EMPTY — the hosted windows run
-                        // 52447088915 hit exactly that (the fixture's
-                        // junction target holds secret.txt).
-                        std::fs::remove_dir_all(&path).map_err(|_| StoreError::Forbidden)?;
-                    } else {
-                        remove_file_lenient(&path)?;
-                    }
+                    // Unlink the link itself, never follow it (C-04):
+                    // `read_dir` on a dir-kind link would have walked INTO the
+                    // target and deleted its contents.
+                    remove_link(&meta, &path)?;
                 }
                 Ok(meta) if meta.is_dir() => {
                     let entries = std::fs::read_dir(&path).map_err(|_| StoreError::Forbidden)?;
@@ -449,6 +435,51 @@ fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(_) => Err(StoreError::Forbidden),
+    }
+}
+
+/// Unlink a symlink/reparse-point entry as a LINK, never following it
+/// (C-04). Kind is decided on the link's OWN metadata, not the followed
+/// target — and that is the trap: `symlink_metadata().is_dir()` is always
+/// `false` for a symlink (std reports the link's type, mutually exclusive
+/// with `is_symlink`), so a DIRECTORY symlink would be misrouted to
+/// `remove_file`, whose `DeleteFileW` cannot remove a directory link. The
+/// Windows primitives:
+///
+/// - directory symlink (`FileTypeExt::is_symlink_dir`): `remove_dir` —
+///   RemoveDirectoryW unlinks the link itself, target contents irrelevant;
+/// - directory junction / mount point (`is_dir()` true, not a symlink tag):
+///   `remove_dir_all` — a bare `remove_dir` can resolve THROUGH the link and
+///   refuse a NON-EMPTY target with `ERROR_DIR_NOT_EMPTY` (hosted windows
+///   run `52447088915`); `remove_dir_all` unlinks the top-level reparse
+///   point without recursing into it (std's documented symlink safety);
+/// - file-kind links: `remove_file` (DeleteFileW / unlink).
+///
+/// Off Windows a symlink's `is_dir()` is likewise false, so every link goes
+/// through `remove_file_lenient` (unix `unlink(2)` removes directory
+/// symlinks too) — unchanged behaviour.
+fn remove_link(meta: &Metadata, host: &Path) -> Result<(), StoreError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        // Directory symlink: RemoveDirectoryW unlinks the link itself,
+        // target contents irrelevant — never `remove_file` (DeleteFileW
+        // cannot remove a directory link; `symlink_metadata().is_dir()` is
+        // `false` here because std reports the LINK's own type).
+        if meta.file_type().is_symlink_dir() {
+            return std::fs::remove_dir(host).map_err(|_| StoreError::Forbidden);
+        }
+    }
+    if meta.is_dir() {
+        // Directory junction / mount point (dir-kind reparse, not a symlink
+        // tag): `remove_dir_all` — a bare `remove_dir` can resolve THROUGH
+        // the link and refuse a NON-EMPTY target with ERROR_DIR_NOT_EMPTY
+        // (hosted windows run `52447088915`); `remove_dir_all` unlinks the
+        // top-level reparse point without recursing into it (std's
+        // documented symlink safety).
+        std::fs::remove_dir_all(host).map_err(|_| StoreError::Forbidden)
+    } else {
+        remove_file_lenient(host)
     }
 }
 
