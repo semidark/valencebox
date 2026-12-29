@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-29
 - **Baseline reviewed:** `plan/rust-rewrite` @ `28d704a` (after Round-1 remediation `4dda669..28d704a`)
-- **Prior review:** [`docs/REVIEW-2026-12-28-pre-merge.md`](./REVIEW-2026-12-28-pre-merge.md)
+- **Prior review:** [`docs/REVIEW-2026-12-28-pre-merge.md`](../REVIEW-2026-12-28-pre-merge.md)
 - **Local baseline at `28d704a` (Linux x86_64, `rustc 1.100.0`):**
   - `engine-rs/` `cargo test --workspace --no-fail-fast`: **1,853 passed, 0 failed** (note: `vb-registry-fs::tests::walker_finds_a_live_qemu_named_process` flaked once under parallel load, passed on rerun).
   - `engine-rs/` `cargo clippy --workspace --all-targets -- -D warnings`: 1 warning on `rustc 1.100.0` (`vb-egress-io/tests/e2e.rs:894`, `clippy::useless_format`) + 1 new Cargo manifest `unused_dependencies` warning (`vb-registry-fs/Cargo.toml:33`, `vb-hash`).
@@ -182,9 +182,9 @@ Round 1 closed the vast majority of the original audit and brought all three OS 
   1. Fix `vb-egress-io/tests/e2e.rs:894` (`clippy::useless_format` on `rustc 1.100.0`).
   2. Wire `guest/tests/shutdown-flush-guard.sh` into `.github/workflows/ci.yml` (Linux leg) and parameterize the shell (`${TEST_SH:-$(command -v dash || echo /bin/sh)}`) so it runs cleanly on Fedora/macOS too.
   3. Replace `ls valencebox-*` in `.github/workflows/release.yml:419` with explicit `test -f` checks for all 6 expected archive filenames, and remove the personal host comment `(titan)` at `release.yml:66`.
-- [ ] **`R2-M18` (Pre-merge docs & manifest cleanup):**
+- [x] **`R2-M18` (Pre-merge docs & manifest cleanup):**
   1. Fix stale notes in `docs/howto-rust-demo-test.md:132-134` (Windows balloon now has `C-17`), `engine-rs/gates/README.md:309-314` (`vb-client` compiles), and `vb-hash/Cargo.toml:29` (dead 404 repo URL → real repo URL).
-  2. Archive or clean up the temporary remediation handovers (`docs/HANDOVER-pre-merge-fixes.md`, `docs/HANDOVER-windows-ci.md`, `docs/HANDOVER-P11-egress-plain-http.md`, and this file once complete) before merging to `main`.
+  2. Archive or clean up the temporary remediation handovers (`docs/HANDOVER-pre-merge-fixes.md`, `docs/HANDOVER-windows-ci.md`, `docs/HANDOVER-P11-egress-plain-http.md`, and this file once complete) before merging to `main`. — **DONE (2026-12-29, pre-merge):** `HANDOVER-windows-ci.md` + `HANDOVER-P11-egress-plain-http.md` archived earlier (S5); `HANDOVER-pre-merge-fixes.md` + this file moved to `docs/archive/` at final sign-off, relative links re-pointed to `../REVIEW-2026-12-28-pre-merge.md`, and the cross-reference in `docs/REVIEW-2026-12-28-pre-merge.md:8` updated to `./archive/HANDOVER-pre-merge-fixes.md`.
 
 ---
 

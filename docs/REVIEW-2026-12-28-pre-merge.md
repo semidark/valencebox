@@ -5,7 +5,7 @@
 - **Scope:** Full branch — `engine-rs/` (all 41 crates), `guest/` (`guest-mux`, systemd units, libexec scripts, Dockerfiles), `scripts/`, `.github/workflows/`, `docs/`, and merge-to-main hygiene.
 - **Platform bar:** **Linux, macOS, and Windows are all merge-blocking.**
 - **Method:** Five parallel read-only audit streams plus workspace verification (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `guest/guest-mux` test/clippy). All Critical findings were spot-checked directly in source.
-- **Handover notice:** See [`docs/HANDOVER-pre-merge-fixes.md`](./HANDOVER-pre-merge-fixes.md) for the wave-by-wave remediation plan for the next agent.
+- **Handover notice:** See [`docs/archive/HANDOVER-pre-merge-fixes.md`](./archive/HANDOVER-pre-merge-fixes.md) for the wave-by-wave remediation plan for the next agent.
 
 ---
 
