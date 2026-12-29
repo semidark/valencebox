@@ -1133,11 +1133,27 @@ mod tests {
         // without waiting or escalating, so `vb rm --force` deleted the VM
         // dir while QEMU was still writing. The ladder now runs on win32
         // too: tasklist liveness + taskkill, TERM→wait→KILL.
+        //
+        // The `Child` handle MUST be dropped before the ladder: `taskkill /F`
+        // exits as soon as TerminateProcess succeeds, but the terminated
+        // process OBJECT only stops appearing in tasklist once its last
+        // handle is closed. A held handle pins the entry, so tasklist keeps
+        // reporting the (dead) pid "alive" for the whole TERM budget + KILL
+        // grace and the ladder — correctly fail-closed — returns
+        // `survived SIGKILL`, exactly what burned hosted windows run
+        // 52435642401 (pid was the ping at :1141; taskkill exit 0 on both
+        // legs). Production never holds such a handle (`kill_worker` targets
+        // a pidfile pid of a detached worker), and the unix twins
+        // (`spawn_detached_sleeper`'s reparented `/bin/sleep`) never do
+        // either — so this is test-only; the 500 ms `KILL_GRACE` is
+        // untouched. With the handle closed the object is unlinked the
+        // instant taskkill terminates it and the tasklist probe sees truth.
         let child = std::process::Command::new("ping.exe")
             .args(["-n", "60", "127.0.0.1"])
             .spawn()
             .expect("spawn ping child");
         let pid = child.id() as i64;
+        drop(child);
         assert!(pid_alive(pid), "precondition: child alive (tasklist)");
         let store = FsRegistryStore::new("/tmp", "/tmp", None, None);
         store.kill_worker("vm", Some(pid)).expect("kill_worker ok");
@@ -1146,7 +1162,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!pid_alive(pid), "ladder must reap the child");
-        drop(child);
     }
 
     #[cfg(windows)]
