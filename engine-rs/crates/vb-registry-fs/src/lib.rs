@@ -402,11 +402,18 @@ fn kill_zero_alive(pid: i64) -> bool {
     }
 }
 
-/// win32 `tasklist /FI "PID eq <pid>"` liveness: exit 0 with a CSV row = the
-/// pid exists; exit 128 ("INFO: No tasks are running which match the
-/// specified criteria") = gone. (C-15: win32 had no probe — every running VM
-/// derived `Stopped(WorkerCrash)`/`HostShutdown`, `vb start` spawned
-/// duplicate workers and `vb rm` touched live files.) No safe
+/// win32 `tasklist /FI "PID eq <pid>" /NH /FO CSV` liveness. **The exit code
+/// is not a liveness signal**: `tasklist` returns 0 whenever the filter ran,
+/// even when nothing matched — the no-match `INFO:` line is informational.
+/// Hosted windows run `52439525378` proved it: taskkill exit 0 on both the
+/// TERM and KILL legs while the probe still reported the pid "alive" for the
+/// whole 15 s TERM budget + KILL grace, so the ladder — correctly fail-closed
+/// — returned `survived SIGKILL`. The CSV row is the truth: every matched row
+/// opens with the quoted image name and carries the pid as its second quoted
+/// field (`"ping.exe","3064","Console",...`), so a line starting with `"` that
+/// contains `,"<pid>",` proves the pid exists. (C-15: win32 had no probe —
+/// every running VM derived `Stopped(WorkerCrash)`/`HostShutdown`, `vb start`
+/// spawned duplicate workers and `vb rm` touched live files.) No safe
 /// `OpenProcess` exists in std; the tool is the safe surface (same pattern as
 /// `taskkill` in [`signal`]).
 #[cfg(windows)]
@@ -415,9 +422,22 @@ fn tasklist_alive(pid: i64) -> bool {
         .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
         .output()
     {
-        Ok(out) => out.status.success(),
+        Ok(out) => tasklist_row_matches(&String::from_utf8_lossy(&out.stdout), pid),
         Err(_) => false,
     }
+}
+
+/// True when `text` holds a `tasklist /FO CSV /NH` row whose second quoted
+/// field is exactly `pid` — the pid-exists test [`tasklist_alive`] shells out
+/// for. Pure string matching so every platform's unit tests cover the row
+/// semantics (C-17); no win32 required.
+#[cfg(any(test, windows))]
+fn tasklist_row_matches(text: &str, pid: i64) -> bool {
+    // The pid field is quoted: `"ping.exe","3064","Console",...` — the
+    // needle must include the surrounding quotes, not a bare `,3064,`.
+    let field = format!(",\"{pid}\",");
+    text.lines()
+        .any(|line| line.starts_with('"') && line.contains(&field))
 }
 
 /// PID liveness with an "unknown" state: `Some(false)` = definitely dead,
@@ -1103,6 +1123,25 @@ mod tests {
         assert_eq!(procs[0].pid, 1234);
         assert_eq!(procs[0].uid, None);
         assert_eq!(procs[0].args, vec!["qemu-system-x86_64", "-machine", "microvm"]);
+    }
+
+    #[test]
+    fn tasklist_row_match_requires_an_actual_csv_row() {
+        // Hosted windows run 52439525378: `tasklist` exits 0 even when the
+        // filter matches nothing (the INFO: line is informational), so the
+        // liveness signal must be the CSV row itself — second quoted field
+        // is the pid — never the exit code.
+        assert!(tasklist_row_matches(r#""ping.exe","3064","Console","1","5,824 K""#, 3064));
+        // Same row, wrong pid → no match (and no false positive from the
+        // image name or the mem-usage field).
+        assert!(!tasklist_row_matches(r#""ping.exe","3064","Console","1","5,824 K""#, 3065));
+        // A no-match invocation still exits 0 with only the INFO: line.
+        assert!(!tasklist_row_matches(
+            "INFO: No tasks are running which match the specified criteria.",
+            3064
+        ));
+        // INFO: to stderr → empty stdout → also "no match".
+        assert!(!tasklist_row_matches("", 3064));
     }
 
     // ---- C-15: real-child ladder probes per platform ----
