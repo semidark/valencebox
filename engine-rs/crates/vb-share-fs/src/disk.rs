@@ -521,8 +521,13 @@ fn is_windows_reserved_name(segment: &str) -> bool {
 /// Windows: clear a destination file's read-only attribute so the rename
 /// (atomic replace) can land (M-26; deviation from the oracle's
 /// `fsp.rename`, which fails over a read-only target). Off Windows a
-/// file's read-only mode does not block rename-over — no-op.
+/// file's read-only mode does not block rename-over — no-op. Clippy's
+/// `permissions_set_readonly_false` is allowed: its rationale is
+/// unix-only (mode rewritten world-writable), while here — `cfg(windows)`
+/// — clearing FILE_ATTRIBUTE_READONLY is exactly the desired Windows
+/// primitive (hosted windows clippy run `52464963419`).
 #[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_if_present(host: &Path) -> Result<(), StoreError> {
     match std::fs::metadata(host) {
         Ok(meta) if meta.permissions().readonly() => {
