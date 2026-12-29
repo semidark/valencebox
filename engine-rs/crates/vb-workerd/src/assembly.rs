@@ -2059,7 +2059,16 @@ mod tests {
                     // before the spy's first sighting (this guard tripped on a
                     // loaded hosted runner: the spy never ran at all).
                     spy_armed.store(true, Ordering::SeqCst);
-                    if spy_done.load(Ordering::SeqCst) {
+                    // Break only once the spy has BOTH seen the target and the
+                    // writer reports done. `done` flips only AFTER the rename,
+                    // so once it is true the target exists and the next probe
+                    // must succeed — no hang. Breaking on `done` alone was the
+                    // remaining race (observed on a loaded macos runner): a
+                    // pre-rename probe fails, `done` flips before the spy's
+                    // check, and the spy exits with zero successful sightings.
+                    // Requiring `saw_any` makes the overlap structurally
+                    // guaranteed, not probabilistic.
+                    if spy_done.load(Ordering::SeqCst) && spy_saw.load(Ordering::SeqCst) {
                         break;
                     }
                 }
