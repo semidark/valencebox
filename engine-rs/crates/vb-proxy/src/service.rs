@@ -698,7 +698,16 @@ impl EgressProxyService {
         }
         match self.leaf.leaf(host, port) {
             LeafStatus::Ready(leaf) => self.mitm_ready(id, host, port, leaf),
-            LeafStatus::Pending | LeafStatus::Failed(_) => Action::None,
+            LeafStatus::Failed(msg) => {
+                // C-01: a failed leaf must NOT leave the session parked in
+                // `MitmPreparing` forever — fail closed exactly like
+                // `start_mitm` (502 explicit / bare destroy transparent) so
+                // the admission slot is released.
+                let transport = self.sessions.get(&id).map(|s| s.transport).unwrap_or(Transport::Explicit);
+                self.fail_leaf(id, msg, transport);
+                Action::None
+            }
+            LeafStatus::Pending => Action::None,
         }
     }
 

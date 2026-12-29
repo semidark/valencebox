@@ -330,6 +330,19 @@ fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// Poll `server.active_connections()` until it reaches zero (bounded); returns
+/// the final count so callers can assert on the leak value.
+fn wait_until_zero_or_report(server: &ProxyServer) -> usize {
+    for _ in 0..200 {
+        let n = server.active_connections();
+        if n == 0 {
+            return 0;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    server.active_connections()
+}
+
 fn connect_line(target: &str, auth: bool) -> String {
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if auth {
@@ -646,6 +659,100 @@ fn dial_failure_returns_502() {
     write_all(&client, connect_line(&format!("127.0.0.1:{dead_port}"), true).as_bytes());
     let head = read_head(&mut client);
     assert!(head.starts_with("HTTP/1.1 502"), "got: {head}");
+    server.shutdown();
+}
+
+/// C-01: every `tunnel_relay` exit path must report BOTH sides to the
+/// machine (`maybe_join` requires client_gone && upstream_gone), or every
+/// completed tunnel permanently leaks one admission slot and `max_connections`
+/// eventually bricks all egress with 503. With `max_connections = 1`, three
+/// sequential tunnels (interleaving client-closes-first and
+/// upstream-closes-first) must all succeed with the counter returning to
+/// zero between them.
+#[test]
+fn sequential_tunnels_release_the_admission_slot() {
+    // Close-first origins, one connection per tunnel:
+    // - client_close_origin: echoes `ok` after one byte, then stays open
+    //   until the proxy tears the tunnel down (client-closes-first path);
+    // - upstream_close_origin: closes its side immediately after accept
+    //   (upstream-closes-first path).
+    let spawn_close_origin = |upstream_closes_first: bool| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                thread::spawn(move || {
+                    if upstream_closes_first {
+                        // Upstream closes first (UpEvent::Closed path).
+                        // No read: the client never sends a handshake byte.
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    } else {
+                        let mut buf = [0u8; 256];
+                        let _ = stream.read(&mut buf); // one byte
+                        let _ = stream.write_all(b"ok");
+                        let mut tmp = [0u8; 64];
+                        while let Ok(n) = stream.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    };
+    let client_close_origin = spawn_close_origin(false);
+    let upstream_close_origin = spawn_close_origin(true);
+    let mut cfg = base_cfg();
+    cfg.max_connections = 1;
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let mut run_tunnel = |origin: u16, client_closes_first: bool| {
+        let mut client = client_to(server.local_addr());
+        write_all(&client, connect_line(&format!("127.0.0.1:{origin}"), true).as_bytes());
+        let head = read_head(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200"), "tunnel #{origin} rejected: {head}");
+        if !client_closes_first {
+            // Upstream closes first: the client must see EOF with no body.
+            // A short read timeout turns a genuinely missing close into an
+            // error (never a false EOF), so only Ok(0) counts.
+            client.set_read_timeout(Some(Duration::from_millis(2000))).unwrap();
+            let mut buf = [0u8; 64];
+            let mut eof = false;
+            for _ in 0..30 {
+                match client.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break, // connection reset also ends the tunnel
+                }
+            }
+            assert!(eof, "upstream-close tunnel must end with client EOF");
+            drop(client);
+        } else {
+            // Client closes first (the origin echoes `ok` after one byte).
+            write_all(&client, b"x");
+            assert_eq!(read_exact_n(&mut client, 2), b"ok");
+            drop(client);
+        }
+        // The slot must be released before the next tunnel is attempted.
+        assert_eq!(
+            wait_until_zero_or_report(&server),
+            0,
+            "admission slot leaked after tunnel #{origin} completed"
+        );
+    };
+
+    run_tunnel(client_close_origin, true);
+    run_tunnel(upstream_close_origin, false);
+    run_tunnel(client_close_origin, true);
     server.shutdown();
 }
 

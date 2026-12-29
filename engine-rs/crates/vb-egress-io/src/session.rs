@@ -720,6 +720,14 @@ async fn tunnel_relay(
     let mut stall_upstream = false;
     let mut buf = vec![0u8; shared.cfg.copy_chunk];
     loop {
+        // C-01: recompute the stall flags from LIVE queue depth before every
+        // select. `up_drained`/`client_drained` notify_one() stores a permit,
+        // so saturation is never raced into a lost-wakeup park — but a drain
+        // that emptied the queue WHILE a stall was set must flip the flag
+        // here even when every notification already fired (see the module
+        // note on M-04). The pump stays closed ⇒ the flag clears too.
+        stall_upstream = up_write_tx.capacity() == 0;
+        stall_client = client_tx.capacity() == 0;
         tokio::select! {
             outcome = outcome_rx.recv(), if outcome_pending => {
                 outcome_pending = false;
@@ -742,26 +750,38 @@ async fn tunnel_relay(
                     Some(Err(msg)) => {
                         let mut svc = shared.service.lock().await;
                         svc.dial_outcome(id, Err(msg)); // 502 written (explicit)
+                        // The machine's fail_500 already released the slot;
+                        // report both sides so a late join cannot strand it.
+                        svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
                         return;
                     }
-                    None => return,
+                    None => {
+                        // Dial channel closed before any outcome (shutdown /
+                        // slot torn down). Join both sides so the session can
+                        // never park in Authorized forever (C-01).
+                        let mut svc = shared.service.lock().await;
+                        svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
+                        return;
+                    }
                 }
             }
             n = rr.read(&mut buf), if !stall_upstream => {
                 match n {
                     Ok(0) | Err(_) => {
+                        // Client EOF/error: join BOTH sides (C-01) — reporting
+                        // only `client_closed` leaves the session in `Closing`
+                        // forever (upstream_gone is still false), leaking the
+                        // slot and the upstream pumps.
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
+                        svc.upstream_closed(id, CloseCause::End);
                         return;
                     }
                     Ok(n) => {
                         let mut svc = shared.service.lock().await;
                         svc.push_client_bytes(id, &buf[..n]);
-                        // M-04: upstream write pump saturated — throttle the
-                        // client read until `up_drained` fires.
-                        if up_write_tx.capacity() == 0 {
-                            stall_upstream = true;
-                        }
                     }
                 }
             }
@@ -774,16 +794,16 @@ async fn tunnel_relay(
                     Some(UpEvent::Bytes(b)) => {
                         let mut svc = shared.service.lock().await;
                         svc.push_upstream_bytes(id, &b);
-                        // M-04: client write pump saturated — throttle the
-                        // upstream consumption until `client_drained` fires.
-                        if client_tx.capacity() == 0 {
-                            stall_client = true;
-                        }
                     }
                     Some(UpEvent::Closed) | None => {
                         // TS: upstream close destroys the client socket too.
+                        // Join BOTH sides (C-01): the machine's `maybe_join`
+                        // needs client_gone && upstream_gone, so a relay exit
+                        // that reports only one side would strand the
+                        // admission slot forever.
                         let mut svc = shared.service.lock().await;
                         svc.upstream_closed(id, CloseCause::End);
+                        svc.client_closed(id, CloseCause::End);
                         return;
                     }
                 }
