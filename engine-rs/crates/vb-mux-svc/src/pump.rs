@@ -422,6 +422,29 @@ fn flush_streams(channel: &mut MuxChannel, streams: &mut HashMap<u32, StreamStat
         // Gone from the registry (StreamDone raced, peer restart, reset):
         // tear the handler down; dropping the queues yields EOF/BrokenPipe.
         if channel.registry().get(id).is_none() {
+            // R2-M04 (C-06): the read branch already evicted the stream —
+            // a peer RESET, a credit-cap teardown or a clean FIN-FIN
+            // release — so the in-registry terminal decision below can no
+            // longer answer "was this a reset?". Deliver the marker from
+            // the latched state using the same heuristic as that branch: a
+            // stream the pump had gracefully finished both ways is EOF,
+            // anything else (peer RESET, teardown) is a Reset. Without
+            // this, every eviction read as a clean EOF — peer resets were
+            // invisible to the handler.
+            if let Some(st) = streams.get_mut(&id) {
+                if !st.terminal_sent {
+                    let marker = if st.reset || !st.fin_sent {
+                        Inbound::Reset
+                    } else {
+                        Inbound::Eof
+                    };
+                    if let Some(tx) = st.inbound.as_ref() {
+                        if tx.try_send(marker).is_ok() {
+                            st.terminal_sent = true;
+                        }
+                    }
+                }
+            }
             release_stream(streams, id);
             continue;
         }
@@ -524,6 +547,60 @@ fn teardown(streams: &mut HashMap<u32, StreamState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vb_mux::{Frame, FrameType, Role};
+
+    /// R2-M04 (C-06 regression): a peer RESET arrives in the read branch —
+    /// the channel marks the stream reset, evicts it from the registry and
+    /// queues `StreamDone`. The NEXT `flush_streams` therefore finds the
+    /// registry gone before its in-registry terminal-marker logic can run,
+    /// and the old code released the state dropping the inbound queue: the
+    /// handler's reader saw a clean EOF at a peer RESET. The release must
+    /// deliver `Inbound::Reset` first.
+    #[tokio::test]
+    async fn peer_reset_between_flushes_delivers_reset_not_clean_eof() {
+        let mut channel = MuxChannel::new(Role::Guest);
+        let id = channel.open_stream("egress").expect("guest channel is ready");
+        let (tx, mut rx) = mpsc::channel::<Inbound>(QUEUE_SLOTS);
+        let mut streams = HashMap::new();
+        streams.insert(
+            id,
+            StreamState {
+                inbound: Some(tx),
+                out: OutQueue::new(Arc::new(Notify::new())),
+                pending: Vec::new(),
+                // The pump had not gracefully finished this stream.
+                fin_sent: false,
+                reset: false,
+                terminal_sent: false,
+            },
+        );
+
+        // The peer's RESET frame, as processed by the read branch
+        // (`channel.feed`): the stream is evicted from the registry here.
+        let mut frame_bytes = Vec::new();
+        Frame::control(FrameType::Reset.value(), id).encode(&mut frame_bytes);
+        channel.feed(&frame_bytes);
+        assert!(
+            channel.registry().get(id).is_none(),
+            "peer reset must evict the stream from the registry"
+        );
+
+        flush_streams(&mut channel, &mut streams);
+
+        assert!(
+            !streams.contains_key(&id),
+            "flush must release the evicted stream"
+        );
+        match rx.try_recv() {
+            Ok(Inbound::Reset) => {}
+            Ok(other) => {
+                panic!("expected Inbound::Reset before release, got {other:?}")
+            }
+            Err(e) => panic!(
+                "state dropped without an Inbound::Reset ({e}) — peer resets read as clean EOF"
+            ),
+        }
+    }
 
     #[tokio::test]
     async fn verified_accept_adopts_the_own_client_connection() {
