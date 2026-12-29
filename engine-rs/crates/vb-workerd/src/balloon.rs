@@ -179,7 +179,14 @@ impl HostPressure for NoHostPressure {
 }
 
 /// Parse `MemTotal`/`MemAvailable` (kB) from `/proc/meminfo`-shaped text.
-/// `None` when either key is missing or not a whole number.
+/// `None` when either key is missing or not a whole number. Pure —
+/// compiled and unit-tested on every platform (C-17); only the Linux
+/// `sample()` consumes it. The `any(test, …)` gate matches its siblings
+/// (`vm_stat_pages`, `win32_memory_sample`): without `target_os = "linux"`
+/// the fn is dead code in a macos/win32 lib-only clippy build, which
+/// `-D warnings` turns into a hard error (hosted macos run 52431899564 —
+/// reached once Test stopped failing there first).
+#[cfg(any(test, target_os = "linux"))]
 fn meminfo_sample(text: &str) -> Option<HostSample> {
     let mut total_kb = None;
     let mut available_kb = None;
