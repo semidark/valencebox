@@ -395,6 +395,12 @@ mod windows_env_tests {
 
         let mut cmd = tokio::process::Command::new(&cmd_exe);
         cmd.arg("/C").arg("set");
+        // Mirror the production spawn contract (C-12): env_clear first, then
+        // the allowlist — without the clear, the child inherits the FULL
+        // runner env (mixed-case SystemRoot, the poison marker, everything),
+        // breaking all three assertions below (hosted windows run
+        // 52428427873 observed exactly that).
+        cmd.env_clear();
         apply_windows_env(&mut cmd, &cmd_exe);
         cmd.stdout(Stdio::from(std::fs::File::create(&dump).expect("create dump")));
         let status = cmd.status().await.expect("run cmd.exe");
