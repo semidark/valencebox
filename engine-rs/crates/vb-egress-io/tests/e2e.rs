@@ -853,7 +853,7 @@ fn duplicate_host_headers_rejected_and_host_policy_not_probed() {
     let mut client = client_to(server.local_addr());
     write_all(
         &client,
-        auth(format!("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example")).as_bytes(),
+        auth("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example".to_string()).as_bytes(),
     );
     let head = read_head(&mut client);
     assert!(head.starts_with("HTTP/1.1 400"), "origin-form dup Host: got: {head}");
@@ -872,7 +872,7 @@ fn duplicate_host_headers_rejected_and_host_policy_not_probed() {
     // Transparent (tproxy) plain-HTTP path.
     let mut client = inject(&server, &format!("tproxy:127.0.0.1:{origin}"));
     client
-        .write_all(format!("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n").as_bytes())
+        .write_all("GET /x HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n".to_string().as_bytes())
         .unwrap();
     let head = read_head(&mut client);
     assert!(head.starts_with("HTTP/1.1 400"), "transparent dup Host: got: {head}");
