@@ -599,7 +599,13 @@ fn golden_verify_path() {
     let exp = expected_of(&rec);
     let dir = std::env::temp_dir().join(format!("vb-hash-verify-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let norm = |x: String| x.replace(dir.to_string_lossy().as_ref(), "<basesDir>");
+    // Golden records pin POSIX separators (`<basesDir>/dddd…`); on win32 the
+    // temp dir yields `\`-joined paths, so normalize separators before and
+    // after the prefix replacement (a no-op on POSIX where none appear).
+    let norm = |x: String| {
+        x.replace('\\', "/")
+            .replace(&dir.to_string_lossy().replace('\\', "/")[..], "<basesDir>")
+    };
 
     for (hash, root, manifest) in [
         (
