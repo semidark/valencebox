@@ -1230,11 +1230,18 @@ mod tests {
 
     fn staged_proc(pid: i64, vm_dir: &str, staged_dir: &str) -> QemuProcess {
         let arg = format!("{staged_dir}/qemu-system-x86_64");
+        // `find_owner` matches `proc.cmdline.contains(vm_dir_prefix(id))` and
+        // the prefix uses the platform's NATIVE separator (H-30 — a POSIX `/`
+        // never appears in a canonical Windows path). The injected cmdline
+        // must therefore join with the native separator too, or the owner
+        // lookup fails on win32 (hosted run 52431899564) and every process
+        // tallies as foreign.
+        let sep = if cfg!(windows) { '\\' } else { '/' };
         QemuProcess {
             pid,
             uid: Some(1000),
-            cmdline: format!("{arg} -drive file={vm_dir}/overlay.qcow2"),
-            args: vec![arg, "-drive".to_string(), format!("file={vm_dir}/overlay.qcow2")],
+            cmdline: format!("{arg} -drive file={vm_dir}{sep}overlay.qcow2"),
+            args: vec![arg, "-drive".to_string(), format!("file={vm_dir}{sep}overlay.qcow2")],
         }
     }
 
@@ -1355,8 +1362,10 @@ mod tests {
         store.qemu_procs = vec![QemuProcess {
             pid: 3,
             uid: Some(1000),
-            cmdline: "/usr/bin/qemu-system-x86_64 -drive file=/memstate/vms/g3/overlay.qcow2"
-                .to_string(),
+            cmdline: format!(
+                "/usr/bin/qemu-system-x86_64 -drive file=/memstate/vms/g3{sep}overlay.qcow2",
+                sep = if cfg!(windows) { '\\' } else { '/' }
+            ),
             args: vec!["/usr/bin/qemu-system-x86_64".to_string()],
         }];
         let reg = Registry::new(store);
