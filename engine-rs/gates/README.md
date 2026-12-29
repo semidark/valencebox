@@ -306,12 +306,14 @@ manifest test asserts this native Linux set declares none.
    The proper fix lives outside this directory: anchor the recognizer to
    line-initial skip wording (or whole-word matching) in `vb-accept`, or rename
    the offending tests. `vb-registry` is consequently not gated here.
-2. **`cargo test -p vb-client` does not compile in the current worktree**
-   (`SpawnAndConnectOptions` no longer has `node_binary`/`exec_path`/
-   `under_electron`/`windows`; `WorkerArgs` has no `worker_entry`;
-   `spawn_and_connect` arity changed in `crates/vb-client/src/tests.rs`). It is
-   mid-refactor toward the native worker entry, so it is deliberately not gated;
-   add a `client-spawn-contract` gate once it is green.
+2. **`vb-client` is not a named M6 gate (it compiles).** The compile blocker
+   this note used to record is gone: the native-workerd-entry refactor landed
+   (`SpawnAndConnectOptions`/`WorkerArgs` reshaped around `worker_binary`,
+   `crates/vb-client/src/tests.rs` updated to match), so
+   `cargo test -p vb-client` compiles and runs — it is covered by CI's
+   `cargo test --workspace` like every other crate. It is still not in the
+   17-gate manifest; add a `client-spawn-contract` gate when the manifest is
+   extended.
 3. **`vb ssh` no longer prints a ProxyCommand line.** It spawns `ssh` itself
    (the `vb __sshbridge` ProxyCommand is wired in internally) and passes
    arguments after `--` through to the guest, so the boot gate drives guest

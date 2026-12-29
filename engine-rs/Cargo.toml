@@ -68,7 +68,9 @@ members = [
 ]
 
 [workspace.package]
-# Intentional pre-release version, pending release-packaging review (M-36).
+# Intentional pre-release version pin (M-36; owner decision 2026-12-29):
+# stays 0.0.0 until the first Rust release tag — do NOT bump it in feature
+# PRs; the release-packaging review owns the first real version.
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.93.1"

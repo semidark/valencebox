@@ -87,6 +87,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 $VbRelease = Join-Path $repoRoot "engine-rs\target\release\vb-bin.exe"
 $VbDebug = Join-Path $repoRoot "engine-rs\target\debug\vb-bin.exe"
+# M16 (C-19a/H-37 residual): the product needs BOTH binaries — a vb-bin-only
+# tree must not pass Test-NeedsRustBuild as "current" (vb start then dies on
+# the missing worker), mirroring setup.sh's VB_WORKER_RELEASE check.
+$VbWorkerRelease = Join-Path $repoRoot "engine-rs\target\release\vb-workerd.exe"
 
 # ---- phase 0: prerequisites ---------------------------------------------------
 $missing = @()
@@ -163,6 +167,9 @@ function Test-NeedsRustBuild {
     # engine-rs\target is pruned, build outputs are never inputs.
     $engineRs = Join-Path $repoRoot "engine-rs"
     if (-not (Test-Path -LiteralPath $VbRelease)) { return $true }
+    # M16: both release binaries must exist (C-19a/H-37 residual) — a tree
+    # with vb-bin.exe but no vb-workerd.exe is not "current".
+    if (-not (Test-Path -LiteralPath $VbWorkerRelease)) { return $true }
     if (-not (Test-Path -LiteralPath $engineRs)) { return $true }
     $binTime = (Get-Item -LiteralPath $VbRelease).LastWriteTime
     $pending = New-Object System.Collections.Generic.Stack[string]
@@ -200,11 +207,13 @@ if (-not $Fast -and (Test-NeedsRustBuild)) {
 }
 
 if (-not (Test-Path -LiteralPath $VbRelease)) {
-    if ($Fast) {
-        Fail "no built binary (target\release|debug\vb-bin.exe) and -Fast skips the build - run without -Fast"
-    }
     if (Test-Path -LiteralPath $VbDebug) {
-        Write-Say "sanity: release build did not produce an executable; debug binary will be used"
+        # M16: setup.sh parity — the debug binary is a valid fallback even
+        # under -Fast (the vb.cmd launcher resolves release -> debug the same
+        # way), so only fail when NEITHER exists.
+        Write-Say "rust binaries: release missing - debug binary will be used (target\debug)"
+    } elseif ($Fast) {
+        Fail "no built binary (target\release|debug\vb-bin.exe) and -Fast skips the build - run without -Fast"
     } else {
         Write-Say "sanity: no engine binary found - check the cargo build output above"
     }
@@ -283,15 +292,21 @@ if ($Install) {
     # directory and compute the wrong repo root. The stub hardcodes this
     # install's absolute path; if the repo moves, re-run to refresh it.
     # (A plain COPY of vb.cmd would break the same %~dp0 math.)
+    # M16: wrapped in setlocal/endlocal exactly like the setup-shell.ps1
+    # launcher — otherwise the stub's `set "VB=..."` persists in the CALLER's
+    # cmd session (and clobbers any pre-existing VB var). RC is captured
+    # before endlocal so the engine exit code survives.
     @"
 @echo off
+setlocal EnableExtensions
 set "VB=$target"
 if not exist "%VB%" (
     echo vb: launcher missing at %VB% - repo moved? re-run: pwsh scripts\setup.ps1 -Install >&2
-    exit /b 1
+    endlocal & exit /b 1
 )
 call "%VB%" %*
-exit /b %errorlevel%
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%
 "@ | Set-Content -Path $link -Encoding ASCII
     Write-Say "wrote launcher stub $link (make sure that dir is on your PATH)"
     if ($env:PATH -notlike "*$binDir*") {

@@ -176,14 +176,13 @@ docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
     # Extract kernel + initramfs for direct kernel boot
     KREL=$(ls /stage/lib/modules | head -1)
     [ -n "$KREL" ] || { echo "ERROR: no kernel modules found in exported rootfs" >&2; exit 1; }
-    # M-33: write to .tmp and rename last — same discipline as the qcow2
-    # outputs below. The old in-place `install` overwrote the previous good
-    # vmlinuz/initramfs BEFORE mkfs/qemu-img ran, so any later failure in the
-    # pipeline left the image set half-new (new kernel, old rootfs).
+    # M15/M-33: write the .tmp files now but defer EVERY rename until the
+    # mkfs.ext4 + qemu-img steps below all succeed (the container runs with
+    # `sh -e`, so any failure aborts before the publish block at the end).
+    # The old code renamed vmlinuz/initramfs immediately after `install`, so
+    # any later failure left the image set half-new (new kernel, old rootfs).
     install -m 0644 "/stage/boot/vmlinuz-$KREL" "/images/vmlinuz${SUFFIX}.bin.tmp"
-    mv -f "/images/vmlinuz${SUFFIX}.bin.tmp" "/images/vmlinuz${SUFFIX}.bin"
     install -m 0644 "/stage/boot/initrd.img-$KREL" "/images/initramfs${SUFFIX}.bin.tmp"
-    mv -f "/images/initramfs${SUFFIX}.bin.tmp" "/images/initramfs${SUFFIX}.bin"
     rm -rf /stage/boot/*
 
     # Root image size: rootfs size + 25% slack, floor MIN_ROOT_MB.
@@ -198,12 +197,19 @@ docker run --rm --platform="$PLATFORM_FLAG" --security-opt label=disable \
     dd if=/dev/zero of=/rootfs.img bs=1M count=0 seek="$SZ" status=none
     mkfs.ext4 -q -d /stage -L sandboxroot /rootfs.img
 
-    # qcow2 outputs land as .tmp and are renamed last: a mid-pipeline failure
-    # leaves the previous images untouched.
+    # qcow2 outputs land as .tmp (workspace included); nothing is renamed
+    # until the publish block below.
     qemu-img convert -f raw -O qcow2 /rootfs.img "/images/root${SUFFIX}.qcow2.tmp"
-    mv -f "/images/root${SUFFIX}.qcow2.tmp" "/images/root${SUFFIX}.qcow2"
     rm -f /rootfs.img
     qemu-img create -f qcow2 "/images/workspace${SUFFIX}.qcow2.tmp" "${WSZ}M"
+
+    # Publish block (M15): every destructive step above succeeded — `sh -e`
+    # aborts the container otherwise — so these renames can never leave a
+    # half-new image set (the spike-F2 destructive-order invariant, extended
+    # from the qcow2 outputs to the kernel/initramfs pair).
+    mv -f "/images/vmlinuz${SUFFIX}.bin.tmp" "/images/vmlinuz${SUFFIX}.bin"
+    mv -f "/images/initramfs${SUFFIX}.bin.tmp" "/images/initramfs${SUFFIX}.bin"
+    mv -f "/images/root${SUFFIX}.qcow2.tmp" "/images/root${SUFFIX}.qcow2"
     mv -f "/images/workspace${SUFFIX}.qcow2.tmp" "/images/workspace${SUFFIX}.qcow2"
   '
 
@@ -236,7 +242,11 @@ H_BASE=$(printf 'valencebox-base-v1\n%s\nroot.qcow2\n%s\nvmlinuz.bin\n%s\ninitra
     if command -v sha256sum >/dev/null 2>&1; then sha256sum
     else shasum -a 256; fi
   } | awk '{print $1}')
-cat > "stage/images/base-manifest${SUFFIX}.json" <<EOF
+# M15: the manifest is written via .tmp + mv -f like the images — a partial
+# write can never leave a truncated base-manifest.json next to good images
+# (the worker's base_gate reads it; broken JSON would silently kill the
+# base-upgrade hint).
+cat > "stage/images/base-manifest${SUFFIX}.json.tmp" <<EOF
 {
   "schemaVersion": 1,
   "version": "$GUEST_VERSION",
@@ -249,6 +259,7 @@ cat > "stage/images/base-manifest${SUFFIX}.json" <<EOF
   }
 }
 EOF
+mv -f "stage/images/base-manifest${SUFFIX}.json.tmp" "stage/images/base-manifest${SUFFIX}.json"
 
 rm -f "stage/images/rootfs${SUFFIX}.tar"
 

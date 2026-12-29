@@ -28,24 +28,49 @@
 # Exit codes: 0 ok, 1 error, 2 missing prerequisite.
 
 # ---- locate the repo root (works when executed AND when sourced) ------------
-# zsh: ${(%):-%N} kept inside eval so non-zsh shells never parse it.
+# zsh: `$0` is this script's own path BOTH when executed and when sourced
+# (FUNCTION_ARGZERO) — verified for `zsh setup.sh`, `zsh -c 'source ...'` and
+# interactive `source`. The old `eval 'SELF="${(%):-%N}"'` resolved to
+# "(eval)" instead (the eval context), so ROOT pointed at the parent of the
+# caller's cwd and the sourced session exported wrong VALENCEBOX_* roots
+# (H16 verification found this on top of the terminal-kill it fixes).
 # bash: ${BASH_SOURCE} without a subscript expands to element 0 (the script
 # path when sourced, the script name when executed) — no array syntax.
 # plain sh: $0.
 if [ -n "${ZSH_VERSION:-}" ]; then
-    eval 'SELF="${(%):-%N}"'
+    SELF="$0"
 else
     SELF="${BASH_SOURCE:-$0}"
 fi
 ROOT="$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd -P)" || {
-    echo "setup: cannot resolve repo root" >&2; exit 1
+    echo "setup: cannot resolve repo root" >&2
+    # H16 (M-34 residual): when this file is SOURCED the failure must return
+    # to the caller — a bare `exit 1` here killed the caller's terminal
+    # before the sourced/executed detection below ever ran.
+    return 1 2>/dev/null || exit 1
 }
 
 # Sourced or executed? (sourced: interactive shells like bash/zsh/fish shim)
+# H16 (M-34 residual): the `$0` case alone is NOT sufficient. Under zsh
+# (FUNCTION_ARGZERO) `$0` is this script's own path even when SOURCED, so the
+# match below set EXECUTED=1 and ran the executed path (`set -u`, builds,
+# final `exit 0`) inside the caller's terminal — killing default macOS zsh
+# shells on `source scripts/setup.sh`. Empirically verified (zsh 5.9):
+# executed `zsh setup.sh` -> ZSH_EVAL_CONTEXT="toplevel"; sourced ->
+# "cmdarg:file" (carries a `file` component). bash: sourced -> BASH_SOURCE
+# differs from `$0` (`$0` stays the shell name). Both shells are corrected
+# here; plain sh/dash has neither var and keeps the `$0` case.
 case "$0" in
     *setup\.sh|*setup\.sh\ *) EXECUTED=1 ;;
     *) EXECUTED=0 ;;
 esac
+if [ -n "${ZSH_VERSION:-}" ]; then
+    case "${ZSH_EVAL_CONTEXT:-}" in
+        *:file*) EXECUTED=0 ;;
+    esac
+elif [ -n "${BASH_VERSION:-}" ]; then
+    if [ "${BASH_SOURCE:-}" != "$0" ]; then EXECUTED=0; fi
+fi
 
 # ---- sourced mode: session exports ONLY (M-34) -------------------------------
 # Sourcing must never mutate the caller beyond the documented session vars:
@@ -73,6 +98,10 @@ set -u
 # ---- configuration ----------------------------------------------------------
 VB_RELEASE="$ROOT/engine-rs/target/release/vb-bin"
 VB_DEBUG="$ROOT/engine-rs/target/debug/vb-bin"
+# M16 (C-19a/H-37 residual): the product is BOTH binaries — needs_rust_build
+# must not call a vb-bin-only tree "current" (a `cargo build -p vb-bin` tree
+# passed the old check and then died at `vb start` on the missing worker).
+VB_WORKER_RELEASE="$ROOT/engine-rs/target/release/vb-workerd"
 STAGE_RESOURCES="$ROOT/stage/resources"
 STAGE_IMAGES="$ROOT/stage/images"
 LAUNCHER="$ROOT/stage/bin/vb"
@@ -132,6 +161,9 @@ needs_rust_build() {
     # be ignored; *.rs already covers every crate including vb-workerd).
     # engine-rs/target is pruned: build outputs are never inputs.
     [ -x "$VB_RELEASE" ] || return 0
+    # M16: both release binaries must exist — vb-bin alone is not a usable
+    # product (C-19a/H-37 residual).
+    [ -x "$VB_WORKER_RELEASE" ] || return 0
     find "$ROOT/engine-rs" \( -path "$ROOT/engine-rs/target" -prune \) -o \
         \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
         -newer "$VB_RELEASE" -print | head -n 1 | grep -q .

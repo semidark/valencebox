@@ -13,6 +13,8 @@ documentation.
 | `HANDOVER-macos-reverify.md` | Agent run-sheet for the macOS leg (re-verification at the Windows-leg HEAD + TCG/HVF re-gates at the sync-stall fix); results in checklist §7.6. |
 | `HANDOVER-windows.md` | Agent run-sheet for the Windows leg (named-pipe control plane, WHPX); results in checklist §7.4. |
 | `HANDOVER-rust-rewrite.md` | Pre-implementation handover for the TS→Rust rewrite (2026-12-19/22); superseded by the merged `engine-rs/` implementation and `docs/rewrite/PLAN.md`. |
+| `HANDOVER-P11-egress-plain-http.md` | Branch report for the P11 plain-HTTP forwarding remediation (`vb-egress-io`: C-08/C-09/C-10, M-01–M-04); code merged at `f7221fa`, outer visibility in `docs/HANDOVER-pre-merge-fixes.md`. |
+| `HANDOVER-windows-ci.md` | Run-sheet for the native Windows 11 session closing the §3 merge gates (fully green windows leg); superseded by the round-1/2 remediation ledgers. |
 
 Cross-references: the checklist and design cite these files; links inside this
 directory are relative and remain valid after the move.

@@ -2,7 +2,11 @@
 # POSIX (dash-runnable) regression tests for the 2026-12-28 pre-merge review
 # fixes in the guest workspace-sync path. Run with:
 #
-#     dash guest/tests/shutdown-flush-guard.sh
+#     sh guest/tests/shutdown-flush-guard.sh
+#
+# M17.2: the shell used to run the scripts under test is parameterized via
+# TEST_SH (default: dash when on PATH, else /bin/sh) so the suite also runs
+# on hosts that ship no dash (Fedora/macOS).
 #
 # Covers:
 #   C-02  shutdown-flush.sh must not use `-force /workspace` and must skip the
@@ -20,6 +24,9 @@ set -u
 GUEST_DIR=$(cd "$(dirname "$0")/.." && pwd)
 GUEST_LIBEXEC=$GUEST_DIR/usr/local/libexec
 REAL_SED=$(command -v sed || echo /bin/sed)
+# M17.2: parameterized test shell — dash preferred (the scripts under test
+# are POSIX/dash-clean), /bin/sh fallback for hosts without dash.
+TEST_SH="${TEST_SH:-$(command -v dash 2>/dev/null || echo /bin/sh)}"
 
 fails=0
 checks=0
@@ -90,7 +97,7 @@ run_flush() {
     FAKE_LS_STALE= \
     PATH="$SB_BIN:$PATH" \
     "$@" \
-    dash "$GUEST_LIBEXEC/shutdown-flush.sh"
+    "$TEST_SH" "$GUEST_LIBEXEC/shutdown-flush.sh"
 }
 
 flush_prep() {
@@ -235,18 +242,18 @@ chmod +x "$SB_BIN_EMPTY/ip" "$SB_BIN_ROUTE/ip"
 
 # old broken form with the same fake ip: exits 0 without a route -> the OLD
 # check wrongly passed (this is exactly H-35's bug)
-if PATH="$SB_BIN_EMPTY:$PATH" dash -c 'ip route list default dev lo >/dev/null 2>&1'; then
+if PATH="$SB_BIN_EMPTY:$PATH" "$TEST_SH" -c 'ip route list default dev lo >/dev/null 2>&1'; then
   note "H-35 demo: old exit-status-only form passes with no route (the bug)"
 else
   fail "H-35 demo: expected old form to pass (bug demo did not reproduce)"
 fi
 
 # fixed form: empty output must FAIL the guard
-if PATH="$SB_BIN_EMPTY:$PATH" dash -c 'eval "$1"' sh "$h35_expr"; then
+if PATH="$SB_BIN_EMPTY:$PATH" "$TEST_SH" -c 'eval "$1"' sh "$h35_expr"; then
   fail "H-35 functional: guard accepted empty route output (should fail)"
 fi
 # fixed form: real route must PASS the guard
-if PATH="$SB_BIN_ROUTE:$PATH" dash -c 'eval "$1"' sh "$h35_expr"; then
+if PATH="$SB_BIN_ROUTE:$PATH" "$TEST_SH" -c 'eval "$1"' sh "$h35_expr"; then
   note "H-35 functional: guard accepts a real default route over lo"
 else
   fail "H-35 functional: guard rejected a real route"
@@ -288,7 +295,7 @@ run_egress() {
     PATH="$SB_BIN_EGRESS:$PATH" \
     VALENCEBOX_FW_CFG_BASE="$1" \
     VALENCEBOX_MITM_CA_CERT="$2" \
-    dash "$SB/egress-sandbox.sh"
+    "$TEST_SH" "$SB/egress-sandbox.sh"
 }
 
 # --- M-32 case A: NO CA delivered -> profile must never set the var ---
@@ -301,10 +308,10 @@ if [ "$rc" -ne 0 ]; then fail "M-32 A: egress script failed rc=$rc ($(cat "$SB_L
 [ -e "$SB_PROFILE" ] || fail "M-32 A: profile not generated"
 grep -qF "NODE_EXTRA_CA_CERTS=\"$SB_CERTS/mitm.crt\"" "$SB_PROFILE" \
   || fail "M-32 A: profile lacks the guarded NODE_EXTRA_CA_CERTS block"
-if dash -c ". \"$SB_PROFILE\"; [ -n \"\${NODE_EXTRA_CA_CERTS:-}\" ]"; then
+if "$TEST_SH" -c ". \"$SB_PROFILE\"; [ -n \"\${NODE_EXTRA_CA_CERTS:-}\" ]"; then
   fail "M-32 A: NODE_EXTRA_CA_CERTS set even though the CA file is absent"
 fi
-if dash -c ". \"$SB_PROFILE\"; env | grep -q '^NODE_EXTRA_CA_CERTS='"; then
+if "$TEST_SH" -c ". \"$SB_PROFILE\"; env | grep -q '^NODE_EXTRA_CA_CERTS='"; then
   fail "M-32 A: NODE_EXTRA_CA_CERTS exported even though the CA file is absent"
 fi
 note "M-32 A (no CA): profile sourced, NODE_EXTRA_CA_CERTS unset, not exported"
@@ -321,15 +328,15 @@ if [ "$rc" -ne 0 ]; then fail "M-32 B: egress script failed rc=$rc ($(cat "$SB_L
 [ -f "$SB_CERTS/mitm.crt" ] || fail "M-32 B: CA not installed to \$VALENCEBOX_MITM_CA_CERT"
 grep -qF "NODE_EXTRA_CA_CERTS=\"$SB_CERTS/mitm.crt\"" "$SB_PROFILE" \
   || fail "M-32 B: profile lacks the populated NODE_EXTRA_CA_CERTS block"
-if ! dash -c ". \"$SB_PROFILE\"; [ \"\${NODE_EXTRA_CA_CERTS:-}\" = \"$SB_CERTS/mitm.crt\" ]"; then
+if ! "$TEST_SH" -c ". \"$SB_PROFILE\"; [ \"\${NODE_EXTRA_CA_CERTS:-}\" = \"$SB_CERTS/mitm.crt\" ]"; then
   fail "M-32 B: NODE_EXTRA_CA_CERTS not set to the CA path when the file exists"
 fi
-if ! dash -c ". \"$SB_PROFILE\"; env | grep -q '^NODE_EXTRA_CA_CERTS='"; then
+if ! "$TEST_SH" -c ". \"$SB_PROFILE\"; env | grep -q '^NODE_EXTRA_CA_CERTS='"; then
   fail "M-32 B: NODE_EXTRA_CA_CERTS not exported when the file exists"
 fi
 # --- M-32 case B2: cert later removed -> sourcing the profile unsets it ---
 rm -f "$SB_CERTS/mitm.crt"
-if dash -c ". \"$SB_PROFILE\"; [ -n \"\${NODE_EXTRA_CA_CERTS:-}\" ]"; then
+if "$TEST_SH" -c ". \"$SB_PROFILE\"; [ -n \"\${NODE_EXTRA_CA_CERTS:-}\" ]"; then
   fail "M-32 B2: NODE_EXTRA_CA_CERTS set after CA file removal"
 fi
 note "M-32 B (CA delivered): cert installed, profile sets+exports NODE_EXTRA_CA_CERTS; removed later -> unset"
