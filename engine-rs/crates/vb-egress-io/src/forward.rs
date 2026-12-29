@@ -123,7 +123,7 @@ pub(crate) async fn forward_plain<R>(
     fq: &ForwardReq<'_>,
     rest: Vec<u8>,
     client_read: &mut R,
-    client_tx: &tokio::sync::mpsc::Sender<StreamCmd>,
+    client_tx: &tokio::sync::mpsc::UnboundedSender<StreamCmd>,
     cfg: &ProxyConfig,
 ) -> Result<(), ForwardError>
 where
@@ -300,7 +300,6 @@ where
     out.extend_from_slice(&final_bytes);
     client_tx
         .send(StreamCmd::Data(out))
-        .await
         .map_err(|_| ForwardError::bad_gateway("client write pump gone"))?;
 
     let mut buf = vec![0u8; cfg.copy_chunk];
@@ -318,10 +317,9 @@ where
         }
         client_tx
             .send(StreamCmd::Data(buf[..n].to_vec()))
-            .await
             .map_err(|_| ForwardError::bad_gateway("client write pump gone"))?;
     }
-    let _ = client_tx.send(StreamCmd::End).await;
+    let _ = client_tx.send(StreamCmd::End);
     Ok(())
 }
 

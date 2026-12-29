@@ -159,7 +159,7 @@ impl MitmLeafProvider for MitmUnavailable {
 /// so `run_mitm` stays under clippy's argument budget).
 pub(crate) struct MitmHandoff {
     pub(crate) rr: OwnedReadHalf,
-    pub(crate) tx: mpsc::Sender<StreamCmd>,
+    pub(crate) tx: mpsc::UnboundedSender<StreamCmd>,
     /// Normalized intercepted host (machine's `SessionKind::Mitm` target).
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -480,9 +480,9 @@ pub(crate) async fn write_https_error<W: AsyncWrite + Unpin>(w: &mut W, status: 
 /// Ask the write pump to flush everything queued (the machine's `200
 /// Connection Established`) and hand the owned write half back for the TLS
 /// takeover.
-async fn take_write_half(tx: &mpsc::Sender<StreamCmd>) -> Option<OwnedWriteHalf> {
+async fn take_write_half(tx: &mpsc::UnboundedSender<StreamCmd>) -> Option<OwnedWriteHalf> {
     let (half_tx, half_rx) = oneshot::channel();
-    if tx.send(StreamCmd::FlushTake(half_tx)).await.is_err() {
+    if tx.send(StreamCmd::FlushTake(half_tx)).is_err() {
         return None;
     }
     match tokio::time::timeout(TLS_TIMEOUT, half_rx).await {

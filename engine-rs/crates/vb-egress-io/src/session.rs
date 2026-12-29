@@ -47,7 +47,9 @@ pub(crate) const HEADER_LIMIT: usize = 64 * 1024;
 pub(crate) const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Transparent peek window (`egress-proxy.ts` `peekTimer`).
 const PEEK_WINDOW: Duration = Duration::from_millis(150);
-/// Stream queue depth per direction (bounded copies; see `stream.rs`).
+/// Stall threshold for the per-direction write-pump queues (C-02): the
+/// session relay stops feeding a direction while its pump has this many
+/// commands pending (the pump itself is unbounded; see `stream.rs`).
 const STREAM_QUEUE: usize = 64;
 /// How long a session waits for the injected leaf actor before
 /// failing (the CA/leaf generation runs on a spawned std::thread).
@@ -404,21 +406,25 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
     let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
-    let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-    // M-04: the client write pump's drain signal — the relay stalls upstream
-    // consumption while this pump's queue is saturated and wakes on it.
+    let (tx, rx) = mpsc::unbounded_channel::<StreamCmd>();
+    // C-02: the client write pump's depth counter + drain signal. The relay
+    // stalls upstream consumption while this pump has STREAM_QUEUE commands
+    // pending and wakes on `client_drained` (the unbounded channel's
+    // capacity is infinite, so only the shared counter can measure depth).
+    let client_pending = Arc::new(AtomicUsize::new(0));
     let client_drained = Arc::new(Notify::new());
-    spawn_write_pump(wh, rx, Arc::clone(&client_drained));
+    spawn_write_pump(wh, rx, Arc::clone(&client_pending), Arc::clone(&client_drained));
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
     let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
     // M-04: the upstream write pump's queue + drain signal. The channel is
-    // created here so the relay can inspect `up_write_tx.capacity()` before
-    // the dial lands; the receiver is moved into the pump when the dial
-    // outcome arrives.
-    let (up_write_tx, up_write_rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
+    // created here so the relay can inspect the shared pending counter
+    // before the dial lands; the receiver is moved into the pump when the
+    // dial outcome arrives.
+    let (up_write_tx, up_write_rx) = mpsc::unbounded_channel::<StreamCmd>();
+    let up_pending = Arc::new(AtomicUsize::new(0));
     let up_drained = Arc::new(Notify::new());
-    let duplex = TokioDuplex::new(tx.clone());
+    let duplex = TokioDuplex::new(tx.clone(), Arc::clone(&client_pending));
     let id: SessionId = {
         let mut svc = shared.service.lock().await;
         match svc.accept(Transport::Explicit, peer, Box::new(duplex)) {
@@ -473,8 +479,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                 501 => "Not Implemented",
                 _ => "Bad Request",
             };
-            let _ = tx.send(StreamCmd::Data(raw_response(status, reason, &body))).await;
-            let _ = tx.send(StreamCmd::End).await;
+            let _ = tx.send(StreamCmd::Data(raw_response(status, reason, &body)));
+            let _ = tx.send(StreamCmd::End);
             // H-03 join: the connection was already admitted above.
             let mut svc = shared.service.lock().await;
             svc.client_closed(id, CloseCause::End);
@@ -513,9 +519,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                     Ok(v) => v,
                     Err(msg) => {
                         let _ = tx
-                            .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))))
-                            .await;
-                        let _ = tx.send(StreamCmd::End).await;
+                            .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))));
+                        let _ = tx.send(StreamCmd::End);
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         svc.upstream_closed(id, CloseCause::End);
@@ -547,9 +552,8 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                             err.status,
                             err.reason,
                             &format!("{}\n", err.message),
-                        )))
-                        .await;
-                    let _ = tx.send(StreamCmd::End).await;
+                        )));
+                    let _ = tx.send(StreamCmd::End);
                 }
                 let mut svc = shared.service.lock().await;
                 svc.client_closed(id, CloseCause::End);
@@ -596,10 +600,11 @@ pub(crate) async fn run_explicit(shared: Rc<Shared>, socket: TcpStream) {
                         up_rx,
                         up_tx,
                         up_write_tx,
+                        up_pending,
                         Some(up_write_rx),
                         client_drained,
                         up_drained,
-                        tx.clone(),
+                        client_pending,
                     )
                     .await;
                 }
@@ -623,7 +628,7 @@ async fn await_leaf_and_run(
     id: SessionId,
     leaf_rx: oneshot::Receiver<LeafResult>,
     rr: OwnedReadHalf,
-    tx: mpsc::Sender<StreamCmd>,
+    tx: mpsc::UnboundedSender<StreamCmd>,
     host: &str,
     port: u16,
 ) {
@@ -687,16 +692,15 @@ async fn await_leaf_and_run(
 /// machine back to the client duplex; either side's close ends the session.
 ///
 /// M-04 backpressure: a write pump whose queue saturates
-/// (`capacity() == 0`) now parks bytes in detached awaited sends instead of
-/// destroying the tunnel (`stream.rs`), so this relay adds the SOURCE-side
-/// throttle that bound memory: while the upstream pump queue is saturated
-/// it stops reading the client (`stall_upstream`, waking on `up_drained`),
-/// and while the client pump queue is saturated it stops consuming upstream
-/// events (`stall_client`, waking on `client_drained`). The pump notifies
-/// after every command and on exit; a stall set at saturation (64 queued
-/// commands) therefore always sees further drain notifies, and the flags
-/// flip back as the queue empties. Both directions keep flowing; neither
-/// ever aborts on momentary backpressure.
+/// (pending depth reaches `STREAM_QUEUE`) back-pressures at the SOURCE side
+/// instead of destroying the tunnel (`stream.rs`): while the upstream pump
+/// has `STREAM_QUEUE` commands pending it stops reading the client
+/// (`stall_upstream`, waking on `up_drained`), and while the client pump is
+/// saturated it stops consuming upstream events (`stall_client`, waking on
+/// `client_drained`). The pump notifies after every command and on exit; a
+/// stall set at saturation therefore always sees further drain notifies, and
+/// the flags flip back as the queues empty. Both directions keep flowing;
+/// neither ever aborts on momentary backpressure.
 #[allow(clippy::too_many_arguments)]
 async fn tunnel_relay(
     shared: &Rc<Shared>,
@@ -705,29 +709,28 @@ async fn tunnel_relay(
     mut outcome_rx: mpsc::Receiver<DialResult>,
     mut up_rx: mpsc::Receiver<UpEvent>,
     up_tx: mpsc::Sender<UpEvent>,
-    up_write_tx: mpsc::Sender<StreamCmd>,
+    up_write_tx: mpsc::UnboundedSender<StreamCmd>,
+    up_pending: Arc<AtomicUsize>,
     // `Option` so the outcome arm can move it into the pump once (a
     // `select!` arm body may be recompiled across loop iterations).
-    mut up_write_rx: Option<mpsc::Receiver<StreamCmd>>,
+    mut up_write_rx: Option<mpsc::UnboundedReceiver<StreamCmd>>,
     client_drained: Arc<Notify>,
     up_drained: Arc<Notify>,
-    client_tx: mpsc::Sender<StreamCmd>,
+    client_pending: Arc<AtomicUsize>,
 ) {
     let mut outcome_pending = true;
     let mut up_open = true;
-    // M-04: per-direction stall flags ("the X pump queue is saturated").
-    let mut stall_client = false;
-    let mut stall_upstream = false;
     let mut buf = vec![0u8; shared.cfg.copy_chunk];
     loop {
-        // C-01: recompute the stall flags from LIVE queue depth before every
-        // select. `up_drained`/`client_drained` notify_one() stores a permit,
-        // so saturation is never raced into a lost-wakeup park — but a drain
-        // that emptied the queue WHILE a stall was set must flip the flag
-        // here even when every notification already fired (see the module
-        // note on M-04). The pump stays closed ⇒ the flag clears too.
-        stall_upstream = up_write_tx.capacity() == 0;
-        stall_client = client_tx.capacity() == 0;
+        // C-01: the stall flags are recomputed from LIVE queue depth at the
+        // top of every iteration — this is the authoritative stall state, so
+        // the notified arms below carry no storage. `up_drained` /
+        // `client_drained` notify_one() stores a permit, so saturation is
+        // never raced into a lost-wakeup park; a drain that emptied the
+        // queue WHILE a stall was set clears the flag here even when every
+        // notification already fired, and a dead pump clears it too.
+        let stall_upstream = up_pending.load(Ordering::SeqCst) >= STREAM_QUEUE;
+        let stall_client = client_pending.load(Ordering::SeqCst) >= STREAM_QUEUE;
         tokio::select! {
             outcome = outcome_rx.recv(), if outcome_pending => {
                 outcome_pending = false;
@@ -739,10 +742,10 @@ async fn tunnel_relay(
                         // and carries this session's `up_drained` signal.
                         let (ur, uw) = stream.into_split();
                         let urx = up_write_rx.take().expect("dial outcome arrives once");
-                        spawn_write_pump(uw, urx, Arc::clone(&up_drained));
+                        spawn_write_pump(uw, urx, Arc::clone(&up_pending), Arc::clone(&up_drained));
                         spawn_upstream_read_pump(ur, up_tx.clone(), shared.cfg.copy_chunk);
                         let mut svc = shared.service.lock().await;
-                        svc.dial_outcome(id, Ok(Box::new(TokioDuplex::new(up_write_tx.clone()))));
+                        svc.dial_outcome(id, Ok(Box::new(TokioDuplex::new(up_write_tx.clone(), Arc::clone(&up_pending)))));
                         if !prefill.is_empty() {
                             svc.push_upstream_bytes(id, &prefill);
                         }
@@ -786,7 +789,8 @@ async fn tunnel_relay(
                 }
             }
             _ = up_drained.notified(), if stall_upstream => {
-                stall_upstream = false;
+                // Drain signal: wake and let the loop-top recompute
+                // re-evaluate the stall from live depth.
             }
             ev = up_rx.recv(), if up_open && !stall_client => {
                 up_open = matches!(ev, Some(UpEvent::Bytes(_)));
@@ -809,7 +813,8 @@ async fn tunnel_relay(
                 }
             }
             _ = client_drained.notified(), if stall_client => {
-                stall_client = false;
+                // Drain signal: wake and let the loop-top recompute
+                // re-evaluate the stall from live depth.
             }
         }
     }
@@ -838,21 +843,24 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
     let _guard = ActiveGuard::new(shared.clone());
     let peer = socket.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let (mut rr, wh) = socket.into_split();
-    let (tx, rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
-    // M-04: the client write pump's drain signal — the relay stalls upstream
-    // consumption while this pump's queue is saturated and wakes on it.
+    let (tx, rx) = mpsc::unbounded_channel::<StreamCmd>();
+    // M-04: the client write pump's depth counter + drain signal — the relay
+    // stalls upstream consumption while this pump has STREAM_QUEUE commands
+    // pending and wakes on it.
+    let client_pending = Arc::new(AtomicUsize::new(0));
     let client_drained = Arc::new(Notify::new());
-    spawn_write_pump(wh, rx, Arc::clone(&client_drained));
+    spawn_write_pump(wh, rx, Arc::clone(&client_pending), Arc::clone(&client_drained));
     let (outcome_tx, outcome_rx) = mpsc::channel::<DialResult>(1);
     let (leaf_tx, leaf_rx) = oneshot::channel::<LeafResult>();
     let (up_tx, up_rx) = mpsc::channel::<UpEvent>(8);
     // M-04: the upstream write pump's queue + drain signal. The channel is
-    // created here so the relay can inspect `up_write_tx.capacity()` before
-    // the dial lands; the receiver is moved into the pump when the dial
-    // outcome arrives.
-    let (up_write_tx, up_write_rx) = mpsc::channel::<StreamCmd>(STREAM_QUEUE);
+    // created here so the relay can inspect the shared pending counter
+    // before the dial lands; the receiver is moved into the pump when the
+    // dial outcome arrives.
+    let (up_write_tx, up_write_rx) = mpsc::unbounded_channel::<StreamCmd>();
+    let up_pending = Arc::new(AtomicUsize::new(0));
     let up_drained = Arc::new(Notify::new());
-    let duplex = TokioDuplex::new(tx.clone());
+    let duplex = TokioDuplex::new(tx.clone(), Arc::clone(&client_pending));
     let id: SessionId = {
         let mut svc = shared.service.lock().await;
         match svc.accept(Transport::Transparent, peer, Box::new(duplex)) {
@@ -971,9 +979,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                                 403,
                                 "Forbidden",
                                 &format!("Egress denied: host '{hdr_host}' is not allowed\n"),
-                            )))
-                            .await;
-                        let _ = tx.send(StreamCmd::End).await;
+                            )));
+                        let _ = tx.send(StreamCmd::End);
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         return;
@@ -988,9 +995,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                 Ok(v) => v,
                 Err(msg) => {
                     let _ = tx
-                        .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))))
-                        .await;
-                    let _ = tx.send(StreamCmd::End).await;
+                        .send(StreamCmd::Data(raw_response(400, "Bad Request", &format!("{msg}\n"))));
+                    let _ = tx.send(StreamCmd::End);
                     let mut svc = shared.service.lock().await;
                     svc.client_closed(id, CloseCause::End);
                     svc.upstream_closed(id, CloseCause::End);
@@ -1022,9 +1028,8 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                         err.status,
                         err.reason,
                         &format!("{}\n", err.message),
-                    )))
-                    .await;
-                let _ = tx.send(StreamCmd::End).await;
+                    )));
+                let _ = tx.send(StreamCmd::End);
             }
             let mut svc = shared.service.lock().await;
             svc.client_closed(id, CloseCause::End);
@@ -1053,10 +1058,11 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                     up_rx,
                     up_tx,
                     up_write_tx,
+                    up_pending,
                     Some(up_write_rx),
                     client_drained,
                     up_drained,
-                    tx.clone(),
+                    client_pending,
                 )
                 .await;
             }
