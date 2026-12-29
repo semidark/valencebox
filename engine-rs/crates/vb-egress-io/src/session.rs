@@ -304,6 +304,26 @@ fn split_hostport(raw: &str, default_port: u16) -> Result<(String, u16), ()> {
     }
 }
 
+/// C-04: fail-closed host validation. A host containing any of the WHATWG
+/// "forbidden host code points" that can survive authority splitting —
+/// `@ \ / ? # %`, whitespace, control chars, DEL, non-ASCII — must be 400.
+/// (Mirror of `vb-egress::upstream::forbidden_host_char`, minus `:` and
+/// brackets, which the host/port splitter has already consumed.)
+///
+/// The TS-era URL parser stripped `@` userinfo and treated `\` as a
+/// separator, but this driver splits authorities verbatim, so without this
+/// check `foo@evil.com` (or `evil.com\@allowed.com`) would reach policy as
+/// a literal string — and hosts resolve by DNS ignoring userinfo, letting
+/// such a target bypass a `denyHosts: ["evil.com"]` rule.
+pub(crate) fn host_has_forbidden_chars(host: &str) -> bool {
+    host.chars().any(|c| {
+        (c as u32) <= 0x20
+            || c == '\u{7f}'
+            || !c.is_ascii()
+            || matches!(c, '%' | '#' | '/' | '?' | '@' | '\\' | '<' | '>' | '^' | '|')
+    })
+}
+
 /// `authority-and-path` (after `http://`) → (authority, origin-form path).
 /// C-09: the path preserves the `?query` (a `GET http://host/search?q=1`
 /// must forward `q=1`, matching the oracle's `pathname + search`); only the
@@ -354,7 +374,15 @@ enum Classified {
 fn classify_explicit(head: &ReqHead) -> Classified {
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return match parse_connect_target(&head.target) {
-            Ok((host, port)) => Classified::Connect { host, port },
+            Ok((host, port)) => {
+                if host_has_forbidden_chars(&host) {
+                    // C-04: `CONNECT foo@evil.com:443` must be 400 — the
+                    // resolution host and the policy host would differ.
+                    Classified::Bad { status: 400, body: "invalid host in CONNECT target\n".to_string() }
+                } else {
+                    Classified::Connect { host, port }
+                }
+            }
             Err(e) => Classified::Bad { status: 400, body: format!("invalid CONNECT target: {e:?}\n") },
         };
     }
@@ -371,6 +399,10 @@ fn classify_explicit(head: &ReqHead) -> Classified {
         let host = normalize_host(&host);
         if host.is_empty() {
             return Classified::Bad { status: 400, body: "invalid request target\n".to_string() };
+        }
+        if host_has_forbidden_chars(&host) {
+            // C-04: `http://foo@evil.com/`, `http://evil.com\@allowed.com/`.
+            return Classified::Bad { status: 400, body: "invalid host in request target\n".to_string() };
         }
         return Classified::Forward { host, port, path };
     }
@@ -392,6 +424,10 @@ fn classify_explicit(head: &ReqHead) -> Classified {
         let host = normalize_host(&host);
         if host.is_empty() {
             return Classified::Bad { status: 403, body: "Egress denied: no host header\n".to_string() };
+        }
+        if host_has_forbidden_chars(&host) {
+            // C-04: userinfo/backslash smuggling via the Host header.
+            return Classified::Bad { status: 400, body: "invalid host in host header\n".to_string() };
         }
         return Classified::Forward { host, port, path: head.target.clone() };
     }

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use vb_egress::secrets::ResolvedSecret;
 use vb_egress_io::{parse_upstream_proxy, EgressPolicy, EgressPolicyConfig, ProxyConfig, ProxyServer};
 
 const AUTH: &str = "Basic eDpzZWtyZXQ="; // "x:sekret"
@@ -753,6 +754,58 @@ fn sequential_tunnels_release_the_admission_slot() {
     run_tunnel(client_close_origin, true);
     run_tunnel(upstream_close_origin, false);
     run_tunnel(client_close_origin, true);
+    server.shutdown();
+}
+
+// ---- C-04 ---- -------------------------------------------------------------
+
+/// C-04: a host containing `@ \ / ? # %` (or whitespace/control chars) must
+/// fail closed with 400 BEFORE any dial or secret rewrite. The TS-era URL
+/// parser stripped `@` userinfo and treated `\` as a path separator, so
+/// `foo@evil.com` / `evil.com\@allowed.com` reached policy as a literal
+/// string — and since DNS resolution ignores userinfo, such a target could
+/// bypass a `denyHosts: ["evil.com"]` rule.
+#[test]
+fn forbidden_host_chars_fail_closed_before_dial() {
+    let (origin, accepts) = spawn_counting_echo();
+    let secret = ResolvedSecret {
+        env: "TOKEN".to_string(),
+        value: "sekret-value".to_string(),
+        placeholder: "PSBX-TOKEN".to_string(),
+        hosts: vec!["evil.com".to_string()],
+    };
+    let mut cfg = base_cfg();
+    cfg.secrets = vec![secret];
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let mut assert_400 = |request: &str| {
+        let mut client = client_to(server.local_addr());
+        write_all(&client, request.as_bytes());
+        let head = read_head(&mut client);
+        assert!(head.starts_with("HTTP/1.1 400"), "expected 400 for {request:?}, got: {head}");
+        drop(client);
+    };
+
+    // `@`-userinfo smuggling: policy host would be the literal string, the
+    // resolution host would be evil.com.
+    assert_400("GET http://foo@evil.com/ HTTP/1.1\r\nHost: foo@evil.com\r\n\r\n");
+    // Backslash-as-path-separator smuggling (WHATWG treats `\` as `/`).
+    assert_400("GET http://evil.com\\allowed.com/ HTTP/1.1\r\nHost: evil.com\\allowed.com\r\n\r\n");
+    // Percent-encoding, fragment, query in the authority.
+    assert_400("GET http://evil.com%2eallowed.com/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    // CONNECT targets get the same gate.
+    assert_400("CONNECT foo@evil.com:443 HTTP/1.1\r\nHost: foo@evil.com\r\n\r\n");
+    // Control char in the host.
+    assert_400("GET http://evil.com\tallowed.com/ HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    // None of the above may reach the origin (no dial → nothing for the
+    // secret rewriter to touch).
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "forbidden-host request reached the origin (dial should never happen)"
+    );
     server.shutdown();
 }
 

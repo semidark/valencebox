@@ -143,6 +143,14 @@ where
             target_port,
             upstream,
         } => {
+            // C-04: `target_host` is spliced verbatim into the absolute-form
+            // request line sent to the chained upstream proxy, which parses
+            // it as a URL — `@`/`\`/`?` there would reroute the request to a
+            // different authority than the one policy blessed. The policy
+            // host (`target_host`) must 400 here, before any dial.
+            if crate::session::host_has_forbidden_chars(target_host) {
+                return Err(ForwardError::bad_request("invalid host in request target"));
+            }
             let path = if fq.path.starts_with('/') {
                 fq.path.to_string()
             } else {
