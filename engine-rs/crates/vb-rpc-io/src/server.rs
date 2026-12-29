@@ -73,6 +73,11 @@ pub struct ControlServerOptions {
     /// reservations made synchronously inside `stream_gate` (e.g.
     /// vb-workerd's single-attach slot).
     pub stream_done: Option<StreamDoneFn>,
+    /// Accept-time claim trail (R2-H05): called once per accepted bridged
+    /// stream — id + target — before the handler spawns. The mirror of
+    /// `stream_done`: binds a reservation made in `stream_gate` (which has
+    /// no stream id yet) to the accepted stream id.
+    pub accept_claim: Option<crate::connection::StreamClaimFn>,
     /// Observability trail (TS `onRequest`): method + `op` per request.
     pub on_request: Option<OnRequestFn>,
     /// Real-time cadence driving mux liveness ticks (default: half the
@@ -93,6 +98,7 @@ impl ControlServerOptions {
             on_stream: None,
             stream_gate: None,
             stream_done: None,
+            accept_claim: None,
             on_request: None,
             tick_interval: Duration::from_millis(PING_INTERVAL_MS / 2),
             cmd_timeout: Duration::from_secs(30),
@@ -110,6 +116,7 @@ impl ControlServerOptions {
             on_stream: self.on_stream,
             stream_gate: self.stream_gate,
             stream_done: self.stream_done,
+            accept_claim: self.accept_claim,
             on_request: self.on_request,
             tick_interval: self.tick_interval,
             cmd_timeout: self.cmd_timeout,

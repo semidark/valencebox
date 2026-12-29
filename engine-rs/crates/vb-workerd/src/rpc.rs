@@ -15,8 +15,9 @@
 //!   deadline, oracle `mux.openStream(target, 30_000)`).
 //! - anything else: refused with `unsupported target '<t>'`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,7 +29,9 @@ use vb_model::dto::last_exit::parse_last_exit;
 use vb_mux_svc::MuxBridge;
 use vb_rpc::json::Value;
 use vb_rpc::{fwd_port, fwd_target, is_fwd_target, ATTACH_TARGET};
-use vb_rpc_io::{MethodRegistry, StreamDoneFn, StreamGateFn, StreamHandle, StreamHandlerFn};
+use vb_rpc_io::{
+    MethodRegistry, StreamClaimFn, StreamDoneFn, StreamGateFn, StreamHandle, StreamHandlerFn,
+};
 use vb_transform::state::{derive_state, StateInputs};
 
 use crate::assembly::{Milestones, StreamCountGuard};
@@ -106,7 +109,26 @@ pub struct WorkerCore {
     vm_dir: PathBuf,
     phase: Mutex<WorkerPhase>,
     stop_in_progress: AtomicBool,
-    attach_active: AtomicBool,
+    /// Single-attach ownership token (R2-H05): `0` = free; otherwise the
+    /// monotonic token of the stream holding the attach reservation. A
+    /// stream id can never serve as the token (ids repeat across
+    /// connections); releases must go through
+    /// `compare_exchange(my_token, 0)` so a stale release from an old
+    /// stream can never clear a newer reservation.
+    attach_token: AtomicU64,
+    /// In-flight claim between [`WorkerCore::stream_gate`] (which runs
+    /// before the stream id exists) and the pump's accept-time
+    /// [`WorkerCore::stream_claim`] (which binds the claim to the stream
+    /// id). `0` = none; exactly one attach claim can be in flight at a
+    /// time because the gate's compare_exchange is the single arbiter.
+    attach_pending: AtomicU64,
+    /// Bound attach claims: stream id → token, inserted by
+    /// [`WorkerCore::stream_claim`] on the pump thread before the handler
+    /// spawns. Both release paths ([`AttachGuard`] drop and
+    /// [`WorkerCore::stream_done`]) remove this stream's own claim and
+    /// release via `compare_exchange(token, 0)`; a release whose claim was
+    /// already consumed is a no-op.
+    attach_claims: Mutex<HashMap<u32, u64>>,
     milestones: Mutex<Milestones>,
     child_slot: Arc<Mutex<Option<ChildHandle>>>,
     bridge_slot: Arc<Mutex<Option<MuxBridge>>>,
@@ -123,11 +145,46 @@ pub struct WorkerCore {
     egress: EgressSummary,
 }
 
-/// Guard releasing the single-attach slot when a bridge ends.
-struct AttachGuard<'a>(&'a AtomicBool);
-impl Drop for AttachGuard<'_> {
+/// Monotonic attach token source (R2-H05): never reused, never `0`, so an
+/// old release can never match a newer reservation.
+static NEXT_ATTACH_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Guard releasing the single-attach slot when a bridge ends. Holds the
+/// stream id and releases ONLY this stream's own claim via
+/// `compare_exchange(my_token, 0)` (R2-H05): a guard whose claim was
+/// already consumed (e.g. the teardown trail fired for a transport death
+/// before the bridge task ran) releases nothing.
+struct AttachGuard {
+    core: Arc<WorkerCore>,
+    id: u32,
+}
+
+impl AttachGuard {
+    fn new(core: Arc<WorkerCore>, id: u32) -> Self {
+        Self { core, id }
+    }
+}
+
+impl Drop for AttachGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        release_attach(&self.core, self.id);
+    }
+}
+
+/// Release the attach reservation held by stream `id`, if any. Each
+/// release path removes the stream's own bound claim and releases its
+/// token via compare_exchange — a stale release for a stream that no
+/// longer owns the slot (or never did) is a no-op.
+fn release_attach(core: &WorkerCore, id: u32) {
+    let mine = core
+        .attach_claims
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&id);
+    if let Some(token) = mine {
+        let _ = core
+            .attach_token
+            .compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -153,7 +210,9 @@ impl WorkerCore {
             vm_dir,
             phase: Mutex::new(WorkerPhase::New),
             stop_in_progress: AtomicBool::new(false),
-            attach_active: AtomicBool::new(false),
+            attach_token: AtomicU64::new(0),
+            attach_pending: AtomicU64::new(0),
+            attach_claims: Mutex::new(HashMap::new()),
             milestones: Mutex::new(Milestones::default()),
             child_slot,
             bridge_slot,
@@ -322,17 +381,28 @@ impl WorkerCore {
 
     /// The pre-accept gate (oracle `onStream` throw → OPEN_FAIL): reserves
     /// the single-attach slot and refuses `fwd` before the tunnel is up.
+    /// The attach reservation is a monotonic token (R2-H05): the gate
+    /// claims it with a compare_exchange (the single arbiter — a racing
+    /// second attach is refused with the oracle message), parks it in
+    /// `attach_pending`, and the pump's [`WorkerCore::stream_claim`] binds
+    /// it to the accepted stream id.
     #[must_use]
     pub fn stream_gate(core: &Arc<WorkerCore>) -> StreamGateFn {
         let core = Arc::clone(core);
         Arc::new(move |target: &str| -> Option<String> {
             if target == ATTACH_TARGET {
-                if core.attach_active.swap(true, Ordering::SeqCst) {
+                let token = NEXT_ATTACH_TOKEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                if core
+                    .attach_token
+                    .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
                     return Some(
                         "already attached (single-attach v1; detach the other client first)"
                             .to_string(),
                     );
                 }
+                core.attach_pending.store(token, Ordering::SeqCst);
                 return None;
             }
             if is_fwd_target(target) {
@@ -345,6 +415,27 @@ impl WorkerCore {
         })
     }
 
+    /// The accept-time claim trail (R2-H05, mirror of
+    /// [`WorkerCore::stream_done`]): called by the pump once per accepted
+    /// bridged stream, synchronously between OPEN_OK and the handler spawn.
+    /// Binds the in-flight attach claim to the stream id (the gate has no
+    /// id), so both release paths can release only their own token.
+    #[must_use]
+    pub fn stream_claim(core: &Arc<WorkerCore>) -> StreamClaimFn {
+        let core = Arc::clone(core);
+        Arc::new(move |id: u32, target: &str| {
+            if target == ATTACH_TARGET {
+                let token = core.attach_pending.swap(0, Ordering::SeqCst);
+                if token != 0 {
+                    core.attach_claims
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id, token);
+                }
+            }
+        })
+    }
+
     /// The stream bridges (`attach` serial console, `fwd:<port>` tunnel).
     #[must_use]
     pub fn stream_handler(core: &Arc<WorkerCore>) -> StreamHandlerFn {
@@ -353,7 +444,7 @@ impl WorkerCore {
             let core = Arc::clone(&core);
             Box::pin(async move {
                 if target == ATTACH_TARGET {
-                    let _guard = AttachGuard(&core.attach_active);
+                    let _guard = AttachGuard::new(Arc::clone(&core), stream.id());
                     attach_bridge(&core, stream).await;
                 } else if let Some(port) = fwd_port(&target) {
                     fwd_bridge(&core, stream, port).await;
@@ -365,21 +456,23 @@ impl WorkerCore {
     /// The stream teardown trail (H-22, consumer side): called by the
     /// transport exactly once per accepted bridged stream — on `StreamDone`
     /// or at connection teardown — even for a stream whose handler task
-    /// never ran. It rolls back the single-attach reservation made
-    /// synchronously in [`WorkerCore::stream_gate`], so a connection that
+    /// never ran. It releases the token-level single-attach reservation
+    /// made synchronously in [`WorkerCore::stream_gate`] and bound to the
+    /// stream id by [`WorkerCore::stream_claim`], so a connection that
     /// dies between the gate passing and the attach bridge task being
     /// polled cannot wedge the slot for the worker's lifetime.
     ///
-    /// Clearing is idempotent: when the attach bridge task did run and
-    /// already ended (its [`AttachGuard`] released the slot), the second
-    /// `store(false)` is a harmless no-op. `fwd:<port>` targets make no
-    /// gate reservation and are ignored.
+    /// Releasing is token-scoped (R2-H05): only the stream's own bound
+    /// claim is removed, and the release happens via
+    /// `compare_exchange(my_token, 0)` — a delayed `stream_done` from an
+    /// old connection can never clear a newer attach reservation.
+    /// `fwd:<port>` targets make no gate reservation and are ignored.
     #[must_use]
     pub fn stream_done(core: &Arc<WorkerCore>) -> StreamDoneFn {
         let core = Arc::clone(core);
-        Arc::new(move |_id: u32, target: &str| {
+        Arc::new(move |id: u32, target: &str| {
             if target == ATTACH_TARGET {
-                core.attach_active.store(false, Ordering::SeqCst);
+                release_attach(&core, id);
             }
         })
     }
@@ -667,6 +760,7 @@ mod tests {
             ControlServerOptions::new(config, Arc::clone(core) as Arc<dyn MethodRegistry>);
         opts.stream_gate = Some(WorkerCore::stream_gate(core));
         opts.on_stream = Some(WorkerCore::stream_handler(core));
+        opts.accept_claim = Some(WorkerCore::stream_claim(core));
         opts.stream_done = Some(WorkerCore::stream_done(core));
         opts.tick_interval = NO_TICK;
         opts
@@ -801,6 +895,12 @@ mod tests {
         }
     }
 
+    /// Whether the single-attach slot is currently reserved (R2-H05 token
+    /// view: any nonzero token means a live reservation).
+    fn slot_taken(core: &Arc<WorkerCore>) -> bool {
+        core.attach_token.load(Ordering::SeqCst) != 0
+    }
+
     /// (a) The H-22 consumer-side regression: an attach stream is accepted
     /// through the real ControlServer (gate passes, slot reserved), then the
     /// transport dies WITHOUT the bridge task ever moving a byte. The
@@ -818,7 +918,7 @@ mod tests {
         let id1 = client1.open_target(ATTACH);
         client1.expect_open_ok(id1);
         assert!(
-            core.attach_active.load(Ordering::SeqCst),
+            slot_taken(&core),
             "gate must reserve the attach slot synchronously"
         );
 
@@ -838,7 +938,7 @@ mod tests {
         // the peer just disappears. The bridge task never moves a byte.
         drop(client1);
         wait_until(
-            || !core.attach_active.load(Ordering::SeqCst),
+            || !slot_taken(&core),
             "attach slot release after transport death",
         );
 
@@ -849,14 +949,14 @@ mod tests {
         let id2 = client2.open_target(ATTACH);
         client2.expect_open_ok(id2);
         assert!(
-            core.attach_active.load(Ordering::SeqCst),
+            slot_taken(&core),
             "second attach must re-reserve the slot"
         );
 
         // Tear down cleanly: drop client 2, wait for the slot to drain, stop.
         drop(client2);
         wait_until(
-            || !core.attach_active.load(Ordering::SeqCst),
+            || !slot_taken(&core),
             "attach slot release after client 2 disconnect",
         );
         handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
@@ -889,7 +989,7 @@ mod tests {
         client.send(Frame::control(FrameType::Fin.value(), id));
         client.wait_for(|f| f.frame_type == FrameType::Fin.value() && f.stream_id == id);
         wait_until(
-            || !core.attach_active.load(Ordering::SeqCst),
+            || !slot_taken(&core),
             "attach slot release after clean bridge end",
         );
 
@@ -900,7 +1000,7 @@ mod tests {
         client2.expect_open_ok(id2);
         drop(client2);
         wait_until(
-            || !core.attach_active.load(Ordering::SeqCst),
+            || !slot_taken(&core),
             "attach slot release after client 2 disconnect",
         );
         handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
@@ -912,20 +1012,73 @@ mod tests {
     #[test]
     fn stream_done_factory_clears_attach_slot_only_for_attach_target() {
         let (core, _serial_out) = test_core();
+        let gate = WorkerCore::stream_gate(&core);
+        let claim = WorkerCore::stream_claim(&core);
         let done = WorkerCore::stream_done(&core);
 
-        // A fwd target must not touch the attach slot…
-        core.attach_active.store(true, Ordering::SeqCst);
+        // A fwd target must not touch the attach slot: reserve for a real
+        // attach (gate → claim, mimicking the pump wiring), then tear down
+        // a fwd stream.
+        assert_eq!(gate(ATTACH), None, "attach gate must pass");
+        claim(1, ATTACH);
+        assert!(slot_taken(&core), "claim must bind the reservation");
         done(1, "fwd:2222");
-        assert!(
-            core.attach_active.load(Ordering::SeqCst),
-            "fwd teardown must not clear the attach slot"
-        );
+        assert!(slot_taken(&core), "fwd teardown must not clear the attach slot");
 
         // …the attach target must, and clearing twice is harmless.
-        done(2, ATTACH);
-        assert!(!core.attach_active.load(Ordering::SeqCst));
+        done(1, ATTACH);
+        assert!(!slot_taken(&core));
         done(3, ATTACH);
-        assert!(!core.attach_active.load(Ordering::SeqCst));
+        assert!(!slot_taken(&core));
+    }
+
+    /// R2-H05 regression: releasing is token-scoped — a stale `stream_done`
+    /// from an old attach stream must never clear a newer reservation (the
+    /// old `store(false)` let Client 1's delayed teardown strip Client 2's
+    /// live lock, admitting a third concurrent attach).
+    #[test]
+    fn stale_stream_done_never_clears_newer_attach_reservation() {
+        let (core, _serial_out) = test_core();
+        let gate = WorkerCore::stream_gate(&core);
+        let claim = WorkerCore::stream_claim(&core);
+        let done = WorkerCore::stream_done(&core);
+
+        // Client 1 attaches: the gate claims a token, the accept path binds
+        // it to stream id 1.
+        assert_eq!(gate(ATTACH), None, "client 1 attach gate must pass");
+        claim(1, ATTACH);
+        assert!(slot_taken(&core));
+
+        // Client 1's stream ends cleanly: the teardown trail releases its
+        // claim and the slot frees.
+        done(1, ATTACH);
+        assert!(!slot_taken(&core));
+
+        // Client 2 attaches: a NEW monotonic token bound to stream id 2.
+        assert_eq!(gate(ATTACH), None, "client 2 attach gate must pass");
+        claim(2, ATTACH);
+        assert!(slot_taken(&core));
+        let client2_token = core.attach_token.load(Ordering::SeqCst);
+
+        // Client 1's stale releases — a delayed stream_done for its old id,
+        // plus a replayed id that never had a claim — must NOT clear
+        // client 2's reservation: they hold a different token.
+        done(1, ATTACH);
+        done(99, ATTACH);
+        assert!(slot_taken(&core), "stale release must not clear client 2");
+        assert_eq!(
+            core.attach_token.load(Ordering::SeqCst),
+            client2_token,
+            "client 2's token must be untouched"
+        );
+
+        // Even a second identical stream_done for client 2's own stream is
+        // a no-op once the claim was consumed, and the next attach is free.
+        done(2, ATTACH);
+        done(2, ATTACH);
+        assert!(!slot_taken(&core));
+        assert_eq!(gate(ATTACH), None, "slot must be re-claimable");
+        claim(3, ATTACH); // drain the in-flight claim for hygiene
+        done(3, ATTACH);
     }
 }

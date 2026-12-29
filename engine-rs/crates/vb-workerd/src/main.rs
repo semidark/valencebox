@@ -159,6 +159,10 @@ async fn run(args: WorkerArgs) -> ! {
     );
     opts.stream_gate = Some(WorkerCore::stream_gate(&core));
     opts.on_stream = Some(WorkerCore::stream_handler(&core));
+    // R2-H05 accept-time claim trail (the pump half of the attach token):
+    // binds the gate's in-flight attach claim to the accepted stream id so
+    // `stream_done`/`AttachGuard` can release only their own token.
+    opts.accept_claim = Some(WorkerCore::stream_claim(&core));
     // H-22 consumer half (the vb-rpc-io side landed in P12): the teardown
     // trail rolls the single-attach slot back when the transport ends a
     // bridged stream — even if the attach bridge task never ran — so a

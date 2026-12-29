@@ -93,6 +93,15 @@ pub type OnRequestFn = Arc<dyn Fn(&str, Option<&str>) + Send + Sync + 'static>;
 /// `worker-main.ts`); `None` accepts and the stream handler runs.
 pub type StreamGateFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync + 'static>;
 
+/// Accept-time claim trail, the mirror image of [`StreamDoneFn`]: called
+/// exactly once per accepted bridged stream — synchronously inside
+/// `accept_stream`, after OPEN_OK is decided and before the stream handler
+/// is spawned. This is the reservation channel for tokens acquired inside
+/// [`StreamGateFn`]: the gate runs before the stream id exists (the mux
+/// open handler is consulted with only the target), so the caller stores
+/// the claim in flight and binds it to the stream id here (R2-H05).
+pub type StreamClaimFn = Arc<dyn Fn(u32, &str) + Send + Sync + 'static>;
+
 /// Per-server settings shared by every connection (built once in
 /// `server.rs`).
 pub(crate) struct ConnSettings {
@@ -106,6 +115,11 @@ pub(crate) struct ConnSettings {
     /// Teardown trail for accepted bridged streams (H-22): the caller's
     /// rollback hook for reservations made in `stream_gate`.
     pub stream_done: Option<StreamDoneFn>,
+    /// Accept-time claim trail (R2-H05): called once per accepted bridged
+    /// stream with its id + target, before the handler spawns. Mirrors
+    /// `stream_done` so a reservation made in `stream_gate` (which has no
+    /// stream id yet) can be bound to its stream id.
+    pub accept_claim: Option<StreamClaimFn>,
     /// Real-time cadence driving `MuxChannel::tick` (liveness PING/PONG).
     pub tick_interval: Duration,
     /// Deadline for every bridge command reply (RS-04).
@@ -558,6 +572,12 @@ impl Pump {
             self.inc_rpc_open();
             self.rpc.insert(id, LineDecoder::new());
             return;
+        }
+        // R2-H05: bind the caller's in-flight gate claim (e.g. the
+        // single-attach token) to this stream id — synchronously, before
+        // the handler spawns or any StreamDone/teardown can interleave.
+        if let Some(claim) = &self.settings.accept_claim {
+            claim(id, &target);
         }
         let (data_tx, data_rx) = mpsc::channel(BRIDGE_DATA_QUEUE);
         let state = BridgeState {
