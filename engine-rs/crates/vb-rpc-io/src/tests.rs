@@ -1069,3 +1069,118 @@ fn stream_done_fires_once_per_stream_and_on_connection_death() {
     // The rpc streams (vm.hello etc.) never enter the trail.
     assert_eq!(targets, ["attach", "fwd:2222"], "trail: {trail_guard:?}");
 }
+
+#[test]
+fn peer_restart_drains_bridges_and_rpc_streams() {
+    // R2-M07: a client re-HELLO (guest daemon restart) resets the channel
+    // registry wholesale — NO StreamDone events follow, so the pump must
+    // drain its own bookkeeping: every bridge handler's read reports EOF
+    // (data sender dropped), the stream_done trail fires once per bridged
+    // stream (H-22), and the partial-line `rpc` slots vanish. Pre-fix the
+    // stale bridge hung forever (its handler never saw EOF) and the rpc
+    // slot leaked.
+    let done: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let trail = Arc::clone(&done);
+    let (path, listener, _rt) = bind_listener();
+    let config = ServerConfig::new(PROTOCOL_VERSION, "vb-rpc-io-test", std::process::id() as i64)
+        .with_auth_nonce(NONCE);
+    let hook: StreamDoneFn = Arc::new(move |id: u32, target: &str| {
+        trail.lock().unwrap().push((id, target.to_string()));
+    });
+    // A handler that reports the moment its read side ends (the R2-M07
+    // drain must drop the data sender so this resolves promptly).
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+    let handler: StreamHandlerFn = Arc::new(move |_target: String, mut stream: StreamHandle| {
+        let eof_tx = eof_tx.clone();
+        Box::pin(async move {
+            while stream.read().await.is_some() {}
+            let _ = eof_tx.send(());
+        })
+    });
+    let opts = ControlServerOptions {
+        on_stream: Some(handler),
+        stream_done: Some(hook),
+        tick_interval: NO_TICK,
+        ..ControlServerOptions::new(config, Arc::new(FakeMethods))
+    };
+    let handle = ControlServer::spawn(listener, opts).expect("spawn control server");
+
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+
+    // One live bridged stream…
+    let attach_id = client.open_target("attach");
+    client.expect_open_ok(attach_id);
+    // …and one `rpc` stream awaiting its request line (partial-line slot).
+    let rpc_id = client.alloc_id();
+    client.send(Frame::new(FrameType::Open.value(), rpc_id, b"rpc".to_vec()));
+
+    // The guest daemon restarts: a second HELLO arrives on the connection.
+    client.send(Frame::new(FrameType::Hello.value(), 0, b"1".to_vec()));
+
+    // The bridge handler must see EOF — pre-fix it hung forever.
+    eof_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bridge handler must see EOF on peer restart — pre-fix it hung");
+    // The trail fired exactly once, for the bridged stream only.
+    let trail_guard = done.lock().unwrap();
+    assert_eq!(trail_guard.len(), 1, "trail: {trail_guard:?}");
+    assert_eq!(trail_guard[0], (attach_id, "attach".to_string()));
+    drop(trail_guard);
+
+    // The restarted connection still serves fresh rpc streams (the old
+    // partial-line slot was released).
+    let get = client.call("vm.get", None);
+    assert!(is_ok(&get), "post-restart session must still serve: {get:?}");
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
+fn timed_out_write_does_not_brick_the_stream() {
+    // R2-M07: a handler write that exceeds the mux window parks its
+    // reply in `bridge.pending_reply` until credit admits the remainder.
+    // When the writer gives up on `cmd_timeout`, the parked entry is
+    // stale (its oneshot receiver is gone). The pre-fix code left it in
+    // place, so every later write hit the parked-slot refusal `Ok(0)`
+    // (→ Closed) even though the stream was alive. The fix replaces the
+    // stale entry; the second write must time out on credit, not fail
+    // closed.
+    let (path, listener, _rt) = bind_listener();
+    let config = ServerConfig::new(PROTOCOL_VERSION, "vb-rpc-io-test", std::process::id() as i64)
+        .with_auth_nonce(NONCE);
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let handler: StreamHandlerFn = Arc::new(move |_target: String, stream: StreamHandle| {
+        let res_tx = res_tx.clone();
+        Box::pin(async move {
+            let first = stream.write(&[0u8; 300 * 1024]).await;
+            let second = stream.write(&[0u8; 64 * 1024]).await;
+            let _ = res_tx.send(format!("{first:?} / {second:?}"));
+        })
+    });
+    let opts = ControlServerOptions {
+        on_stream: Some(handler),
+        tick_interval: NO_TICK,
+        cmd_timeout: Duration::from_millis(100),
+        ..ControlServerOptions::new(config, Arc::new(FakeMethods))
+    };
+    let handle = ControlServer::spawn(listener, opts).expect("spawn control server");
+
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+    let id = client.open_target("attach");
+    client.expect_open_ok(id);
+    // The client grants no credit: the 256 KiB mux window is admitted and
+    // the write parks forever behind it.
+
+    let report = res_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("handler never reported");
+    assert!(
+        report.contains("Timeout") && !report.contains("Ok(0)"),
+        "the second write must time out on credit, not answer the stale \
+         parked-slot refusal: {report}"
+    );
+
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}

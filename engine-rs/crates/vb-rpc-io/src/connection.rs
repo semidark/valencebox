@@ -444,10 +444,29 @@ impl Pump {
                     Event::LivenessTimeout | Event::ProtocolError(_) => {
                         return Some(End::ChannelDied);
                     }
-                    // Ready / Opened / Refused / PeerRestarted: the control
-                    // plane never opens streams toward the client; a client
-                    // re-HELLO (restart) simply destroys its streams, which
-                    // arrives as StreamDone events.
+                    Event::PeerRestarted => {
+                        // R2-M07: the client re-HELLOed — the channel
+                        // reset its registry wholesale (`reset_all`, with
+                        // NO StreamDone events), so every stream this side
+                        // had registered is dead on the peer. Drop the
+                        // partial-line slots (their lines can never
+                        // arrive), zero the open counter, and drain every
+                        // bridge through the caller's teardown trail
+                        // (H-22: exactly once per bridged stream).
+                        // Dropping the bridge state makes handle reads
+                        // report EOF and parked writes fail instead of
+                        // hanging until the liveness ticker notices.
+                        self.rpc.clear();
+                        self.reset_rpc_open();
+                        for (id, bridge) in self.bridges.drain() {
+                            if let Some(done) = &self.settings.stream_done {
+                                done(id, &bridge.target);
+                            }
+                        }
+                    }
+                    // Ready / Opened / Refused: the control plane never
+                    // opens streams toward the client; a client re-HELLO
+                    // destroys its streams in `PeerRestarted` above.
                     _ => {}
                 }
             }
@@ -638,6 +657,25 @@ impl Pump {
                         bridge.pending_reply = Some((total, reply));
                         true
                     }
+                    Some(bridge)
+                        if bridge
+                            .pending_reply
+                            .as_ref()
+                            .is_some_and(|(_, parked)| parked.is_closed()) =>
+                    {
+                        // R2-M07: the parked write timed out
+                        // (`cmd_timeout`) and its receiver is gone — those
+                        // bytes can never be delivered. Clearing the stale
+                        // entry un-bricks the stream: pre-fix every later
+                        // write answered the parked-slot refusal `Ok(0)`
+                        // (→ `Closed`) even though credit would admit it.
+                        bridge.pending_reply = None;
+                        bridge.pending_out.clear();
+                        let total = data.len();
+                        bridge.pending_out.extend(data);
+                        bridge.pending_reply = Some((total, reply));
+                        true
+                    }
                     _ => {
                         // Stream gone, or a second write raced the parked
                         // one (bridges drive the handle sequentially, so
@@ -693,6 +731,15 @@ impl Pump {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .rpc_open
                 .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// R2-M07: a peer restart kills every partial-line stream at once (no
+    /// StreamDone events to count down), so the counter is zeroed instead.
+    fn reset_rpc_open(&self) {
+        match self.gate.lock() {
+            Ok(g) => g.rpc_open.store(0, Ordering::SeqCst),
+            Err(poisoned) => poisoned.into_inner().rpc_open.store(0, Ordering::SeqCst),
         }
     }
 
