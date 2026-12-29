@@ -33,7 +33,8 @@ without a Node process:
   the authenticated `vm.stop` escape hatch). The auth nonce is read from the
   worker's `worker.pid` (`{pid, nonce}`), never from argv.
 - **Other targets:** `fwd:<port>` streams are the worker's forward plumbing;
-  `attach` is refused by this CLI (see Gaps).
+  `attach` opens the interactive serial console stream (raw-mode capture on
+  Unix, Ctrl-] detach chord — see the Windows residual under Gaps).
 
 Threading: `MuxChannel` is `!Send`, so each connection owns a dedicated OS thread
 with a current-thread tokio runtime (`mux_transport.rs`); the synchronous
@@ -121,7 +122,16 @@ image and the staged `qemu-img` (self-skipping when the staged build is absent).
 - **`rebuild`:** refuses with guidance to the TypeScript CLI — overlay/workspace
   re-materialization is not implemented, so nothing is destroyed. When it lands it
   must apply the same M6-R1 sync gate as `rm`.
-- **`attach`:** refuses; the interactive serial console is not implemented.
+- **`attach` on Windows (H-26):** the interactive serial console is
+  implemented, but the console stays **cooked** there — win32 raw mode would
+  need Win32 `SetConsoleMode` FFI, excluded by the `unsafe_code = "forbid"` /
+  minimal-dependency doctrine (accepted as a documented limitation for the
+  merge, owner decision 2026-12-29). Typed input therefore has three
+  residuals: double echo (console + guest), Enter-buffered input (keystrokes
+  reach the guest only at submit), and local echo leaking suppressed input
+  (e.g. at `login:` password prompts). The READ path (guest output → screen)
+  is unaffected — which is why boot-debugging works. Unix gets real raw mode
+  via `stty` (`raw -echo`, saved state restored on drop).
 - **`ssh`:** prints the ProxyCommand + ssh recipe instead of exec'ing `ssh`.
 - **`logs -f`:** prints current contents; the follow loop is not implemented.
 - **pid liveness** uses `/proc` (Linux); elsewhere the socket probe carries it.
