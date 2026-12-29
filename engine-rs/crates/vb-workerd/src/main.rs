@@ -298,7 +298,7 @@ async fn run(args: WorkerArgs) -> ! {
                             balloon.config,
                             balloon.mem_mb,
                             balloon.floor_mb,
-                            balloon_default_pressure(),
+                            Arc::new(balloon_default_pressure()),
                             log_line,
                         ));
                     }
@@ -702,7 +702,15 @@ fn whpx_probe(qemu_binary: &Path, firmware_dir: &Path) -> Option<Accel> {
             }
             // Exited before the timeout: the accelerator refused the VM.
             Ok(Some(_)) => return None,
-            Err(_) => return None,
+            // `try_wait` itself failed (waitpid error): the child's status
+            // is unknown. R2-H09: kill + reap before giving up, so no exit
+            // path leaks the probe process (the TCG fallback then takes
+            // over, exactly as for a fast exit).
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
 }
@@ -968,10 +976,16 @@ async fn prepare(
         .get("accel")
         .and_then(Value::as_str)
         .or_else(|| host_cfg.get("accel").and_then(Value::as_str));
-    let accels = ProcessEnv::resolved_accels(
-        accel_cfg,
-        detect_hw_accel(qemu_arch, &binary, &firmware_dir),
-    );
+    // R2-H09: an explicit `accel: "tcg"` skips the hardware probe entirely —
+    // on win32 that probe is a 1.5 s QEMU subprocess that can never win
+    // against a forced TCG choice (and the `-nic none`/TCG boot path never
+    // consults the result); `resolved_accels` keeps its TCG-fallback
+    // contract for every other path.
+    let hw_accel = match accel_cfg {
+        Some("tcg") => None,
+        _ => detect_hw_accel(qemu_arch, &binary, &firmware_dir),
+    };
+    let accels = ProcessEnv::resolved_accels(accel_cfg, hw_accel);
     let machine = machine_for_resolved(qemu_arch, &accels);
     let seed_image = vm_dir.join("seed.img").exists().then(|| vm_dir.join("seed.img").display().to_string());
     let base_image = paths.bases_dir().join(&meta.base_hash).join("root.qcow2").display().to_string();

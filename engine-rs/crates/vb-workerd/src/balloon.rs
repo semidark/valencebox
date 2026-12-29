@@ -36,6 +36,7 @@
 //! the policy itself; host reading (the [`HostPressure`] trait) is the only
 //! sampling logic in this file.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use vb_balloon::{next_target, BalloonAction, BalloonConfig, GuestSample, HostSample};
@@ -53,6 +54,14 @@ const CONFIRM_TOLERANCE_MB: u64 = 16;
 /// Consecutive unconformed cycles before the controller gives up on a target
 /// (design: "bounded retries, else Hold").
 const CONFIRM_RETRIES: u32 = 3;
+/// Hard budget for one host-pressure probe (R2-H09): `sample` spawns
+/// subprocesses (`vm_stat` + `sysctl` on macOS, `powershell.exe` WMI on
+/// win32) that can stall arbitrarily; without the timeout an unresponsive
+/// host wedges the controller cycle and, on win32, holds a blocking-pool
+/// thread in a 50–100 MiB CLR spike *during OOM*. On timeout the probe reads
+/// as unavailable — the policy holds (the same fail-closed branch as a
+/// failed read).
+const PRESSURE_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Host memory pressure source (design §Option B "Signals"). Each supported
 /// OS has a default implementation (C-17: Linux `/proc/meminfo`, macOS
@@ -62,6 +71,34 @@ const CONFIRM_RETRIES: u32 = 3;
 pub trait HostPressure {
     /// Current host pressure sample, or `None` when unreadable/unavailable.
     fn sample(&self) -> Option<HostSample>;
+}
+
+/// Run one host-pressure probe off the async runtime (R2-H09): every default
+/// `sample` spawns a subprocess with an unbounded wait (`vm_stat`, `sysctl`,
+/// `powershell.exe`), and on win32 the probe is a 50–100 MiB CLR spike *on
+/// top of the memory pressure it is supposed to measure*. `spawn_blocking`
+/// keeps the blocking subprocess off the Tokio worker threads (the QMP io
+/// run loop, stop/attach paths and the worker heartbeat all keep making
+/// progress while a probe hangs), and the strict [`PRESSURE_SAMPLE_TIMEOUT`]
+/// turns a hung host into the same fail-closed "hold" as a failed read. The
+/// probe runs to completion on the blocking pool even after the timeout —
+/// it is never cancelled, only abandoned (none of the sources can wedge the
+/// pool: the blocking pool has many threads).
+async fn sample_pressure_async<P>(pressure: Arc<P>) -> Option<HostSample>
+where
+    P: HostPressure + Send + Sync + 'static,
+{
+    match tokio::time::timeout(
+        PRESSURE_SAMPLE_TIMEOUT,
+        tokio::task::spawn_blocking(move || pressure.sample()),
+    )
+    .await
+    {
+        Ok(Ok(sample)) => sample,
+        // Budget exhausted (or the join errored: the blocking task
+        // panicked inside `sample`) — fail-closed, identical to `None`.
+        Err(_) | Ok(Err(_)) => None,
+    }
 }
 
 /// Default Linux source: `/proc/meminfo` `MemTotal`/`MemAvailable` (kB).
@@ -110,14 +147,23 @@ impl HostPressure for VmStatPressure {
 /// lifetime, so a successful read is cached; a failed read is NOT cached (the
 /// source is either there or it is not — retrying costs one cheap subprocess
 /// per cycle only while it stays broken).
+///
+/// R2-H09: the cache lock is released BEFORE the subprocess spawn — the old
+/// code held `TOTAL_KB` while `Command::output()` blocked, so one stalled
+/// `sysctl` wedged every other reader of the same cache (the probe runs on
+/// the blocking pool, but a cache lock is process-global). A benign
+/// double-probe race remains (two threads may query concurrently when the
+/// cache is cold); both write the same value, so it is idempotent.
 #[cfg(any(test, target_os = "macos"))]
 fn sysctl_total_kb() -> Option<u64> {
     static TOTAL_KB: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-    let mut cache = TOTAL_KB
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(kb) = *cache {
-        return Some(kb);
+    {
+        let cache = TOTAL_KB
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(kb) = *cache {
+            return Some(kb);
+        }
     }
     let out = std::process::Command::new("sysctl")
         .arg("-n")
@@ -129,7 +175,9 @@ fn sysctl_total_kb() -> Option<u64> {
     }
     let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     let kb = bytes / 1024;
-    *cache = Some(kb);
+    *TOTAL_KB
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kb);
     Some(kb)
 }
 
@@ -251,9 +299,11 @@ fn vm_stat_count(value: &str) -> Option<u64> {
 /// (free + inactive) pages × page size → kB — the macOS availability estimate
 /// (design: `pressure = mem_available / mem_total`, same shape as the Linux
 /// `MemAvailable` reading). Pure — tested on every platform (C-17).
+/// R2-H09: saturating add, so a garbage `vm_stat` counter can never overflow
+/// the estimate into a nonsense (tiny) pressure.
 #[cfg(any(test, target_os = "macos"))]
 fn vm_stat_available_kb(page_size: u64, free: u64, inactive: u64) -> u64 {
-    (free + inactive).saturating_mul(page_size) / 1024
+    free.saturating_add(inactive).saturating_mul(page_size) / 1024
 }
 
 /// Parse the two KiB numbers the win32 CIM script prints (`free total`).
@@ -306,13 +356,16 @@ fn controller_over(error: &IoError) -> bool {
 /// `mem_mb` is the spec's full guest memory (the balloon's upper bound and
 /// the initial `current` — the balloon is unset at boot) and `floor_mb` the
 /// spec's `balloonFloorMb` (default 512). `pressure` is the injectable host
-/// source; `log` is the worker's log line sink (never holds it).
+/// source behind an `Arc` (R2-H09: each probe moves a clone into the
+/// blocking pool — the controller must not hand its only handle away, and
+/// the caller's probe can never be dropped mid-run); `log` is the worker's
+/// log line sink (never holds it).
 pub async fn balloon_controller<P, L>(
     qmp: QmpIo,
     cfg: BalloonConfig,
     mem_mb: u64,
     floor_mb: u64,
-    pressure: P,
+    pressure: Arc<P>,
     log: L,
 ) where
     P: HostPressure + Send + Sync + 'static,
@@ -329,8 +382,10 @@ pub async fn balloon_controller<P, L>(
 
         // 1. Host pressure. None (the source is unreadable on this host —
         // C-17: Linux meminfo, macOS vm_stat+sysctl, win32 WMI) → the policy
-        // holds; the warning is the paper trail for the failed read.
-        let host = pressure.sample();
+        // holds; the warning is the paper trail for the failed read. R2-H09:
+        // the probe runs on the blocking pool under a hard timeout (`None`
+        // on a hung host) — never inline on the runtime worker thread.
+        let host = sample_pressure_async(Arc::clone(&pressure)).await;
         if host.is_none() {
             log("balloon: host pressure unavailable — holding (pressure source unreadable on this host)");
         }
@@ -457,7 +512,8 @@ pub async fn balloon_controller<P, L>(
 
 #[cfg(test)]
 mod tests {
-    use super::{host_pressure_pct, meminfo_sample, HostPressure};
+    use super::{host_pressure_pct, meminfo_sample, sample_pressure_async, HostPressure};
+    use std::sync::Arc;
     #[cfg(target_os = "linux")]
     use super::ProcMemInfo;
     #[cfg(any(test, target_os = "macos"))]
@@ -595,5 +651,76 @@ Pages inactive:                            32768.
         assert_eq!(win32_memory_sample(""), None);
         assert_eq!(win32_memory_sample("2621440"), None);
         assert_eq!(win32_memory_sample("junk 8388608"), None);
+    }
+
+    // ------------------------------------------- R2-H09 async pressure sampling
+
+    /// A probe that blocks for `delay` then reports a healthy sample — the
+    /// regression stand-in for the real subprocess probes (`vm_stat` +
+    /// `sysctl`, `powershell.exe` WMI).
+    struct BlockingPressure {
+        delay: std::time::Duration,
+    }
+
+    impl BlockingPressure {
+        fn new(delay: std::time::Duration) -> Self {
+            Self { delay }
+        }
+    }
+
+    impl HostPressure for BlockingPressure {
+        fn sample(&self) -> Option<HostSample> {
+            std::thread::sleep(self.delay);
+            Some(HostSample {
+                mem_total_kb: 8_388_608,
+                mem_available_kb: 4_194_304,
+            })
+        }
+    }
+
+    /// R2-H09 regression: a slow probe must NOT stall the Tokio worker
+    /// threads. The runtime has a single worker thread here: a 50 ms
+    /// heartbeat timer on it must fire while a 400 ms probe is still
+    /// running. Pre-fix the controller called `pressure.sample()` inline on
+    /// the runtime thread, so the heartbeat could only run after the probe
+    /// returned (this test fails: the probe branch wins the select with the
+    /// heartbeat still pending).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slow_pressure_probe_does_not_starve_the_worker_thread() {
+        let pressure =
+            Arc::new(BlockingPressure::new(std::time::Duration::from_millis(400)));
+        let probe = sample_pressure_async(Arc::clone(&pressure));
+        tokio::pin!(probe);
+        let mut heartbeat_ok = false;
+        loop {
+            tokio::select! {
+                sample = &mut probe => {
+                    assert!(heartbeat_ok,
+                        "probe returned before the 50 ms heartbeat ran — the blocking \
+                         sample starved the only worker thread");
+                    assert!(sample.is_some(), "healthy probe must report a sample");
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    heartbeat_ok = true;
+                }
+            }
+        }
+    }
+
+    /// R2-H09: a hung probe (5 s) is cut off by the 2 s sample budget and
+    /// reads as unavailable (fail-closed: the policy holds) instead of
+    /// wedging the controller cycle on the blocking pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn hung_pressure_probe_times_out_and_reads_as_unavailable() {
+        let pressure = Arc::new(BlockingPressure::new(std::time::Duration::from_secs(5)));
+        let started = std::time::Instant::now();
+        let sample = sample_pressure_async(pressure).await;
+        let elapsed = started.elapsed();
+        assert!(sample.is_none(), "hung probe must read as unavailable (hold)");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "probe exceeded the 2 s budget: {elapsed:?}"
+        );
     }
 }

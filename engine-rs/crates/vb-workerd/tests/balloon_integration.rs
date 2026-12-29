@@ -403,7 +403,7 @@ impl Harness {
             cfg,
             MEM_MB,
             FLOOR_MB,
-            pressure,
+            Arc::new(pressure),
             move |m: &str| log.lock().expect("log lock").push(m.to_string()),
         ));
     }
