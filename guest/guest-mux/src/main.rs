@@ -135,6 +135,17 @@ const STARTUP_PONG_GRACE_MS: u64 = 60_000;
 const MUX_WINDOW: u32 = 256 * 1024;
 const MUX_CREDIT_BATCH: u32 = 64 * 1024;
 const DATA_FRAME_CHUNK: usize = 64 * 1024;
+// H-34/M14: bound the pending-connect table (a host flooding OPEN frames for
+// black-holed targets must not grow it without limit) and give up on a
+// connect that never completes so its fd is not pinned forever.
+const MAX_PENDING_CONNECTS: usize = 64;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+// M14: hard cap on the mux frame reassembly buffer (complete frames are
+// ≤ MAX_FRAME_PAYLOAD; a peer streaming incomplete frames must not grow
+// memory without bound) and a shrink threshold so a one-off burst does not
+// pin the capacity once the buffer drains.
+const MAX_IN_BUF_BYTES: usize = 8 * 1024 * 1024;
+const IN_BUF_SHRINK_BYTES: usize = 4 * 1024 * 1024;
 
 const DEFAULT_PROXY_PORT: u32 = 3128;
 const DEFAULT_SHARE_PORT: u32 = 8081;
@@ -596,9 +607,10 @@ fn run() -> i32 {
     // Guest streams use even ids.
     let mut next_id: u32 = 2;
     let mut streams: HashMap<u32, Stream> = HashMap::new();
-    // H-34: stream id → fd of an in-flight non-blocking connect. Finalized on
-    // POLLOUT via SO_ERROR; never blocks the poll loop.
-    let mut pending: HashMap<u32, RawFd> = HashMap::new();
+    // H-34: stream id → (fd, started-at) of an in-flight non-blocking
+    // connect. Finalized on POLLOUT via SO_ERROR; never blocks the poll loop.
+    // M14: the timestamp feeds the CONNECT_TIMEOUT sweep.
+    let mut pending: HashMap<u32, (RawFd, Instant)> = HashMap::new();
     // Listener fd → mux target opened on accept.
     let mut relay_targets: HashMap<RawFd, &'static str> = HashMap::new();
     relay_targets.insert(proxy_listener.as_raw_fd(), "proxy");
@@ -663,7 +675,7 @@ fn run() -> i32 {
         // H-34: watch in-flight connects for POLLOUT (connect completion).
         let pending_poll_base = pollfds.len();
         let mut poll_pending: Vec<(u32, RawFd)> = Vec::with_capacity(pending.len());
-        for (id, fd) in pending.iter() {
+        for (id, (fd, _)) in pending.iter() {
             pollfds.push(sys::PollFd { fd: *fd, events: sys::POLLOUT, revents: 0 });
             poll_pending.push((*id, *fd));
         }
@@ -707,6 +719,16 @@ fn run() -> i32 {
                     break;
                 }
                 Ok(n) => {
+                    // M14: hard bound on the reassembly buffer — a peer that
+                    // streams never-completing frames must not grow memory
+                    // without limit. Overflow is a protocol violation: fail
+                    // closed (the worker restarts the daemon with the VM).
+                    if in_buf.len() + n > MAX_IN_BUF_BYTES {
+                        eprintln!(
+                            "valencebox-mux: inbound buffer exceeded {MAX_IN_BUF_BYTES} bytes — exiting"
+                        );
+                        return 1;
+                    }
                     in_buf.extend_from_slice(&mux_read_buf[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -963,6 +985,26 @@ fn run() -> i32 {
             streams.remove(&id);
         }
 
+        // ---- H-34/M14: sweep connect timeouts ----
+        // A connect that never completes (black-holed loopback target, host
+        // that abandoned the OPEN) must not pin its fd forever: entries
+        // older than CONNECT_TIMEOUT are closed and failed toward the host.
+        {
+            let now = Instant::now();
+            let timed_out: Vec<u32> = pending
+                .iter()
+                .filter(|(_, (_, since))| now.duration_since(*since) >= CONNECT_TIMEOUT)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in timed_out {
+                if let Some((fd, _)) = pending.remove(&id) {
+                    // SAFETY: fd is the pending socket we just decided to discard.
+                    unsafe { sys::close(fd) };
+                    out.push_frame(MT_OPEN_FAIL, id, b"connect timeout");
+                }
+            }
+        }
+
         // ---- H-34: finalize in-flight non-blocking connects ----
         // A pending fd becomes writable when the connect completes (success or
         // failure); SO_ERROR distinguishes them. Runs after the mux/stream
@@ -1019,7 +1061,7 @@ fn run() -> i32 {
 fn process_inbound(
     in_buf: &mut Vec<u8>,
     streams: &mut HashMap<u32, Stream>,
-    pending: &mut HashMap<u32, RawFd>,
+    pending: &mut HashMap<u32, (RawFd, Instant)>,
     out: &mut OutQueue,
     saw_pong: &mut bool,
 ) -> Result<(), String> {
@@ -1108,7 +1150,7 @@ fn process_inbound(
                 streams.remove(&id);
                 // H-34: a RESET for a stream still mid-connect closes its
                 // in-flight socket so the fd is not orphaned in the table.
-                if let Some(fd) = pending.remove(&id) {
+                if let Some((fd, _)) = pending.remove(&id) {
                     // SAFETY: fd is the pending socket the host just abandoned.
                     unsafe { sys::close(fd) };
                 }
@@ -1134,6 +1176,11 @@ fn process_inbound(
     if pos > 0 {
         in_buf.drain(..pos);
     }
+    // M14: a burst that grew the reassembly buffer must not pin the capacity
+    // once the buffer sits empty again.
+    if in_buf.is_empty() && in_buf.capacity() > IN_BUF_SHRINK_BYTES {
+        in_buf.shrink_to(256 * 1024);
+    }
     Ok(())
 }
 
@@ -1141,7 +1188,7 @@ fn handle_host_open(
     target: &str,
     id: u32,
     streams: &mut HashMap<u32, Stream>,
-    pending: &mut HashMap<u32, RawFd>,
+    pending: &mut HashMap<u32, (RawFd, Instant)>,
     out: &mut OutQueue,
 ) {
     // Control target: the host asks the guest to shut down gracefully. This is
@@ -1154,6 +1201,18 @@ fn handle_host_open(
         out.push_frame(MT_OPEN_OK, id, &[]);
         eprintln!("valencebox-mux: host requested shutdown — powering off");
         poweroff_now();
+        return;
+    }
+    // M14/H-34: a duplicate id would silently overwrite the existing entry —
+    // leaking the pending connect's raw fd (not owned by a TcpStream) or
+    // orphaning a live stream whose socket the host still believes open.
+    // Refuse the second OPEN instead.
+    if streams.contains_key(&id) || pending.contains_key(&id) {
+        out.push_frame(MT_OPEN_FAIL, id, b"duplicate stream id");
+        return;
+    }
+    if pending.len() >= MAX_PENDING_CONNECTS {
+        out.push_frame(MT_OPEN_FAIL, id, b"too many pending connects");
         return;
     }
     let Some(port_str) = target.strip_prefix("fwd:") else {
@@ -1187,7 +1246,7 @@ fn handle_host_open(
             );
         }
         Ok((fd, true)) => {
-            pending.insert(id, fd);
+            pending.insert(id, (fd, Instant::now()));
         }
         Err(e) => {
             out.push_frame(MT_OPEN_FAIL, id, format!("connect failed: {e}").as_bytes());
@@ -1198,6 +1257,13 @@ fn handle_host_open(
 /// Grant credit back for bytes actually written into the destination socket,
 /// in batches of at least MUX_CREDIT_BATCH (mirrors the host side).
 fn maybe_grant(s: &mut Stream, id: u32, out: &mut OutQueue) {
+    // M14: after the host sent FIN no further data can arrive on this
+    // stream, so a CREDIT grant is pointless — and granting after FIN kept
+    // emitting MT_CREDIT frames for a half-closed stream (the host side
+    // ignores them, but they are protocol noise on a dying stream).
+    if s.fin_from_host {
+        return;
+    }
     let consumed = s.received.saturating_sub(s.out_buf.len() as u64);
     // Clamp to u32 (frame field width); the remainder is granted next batch.
     let grantable = ((consumed - s.unacked).min(u32::MAX as u64)) as u32;
@@ -1548,7 +1614,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn fin_then_credit_leaves_no_fd_leak() {
         let mut streams: HashMap<u32, Stream> = HashMap::new();
-        let mut pending: HashMap<u32, RawFd> = HashMap::new();
+        let mut pending: HashMap<u32, (RawFd, Instant)> = HashMap::new();
         let mut saw_pong = false;
 
         let base = count_open_fds();
@@ -1590,7 +1656,7 @@ mod tests {
     #[test]
     fn process_inbound_consumes_all_complete_frames_in_one_buffer() {
         let mut streams: HashMap<u32, Stream> = HashMap::new();
-        let mut pending: HashMap<u32, RawFd> = HashMap::new();
+        let mut pending: HashMap<u32, (RawFd, Instant)> = HashMap::new();
         let mut out = OutQueue::new();
         let mut saw_pong = false;
 
@@ -1613,5 +1679,124 @@ mod tests {
         assert_eq!(out.buf.len(), 1000 * FRAME_HEADER_SIZE);
         // Only the incomplete tail frame remains buffered.
         assert_eq!(buf.len(), FRAME_HEADER_SIZE + 1);
+    }
+
+    /// (type, id) of every frame still queued in `out`.
+    fn queued_frames(out: &OutQueue) -> Vec<(u8, u32)> {
+        let mut frames = Vec::new();
+        let mut i = out.pos;
+        while i + FRAME_HEADER_SIZE <= out.buf.len() {
+            let len = u32::from_be_bytes([
+                out.buf[i],
+                out.buf[i + 1],
+                out.buf[i + 2],
+                out.buf[i + 3],
+            ]) as usize;
+            let id = u32::from_be_bytes([
+                out.buf[i + 5],
+                out.buf[i + 6],
+                out.buf[i + 7],
+                out.buf[i + 8],
+            ]);
+            frames.push((out.buf[i + 4], id));
+            i += FRAME_HEADER_SIZE + len;
+        }
+        frames
+    }
+
+    /// M14/H-34: a second MT_OPEN reusing an id that is already live (or
+    /// mid-connect) must be refused with MT_OPEN_FAIL — the old blind insert
+    /// overwrote the entry, orphaning a live stream or leaking the pending
+    /// connect's raw fd.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn duplicate_open_id_is_refused() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, (RawFd, Instant)> = HashMap::new();
+        let mut out = OutQueue::new();
+
+        handle_host_open(&format!("fwd:{port}"), 4242, &mut streams, &mut pending, &mut out);
+        // The first OPEN is accepted: either adopted into `streams` (fast
+        // loopback connect, answered with OPEN_OK) or parked in `pending`.
+        assert!(streams.contains_key(&4242) || pending.contains_key(&4242));
+
+        // The duplicate is refused, and neither table was touched.
+        handle_host_open(&format!("fwd:{port}"), 4242, &mut streams, &mut pending, &mut out);
+        assert_eq!(
+            queued_frames(&out).last().map(|(t, i)| (*t, *i)),
+            Some((MT_OPEN_FAIL, 4242)),
+            "duplicate id must answer MT_OPEN_FAIL"
+        );
+        assert_eq!(streams.len() + pending.len(), 1, "no entry was overwritten");
+    }
+
+    /// M14: the pending-connect table is capped — an extra OPEN while the
+    /// table is full is refused instead of growing it (fd exhaustion guard).
+    #[test]
+    fn pending_connect_table_is_capped() {
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, (RawFd, Instant)> = HashMap::new();
+        // Placeholder entries: the cap check never touches the fds.
+        for i in 0..MAX_PENDING_CONNECTS as u32 {
+            pending.insert(5000 + i, (-1, Instant::now()));
+        }
+        let mut out = OutQueue::new();
+        handle_host_open("fwd:9", 6000, &mut streams, &mut pending, &mut out);
+        assert_eq!(
+            queued_frames(&out).last().map(|(t, i)| (*t, *i)),
+            Some((MT_OPEN_FAIL, 6000)),
+            "full pending table must refuse new opens"
+        );
+        assert_eq!(pending.len(), MAX_PENDING_CONNECTS, "table must not grow");
+    }
+
+    /// M14: no CREDIT may be granted once the host sent FIN — the stream
+    /// cannot receive more data, and post-FIN grants were protocol noise on
+    /// a dying stream.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn maybe_grant_stops_after_fin_from_host() {
+        let (sock, _peer) = connected_pair();
+        let mut s = Stream {
+            sock,
+            out_buf: Vec::new(),
+            credit: MUX_WINDOW,
+            unacked: 0,
+            received: 4 * MUX_CREDIT_BATCH as u64,
+            awaiting_ok: false,
+            fin_from_host: true,
+            fin_sent: false,
+        };
+        let mut out = OutQueue::new();
+        maybe_grant(&mut s, 7, &mut out);
+        assert!(out.is_empty(), "no CREDIT after FIN from the host");
+
+        // Control: without the FIN the same accounting grants credit.
+        s.fin_from_host = false;
+        maybe_grant(&mut s, 7, &mut out);
+        assert_eq!(queued_frames(&out), vec![(MT_CREDIT, 7)]);
+    }
+
+    /// M14: after compaction leaves the reassembly buffer empty, a capacity
+    /// grown past the threshold by a burst is given back.
+    #[test]
+    fn in_buf_capacity_shrinks_when_drained() {
+        let mut streams: HashMap<u32, Stream> = HashMap::new();
+        let mut pending: HashMap<u32, (RawFd, Instant)> = HashMap::new();
+        let mut out = OutQueue::new();
+        let mut saw_pong = false;
+        let mut buf: Vec<u8> = Vec::with_capacity(MAX_IN_BUF_BYTES);
+        buf.extend_from_slice(&frame(MT_PING, 1, &[]));
+        assert!(buf.capacity() > IN_BUF_SHRINK_BYTES);
+        process_inbound(&mut buf, &mut streams, &mut pending, &mut out, &mut saw_pong)
+            .expect("process");
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= IN_BUF_SHRINK_BYTES,
+            "burst capacity must be released (cap {})",
+            buf.capacity()
+        );
     }
 }
