@@ -347,7 +347,11 @@ fn remove_dir_all_force(path: &Path) {
 /// `PermissionDenied` on read-only files). The write is `cfg(windows)`-
 /// gated because on Unix `set_readonly(false)` rewrites the mode (it ORs
 /// the write bits back in) — a surprising side effect for entries POSIX
-/// can already delete.
+/// can already delete (the same unix-only rationale behind clippy's
+/// `permissions_set_readonly_false`, allowed here: on Windows clearing
+/// FILE_ATTRIBUTE_READONLY is the desired primitive — hosted windows
+/// clippy run `52464963419`).
+#[allow(clippy::permissions_set_readonly_false)]
 fn clear_read_only_tree(root: &Path) -> usize {
     let mut visited = 0;
     let mut stack = vec![root.to_path_buf()];
