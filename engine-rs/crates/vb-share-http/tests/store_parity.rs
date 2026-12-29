@@ -7,6 +7,9 @@
 //! `stats.mtime` for every resource, so directory mtimes must render as
 //! `getlastmodified`).
 
+// `File::open` is only the pin_mtime path on non-Windows (see pin_mtime's
+// cfg split); on Windows the write-open uses OpenOptions directly.
+#[cfg(not(windows))]
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
