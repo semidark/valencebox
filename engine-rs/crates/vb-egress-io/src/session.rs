@@ -197,19 +197,16 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 pub(crate) fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
     let end = find_header_end(buf)?;
     let head = &buf[..end - 4];
-    let lines = head
-        .split(|b| *b == b'\n')
-        .map(|line| {
-            if let Some(pos) = line.iter().position(|b| *b == b'\r') {
-                if pos != line.len() - 1 {
-                    return None;
-                }
-            }
-            Some(if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let mut lines = lines.into_iter();
-    let request_line = lines.next()?;
+    let mut lines = head.split(|b| *b == b'\n').peekable();
+    let mut request_line = lines.next()?;
+    // The request line must not contain a bare `\r` either (a trailing CR
+    // from its CRLF is stripped; any interior CR is request smuggling).
+    if let Some(pos) = request_line.iter().position(|b| *b == b'\r') {
+        if pos != request_line.len() - 1 {
+            return None;
+        }
+        request_line = &request_line[..request_line.len() - 1];
+    }
     let mut parts = request_line.split(|b| *b == b' ');
     let method = String::from_utf8_lossy(parts.next()?).trim().to_string();
     let target = String::from_utf8_lossy(parts.next()?).trim().to_string();
@@ -217,14 +214,37 @@ pub(crate) fn parse_head(buf: &[u8]) -> Option<(ReqHead, usize)> {
         return None;
     }
     let mut headers = Vec::new();
-    for line in lines {
+    while let Some(line) = lines.next() {
+        let is_last = lines.peek().is_none();
+        // M-03: header lines must end CRLF (RFC 7230 §3.5) — a bare-LF
+        // line (with or without content) is invalid framing and a known
+        // request-smuggling shape. The split's trailing empty item (the
+        // `\n` of the final CRLF) is the terminator artifact, not a line,
+        // and the FINAL header line's `\r` is consumed by the terminator
+        // itself — so only non-final lines are required to carry it.
+        let ends_cr = line.last() == Some(&b'\r');
+        let line = if ends_cr { &line[..line.len() - 1] } else { line };
+        if line.contains(&b'\r') {
+            return None; // stray interior CR — smuggling shape
+        }
         if line.is_empty() {
-            continue;
+            if is_last {
+                break; // terminator artifact
+            }
+            return None; // bare-LF blank line
+        }
+        if !is_last && !ends_cr {
+            return None; // bare-LF header line
         }
         let colon = line.iter().position(|b| *b == b':')?;
-        let name = String::from_utf8_lossy(&line[..colon]).trim().to_ascii_lowercase();
+        let raw_name = String::from_utf8_lossy(&line[..colon]);
+        let name = raw_name.trim();
+        // M-03: an empty header name (`: value`) is malformed.
+        if name.is_empty() {
+            return None;
+        }
         let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_string();
-        headers.push((name, value));
+        headers.push((name.to_ascii_lowercase(), value));
     }
     Some((ReqHead { method, target, headers, rest: buf[end..].to_vec() }, end))
 }
@@ -1199,6 +1219,25 @@ mod parse_tests {
             }
             assert!(parse_head(wire.as_bytes()).is_none(), "case {i} must fail: {wire:?}");
         }
+    }
+
+    /// M-03: bare-LF lines (anywhere in the header block) and empty header
+    /// names are invalid framing — the old parser accepted both (a known
+    /// request-smuggling shape). The LF-only REQUEST line stays parseable
+    /// (classic HTTP tolerated it, covered in
+    /// `parse_head_rejects_bare_cr_mid_line`).
+    #[test]
+    fn parse_head_rejects_bare_lf_lines_and_empty_names() {
+        // CRLF twin of the first case parses.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\r\nFoo: y\r\n\r\n".as_slice()).is_some());
+        // Bare-LF on a non-final header line.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\nFoo: y\r\n\r\n".as_slice()).is_none());
+        // Bare-LF on the final header line.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\n\r\n\r\n".as_slice()).is_none());
+        // Bare-LF BLANK line between headers.
+        assert!(parse_head(b"GET /p HTTP/1.1\r\nHost: x\r\n\nFoo: y\r\n\r\n".as_slice()).is_none());
+        // Empty header name (`: value`).
+        assert!(parse_head(b"GET /p HTTP/1.1\r\n: v\r\n\r\n".as_slice()).is_none());
     }
 
     #[test]

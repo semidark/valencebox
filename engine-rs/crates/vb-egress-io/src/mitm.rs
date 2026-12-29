@@ -880,20 +880,32 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
 
     // 4. Framing: Content-Length-framed and chunked guest bodies are both
     //    relayed (the oracle pipes both — Node's parser de-chunks the
-    //    guest framing before `req.pipe`). Declaring both framings at once
-    //    is unparseable (Node's parser reports the same conflict): fail
-    //    closed with the pre-support refusal class.
+    //    guest framing before `req.pipe`). M-03: any `Transfer-Encoding`
+    //    other than a chunked-only coding is unsupported (501, RFC 7230
+    //    §3.3.1), and declaring both framings at once is unparseable
+    //    (Node's parser reports the same conflict): fail closed 400.
     let chunked = req
         .headers
         .iter()
-        .any(|(n, v)| n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
-    if chunked && req.headers.iter().any(|(n, _)| n == "content-length") {
+        .any(|(n, v)| n == "transfer-encoding" && v.trim().eq_ignore_ascii_case("chunked"));
+    if !chunked && req.headers.iter().any(|(n, _)| n == "transfer-encoding") {
         return mitm_abort(
             &mut tls,
             shared,
             id,
             501,
             "Not Implemented",
+            "unsupported transfer-encoding\n",
+        )
+        .await;
+    }
+    if chunked && req.headers.iter().any(|(n, _)| n == "content-length") {
+        return mitm_abort(
+            &mut tls,
+            shared,
+            id,
+            400,
+            "Bad Request",
             "request declares both content-length and transfer-encoding: chunked\n",
         )
         .await;
@@ -1010,8 +1022,9 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
     }
     // Host is always re-emitted from the intercepted target (the guest's
     // spoofed header was stripped in step 6) — the SNI/dial/host-key
-    // consistency C-01 requires.
-    wire.extend_from_slice(format!("host: {route_host}:{port}\r\n").as_bytes());
+    // consistency C-01 requires. M-03: the default port (`:443`) is
+    // omitted, matching the oracle.
+    wire.extend_from_slice(format!("host: {}\r\n", crate::forward::authority_host(&route_host, port)).as_bytes());
     if has_body {
         wire.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }

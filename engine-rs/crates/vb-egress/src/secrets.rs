@@ -218,11 +218,13 @@ impl<'a> StreamingBodyRewriter<'a> {
         while i < buf.len() {
             let remaining = &buf[i..];
             // 1. Full placeholder match (config order; the first matching
-            // secret wins, as in the header rewriter).
+            // secret wins, as in the header rewriter). M-03: an empty
+            // placeholder must never match — `starts_with(b"")` would hit
+            // at every byte boundary and spin the scanner.
             if let Some(secret) = self
                 .secrets
                 .iter()
-                .find(|s| remaining.starts_with(s.placeholder.as_bytes()))
+                .find(|s| !s.placeholder.is_empty() && remaining.starts_with(s.placeholder.as_bytes()))
             {
                 if !host_allowed(self.host, EgressPolicy::Allowlist, &secret.hosts, &[]) {
                     // Fail closed: flush only the placeholder-free prefix —
@@ -243,8 +245,10 @@ impl<'a> StreamingBodyRewriter<'a> {
             // the tail over (bounded by max_placeholder_len - 1) and wait
             // for the next chunk. `remaining` spans to the window end, so a
             // strict-prefix candidate is by construction a buffer tail.
+            // M-03: an empty placeholder is never a candidate (no carry).
             let pending = self.secrets.iter().any(|s| {
-                remaining.len() < s.placeholder.len()
+                !s.placeholder.is_empty()
+                    && remaining.len() < s.placeholder.len()
                     && s.placeholder.as_bytes().starts_with(remaining)
             });
             if pending {

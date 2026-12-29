@@ -935,6 +935,89 @@ fn transparent_trickling_client_closed_by_whole_head_deadline() {
     server.shutdown();
 }
 
+// ---- M-03 ---- ------------------------------------------------------------
+
+/// R2-M03: unsupported request framing must be refused BEFORE any dial —
+/// a non-chunked `Transfer-Encoding` is 501, and `Transfer-Encoding:
+/// chunked` + `Content-Length` is a 400 conflict (RFC 7230 §3.3.3). The
+/// origin must never see an accept.
+#[test]
+fn unsupported_transfer_encoding_and_cl_conflict_rejected_before_dial() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+
+    // Non-chunked Transfer-Encoding → 501 (explicit path).
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!(
+            "POST http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: gzip\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            port = origin.port
+        )
+        .as_bytes(),
+    );
+    let head = read_head(&mut c);
+    assert!(head.starts_with("HTTP/1.1 501"), "non-chunked TE must 501, got: {head}");
+    drop(c);
+
+    // Transfer-Encoding: chunked + Content-Length → 400 (explicit path).
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!(
+            "POST http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            port = origin.port
+        )
+        .as_bytes(),
+    );
+    let head = read_head(&mut c);
+    assert!(head.starts_with("HTTP/1.1 400"), "TE+CL must 400, got: {head}");
+    drop(c);
+
+    // Same conflict on the transparent (tproxy) path.
+    let mut t = inject(&server, &format!("tproxy:127.0.0.1:{}", origin.port));
+    t.write_all(b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n")
+        .unwrap();
+    let head = read_head(&mut t);
+    assert!(head.starts_with("HTTP/1.1 400"), "transparent TE+CL must 400, got: {head}");
+    drop(t);
+
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        origin.accepts.load(Ordering::SeqCst),
+        0,
+        "rejected framing reached the origin"
+    );
+    server.shutdown();
+}
+
+/// R2-M03: a request WITHOUT `Host:` gets one synthesized from the target
+/// authority — with the non-default port kept (the default-port omission
+/// is unit-tested in `forward::m03_tests`).
+#[test]
+fn synthesized_host_carries_the_authority_port() {
+    let origin = spawn_recording_origin();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut c = client_to(server.local_addr());
+    write_all(
+        &c,
+        format!(
+            "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nProxy-Authorization: {AUTH}\r\n\r\n",
+            port = origin.port
+        )
+        .as_bytes(),
+    );
+    let _ = read_to_eof(&mut c);
+    let reqs = origin.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "origin saw exactly one request");
+    let head = reqs[0].0.to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("host: 127.0.0.1:{}", origin.port)),
+        "synthesized Host must carry the non-default port, got: {head}"
+    );
+    server.shutdown();
+}
+
 // ---- H-01 ---- -------------------------------------------------------------
 
 /// R2-H01: duplicate `Host:` headers are malformed (RFC 7230 §5.4) and must
@@ -1471,8 +1554,8 @@ fn chained_forward_appends_upstream_auth_and_synthesizes_target_host() {
         "the guest's own proxy-authorization must be stripped, got: {head}"
     );
     assert!(
-        head.to_ascii_lowercase().contains("host: chained.example:80"),
-        "synthesized Host must be the TARGET authority, got: {head}"
+        head.to_ascii_lowercase().contains("host: chained.example"),
+        "synthesized Host must be the TARGET authority (M-03: default :80 omitted), got: {head}"
     );
     server.shutdown();
 }

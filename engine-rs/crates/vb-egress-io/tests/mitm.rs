@@ -613,6 +613,55 @@ async fn mitm_content_length_violation_in_multi_chunk_body_is_403_not_502() {
     server.shutdown();
 }
 
+// ---- M-03 ----------------------------------------------------------------
+
+/// R2-M03: MITM applies the same framing rules as the plain forward path —
+/// a non-chunked `Transfer-Encoding` is unsupported 501, and declaring
+/// both `Transfer-Encoding: chunked` and `Content-Length` is a 400
+/// conflict (RFC 7230 §3.3.3), both before any origin byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn mitm_rejects_unsupported_te_and_cl_conflict() {
+    let dir = scratch("m03-framing");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let (ca_key, _, ca_pem) = test_ca();
+    let ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    let server =
+        ProxyServer::start(mitm_cfg(&dir.join("mitm-ca"), &ca_file, vec!["127.0.0.1".to_string()]))
+            .unwrap();
+    let up = spawn_tls_origin(&ca_key);
+
+    // Non-chunked Transfer-Encoding → 501.
+    let mut tls = connect_and_tls(&server, &up).await;
+    tls.write_all(b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+        .await
+        .unwrap();
+    let rhead = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("501 timeout");
+    assert!(rhead.starts_with("HTTP/1.1 501"), "non-chunked TE must 501, got: {rhead}");
+    drop(tls);
+
+    // Transfer-Encoding: chunked + Content-Length → 400.
+    let mut tls = connect_and_tls(&server, &up).await;
+    tls.write_all(
+        b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let rhead = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("400 timeout");
+    assert!(rhead.starts_with("HTTP/1.1 400"), "TE+CL must 400, got: {rhead}");
+    drop(tls);
+
+    assert!(
+        up.requests.lock().unwrap().is_empty(),
+        "rejected framing reached the origin"
+    );
+    server.shutdown();
+}
+
 #[test]
 fn non_secret_host_stays_a_blind_tunnel() {
     let dir = scratch("blind");

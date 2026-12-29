@@ -93,10 +93,25 @@ enum BodyFraming {
 /// placeholder must be rewritten, so its length cannot be reused upstream:
 /// those (and every chunked guest body) go through the chunked re-frame.
 fn body_framing(fq: &ForwardReq<'_>, cfg: &ProxyConfig) -> Result<BodyFraming, ForwardError> {
-    let chunked_guest = fq
+    // M-03: any `Transfer-Encoding` other than a chunked-only coding is
+    // unsupported framing (RFC 7230 §3.3.1 — only `chunked` may be the
+    // final coding, and hop-by-hop codings are never relayed). Fail-closed
+    // 501 BEFORE any dial.
+    let te = fq
         .headers
         .iter()
-        .any(|(n, v)| n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+        .any(|(n, v)| n == "transfer-encoding" && v.trim().eq_ignore_ascii_case("chunked"));
+    if !te
+        && fq
+            .headers
+            .iter()
+            .any(|(n, _)| n == "transfer-encoding")
+    {
+        return Err(ForwardError::not_implemented(
+            "unsupported transfer-encoding",
+        ));
+    }
+    let chunked_guest = te;
     if chunked_guest && fq.content_len.is_some() {
         // RFC 7230 §3.3.3: a message must not declare both framings
         // (Node's parser rejects the same conflict; fail-closed).
@@ -113,6 +128,17 @@ fn body_framing(fq: &ForwardReq<'_>, cfg: &ProxyConfig) -> Result<BodyFraming, F
         Ok(BodyFraming::Rewrite(len))
     } else {
         Ok(BodyFraming::Fixed(len))
+    }
+}
+
+/// M-03: a synthesized `Host:` omits the scheme's default port (`:443` /
+/// `:80`) — RFC 7230 §5.4 treats an empty port as the default, and the
+/// oracle's Host synthesis omits it.
+pub(crate) fn authority_host(host: &str, port: u16) -> String {
+    if port == 80 || port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -141,7 +167,7 @@ where
     let (dial_host, dial_port, request_path, upstream_auth, policy_host, host_authority) = match target
     {
         DialTarget::Direct { host, port } => {
-            (host.clone(), *port, fq.path.to_string(), None, host.clone(), format!("{host}:{port}"))
+            (host.clone(), *port, fq.path.to_string(), None, host.clone(), authority_host(host, *port))
         }
         DialTarget::ViaUpstream {
             target_host,
@@ -167,7 +193,7 @@ where
                 format!("http://{target_host}:{target_port}{path}"),
                 upstream.auth_header.clone(),
                 target_host.clone(),
-                format!("{target_host}:{target_port}"),
+                authority_host(target_host, *target_port),
             )
         }
     };
@@ -203,14 +229,16 @@ where
         rewritten.push(("proxy-authorization".to_string(), auth.clone()));
     }
 
-    // 3. Dial only after the gate: a 403 never touches the network.
+    // 3. Body framing FIRST (M-03): a malformed framing (non-chunked
+    //    `Transfer-Encoding` / TE+CL conflicts) must 501/400 BEFORE any
+    //    dial, so a rejected request never touches the network.
+    let framing = body_framing(fq, cfg)?;
+
+    // 4. Dial only after the gate: a 403/501/400 never touches the network.
     let mut upstream = crate::dial::dial_host_port(&dial_host, dial_port, cfg.dial_timeout)
         .await
         .map_err(ForwardError::bad_gateway)?;
 
-    // 4. Body framing (chunked guest bodies de-framed; rewrite-able bodies
-    //    re-framed as chunked because the rewritten length differs).
-    let framing = body_framing(fq, cfg)?;
     if matches!(framing, BodyFraming::Rewrite(_)) {
         rewritten.retain(|(n, _)| n != "content-length" && n != "transfer-encoding");
     }
@@ -520,4 +548,19 @@ fn render_final_head(rh: &ResponseHead, body_prefix: &[u8]) -> Vec<u8> {
     let mut out = render_response(rh, &clean, Some(("connection", "close")));
     out.extend_from_slice(body_prefix);
     out
+}
+
+#[cfg(test)]
+mod m03_tests {
+    use super::authority_host;
+
+    /// M-03: synthesized `Host:` authorities drop the scheme's default
+    /// port (`:80`/`:443`) but keep every other port.
+    #[test]
+    fn synthesized_host_omits_default_ports() {
+        assert_eq!(authority_host("example.com", 80), "example.com");
+        assert_eq!(authority_host("example.com", 443), "example.com");
+        assert_eq!(authority_host("example.com", 8080), "example.com:8080");
+        assert_eq!(authority_host("127.0.0.1", 2222), "127.0.0.1:2222");
+    }
 }
