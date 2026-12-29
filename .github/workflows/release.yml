@@ -1,36 +1,45 @@
-# Release pipeline — per-platform directory packages (P0 packaging).
-# Runbook: docs/release-pipeline.md · packaging gates: sandbox/docs/packaging.md
+# Release pipeline — Rust-only self-contained bundles (v0.2.0+).
+# Runbook: docs/release-pipeline.md
 #
-# Cross-host packaging is impossible BY CONSTRUCTION: electron-builder.config.js
-# beforePack throws when the target platform differs from the build host, so
-# every platform gets its own native leg on a matching GitHub-hosted runner.
-# There is no matrix here — three heterogeneous legs are independent jobs, which
-# is the fail-fast: false behaviour by design: one leg failing never cancels
-# the others, and `publish` needs all of them (default `needs` semantics:
-# publish does not run if any leg failed).
+# Since v0.2.0 the product is the native Rust stack only: `vb` (CLI, shipped
+# copy of the `vb-bin` crate binary) + `vb-workerd` + the staged QEMU build +
+# the staged guest images. There is no Electron app and no npm anywhere in
+# the flow (the frozen TS oracle is never built or run).
 #
-# Every leg stages its own inputs (guest images from the `images` job, QEMU
-# built natively per host); nothing is downloaded at app runtime and nothing
-# crosses between legs except the images artifact (retention-days: 1 to keep
-# the 500 MB artifact quota clean).
+# Every platform gets its own native leg on a matching GitHub-hosted runner:
+# QEMU is built natively per host (docker on Linux, MSYS2 on Windows, brew on
+# macOS) — cross-host packaging is impossible by construction. The three legs
+# are independent jobs (fail-fast: false behaviour by design): one leg failing
+# never cancels the others, and `publish` needs all of them (default `needs`
+# semantics).
+#
+# Each leg assembles a ZERO-FLAG bundle: `vb` resolves `resources/` and
+# `images/` relative to its own executable directory (vb-paths `make_paths`,
+# "staged-bundle siblings of this executable") and spawns its `vb-workerd`
+# sibling. Extract anywhere, then `./vb create demo && ./vb start demo &&
+# ./vb ssh demo` — no flags, no env, no PATH work.
 #
 # IMPORTANT invariants:
-# - NEVER set ELECTRON_SKIP_BINARY_DOWNLOAD in this workflow (ci.yml does that
-#   for the fast suites only): package:dir must download the real Electron.
-# - Boot gates (test:boot:strict:portable) stay MANUAL per repo policy —
-#   standard runners have no KVM/VMX. See the runbook for the manual gates.
-# - All three packages ship UNSIGNED today (mac ad-hoc only, win unsigned —
-#   spike F9/SAC open, mac not notarized). See CODE_SIGNING.md.
-# - Each package leg also builds the native Rust engine binaries (`vb-bin`,
-#   `vb-workerd`, C-19c) with the same MSRV pin as the ci.yml Rust job and
-#   uploads them as `valencebox-<tag>-<platform>-rust.tar.gz` release assets.
-#   Fail-closed: a missing binary fails the leg, and the publish job's
-#   `ls valencebox-*` refuses an incomplete asset set.
-# - Working directories are explicit per step: npm scripts and the P0
-#   validators run from sandbox/; the build scripts (scripts/build-qemu.sh,
-#   scripts/build-guest.sh) run from the repo root and stage into stage/.
-#   The frozen P0 packaging validators read sandbox/ inputs, so each leg
-#   copies its stage/ QEMU tree into sandbox/resources/qemu before packaging.
+# - The package ships the `vm-debug` ED25519 keypair in images/. The guest has
+#   NO NIC (strict containment): the virtio-serial mux tunnel is the ONLY
+#   ingress, and `vb ssh` (ProxyCommand over the mux forward) authenticates
+#   with this key. Putting the key in the package is deliberate — without it
+#   packaged SSH is impossible. It is a per-build debug/test credential, not a
+#   production secret. (Owner decision 2026-12-29; supersedes the old
+#   Electron-era "never bundle images/vm-debug" rule.)
+# - The guest images for BOTH arch sets ship in every bundle (root.qcow2 +
+#   root-arm64.qcow2 + kernels + initramfs + base-manifests): Linux x64/Windows
+#   boot the amd64 guest, Apple Silicon boots the aarch64 guest, and the
+#   `images/` dir holds both so the runtime picks what the host resolves.
+# - All three bundles ship UNSIGNED: win not Authenticode-signed (spike F9 /
+#   Smart App Control blocker open — test hosts need SAC off), mac ad-hoc only
+#   (remove quarantine with `xattr -dr com.apple.quarantine`). See
+#   CODE_SIGNING.md.
+# - Boot gates stay MANUAL per repo policy — standard runners have no KVM/VMX.
+#   See the runbook for the manual per-platform smoke.
+# - Working directories are explicit per step: the build scripts
+#   (scripts/build-qemu.sh, scripts/build-guest.sh) run from the repo root and
+#   stage into stage/; the quick Rust build runs from engine-rs/.
 
 name: Release
 
@@ -40,7 +49,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)publish, e.g. v0.1.1. Defaults to the pushed tag."
+        description: "Existing tag to (re)publish, e.g. v0.2.0-rc1. Defaults to the pushed tag."
         required: false
         type: string
 
@@ -62,12 +71,10 @@ env:
 jobs:
   # ---------------------------------------------------------------- images --
   # Builds BOTH guest arch sets on Linux (amd64 native docker, arm64 via
-  # buildx + QEMU emulation registered by build-guest.sh). Spike risk noted
-  # in the runbook: arm64-on-x64 emulation is verified on x64 Linux and
-  # Apple Silicon locally, not yet on a runner — same mechanism.
+  # buildx + QEMU emulation registered by build-guest.sh).
   images:
     name: Guest images (amd64 + arm64)
-    runs-on: ubuntu-24.04 # pinned: guest builds target ubuntu:24.04; ubuntu-latest already moved on
+    runs-on: ubuntu-24.04 # pinned: guest builds target ubuntu:24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
@@ -75,10 +82,9 @@ jobs:
         # npm-free build flow: plain POSIX sh + Docker (stage/images/ output).
         run: bash scripts/build-guest.sh --arch amd64 && bash scripts/build-guest.sh --arch arm64
       - name: Pack allowlisted image set
-        # Explicit allowlist — workspace*.qcow2 and vm-debug* SSH keys are
-        # dev-only and must never leave this job (they are gitignored and
-        # never packaged; the tar fails closed if an allowlisted file is gone).
-        # NOTE: on Linux runners all stage/images/* outputs are root-owned
+        # Explicit allowlist — workspace*.qcow2 (per-VM, derived at create time)
+        # stays out. vm-debug + vm-debug.pub SHIP by design (see header note).
+        # On Linux runners all stage/images/* outputs are root-owned
         # (container runs as root on the bind mount) — do NOT chmod them here:
         # a non-owner cannot chmod, and every earlier 0600 root-owned kernel
         # failed the tar with EACCES (fail-closed). Readability is instead
@@ -90,6 +96,7 @@ jobs:
           vmlinuz.bin vmlinuz-arm64.bin
           initramfs.bin initramfs-arm64.bin
           base-manifest.json base-manifest-arm64.json
+          vm-debug vm-debug.pub
       - uses: actions/upload-artifact@v7
         with:
           name: guest-images.tar.gz
@@ -100,87 +107,56 @@ jobs:
 
   # -------------------------------------------------------------- linux-x64 --
   linux-x64:
-    name: Linux x64 package
+    name: Linux x64 self-contained bundle
     needs: images
     runs-on: ubuntu-24.04
     timeout-minutes: 360 # QEMU docker build is 60-120 min
-    defaults:
-      run:
-        working-directory: sandbox
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: sandbox/package-lock.json
-      - name: Install (pinned toolchain)
-        # npm ci installs the lockfile-pinned TS 5.9 — without it, `tsc`
-        # resolves to whatever global TypeScript the runner image ships
-        # (TS6 removed moduleResolution=node10 → TS5108). Must shadow it.
-        run: npm ci
       - uses: actions/download-artifact@v8
         with:
           name: guest-images.tar.gz
           path: images-dl
       - name: Stage guest images
+        working-directory: .
         run: |
           mkdir -p images
-          tar xzf ../images-dl/guest-images.tar.gz -C images
+          tar xzf images-dl/guest-images.tar.gz -C images
       - name: Build QEMU (native linux via docker)
         working-directory: .
         run: bash scripts/build-qemu.sh
-      - name: Stage QEMU into packaging inputs
-        # The frozen P0 validators (scripts/check-package-assets.js) read the
-        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
-        run: |
-          mkdir -p resources/qemu
-          cp -r ../stage/resources/qemu/linux resources/qemu/
-      - name: Build app
-        run: npm run build
-      - name: Validate staged inputs (fail-closed)
-        run: npm run package:check
-      - name: Package directory build
-        run: npm run package:dir
-      - name: Verify packaged app (fail-closed)
-        run: npm run package:verify -- release/linux-unpacked/resources
-      - name: Packaged smoke test (system Node 24)
-        run: npm run test:package:smoke -- release/linux-unpacked/resources
-      - name: Archive package
-        # Archive INTO sandbox/release (upload glob matches
-        # sandbox/release/valencebox-*-linux-x64.tar.gz). Without this the
-        # tar lands in sandbox/ (job default cwd) and upload finds nothing.
-        working-directory: sandbox/release
-        run: tar czf "valencebox-${RELEASE_TAG}-linux-x64.tar.gz" linux-unpacked
-      - uses: actions/upload-artifact@v7
-        with:
-          name: package-linux-x64
-          path: sandbox/release/valencebox-*-linux-x64.tar.gz
-          archive: false
-          compression-level: 0
-          retention-days: 1
-          overwrite: true
-      # ---- Rust engine binaries (C-19c): the release ships the native vb
-      # CLI + worker beside the Electron package. MSRV pin mirrors the ci.yml
-      # Rust job; the explicit test -f lines fail the leg closed if cargo
-      # produced no binaries (publish's `ls valencebox-*` is the second net).
       - name: Rust toolchain (MSRV pin)
         uses: dtolnay/rust-toolchain@1.93.1
       - name: Build Rust binaries
         working-directory: engine-rs
         run: cargo build --release -p vb-bin -p vb-workerd
-      - name: Archive Rust binaries
+      - name: Assemble self-contained bundle
+        # Zero-flag layout: vb + vb-workerd + resources/qemu/<platform> +
+        # images/ as siblings of the executable. `vb` IS the `vb-bin` crate
+        # binary (renamed for the ergonomic entry point; the runtime locates
+        # resources/images/workerd relative to the exe, never by argv[0]).
         working-directory: .
         run: |
-          test -f engine-rs/target/release/vb-bin
-          test -f engine-rs/target/release/vb-workerd
-          mkdir -p rust-bin
-          cp engine-rs/target/release/vb-bin engine-rs/target/release/vb-workerd rust-bin/
-          tar czf "valencebox-${RELEASE_TAG}-linux-x64-rust.tar.gz" -C rust-bin .
+          set -euo pipefail
+          BUNDLE="valencebox-${RELEASE_TAG}"
+          mkdir -p "$BUNDLE/resources/qemu" "$BUNDLE/images"
+          cp -r stage/resources/qemu/linux "$BUNDLE/resources/qemu/"
+          cp -r images/. "$BUNDLE/images/"
+          test -f "$BUNDLE/resources/qemu/linux/MANIFEST.json"
+          test -f "$BUNDLE/resources/qemu/linux/qemu-system-x86_64"
+          test -f "$BUNDLE/resources/qemu/linux/qemu-img"
+          test -f "$BUNDLE/images/root.qcow2"
+          test -f "$BUNDLE/images/vm-debug"
+          test -f "$BUNDLE/images/vm-debug.pub"
+          cp engine-rs/target/release/vb-bin "$BUNDLE/vb"
+          cp engine-rs/target/release/vb-workerd "$BUNDLE/vb-workerd"
+          chmod +x "$BUNDLE/vb" "$BUNDLE/vb-workerd"
+          cp scripts/release/README-bundle.txt "$BUNDLE/README.md"
+          tar czf "valencebox-${RELEASE_TAG}-linux-x64.tar.gz" "$BUNDLE"
       - uses: actions/upload-artifact@v7
         with:
-          name: rust-linux-x64
-          path: valencebox-*-linux-x64-rust.tar.gz
+          name: bundle-linux-x64
+          path: valencebox-*-linux-x64.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -190,27 +166,14 @@ jobs:
   # Unsigned by design (spike F9 / Smart App Control blocker is OPEN — see
   # sandbox/docs/win32-results.md and the runbook's signing status table).
   win-x64:
-    name: Windows x64 package
+    name: Windows x64 self-contained bundle
     needs: images
     runs-on: windows-latest
     timeout-minutes: 360 # QEMU MSYS2 build is 60-120 min
-    defaults:
-      run:
-        working-directory: sandbox
     steps:
       - uses: actions/checkout@v7
       - name: Preserve LF for shell scripts
         run: git config core.autocrlf input
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: sandbox/package-lock.json
-      - name: Install (pinned toolchain)
-        # npm ci installs the lockfile-pinned TS 5.9 — without it, `tsc`
-        # resolves to whatever global TypeScript the runner image ships
-        # (TS6 removed moduleResolution=node10 → TS5108). Must shadow it.
-        run: npm ci
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -228,73 +191,51 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force images | Out-Null
-          tar -xzf ..\images-dl\guest-images.tar.gz -C images
+          tar -xzf "images-dl\guest-images.tar.gz" -C images
       - name: Build QEMU (native win32 via MSYS2 UCRT64)
         working-directory: .
         run: pwsh scripts/build-qemu.ps1
-      - name: Stage QEMU into packaging inputs
-        # The frozen P0 validators (scripts/check-package-assets.js) read the
-        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force resources\qemu | Out-Null
-          Copy-Item -Recurse ..\stage\resources\qemu\win32 resources\qemu\win32
-      - name: Build app
-        run: npm run build
-      - name: Validate staged inputs (fail-closed)
-        run: npm run package:check
-      - name: Package directory build
-        run: npm run package:dir
-        # P1/SignPath hook (win signing ordering — see the publish job):
-        # the signing pass goes between package:dir and the archive step.
-      - name: Verify packaged app (fail-closed)
-        run: npm run package:verify -- release/win-unpacked/resources
-      - name: Packaged smoke test (system Node 24)
-        run: npm run test:package:smoke -- release/win-unpacked/resources
-      - name: Archive package
-        # 7-Zip, NOT Compress-Archive (large-file bug). Archive root is
-        # win-unpacked/, mirroring the linux/mac tars.
-        working-directory: sandbox/release
-        run: 7z a -tzip "valencebox-$env:RELEASE_TAG-win-x64.zip" win-unpacked
-      - name: Wrap package for artifact transport
-        # download-artifact@v8 treats a bare .zip artifact blob as an
-        # archive and EXTRACTS it into the destination (the .tar.gz blobs
-        # take the "raw file (non-zip)" path and land intact) — proven on
-        # run 50772807248: the win zip was unpacked into dist/ and never
-        # made it into the release. Ship the distributable zip inside a
-        # valencebox-*-transport.tar.gz so it matches the publish job's
-        # download pattern and arrives as a single file; the publish job's
-        # "Unwrap win package" step restores the zip before hashing.
-        working-directory: sandbox/release
-        run: tar -czf "valencebox-$env:RELEASE_TAG-win-x64-transport.tar.gz" "valencebox-$env:RELEASE_TAG-win-x64.zip"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: package-win-x64
-          path: sandbox/release/valencebox-*-win-x64-transport.tar.gz
-          archive: false
-          compression-level: 0
-          retention-days: 1
-          overwrite: true
-      # ---- Rust engine binaries (C-19c): see the linux-x64 leg for the
-      # rationale. Copy-Item throws on a missing source, so the archive step
-      # is fail-closed the same way the explicit `test -f` is on unix.
       - name: Rust toolchain (MSRV pin)
         uses: dtolnay/rust-toolchain@1.93.1
       - name: Build Rust binaries
         working-directory: engine-rs
         run: cargo build --release -p vb-bin -p vb-workerd
-      - name: Archive Rust binaries
+      - name: Assemble self-contained bundle
+        # Copy-Item throws on a missing source, so the checks below are
+        # fail-closed the same way the explicit `test -f` is on unix.
         working-directory: .
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force rust-bin | Out-Null
-          Copy-Item engine-rs\target\release\vb-bin.exe rust-bin\
-          Copy-Item engine-rs\target\release\vb-workerd.exe rust-bin\
-          tar -czf "valencebox-$env:RELEASE_TAG-win-x64-rust.tar.gz" -C rust-bin .
+          $bundle = "valencebox-$env:RELEASE_TAG"
+          New-Item -ItemType Directory -Force "$bundle\resources\qemu\win32" | Out-Null
+          New-Item -ItemType Directory -Force "$bundle\images" | Out-Null
+          Copy-Item -Recurse stage\resources\qemu\win32\* "$bundle\resources\qemu\win32\"
+          Copy-Item images\* "$bundle\images\"
+          if (-not (Test-Path "$bundle\resources\qemu\win32\MANIFEST.json")) { throw "MANIFEST.json missing" }
+          if (-not (Test-Path "$bundle\resources\qemu\win32\qemu-img.exe")) { throw "qemu-img.exe missing" }
+          if (-not (Test-Path "$bundle\images\root.qcow2")) { throw "root.qcow2 missing" }
+          if (-not (Test-Path "$bundle\images\vm-debug")) { throw "vm-debug missing" }
+          if (-not (Test-Path "$bundle\images\vm-debug.pub")) { throw "vm-debug.pub missing" }
+          Copy-Item engine-rs\target\release\vb-bin.exe "$bundle\vb.exe"
+          Copy-Item engine-rs\target\release\vb-workerd.exe "$bundle\vb-workerd.exe"
+          Copy-Item scripts\release\README-bundle.txt "$bundle\README.md"
+      - name: Archive bundle (7-Zip)
+        # 7-Zip, NOT Compress-Archive (large-file bug).
+        shell: pwsh
+        run: 7z a -tzip "valencebox-$env:RELEASE_TAG-win-x64.zip" "valencebox-$env:RELEASE_TAG"
+      - name: Wrap package for artifact transport
+        # download-artifact@v8 treats a bare .zip artifact blob as an
+        # archive and EXTRACTS it into the destination (the .tar.gz blobs
+        # take the "raw file (non-zip)" path and land intact) — proven on
+        # run 50772807248. Ship the distributable zip inside a
+        # valencebox-*-transport.tar.gz; the publish job's "Unwrap win
+        # package" step restores the zip before hashing.
+        shell: pwsh
+        run: tar -czf "valencebox-$env:RELEASE_TAG-win-x64-transport.tar.gz" "valencebox-$env:RELEASE_TAG-win-x64.zip"
       - uses: actions/upload-artifact@v7
         with:
-          name: rust-win-x64
-          path: valencebox-*-win-x64-rust.tar.gz
+          name: bundle-win-x64
+          path: valencebox-*-win-x64-transport.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -302,86 +243,53 @@ jobs:
 
   # -------------------------------------------------------------- mac-arm64 --
   # macos-latest is now a free M1 (arm64) runner for public repos — the native
-  # leg for the darwin/arm64 target. Ad-hoc signed only, NOT notarized.
+  # leg for the darwin/arm64 bundle. Ad-hoc signed only, NOT notarized.
   mac-arm64:
-    name: macOS arm64 package
+    name: macOS arm64 self-contained bundle
     needs: images
     runs-on: macos-latest
-    timeout-minutes: 360 # QEMU darwin build (x86_64 + aarch64 targets) is slow on 3 cores
-    defaults:
-      run:
-        working-directory: sandbox
+    timeout-minutes: 360 # QEMU darwin build is slow on 3 cores
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: sandbox/package-lock.json
-      - name: Install (pinned toolchain)
-        # npm ci installs the lockfile-pinned TS 5.9 — without it, `tsc`
-        # resolves to whatever global TypeScript the runner image ships
-        # (TS6 removed moduleResolution=node10 → TS5108). Must shadow it.
-        run: npm ci
       - uses: actions/download-artifact@v8
         with:
           name: guest-images.tar.gz
           path: images-dl
       - name: Stage guest images (both arch sets — mac packages both)
+        working-directory: .
         run: |
           mkdir -p images
-          tar xzf ../images-dl/guest-images.tar.gz -C images
+          tar xzf images-dl/guest-images.tar.gz -C images
       - name: Build QEMU (native darwin; brew deps auto-installed by the script)
         working-directory: .
         run: bash scripts/build-qemu.sh
-      - name: Stage QEMU into packaging inputs
-        # The frozen P0 validators (scripts/check-package-assets.js) read the
-        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
-        run: |
-          mkdir -p resources/qemu
-          cp -r ../stage/resources/qemu/darwin resources/qemu/
-      - name: Build app
-        run: npm run build
-      - name: Validate staged inputs (fail-closed)
-        run: npm run package:check
-      - name: Package directory build
-        run: npm run package:dir
-      - name: Verify packaged app (fail-closed)
-        run: npm run package:verify -- "release/mac-arm64/ValenceBox.app/Contents/Resources"
-      - name: Packaged smoke test (system Node 24)
-        run: npm run test:package:smoke -- "release/mac-arm64/ValenceBox.app/Contents/Resources"
-      - name: Archive package
-        # Archive INTO sandbox/release (upload glob matches
-        # sandbox/release/valencebox-*-mac-arm64.tar.gz). Without this the
-        # tar lands in sandbox/ (job default cwd) and upload finds nothing.
-        working-directory: sandbox/release
-        run: tar czf "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz" mac-arm64
-      - uses: actions/upload-artifact@v7
-        with:
-          name: package-mac-arm64
-          path: sandbox/release/valencebox-*-mac-arm64.tar.gz
-          archive: false
-          compression-level: 0
-          retention-days: 1
-          overwrite: true
-      # ---- Rust engine binaries (C-19c): see the linux-x64 leg.
       - name: Rust toolchain (MSRV pin)
         uses: dtolnay/rust-toolchain@1.93.1
       - name: Build Rust binaries
         working-directory: engine-rs
         run: cargo build --release -p vb-bin -p vb-workerd
-      - name: Archive Rust binaries
+      - name: Assemble self-contained bundle
         working-directory: .
         run: |
-          test -f engine-rs/target/release/vb-bin
-          test -f engine-rs/target/release/vb-workerd
-          mkdir -p rust-bin
-          cp engine-rs/target/release/vb-bin engine-rs/target/release/vb-workerd rust-bin/
-          tar czf "valencebox-${RELEASE_TAG}-mac-arm64-rust.tar.gz" -C rust-bin .
+          set -euo pipefail
+          BUNDLE="valencebox-${RELEASE_TAG}"
+          mkdir -p "$BUNDLE/resources/qemu" "$BUNDLE/images"
+          cp -r stage/resources/qemu/darwin "$BUNDLE/resources/qemu/"
+          cp -r images/. "$BUNDLE/images/"
+          test -f "$BUNDLE/resources/qemu/darwin/MANIFEST.json"
+          test -f "$BUNDLE/resources/qemu/darwin/qemu-img"
+          test -f "$BUNDLE/images/root-arm64.qcow2"
+          test -f "$BUNDLE/images/vm-debug"
+          test -f "$BUNDLE/images/vm-debug.pub"
+          cp engine-rs/target/release/vb-bin "$BUNDLE/vb"
+          cp engine-rs/target/release/vb-workerd "$BUNDLE/vb-workerd"
+          chmod +x "$BUNDLE/vb" "$BUNDLE/vb-workerd"
+          cp scripts/release/README-bundle.txt "$BUNDLE/README.md"
+          tar czf "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz" "$BUNDLE"
       - uses: actions/upload-artifact@v7
         with:
-          name: rust-mac-arm64
-          path: valencebox-*-mac-arm64-rust.tar.gz
+          name: bundle-mac-arm64
+          path: valencebox-*-mac-arm64.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -405,8 +313,7 @@ jobs:
       - name: Unwrap win package
         # The win zip rides inside a .tar.gz transport wrapper (see the
         # win-x64 leg); restore the distributable zip and drop the wrapper
-        # BEFORE hashing so SHA256SUMS.txt covers the real package. The
-        # ls fails closed if the transport file is missing.
+        # BEFORE hashing so SHA256SUMS.txt covers the real package.
         run: |
           cd dist
           ls valencebox-*-win-x64-transport.tar.gz
@@ -416,36 +323,26 @@ jobs:
       - name: Compute SHA256SUMS
         run: |
           cd dist
-          # M17.3: explicit fail-closed checks for every expected archive.
-          # An `ls valencebox-*` glob happily hashes a PARTIAL set, so a
-          # missing leg artifact would publish an incomplete release; the
-          # six names below are exactly the legs' outputs after the win
-          # transport unwrap above.
+          # Fail-closed checks for every expected bundle. An `ls valencebox-*`
+          # glob happily hashes a PARTIAL set, so a missing leg artifact would
+          # publish an incomplete release; the three names below are exactly
+          # the legs' outputs after the win transport unwrap above.
           test -f "valencebox-${RELEASE_TAG}-linux-x64.tar.gz"
-          test -f "valencebox-${RELEASE_TAG}-linux-x64-rust.tar.gz"
-          test -f "valencebox-${RELEASE_TAG}-win-x64.zip"
-          test -f "valencebox-${RELEASE_TAG}-win-x64-rust.tar.gz"
           test -f "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz"
-          test -f "valencebox-${RELEASE_TAG}-mac-arm64-rust.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-win-x64.zip"
           sha256sum valencebox-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       # P1/SignPath hook (see CODE_SIGNING.md): once the SignPath Foundation
       # certificate is approved, the Windows signing pass runs INSIDE the
-      # win-x64 leg, before archiving — ordering is mandatory:
-      #   package:dir -> SignPath sign pass over release/win-unpacked
-      #   (ValenceBox.exe + staged QEMU binaries/DLLs) -> regenerate
-      #   stage/resources/qemu/win32/MANIFEST.json to match the signed
-      #   binaries -> re-run package:verify -> archive + upload.
-      # Signing changes file hashes, so MANIFEST.json must be regenerated
-      # after signing and before verify/archive, or the fail-closed
-      # validators reject the package. macOS notarization needs an Apple
-      # Developer ID (outside the SignPath OSS program) and stays out of
-      # scope until then.
+      # win-x64 leg, before zipping — ordering is mandatory.
       - name: Create draft release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           draft: true
+          # Any tag with a pre-release suffix ("-rc1", "-beta") is marked as a
+          # GitHub pre-release; a plain "v0.2.0" tag ships as a normal release.
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           fail_on_unmatched_files: true
           files: |
             dist/valencebox-*
@@ -456,7 +353,7 @@ jobs:
       - name: Flip release public
         # This job has no actions/checkout, so `gh` needs the repo spelled
         # out (-R): without it, gh release edit fails with "fatal: not a
-        # git repository" (this happened on run 50772807248).
+        # git repository".
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$RELEASE_TAG" --draft=false -R "$GITHUB_REPOSITORY"

@@ -174,6 +174,15 @@ Frozen TS oracle — never build this; the Rust product builds with
 - Never bundle `images/vm-debug`, developer configs or prebuilt workspace disks.
   Packaged SSH needs separate release credential provisioning; P0 is not a
   public release and does not close Windows SAC or macOS notarization blockers.
+  > **Superseded for v0.2.0+ (owner decision 2026-12-29):** the official
+  > release pipeline is now **Rust-only self-contained bundles**
+  > (`.github/workflows/release.yml`) — no Electron, no npm, no Node. Those
+  > bundles ship the `vm-debug` keypair in `images/` **by design**: the guest
+  > has no NIC, the mux tunnel is the only ingress, and `vb ssh`/`vb attach`
+  > cannot work without it (`vb-bin` refuses: `cli.rs` "ssh: debug key not
+  > found"). It is a per-build debug/test credential, not a production
+  > secret. The P0/packaging gates above apply only to the frozen TS
+  > electron-builder path, which is never built for the product.
 
 ## Linux sandbox note
 
