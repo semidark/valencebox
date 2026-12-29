@@ -430,7 +430,17 @@ fn mtime_secs(meta: &Metadata) -> Option<u64> {
 }
 
 /// `remove_file` tolerating an already-gone target (races during recursion).
+/// Windows additionally clears a read-only attribute first (H14/M-26):
+/// `DeleteFileW` refuses a read-only file with `AccessDenied`, so a WebDAV
+/// DELETE of a read-only file (or a tree containing one) would otherwise
+/// 403. The clear is best-effort here — a link-kind entry is refused by the
+/// (now link-safe) clear and `remove_file` below still unlinks the link
+/// itself; any real failure surfaces through `remove_file`.
 fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
+    #[cfg(windows)]
+    {
+        let _ = clear_readonly_if_present(host);
+    }
     match std::fs::remove_file(host) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -513,7 +523,14 @@ fn is_reparse_point(meta: &Metadata) -> bool {
 /// is only ever consulted behind the `cfg!(windows)` short-circuit in
 /// [`DiskStore::host_path`], so it never refuses a legal unix name.
 fn is_windows_reserved_name(segment: &str) -> bool {
-    let base = segment.split('.').next().unwrap_or("");
+    // H14: Win32 strips trailing spaces from the base name before matching
+    // device names, so "CON .txt" resolves to CON — trim them here too
+    // (a segment ending in ' ' is already refused separately by host_path).
+    let base = segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     let upper = base.to_ascii_uppercase();
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (upper.len() == 4
@@ -522,25 +539,41 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             && upper.as_bytes()[3] != b'0')
 }
 
-/// Windows: clear a destination file's read-only attribute so the rename
-/// (atomic replace) can land (M-26; deviation from the oracle's
+/// Windows: clear a file's read-only attribute so a delete or rename
+/// (atomic replace) can land (M-26/H14; deviation from the oracle's
 /// `fsp.rename`, which fails over a read-only target). Off Windows a
-/// file's read-only mode does not block rename-over — no-op. Clippy's
-/// `permissions_set_readonly_false` is allowed: its rationale is
+/// file's read-only mode does not block rename-over or unlink — no-op.
+/// Clippy's `permissions_set_readonly_false` is allowed: its rationale is
 /// unix-only (mode rewritten world-writable), while here — `cfg(windows)`
 /// — clearing FILE_ATTRIBUTE_READONLY is exactly the desired Windows
 /// primitive (hosted windows clippy run `52464963419`).
+///
+/// H14: the attribute probe uses [`std::fs::symlink_metadata`], never
+/// [`std::fs::metadata`] — the latter FOLLOWS symlinks and reparse points,
+/// so a link inside the root could have its (outside) target's read-only
+/// attribute flipped, violating the module's never-follow contract. A
+/// link-kind target is refused with [`StoreError::Symlink`] (callers that
+/// legitimately unlink links ignore the error; the delete paths have
+/// already classified the entry via `stat_walk`).
 #[cfg(windows)]
 #[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_if_present(host: &Path) -> Result<(), StoreError> {
-    match std::fs::metadata(host) {
-        Ok(meta) if meta.permissions().readonly() => {
-            let mut permissions = meta.permissions();
-            permissions.set_readonly(false);
-            std::fs::set_permissions(host, permissions).map_err(|_| StoreError::Forbidden)
-        }
-        _ => Ok(()),
+    let meta = match std::fs::symlink_metadata(host) {
+        Ok(meta) => meta,
+        // Vanished between the caller's stat and here (concurrent host-side
+        // mutation): nothing to clear, the caller's delete/rename reports it.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(StoreError::Forbidden),
+    };
+    if meta.is_symlink() || is_reparse_point(&meta) {
+        return Err(StoreError::Symlink);
     }
+    if meta.permissions().readonly() {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(host, permissions).map_err(|_| StoreError::Forbidden)?;
+    }
+    Ok(())
 }
 
 /// Map a `rename(2)` failure onto the `StoreError` taxonomy (shared by the
@@ -658,11 +691,18 @@ impl ShareStore for DiskStore {
             // braces); ancestor symlinks already stopped the walk at the link.
             Some(EntryKind::Symlink) => Err(StoreError::Symlink),
             Some(EntryKind::Collection) => self.remove_tree(&host),
-            Some(EntryKind::File) => match std::fs::remove_file(&host) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Err(StoreError::NotFound),
-                Err(_) => Err(StoreError::Forbidden),
-            },
+            Some(EntryKind::File) => {
+                // H14/M-26: Windows `DeleteFileW` refuses a read-only file
+                // (AccessDenied → 403); clear the attribute first. The
+                // entry is already classified as a real file by stat_walk.
+                #[cfg(windows)]
+                clear_readonly_if_present(&host)?;
+                match std::fs::remove_file(&host) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Err(StoreError::NotFound),
+                    Err(_) => Err(StoreError::Forbidden),
+                }
+            }
         }
     }
 
@@ -780,7 +820,6 @@ impl ShareStore for DiskStore {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (host_from, host_to);
             Ok(from == to)
         }
     }
@@ -1840,6 +1879,7 @@ mod tests {
             "trailing ",    // Win32 strips the space
             "CON",
             "CON.txt",
+            "CON .txt", // H14: Win32 strips the space before device matching
             "con.log",
             "PRN",
             "prn.x",
@@ -1873,6 +1913,91 @@ mod tests {
             store.list(&StorePath::root()),
             Ok(vec![sp(&[".meta"]), sp(&["conman.txt"]), sp(&["normal.txt"])])
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_files_are_deletable_directly_and_in_a_tree() {
+        // H14/M-26: DELETE of a read-only FILE returned 403 because neither
+        // `DiskStore::delete` nor `remove_tree`'s file removal cleared
+        // FILE_ATTRIBUTE_READONLY (DeleteFileW refuses read-only files).
+        // Both paths must now clear it first.
+        let tmp = TempDir::new("readonly-delete");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let set_readonly = |path: &Path| {
+            let mut permissions = std::fs::metadata(path).expect("meta").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).expect("set readonly");
+        };
+
+        store.write_file(&sp(&["locked.txt"]), b"x").expect("seed");
+        set_readonly(&tmp.path().join("locked.txt"));
+        assert_eq!(store.delete(&sp(&["locked.txt"])), Ok(()));
+        assert_eq!(store.kind(&sp(&["locked.txt"])), None);
+
+        store.mkcol(&sp(&["tree"])).expect("mkcol");
+        store.write_file(&sp(&["tree", "a.txt"]), b"a").expect("seed");
+        store.mkcol(&sp(&["tree", "sub"])).expect("mkcol");
+        store.write_file(&sp(&["tree", "sub", "b.txt"]), b"b").expect("seed");
+        set_readonly(&tmp.path().join("tree").join("a.txt"));
+        set_readonly(&tmp.path().join("tree").join("sub").join("b.txt"));
+        assert_eq!(store.delete(&sp(&["tree"])), Ok(()));
+        assert_eq!(store.kind(&sp(&["tree"])), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_clear_readonly_never_follows_links() {
+        // H14: the old clear probed with `std::fs::metadata` (FOLLOWS links),
+        // so a link inside the root could have its outside target's
+        // read-only attribute flipped. The link-safe clear refuses link
+        // kinds with StoreError::Symlink and leaves the target untouched.
+        use std::os::windows::fs::symlink_file;
+
+        let tmp = TempDir::new("readonly-link");
+        let outside = TempDir::new("readonly-link-target");
+        let target = outside.path().join("secret.txt");
+        std::fs::write(&target, b"keep").expect("seed");
+        let mut permissions = std::fs::metadata(&target).expect("meta").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).expect("set readonly");
+        if symlink_file(&target, tmp.path().join("link.txt")).is_err() {
+            return; // needs privileges / Developer Mode — skip cleanly
+        }
+
+        assert_eq!(
+            clear_readonly_if_present(&tmp.path().join("link.txt")),
+            Err(StoreError::Symlink)
+        );
+        assert!(
+            std::fs::metadata(&target).expect("meta").permissions().readonly(),
+            "the target's read-only attribute must be untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_readonly_files_are_deletable_directly_and_in_a_tree() {
+        // H14 POSIX twin: the read-only bit is a directory-permission
+        // question on unix — DELETE of a mode-0444 file (alone and inside a
+        // tree) succeeds; the clear hook is a no-op and must not change
+        // that.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new("readonly-delete-unix");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.write_file(&sp(&["locked.txt"]), b"x").expect("seed");
+        store.mkcol(&sp(&["tree"])).expect("mkcol");
+        store.write_file(&sp(&["tree", "a.txt"]), b"a").expect("seed");
+        std::fs::set_permissions(tmp.path().join("locked.txt"), std::fs::Permissions::from_mode(0o444))
+            .expect("chmod");
+        std::fs::set_permissions(tmp.path().join("tree").join("a.txt"), std::fs::Permissions::from_mode(0o444))
+            .expect("chmod");
+
+        assert_eq!(store.delete(&sp(&["locked.txt"])), Ok(()));
+        assert_eq!(store.delete(&sp(&["tree"])), Ok(()));
+        assert_eq!(store.kind(&sp(&["locked.txt"])), None);
+        assert_eq!(store.kind(&sp(&["tree"])), None);
     }
 
     #[cfg(windows)]
