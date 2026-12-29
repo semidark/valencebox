@@ -13,8 +13,8 @@
 //! (the oracle's `sock.end()` FIN — `sandbox/src/core/client.ts`
 //! `bridgeSocketToStdio`); win32 stops writing to the pipe (named pipes
 //! have no client-side half-close, so the client handle stays open to
-//! drain the remote's tail — R2-H10 — and the full close lands when the
-//! remote closes). Mid-session errors are swallowed (`Ok` → exit 0); only
+//! drain the remote's tail within a bounded window — R2-H10 — and then
+//! full-closes). Mid-session errors are swallowed (`Ok` → exit 0); only
 //! connect failures are `Err` (exit 1) — the oracle additionally rejects
 //! mid-session socket errors, a recorded residual deviation.
 //!
@@ -28,6 +28,8 @@
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::time::Duration;
 #[cfg(windows)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -164,20 +166,19 @@ where
 #[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
 
-/// R2-H10(a): bound on `ERROR_PIPE_BUSY` connect retries. The worker's
-/// forward server rotates a waiting instance every 100 ms, so busy is
-/// transient; if every instance stays busy past this deadline the forward
-/// is wedged — fail the connect instead of spinning forever.
+/// R2-H10(c): idle window for draining remote bytes after stdin EOF. The
+/// bridge never waits on stdin (H-31), but exiting the moment stdin EOFs
+/// drops the remote's in-flight tail (a `select!` race and a real-world
+/// ssh-teardown race). After stdin EOF the read pump keeps forwarding while
+/// bytes arrive within this window; a gap ends the drain and the bridge
+/// full-closes. [`STDIN_EOF_DRAIN_CAP`] bounds the total.
 #[cfg(windows)]
-const PIPE_BUSY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+const STDIN_EOF_DRAIN: Duration = Duration::from_millis(250);
 
-/// R2-H10(c): total budget for draining remote bytes after stdin EOF.
-/// The bridge never waits on stdin (H-31), but a `select!` that picks the
-/// stdin-EOF branch while `pipe_read` still holds (or is about to receive)
-/// the remote's tail would drop it; this window forwards the tail without
-/// ever blocking indefinitely on the remote.
+/// R2-H10(c): hard cap on the post-stdin-EOF drain regardless of how long
+/// the remote keeps dribbling bytes — the bridge must terminate.
 #[cfg(windows)]
-const STDIN_EOF_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
+const STDIN_EOF_DRAIN_CAP: Duration = Duration::from_secs(10);
 
 /// Bridge a win32 forward named pipe to generic reader/writer endpoints —
 /// the win32 twin of [`bridge_socket_with`], with the endpoints injectable
@@ -210,12 +211,15 @@ const STDIN_EOF_DRAIN: std::time::Duration = std::time::Duration::from_millis(50
 /// Teardown (H-31): the bridge returns when the remote side closes — a
 /// server-side close surfaces as a read EOF (`Ok(0)`; mio maps
 /// `ERROR_BROKEN_PIPE` on read to `Ok(0)`) — after flushing pending
-/// stdout. stdin EOF only stops the pipe's write side: named pipes have no
-/// client-side half-close, so the read half stays open and the bridge
-/// drains the remote's tail before the client handle is closed on remote
-/// close (R2-H10 — the old exit-on-stdin-EOF dropped bytes the remote had
-/// already sent). The worker's server sees the full close once both split
-/// halves drop, and EOFs the mux stream.
+/// stdout. stdin EOF does not tear down immediately (R2-H10c): the read
+/// half stays open and the bridge drains the remote's tail — bytes
+/// arriving within the [`STDIN_EOF_DRAIN`] idle window, capped at
+/// [`STDIN_EOF_DRAIN_CAP`] — then full-closes (the old
+/// exit-on-stdin-EOF dropped bytes the remote had already sent; waiting
+/// for the remote instead would hang an ssh parent that waits on its
+/// ProxyCommand). Named pipes have no client-side half-close, so the full
+/// close is the drop of both split halves; the worker's server sees the
+/// broken pipe and EOFs the mux stream.
 ///
 /// A stdin read that never sees EOF (ssh still alive after the remote
 /// closed) stays blocked in its `spawn_blocking` task, so the runtime is
@@ -319,7 +323,7 @@ where
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
     let out_writer = std::thread::spawn(move || {
         let mut writer = writer;
-        while let Ok(chunk) = out_rx.blocking_recv() {
+        while let Some(chunk) = out_rx.blocking_recv() {
             if writer.write_all(&chunk).and_then(|()| writer.flush()).is_err() {
                 break;
             }
@@ -332,40 +336,69 @@ where
 
     // stdin→pipe as its own task: fully concurrent with the read loop
     // (R2-H10), so the read direction never waits on a slow pipe write.
+    // When the stdin channel closes (EOF/error) it signals the read loop
+    // to run the bounded tail drain (R2-H10c) — named pipes have no
+    // client-side half-close, so nothing observable happens on the wire
+    // until the full close at teardown.
+    let (stdin_done_tx, mut stdin_done_rx) = tokio::sync::oneshot::channel::<()>();
     let pipe_writer_task = tokio::task::spawn(async move {
         let mut pipe_write = pipe_write;
         let mut chunk_rx = chunk_rx;
         while let Some(chunk) = chunk_rx.recv().await {
             if pipe_write.write_all(&chunk).await.is_err() {
-                // Mid-session write error: swallow (see fn doc).
+                // Mid-session write error: swallow (see fn doc); the read
+                // loop observes the same close on its side.
                 break;
             }
         }
-        // stdin EOF/error: drop the write half. Named pipes have no
-        // client-side half-close, so the read half stays open for the
-        // tail drain; the full close lands when the remote closes and the
-        // loop below drops the read half (R2-H10).
-        drop(pipe_write);
+        let _ = stdin_done_tx.send(());
     });
 
     // pipe→stdout on this task: the remote close (H-31) is what ends the
-    // bridge — never stdin (stdin EOF only stops the write side above).
+    // bridge — never stdin. stdin EOF only starts the bounded tail drain
+    // below (R2-H10c), so the response tail still lands, then the bridge
+    // full-closes like the oracle's `sock.end()` (an ssh parent waits for
+    // its ProxyCommand to exit; waiting for the REMOTE instead would hang
+    // `vb ssh` teardown whenever the guest keeps the forward open).
     let mut buf = [0u8; 32 * 1024];
     let outcome = loop {
-        match pipe_read.read(&mut buf).await {
-            Ok(0) => {
-                // Remote close (H-31): flush below, tear down.
+        tokio::select! {
+            n = pipe_read.read(&mut buf) => match n {
+                Ok(0) => break Ok(()), // remote close (H-31)
+                Ok(read) => {
+                    if out_tx.send(buf[..read].to_vec()).await.is_err() {
+                        // Writer thread gone: nothing left to signal —
+                        // its close already ended the drain.
+                        break Ok(());
+                    }
+                }
+                // Mid-session read error: swallow (see fn doc).
+                Err(_) => break Ok(()),
+            },
+            // stdin EOF/error: forward remote bytes while they keep
+            // arriving within the idle window (the tail sshd writes after
+            // ssh closed stdin usually lands microseconds later), then
+            // tear down. Bounded twice over — an idle gap or the hard cap
+            // ends the drain, so the bridge always terminates (H-31).
+            _ = &mut stdin_done_rx => {
+                let cap = tokio::time::Instant::now() + STDIN_EOF_DRAIN_CAP;
+                loop {
+                    let budget = STDIN_EOF_DRAIN
+                        .min(cap.saturating_duration_since(tokio::time::Instant::now()));
+                    if budget.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(budget, pipe_read.read(&mut buf)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(read)) => {
+                            if out_tx.send(buf[..read].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 break Ok(());
             }
-            Ok(read) => {
-                if out_tx.send(buf[..read].to_vec()).await.is_err() {
-                    // Writer thread gone: nothing left to signal —
-                    // its close already ended the drain.
-                    break Ok(());
-                }
-            }
-            // Mid-session read error: swallow (see fn doc).
-            Err(_) => break Ok(()),
         }
     };
     drop(pipe_read);
