@@ -24,6 +24,15 @@ pub mod lock_win32;
 pub mod nonce;
 pub mod rpc;
 
+/// win32 `CREATE_NO_WINDOW` (process creation flag). The worker is spawned
+/// `DETACHED_PROCESS` (`vb-bin/src/spawn.rs`), i.e. it owns no console — so
+/// every console-subsystem child it spawns allocates a NEW visible console
+/// window unless this flag is set (the balloon's 15 s PowerShell CIM probe
+/// flashed a terminal window on every poll). Harmless for GUI-subsystem
+/// children; the std-only twin of the oracle's `windowsHide: true`.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub use args::{parse_worker_argv, WorkerArgs};
 pub use assembly::{
     BalloonPlan, BootFailure, ChildLauncher, LaunchFacts, Milestones, VmAssembly, WorkerPlan,

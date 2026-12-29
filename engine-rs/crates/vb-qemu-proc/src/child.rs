@@ -183,6 +183,12 @@ impl QemuChild {
             // C-12: preserve the minimal Windows system-env allowlist so
             // Winsock + MSYS2/QEMU DLL resolution keep working.
             apply_windows_env(&mut cmd, &spec.binary);
+            // The worker is spawned DETACHED_PROCESS (no console): a
+            // console-subsystem QEMU would otherwise flash a console window
+            // per VM (std-only twin of the oracle's `windowsHide: true`).
+            // tokio::process::Command carries `creation_flags` inherently
+            // on Windows — no std CommandExt import needed.
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         cmd.stdin(spec.stdin);
         cmd.stdout(spec.stdout);

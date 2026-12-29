@@ -659,26 +659,29 @@ fn whpx_probe(qemu_binary: &Path, firmware_dir: &Path) -> Option<Accel> {
     const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
     const POLL_STEP: Duration = Duration::from_millis(25);
     let fw_dir = firmware_dir.display().to_string();
-    let mut child = std::process::Command::new(qemu_binary)
-        .args([
-            "-accel",
-            "whpx",
-            "-machine",
-            "pc",
-            "-m",
-            "512",
-            "-display",
-            "none",
-            "-nodefaults",
-            "-L",
-            fw_dir.as_str(),
-            "-incoming",
-            "defer",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut cmd = std::process::Command::new(qemu_binary);
+    cmd.args([
+        "-accel",
+        "whpx",
+        "-machine",
+        "pc",
+        "-m",
+        "512",
+        "-display",
+        "none",
+        "-nodefaults",
+        "-L",
+        fw_dir.as_str(),
+        "-incoming",
+        "defer",
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    // Console-subsystem child of the console-less worker: suppress the
+    // console window (std-only windowsHide twin; see CREATE_NO_WINDOW docs).
+    use std::os::windows::process::CommandExt as _;
+    cmd.creation_flags(vb_workerd::CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
     // Bounded wait (std-only: the oracle's spawnSync blocks equivalently; no
     // tokio `process` feature needed for a once-per-startup probe).
     let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
