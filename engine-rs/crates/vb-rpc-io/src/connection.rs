@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 use vb_mux::{Event, MuxChannel, Role};
@@ -282,6 +282,12 @@ pub(crate) async fn run<S>(
         });
     }
 
+    // R2-H06: the stalled-bridge wake channel shared with every
+    // StreamHandle on this connection. A full bridge data queue parks the
+    // stream's remaining bytes in the mux receive buffer; the handle
+    // notifies here the moment it frees a slot, so the pump resumes the
+    // drain without waiting for the next liveness tick.
+    let wake = Arc::new(Notify::new());
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<BridgeCmd>(BRIDGE_CMD_QUEUE);
     let mut pump = Pump {
         channel,
@@ -290,6 +296,7 @@ pub(crate) async fn run<S>(
         settings: Arc::clone(&settings),
         cmd_tx,
         out_tx: out_tx.clone(),
+        wake: wake.clone(),
         rpc: HashMap::new(),
         bridges: HashMap::new(),
     };
@@ -322,6 +329,12 @@ pub(crate) async fn run<S>(
                         if let Some(end) = pump.pump().await { break end; }
                     }
                 }
+            }
+            // R2-H06: a stream handle drained a queue slot; run a pump pass
+            // so parked bytes in the mux receive buffer flow into the freed
+            // slot immediately (sub-tick latency, not 5 s).
+            _ = wake.notified() => {
+                if let Some(end) = pump.pump().await { break end; }
             }
             _ = ticker.tick() => {
                 // The channel clock starts at 0 and advances with elapsed
@@ -382,6 +395,10 @@ struct Pump {
     settings: Arc<ConnSettings>,
     cmd_tx: mpsc::Sender<BridgeCmd>,
     out_tx: mpsc::Sender<Vec<u8>>,
+    /// Stalled-bridge wake (R2-H06), shared with every `StreamHandle`:
+    /// notifying triggers a pump pass so a freed data-queue slot resumes
+    /// the mux receive buffer drain immediately.
+    wake: Arc<Notify>,
     /// `rpc` streams awaiting their single request line.
     rpc: HashMap<u32, LineDecoder>,
     /// Delegated streams: pump → handle data queues. `data_tx` is dropped
@@ -596,6 +613,7 @@ impl Pump {
                 target.clone(),
                 self.cmd_tx.clone(),
                 data_rx,
+                self.wake.clone(),
                 self.settings.cmd_timeout,
             );
             tokio::spawn(handler(target, handle));

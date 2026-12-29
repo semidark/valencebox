@@ -888,6 +888,141 @@ fn stalled_bridge_does_not_wedge_the_control_plane() {
 }
 
 #[test]
+fn stalled_bridge_read_resumes_within_50ms_after_queue_drains() {
+    // R2-H06 regression: when the pump's bridge data queue is full, the
+    // overflow stays in the mux receive buffer and the pump parks. A
+    // stream read that frees a queue slot must wake the pump so the
+    // stranded bytes resume flowing in milliseconds — NOT on the next
+    // liveness tick (60 s here; the reviewed bug stalled reads at the
+    // default 5 s tick).
+    const CHUNK: usize = 64 * 1024;
+    const FEED_CHUNKS: usize = 34; // 32 fill the bridge queue; >= 1 strands
+                                   // in the mux receive buffer (H-14 math)
+    const SLOW_TICK: Duration = Duration::from_secs(60);
+
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<(u64, usize, bool)>();
+    // The handler closure is `Fn` (StreamHandlerFn), so the oneshot halves
+    // ride in Mutex<Option<…>> and are taken on the handler's first run.
+    let go = Arc::new(std::sync::Mutex::new(Some(go_rx)));
+    let result = Arc::new(std::sync::Mutex::new(Some(result_tx)));
+    let handler: StreamHandlerFn = Arc::new(move |_target: String, stream: StreamHandle| {
+        let go_rx = go.lock().unwrap().take().expect("handler ran twice");
+        let result_tx = result.lock().unwrap().take().expect("handler ran twice");
+        Box::pin(async move {
+            let (mut rd, wr) = stream.split();
+            let _ = wr;
+            // The test gates the burst: the flood is fully fed and the pump
+            // is parked with the queue full and the overflow stranded.
+            let _ = go_rx.await;
+            let t0 = std::time::Instant::now();
+            let mut seen = 0usize;
+            let mut all_pattern = true;
+            while seen < FEED_CHUNKS {
+                match rd.read().await {
+                    Some(chunk) => {
+                        all_pattern &= chunk.iter().all(|b| *b == 0x5A);
+                        seen += 1;
+                    }
+                    // EOF before every chunk arrived: the pump never
+                    // drained the stranded bytes (the stall under test).
+                    None => break,
+                }
+            }
+            let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = result_tx.send((ms, seen, all_pattern));
+            // Clean end: drain to EOF and half-close.
+            while rd.read().await.is_some() {}
+            let _ = wr.half_close().await;
+        })
+    });
+    let (path, listener, rt) = bind_listener();
+    let config = ServerConfig::new(PROTOCOL_VERSION, "vb-rpc-io-test", std::process::id() as i64)
+        .with_auth_nonce(NONCE);
+    let opts = ControlServerOptions {
+        on_stream: Some(handler),
+        tick_interval: SLOW_TICK,
+        ..ControlServerOptions::new(config, Arc::new(FakeMethods))
+    };
+    let handle = ControlServer::spawn(listener, opts).expect("spawn control server");
+
+    let mut client = TestClient::connect(&path);
+    assert!(is_ok(&client.hello(Some(NONCE), 1.0)));
+    let id = client.open_target("attach");
+    client.expect_open_ok(id);
+
+    // Flood 34 x 64 KiB chunks, no send credit needed (the client is the
+    // sender). Same shape as H-14: a side-thread feeder while this thread
+    // drains the server's CREDIT frames, so TCP flow control never wedges
+    // the socket pair mid-flood.
+    let feed_bytes: Vec<u8> = (0..FEED_CHUNKS)
+        .flat_map(|_| Frame::new(FrameType::Data.value(), id, vec![0x5Au8; CHUNK]).to_bytes())
+        .collect();
+    let feed_sock = client.sock.try_clone().expect("clone flood socket");
+    let feed_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed_flag = Arc::clone(&feed_done);
+    let feeder = std::thread::Builder::new()
+        .name("h06-flood".to_owned())
+        .spawn(move || {
+            let mut sock = feed_sock;
+            let mut written = 0usize;
+            while written < feed_bytes.len() {
+                match sock.write(&feed_bytes[written..]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            feed_flag.store(true, Ordering::SeqCst);
+        })
+        .expect("spawn flood thread");
+    while !feed_done.load(Ordering::SeqCst) {
+        for frame in client.try_frames() {
+            if frame.stream_id == id {
+                match frame.frame_type {
+                    FT_CREDIT => {} // server-side drain grants
+                    other => panic!("unexpected frame type {other} while flooding"),
+                }
+            }
+        }
+    }
+    feeder.join().expect("join flood thread");
+    // Let the pump feed the last batch and park with the queue full; the
+    // overflow remains stranded in the mux receive buffer (the stall).
+    std::thread::sleep(Duration::from_millis(100));
+    go_tx.send(()).expect("handler gone before go");
+
+    let (ms, seen, all_pattern) = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), result_rx)
+                .await
+                .expect("handler never reported: stalled bridge read")
+                .expect("handler dropped the result channel")
+        });
+    assert!(
+        ms < 50,
+        "stalled bridge read recovered only after {ms} ms (tick is {SLOW_TICK:?})"
+    );
+    assert_eq!(seen, FEED_CHUNKS, "stranded chunks never arrived");
+    assert!(all_pattern, "chunk content corrupted");
+
+    // Clean up: FIN lets the handler drain to EOF and answer its FIN.
+    client.send(Frame::control(FrameType::Fin.value(), id));
+    loop {
+        let frame = client.wait_for(|f| f.stream_id == id);
+        match frame.frame_type {
+            FT_FIN => break,
+            FT_CREDIT | FT_DATA => {}
+            other => panic!("unexpected frame type {other} on cleanup"),
+        }
+    }
+    client.send(Frame::control(FrameType::Reset.value(), id));
+    handle.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+}
+
+#[test]
 fn stream_done_fires_once_per_stream_and_on_connection_death() {
     // H-22 regression: the reservation-rollback trail must fire exactly
     // once per bridged stream — on clean StreamDone for streams that end
