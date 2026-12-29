@@ -403,6 +403,22 @@ impl QmpClient {
             }
             ev.events.extend(out.events);
             ev.settled.extend(out.settled);
+            if let Some(violation) = out.violation {
+                // R2-H07: the session already tore itself down mid-feed
+                // (protocol violation, e.g. LineOverflow): forward what it
+                // rejected — including a pending greeting — close the
+                // transport, mark Disconnected and stop draining. The old
+                // code dropped every rejection and kept looping into a dead
+                // session (its `feed` keeps returning empty outcomes, so the
+                // disconnect would never surface to the awaiting callers).
+                ev.rejected.extend(out.rejected);
+                if out.greeting_rejected {
+                    ev.greeting_rejected = Some(violation);
+                }
+                self.transport.close();
+                self.phase = ClientPhase::Disconnected;
+                return;
+            }
             for line in out.to_write {
                 if let Err(e) = self.transport.write(&line) {
                     self.broken_write = Some(e);

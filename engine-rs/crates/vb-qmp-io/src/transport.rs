@@ -72,6 +72,12 @@ pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// Read drain granularity per [`Transport::read`] call.
 const READ_CHUNK: usize = 4096;
 
+/// Hard cap on bytes drained per [`Transport::read`] call (R2-H07): an
+/// unbounded drain would buffer an arbitrarily large peer burst before
+/// `decode`/`feed` ever saw a line — an OOM months before the session's
+/// 1 MiB line cap (`MAX_LINE_LEN` in `vb-qmp`) could respond.
+pub const READ_CAP: usize = 64 * 1024;
+
 /// The connected socket, after `into_std()` conversion: plain non-blocking
 /// std streams. Both variants expose the same non-blocking `read`/`write`
 /// surface, so the transport body never branches on the variant.
@@ -333,6 +339,14 @@ impl Transport for QmpTransport {
                 }
                 Ok(n) => {
                     received.extend_from_slice(&buf[..n]);
+                    if received.len() >= READ_CAP {
+                        // R2-H07: the per-call drain cap. Without it a peer
+                        // bursting N bytes makes this loop buffer all N
+                        // before `decode`/`feed` ever sees a line — an OOM
+                        // months before the session's 1 MiB line cap
+                        // ([`crate::MAX_LINE_LEN`] in vb-qmp) can respond.
+                        break;
+                    }
                     if n < buf.len() {
                         break;
                     }

@@ -502,3 +502,76 @@ fn submit_during_greeting_pending_is_allowed() {
     c.submit("qmp_capabilities", None, 5_000).unwrap();
     assert_eq!(state.borrow().written.len(), 1);
 }
+
+// ------------------------------------------------- protocol violation teardown (R2-H07)
+
+/// R2-H07 regression: an oversized line (protocol violation) tears the
+/// connection down IN THE SAME PUMP — the session's rejections (an
+/// in-flight command here) are forwarded, the transport is closed, the
+/// phase becomes `Disconnected`, and draining stops immediately (a second
+/// queued read is never consumed).
+#[test]
+fn oversize_line_violation_disconnects_and_forwards_rejections() {
+    use vb_qmp::session::MAX_LINE_LEN;
+
+    let (mut c, state) = ready_client();
+    // An in-flight command the violation must reject.
+    c.submit("query-balloon", None, 5_000).expect("submit after negotiation");
+    let ev = c.pump(0);
+    assert!(ev.rejected.is_empty(), "promotion must not reject");
+
+    // The peer then bursts an unterminated run longer than the session
+    // cap (a trailing newline would frame it as a complete line and skip
+    // the cap — M-11 bounds the remainder), followed by a further read the
+    // client must never consume.
+    let oversized = "x".repeat(MAX_LINE_LEN + 1024);
+    state.borrow_mut().reads.push(Ok(Some(oversized)));
+    state.borrow_mut().reads.push(Ok(Some("{\"return\":{},\"id\":\"2\"}\n".to_string())));
+
+    let ev = c.pump(0);
+    assert_eq!(
+        c.phase(),
+        ClientPhase::Disconnected,
+        "violation must disconnect in the same pump"
+    );
+    assert_eq!(ev.rejected.len(), 1, "in-flight command must be rejected");
+    assert!(matches!(ev.rejected[0], Settled::Err { ref error, .. } if error.message().contains("line")));
+    assert_eq!(state.borrow().close_calls, 1, "transport closed once");
+    assert_eq!(
+        state.borrow().reads.len(),
+        1,
+        "draining must stop immediately after the violation"
+    );
+    assert_eq!(state.borrow().reads_after_close, 0, "no reads of a dead transport");
+}
+
+/// R2-H07: the same violation path when the greeting is still pending —
+/// the connect promise is rejected with the violation error, not left to
+/// hang until the greeting timeout.
+#[test]
+fn oversize_line_violation_rejects_pending_greeting() {
+    use vb_qmp::session::MAX_LINE_LEN;
+
+    let state = state_with(vec![]);
+    let mut c = client(state.clone());
+    c.connect(0);
+    let ev = c.pump(0);
+    assert_eq!(c.phase(), ClientPhase::TransportUp, "attempt must connect");
+    assert!(!ev.greeting, "greeting still pending");
+
+    // First data on the socket is already a protocol violation
+    // (unterminated line past MAX_LINE_LEN): no greeting, no negotiation —
+    // the pending greeting is rejected.
+    let oversized = "x".repeat(MAX_LINE_LEN + 1024);
+    state.borrow_mut().reads.push(Ok(Some(oversized)));
+    let ev = c.pump(0);
+    assert_eq!(c.phase(), ClientPhase::Disconnected);
+    let violation = ev.greeting_rejected.expect("pending greeting must be rejected");
+    assert!(
+        violation.message().contains("line"),
+        "rejection must name the violation: {}",
+        violation.message()
+    );
+    assert_eq!(state.borrow().close_calls, 1);
+    assert_eq!(state.borrow().reads_after_close, 0);
+}

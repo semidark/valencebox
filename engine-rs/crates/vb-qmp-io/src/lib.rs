@@ -31,7 +31,7 @@ mod transport;
 
 pub use crate::endpoint::QmpEndpoint;
 pub use crate::io::{GuestStats, IoConfig, IoError, IoEvent, IoEvents, QmpIo};
-pub use crate::transport::{QmpTransport, DEFAULT_ATTEMPT_TIMEOUT, WRITE_BUFFER_CAP};
+pub use crate::transport::{QmpTransport, DEFAULT_ATTEMPT_TIMEOUT, READ_CAP, WRITE_BUFFER_CAP};
 
 // Types carried by the public event/ack surface — re-exported so consumers
 // can name them without depending on vb-qmp/vb-model directly.

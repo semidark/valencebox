@@ -313,21 +313,7 @@ pub async fn acquire_lock(
             started_at: now_iso8601(),
             protocol_version,
         };
-        let tmp = runtime_dir.join("worker.pid.tmp");
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)?;
-            f.write_all(pidfile.format().as_bytes())?;
-            f.flush()?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
+        let tmp = write_pidfile_tmp(runtime_dir, &pidfile)?;
         std::fs::rename(&tmp, &pidfile_path)?;
 
         Ok::<LockedWorker, LockError>(LockedWorker {
@@ -352,6 +338,34 @@ pub async fn acquire_lock(
         release_flock(&cleanup_path);
     }
     result
+}
+
+/// Write the pidfile to `<runtimeDir>/worker.pid.tmp` (tmp+rename, like
+/// the TS writePidFile). R2-M08: on unix the file is created mode `0o600`
+/// AT CREATION (`OpenOptionsExt::mode`) so the pid/nonce never sit in a
+/// world-readable file — the pre-fix code opened with the umask default
+/// and chmod'ed only after writing. The post-write `set_permissions`
+/// belt remains (defense in depth; harmless once the creation mode is
+/// right).
+fn write_pidfile_tmp(runtime_dir: &Path, pidfile: &PidFile) -> std::io::Result<PathBuf> {
+    let tmp = runtime_dir.join("worker.pid.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(pidfile.format().as_bytes())?;
+    f.flush()?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(tmp)
 }
 
 /// POSIX bind loop (oracle `worker-main.ts:250-281` with the win32 retry
@@ -612,6 +626,39 @@ mod tests {
         // 1 initial attempt + 10 retries = 11 creates, one probe per round.
         assert_eq!(ops.create_calls.get(), 11);
         assert_eq!(ops.probe_calls.get(), 11);
+    }
+
+    /// R2-M08 regression: `worker.pid.tmp` must be created mode `0o600` on
+    /// unix — the pre-fix code opened with the umask default and chmod'ed
+    /// only after writing, leaving the pid/nonce briefly world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn pidfile_tmp_is_created_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "vb-lock-pidfile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = PidFile {
+            pid: 4242,
+            nonce: "test-nonce".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            protocol_version: 1,
+        };
+        let tmp = write_pidfile_tmp(&dir, &pidfile).expect("tmp write");
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "worker.pid.tmp must be 0600, got {mode:o}");
+        assert_eq!(
+            std::fs::read_to_string(&tmp).unwrap(),
+            pidfile.format(),
+            "pidfile content must round-trip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

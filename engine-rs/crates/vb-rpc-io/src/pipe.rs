@@ -60,7 +60,7 @@ use std::sync::mpsc::Receiver as StdReceiver;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::LocalSet;
 
 use crate::connection::{self, ConnSettings};
@@ -335,8 +335,20 @@ async fn accept_loop(
                         let connected = pending.take().expect("select holds the instance");
                         // M-09 admission: beyond the cap the instance is
                         // dropped unserved (the client sees its pipe close).
-                        if permits.clone().try_acquire_owned().is_ok() {
-                            spawn_pipe_connection(connected, Arc::clone(&settings), shutdown_rx.clone(), &connections, &permits, local);
+                        // R2-M07: the acquired permit is handed to the
+                        // connection task directly — the pre-fix re-acquire
+                        // dropped the admission permit after the check and
+                        // took a second one inside `spawn_pipe_connection`,
+                        // double-counting against the semaphore.
+                        if let Ok(permit) = permits.clone().try_acquire_owned() {
+                            spawn_pipe_connection(
+                                connected,
+                                Arc::clone(&settings),
+                                shutdown_rx.clone(),
+                                &connections,
+                                permit,
+                                local,
+                            );
                         }
                     }
                     Err(_) => {
@@ -374,7 +386,7 @@ fn spawn_pipe_connection(
     settings: Arc<ConnSettings>,
     shutdown_rx: watch::Receiver<bool>,
     connections: &Arc<Mutex<Vec<StdReceiver<()>>>>,
-    permits: &Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
     local: &LocalSet,
 ) {
     // M-09: prune completion channels whose connection already finished, so
@@ -386,7 +398,6 @@ fn spawn_pipe_connection(
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     pending.push(done_rx);
     drop(pending);
-    let permit = permits.clone().try_acquire_owned().expect("caller holds the permit");
     local.spawn_local(async move {
         connection::run(instance, settings, shutdown_rx).await;
         drop(permit);

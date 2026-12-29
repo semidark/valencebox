@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 use vb_mux::{Event, MuxChannel, Role};
@@ -93,6 +93,15 @@ pub type OnRequestFn = Arc<dyn Fn(&str, Option<&str>) + Send + Sync + 'static>;
 /// `worker-main.ts`); `None` accepts and the stream handler runs.
 pub type StreamGateFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync + 'static>;
 
+/// Accept-time claim trail, the mirror image of [`StreamDoneFn`]: called
+/// exactly once per accepted bridged stream — synchronously inside
+/// `accept_stream`, after OPEN_OK is decided and before the stream handler
+/// is spawned. This is the reservation channel for tokens acquired inside
+/// [`StreamGateFn`]: the gate runs before the stream id exists (the mux
+/// open handler is consulted with only the target), so the caller stores
+/// the claim in flight and binds it to the stream id here (R2-H05).
+pub type StreamClaimFn = Arc<dyn Fn(u32, &str) + Send + Sync + 'static>;
+
 /// Per-server settings shared by every connection (built once in
 /// `server.rs`).
 pub(crate) struct ConnSettings {
@@ -106,6 +115,11 @@ pub(crate) struct ConnSettings {
     /// Teardown trail for accepted bridged streams (H-22): the caller's
     /// rollback hook for reservations made in `stream_gate`.
     pub stream_done: Option<StreamDoneFn>,
+    /// Accept-time claim trail (R2-H05): called once per accepted bridged
+    /// stream with its id + target, before the handler spawns. Mirrors
+    /// `stream_done` so a reservation made in `stream_gate` (which has no
+    /// stream id yet) can be bound to its stream id.
+    pub accept_claim: Option<StreamClaimFn>,
     /// Real-time cadence driving `MuxChannel::tick` (liveness PING/PONG).
     pub tick_interval: Duration,
     /// Deadline for every bridge command reply (RS-04).
@@ -268,6 +282,12 @@ pub(crate) async fn run<S>(
         });
     }
 
+    // R2-H06: the stalled-bridge wake channel shared with every
+    // StreamHandle on this connection. A full bridge data queue parks the
+    // stream's remaining bytes in the mux receive buffer; the handle
+    // notifies here the moment it frees a slot, so the pump resumes the
+    // drain without waiting for the next liveness tick.
+    let wake = Arc::new(Notify::new());
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<BridgeCmd>(BRIDGE_CMD_QUEUE);
     let mut pump = Pump {
         channel,
@@ -276,6 +296,7 @@ pub(crate) async fn run<S>(
         settings: Arc::clone(&settings),
         cmd_tx,
         out_tx: out_tx.clone(),
+        wake: wake.clone(),
         rpc: HashMap::new(),
         bridges: HashMap::new(),
     };
@@ -308,6 +329,12 @@ pub(crate) async fn run<S>(
                         if let Some(end) = pump.pump().await { break end; }
                     }
                 }
+            }
+            // R2-H06: a stream handle drained a queue slot; run a pump pass
+            // so parked bytes in the mux receive buffer flow into the freed
+            // slot immediately (sub-tick latency, not 5 s).
+            _ = wake.notified() => {
+                if let Some(end) = pump.pump().await { break end; }
             }
             _ = ticker.tick() => {
                 // The channel clock starts at 0 and advances with elapsed
@@ -368,6 +395,10 @@ struct Pump {
     settings: Arc<ConnSettings>,
     cmd_tx: mpsc::Sender<BridgeCmd>,
     out_tx: mpsc::Sender<Vec<u8>>,
+    /// Stalled-bridge wake (R2-H06), shared with every `StreamHandle`:
+    /// notifying triggers a pump pass so a freed data-queue slot resumes
+    /// the mux receive buffer drain immediately.
+    wake: Arc<Notify>,
     /// `rpc` streams awaiting their single request line.
     rpc: HashMap<u32, LineDecoder>,
     /// Delegated streams: pump → handle data queues. `data_tx` is dropped
@@ -413,10 +444,29 @@ impl Pump {
                     Event::LivenessTimeout | Event::ProtocolError(_) => {
                         return Some(End::ChannelDied);
                     }
-                    // Ready / Opened / Refused / PeerRestarted: the control
-                    // plane never opens streams toward the client; a client
-                    // re-HELLO (restart) simply destroys its streams, which
-                    // arrives as StreamDone events.
+                    Event::PeerRestarted => {
+                        // R2-M07: the client re-HELLOed — the channel
+                        // reset its registry wholesale (`reset_all`, with
+                        // NO StreamDone events), so every stream this side
+                        // had registered is dead on the peer. Drop the
+                        // partial-line slots (their lines can never
+                        // arrive), zero the open counter, and drain every
+                        // bridge through the caller's teardown trail
+                        // (H-22: exactly once per bridged stream).
+                        // Dropping the bridge state makes handle reads
+                        // report EOF and parked writes fail instead of
+                        // hanging until the liveness ticker notices.
+                        self.rpc.clear();
+                        self.reset_rpc_open();
+                        for (id, bridge) in self.bridges.drain() {
+                            if let Some(done) = &self.settings.stream_done {
+                                done(id, &bridge.target);
+                            }
+                        }
+                    }
+                    // Ready / Opened / Refused: the control plane never
+                    // opens streams toward the client; a client re-HELLO
+                    // destroys its streams in `PeerRestarted` above.
                     _ => {}
                 }
             }
@@ -559,6 +609,12 @@ impl Pump {
             self.rpc.insert(id, LineDecoder::new());
             return;
         }
+        // R2-H05: bind the caller's in-flight gate claim (e.g. the
+        // single-attach token) to this stream id — synchronously, before
+        // the handler spawns or any StreamDone/teardown can interleave.
+        if let Some(claim) = &self.settings.accept_claim {
+            claim(id, &target);
+        }
         let (data_tx, data_rx) = mpsc::channel(BRIDGE_DATA_QUEUE);
         let state = BridgeState {
             target: target.clone(),
@@ -576,6 +632,7 @@ impl Pump {
                 target.clone(),
                 self.cmd_tx.clone(),
                 data_rx,
+                self.wake.clone(),
                 self.settings.cmd_timeout,
             );
             tokio::spawn(handler(target, handle));
@@ -595,6 +652,25 @@ impl Pump {
                 // reply once every byte is emitted as a DATA frame (H-13).
                 let _accepted = match self.bridges.get_mut(&id) {
                     Some(bridge) if bridge.pending_reply.is_none() => {
+                        let total = data.len();
+                        bridge.pending_out.extend(data);
+                        bridge.pending_reply = Some((total, reply));
+                        true
+                    }
+                    Some(bridge)
+                        if bridge
+                            .pending_reply
+                            .as_ref()
+                            .is_some_and(|(_, parked)| parked.is_closed()) =>
+                    {
+                        // R2-M07: the parked write timed out
+                        // (`cmd_timeout`) and its receiver is gone — those
+                        // bytes can never be delivered. Clearing the stale
+                        // entry un-bricks the stream: pre-fix every later
+                        // write answered the parked-slot refusal `Ok(0)`
+                        // (→ `Closed`) even though credit would admit it.
+                        bridge.pending_reply = None;
+                        bridge.pending_out.clear();
                         let total = data.len();
                         bridge.pending_out.extend(data);
                         bridge.pending_reply = Some((total, reply));
@@ -655,6 +731,15 @@ impl Pump {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .rpc_open
                 .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// R2-M07: a peer restart kills every partial-line stream at once (no
+    /// StreamDone events to count down), so the counter is zeroed instead.
+    fn reset_rpc_open(&self) {
+        match self.gate.lock() {
+            Ok(g) => g.rpc_open.store(0, Ordering::SeqCst),
+            Err(poisoned) => poisoned.into_inner().rpc_open.store(0, Ordering::SeqCst),
         }
     }
 

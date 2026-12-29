@@ -283,3 +283,66 @@ fn connect_async_is_idempotent() {
     });
     peer.join().expect("peer thread");
 }
+
+/// R2-H07: `read()` drains at most [`READ_CAP`] bytes per call. Without
+/// the cap, a peer bursting 4× the cap in one go makes the drain loop
+/// buffer all of it before `decode`/`feed` ever saw a line — an OOM months
+/// before the session's 1 MiB line cap could respond.
+#[test]
+fn read_caps_bytes_drained_per_call() {
+    use vb_qmp_io::READ_CAP;
+
+    const BURST_BYTES: usize = 4 * 64 * 1024; // 4× the per-call cap
+    let path = temp_socket_path("read-cap");
+    let _cleanup = SocketCleanup(path.clone());
+    let listener = UnixListener::bind(&path).expect("bind");
+
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        // One logical burst; the socket buffer may split it, so the peer
+        // loops until every byte is in flight (the client drains as it
+        // polls below).
+        let burst = vec![b'Q'; BURST_BYTES];
+        let mut written = 0usize;
+        while written < burst.len() {
+            match stream.write(&burst[written..]) {
+                Ok(0) => panic!("peer write stalled"),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("peer write failed: {e}"),
+            }
+        }
+        // Keep the connection open long enough for the client to observe
+        // the cap (not an early EOF), then close.
+        std::thread::sleep(Duration::from_millis(50));
+    });
+
+    let mut tr = QmpTransport::new(QmpEndpoint::Unix(path));
+    tr.connect().expect("connect");
+    let first = poll_read(&mut tr).expect("first capped read").expect("some data");
+    assert!(
+        first.len() <= READ_CAP,
+        "read() drained {} bytes in one call (cap {READ_CAP})",
+        first.len()
+    );
+
+    // The remainder arrives on subsequent calls; nothing is lost or
+    // oversized across the capped reads (EOF closes the connection).
+    let mut total = first.len();
+    loop {
+        match tr.read() {
+            Ok(Some(chunk)) => {
+                assert!(
+                    chunk.len() <= READ_CAP,
+                    "later call drained {} bytes (cap {READ_CAP})",
+                    chunk.len()
+                );
+                total += chunk.len();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break, // closed after the peer's EOF was delivered
+        }
+    }
+    assert_eq!(total, BURST_BYTES, "drain lost bytes across capped reads");
+    peer.join().expect("peer thread");
+}

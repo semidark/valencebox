@@ -16,10 +16,19 @@
 //! are pushed proactively into a bounded queue with `try_send`, so a slow
 //! bridge backpressures just its own stream through mux credit (RS-05) and
 //! never parks the pump (H-14, AB-BA deadlock).
+//!
+//! Stalled-queue wakeups (R2-H06): when the pump finds the bridge's data
+//! queue full it parks the stream's remaining inbound bytes in the mux
+//! receive buffer and stops draining. The handle shares an
+//! [`Arc<Notify>`](tokio::sync::Notify) with the connection pump and calls
+//! `notify_one()` after every successful `recv()`, so the pump resumes the
+//! drain the moment a queue slot frees — instead of waiting for the next
+//! 5 s liveness tick.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::error::StreamError;
 
@@ -44,6 +53,9 @@ pub struct StreamHandle {
     target: String,
     cmd_tx: mpsc::Sender<BridgeCmd>,
     data_rx: mpsc::Receiver<Vec<u8>>,
+    /// Shared with the connection pump (R2-H06): `notify_one()` after every
+    /// successful `recv()` so a full data queue resumes draining at once.
+    wake: Arc<Notify>,
     cmd_timeout: Duration,
 }
 
@@ -62,9 +74,10 @@ impl StreamHandle {
         target: String,
         cmd_tx: mpsc::Sender<BridgeCmd>,
         data_rx: mpsc::Receiver<Vec<u8>>,
+        wake: Arc<Notify>,
         cmd_timeout: Duration,
     ) -> Self {
-        Self { id, target, cmd_tx, data_rx, cmd_timeout }
+        Self { id, target, cmd_tx, data_rx, wake, cmd_timeout }
     }
 
     /// The mux stream id.
@@ -80,7 +93,14 @@ impl StreamHandle {
     /// Next inbound chunk; `None` when the stream ended (both FINs, a
     /// RESET, or the connection finished).
     pub async fn read(&mut self) -> Option<Vec<u8>> {
-        self.data_rx.recv().await
+        let data = self.data_rx.recv().await;
+        if data.is_some() {
+            // R2-H06: a queue slot just freed — wake the pump so the
+            // parked bytes in the mux receive buffer resume flowing (no
+            // wait for the liveness tick).
+            self.wake.notify_one();
+        }
+        data
     }
 
     /// Write bytes on the stream. Returns the count accepted; blocks until
@@ -122,6 +142,7 @@ impl StreamHandle {
                 id: self.id,
                 cmd_tx: self.cmd_tx.clone(),
                 data_rx: self.data_rx,
+                wake: self.wake.clone(),
             },
             StreamSender {
                 id: self.id,
@@ -137,6 +158,8 @@ pub struct StreamReceiver {
     id: u32,
     cmd_tx: mpsc::Sender<BridgeCmd>,
     data_rx: mpsc::Receiver<Vec<u8>>,
+    /// Shared with the connection pump (R2-H06), see [`StreamHandle`].
+    wake: Arc<Notify>,
 }
 
 impl StreamReceiver {
@@ -147,7 +170,13 @@ impl StreamReceiver {
 
     /// Next inbound chunk; `None` when the stream ended.
     pub async fn read(&mut self) -> Option<Vec<u8>> {
-        self.data_rx.recv().await
+        let data = self.data_rx.recv().await;
+        if data.is_some() {
+            // R2-H06: a queue slot just freed — wake the pump (see
+            // [`StreamHandle::read`]).
+            self.wake.notify_one();
+        }
+        data
     }
 
     /// Abort the stream (RESET) and drop interest.
