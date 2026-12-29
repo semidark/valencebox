@@ -1385,9 +1385,26 @@ mod tests {
         // `home.join("\certs\ca.pem")` — a component that starts with a
         // separator; on Windows that replaced `C:\Users\alice` with
         // `C:\certs\ca.pem`. Post-fix the remainder is separator-free.
-        let out = super::expand_home_in("~\\certs\\ca.pem", std::path::Path::new("/home/alice"));
+        // The rooted-remainder property is platform-typed:
+        // - unix: a stale `\certs` component is a LITERAL backslash name
+        //   (unix has no `\` separator), so the string check sees the leak;
+        // - windows: `\` IS the separator, so a correctly-joined
+        //   `<home>\certs\ca.pem` NECESSARILY contains `\certs` — the
+        //   property there is component-based: the home dir must stay a
+        //   PATH PREFIX (a rooted remainder replaces it — the observed
+        //   `C:\certs\ca.pem` corruption). `out.starts_with(home)` also
+        //   verifies the post-fix home-prefix shape for the unix-style
+        //   injected home used by this seam.
+        let home = std::path::Path::new("/home/alice");
+        let out = super::expand_home_in("~\\certs\\ca.pem", home);
+        #[cfg(not(windows))]
         assert!(
             !out.to_string_lossy().contains("\\certs"),
+            "rooted remainder leaked: {out:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            out.starts_with(home),
             "rooted remainder leaked: {out:?}"
         );
     }
