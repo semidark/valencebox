@@ -297,6 +297,7 @@ async fn serve_accept(
 /// on the shutdown watch (dropping the pending instance closes the pipe
 /// name; a fresh connect then fails — the oracle's socket-equivalent
 /// refusal).
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     first: NamedPipeServer,
     name: &str,
