@@ -133,8 +133,8 @@ grep -c "stats unavailable" ~/.local/share/valencebox/runtime/demo/worker.log  #
   (documented release blocker); the balloon controller **Holds** there (no
   host-pressure source — by design, follow-up banked).
 - **macOS:** no darwin QEMU is committed — build natively via
-  `bash scripts/build-qemu.sh` (brew deps). The Rust engine has not yet been
-  boot-verified on macOS; that is the point of this test round.
+  `bash scripts/build-qemu.sh` (brew deps). Boot-verified 2026-12-29 on
+  Apple Silicon — see §8.
 - Balloon stats only appear once the guest polls (QEMU 11.1.4
   `guest-stats-polling-interval`); the controller holds silently otherwise.
 
@@ -147,3 +147,39 @@ machine at the time; since deleted). Delete the live copies whenever:
 ```fish
 rm -rf sandbox/images sandbox/resources/qemu/linux
 ```
+
+## 8. Verification record — macOS (Apple Silicon), 2026-12-29
+
+First full live smoke of the Rust engine on macOS. Host: macOS 27.3.1,
+arm64 (Apple Silicon, HVF acceleration), `rustc 1.100.1` (Homebrew),
+`plan/rust-rewrite` @ `b479eaa`, guest base `86ba7ba89cea` (aarch64,
+built via `bash scripts/build-guest.sh --arch arm64`), QEMU 11.1.4 built
+natively (`scripts/build-qemu.sh`, sha256-verified).
+
+**Lifecycle (operator-run, default state dir `~/.local/share/valencebox`):**
+`vb create → start → ssh → stop → start → ssh → stop → rm` — all clean.
+Guest boots to SSH in ~10 s; the VM **survives the 240 s boot deadline**
+(the serial login-detector chunk-split fix `317e1cc` — before it, every
+macOS boot was killed as `failed(boot-timeout)` despite a healthy guest);
+restart reuses the overlay and `Last login` proves guest state persisted.
+
+**Data paths verified in the same round (scratch state dir):**
+host→guest and guest→host workspace sync (guest→host publishes via WebDAV
+`MOVE`, round-trips in ~5 s, no `.unison.*.tmp` leftovers); egress via the
+proxy (`http 200` through the mux tunnel); all guest services
+(`valencebox-mux`, `mount-share`, `workspace-sync`, `ssh`,
+`valencebox-egress-ready`) active; worker.log clean (no balloon/pressure
+errors — C-17 macOS host-pressure source live).
+
+**Native gates on this host:** `cargo test --workspace` **144 suites /
+1844 tests green**; `cargo clippy --workspace --all-targets -- -D warnings`
+green after `b479eaa`.
+
+**Bugs this round found and closed on `plan/rust-rewrite`:**
+- `0fe3b0a` — base-upgrade gate read only the suffix-free images manifest,
+  so the stale-base refusal was dead on arm64 staging (per-arch name fix,
+  verified exit 2 live).
+- `317e1cc` — login detector matched `login:` per-chunk; chunk-split
+  prompts burned the full boot deadline (win32-first fix, confirmed here
+  as the macOS root cause).
+- `b479eaa` — `clippy::useless_format` in the `vb-egress-io` e2e test.
