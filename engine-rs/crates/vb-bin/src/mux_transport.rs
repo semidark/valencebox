@@ -545,7 +545,7 @@ fn connect_win32(req: &ConnectRequest) -> Result<Box<dyn ControlConn>, Transport
                     match open_with_pipe_busy_retry(
                         Duration::from_millis(timeout_ms),
                         || TokioPipeClientOptions::new().open(&open_address),
-                        |d| thread::sleep(d),
+                        thread::sleep,
                     ) {
                         Ok(sock) => {
                             let _ = up_tx.send(Ok(()));

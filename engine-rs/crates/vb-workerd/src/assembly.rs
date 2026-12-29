@@ -38,7 +38,10 @@ use tokio::time::Instant;
 use vb_egress::config::EgressConfigInput;
 use vb_egress::secrets::{is_valid_env_name, placeholder_from_seed, ResolvedSecret};
 use vb_egress_io::{ProxyConfig, ProxyServer};
-use vb_forwards::name::{forward_socket_path, fwd_target};
+use vb_forwards::name::fwd_target;
+// unix-only: the win32 forward arm binds named pipes (see forward_named_pipe_name).
+#[cfg(unix)]
+use vb_forwards::name::forward_socket_path;
 #[cfg(not(unix))]
 use vb_forwards::name::forward_named_pipe_name;
 use vb_forwards::registry::{ForwardPolicy, ForwardRegistry, MUX_OPEN_FAILED};
@@ -1133,6 +1136,9 @@ impl VmAssembly {
         }
 
         let mut tasks = Vec::new();
+        // paths are only pushed in the unix arm below (win32 pipes need no
+        // unlink-on-drop); the binding itself is shared by both arms.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut paths = Vec::new();
         // POSIX: one `<runtimeDir>/<name>.sock` UnixListener per forward
         // (socket inversion; stale files unlinked before bind).
