@@ -171,14 +171,19 @@ fn enumerate_qemu() -> Vec<QemuProcess> {
     out
 }
 
-/// darwin/BSD (C-15): `ps -axo pid=,uid=,command=` — one line per process,
-/// numeric uid, full command line (macOS has no `/proc`). `ps` gives no
+/// darwin/BSD (C-15): `ps -axwwo pid=,uid=,command=` — one line per process,
+/// numeric uid, full command line (macOS has no `/proc`). The `w` flag is
+/// repeated (R2-H11): one `w` only widens to the terminal width, and a
+/// piped `ps` (no tty) truncates `command=` at 79 columns, cutting off the
+/// `-blockdev ...,filename=<vm_dir>/overlay.qcow2` tail that `find_owner`
+/// matches on — orphans would be missed. `-ww` removes the limit.
+/// `ps` gives no
 /// NUL-separated argv, so argv is whitespace-split: a staged path with
 /// spaces degrades the staged-binary guard fail-closed to `NotStagedBinary`
 /// (orphan not reaped), never a false reap.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn enumerate_qemu() -> Vec<QemuProcess> {
-    let Ok(out) = Command::new("ps").args(["-axo", "pid=,uid=,command="]).output() else {
+    let Ok(out) = Command::new("ps").args(PS_ARGS).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -187,6 +192,13 @@ fn enumerate_qemu() -> Vec<QemuProcess> {
     parse_ps_output(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// darwin/BSD `ps` argv (R2-H11): `-ww` lifts the piped-output truncation
+/// (`command=` is cut at 79 columns otherwise, hiding the `-blockdev`
+/// filename tail `find_owner` matches). Pinned by
+/// `tests::darwin_ps_args_use_unlimited_width`.
+#[cfg(all(unix, not(target_os = "linux")))]
+const PS_ARGS: [&str; 2] = ["-axwwo", "pid=,uid=,command="];
+
 /// win32 (C-15): WMI `Win32_Process` via PowerShell — the only safe surface
 /// that carries command lines (`tasklist` does not). One `pid|commandline`
 /// line per process whose exe name looks like `qemu-system-*`; the parser
@@ -194,15 +206,19 @@ fn enumerate_qemu() -> Vec<QemuProcess> {
 /// line (other users' processes) are filtered PowerShell-side: identity
 /// unverifiable → fail-closed (never reported, never reaped).
 ///
-/// The script uses only single-quoted literals and core cmdlets (works under
+/// The script uses only string literals and core cmdlets (works under
 /// Constrained Language Mode); `-NoProfile -NonInteractive` keeps it fast.
-/// Residual: redirected stdout rides the console code page, so non-ASCII
-/// command lines can mangle — a mangled row fails the argv match (no reap),
-/// never a false one.
+/// R2-M11: the name filter is pushed into WMI (`-Filter`, server-side, so
+/// only QEMU rows cross the pipe), and `[Console]::OutputEncoding` is set
+/// to UTF-8 so command lines survive redirection instead of riding the
+/// console code page — the assignment is `try`-wrapped because Constrained
+/// Language Mode rejects it (then the old code-page residual remains: a
+/// mangled row fails the argv match, never a false reap).
 #[cfg(windows)]
 fn enumerate_qemu() -> Vec<QemuProcess> {
-    const SCRIPT: &str = "Get-CimInstance Win32_Process \
-        | Where-Object { $_.Name -like 'qemu-system-*' -and $_.CommandLine } \
+    const SCRIPT: &str = "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; \
+        Get-CimInstance Win32_Process -Filter \"Name LIKE 'qemu-system-%'\" \
+        | Where-Object { $_.CommandLine } \
         | ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }";
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
@@ -265,29 +281,57 @@ fn parse_ps_output(text: &str) -> Vec<QemuProcess> {
 
 /// Split a WMI command line into argv tokens honouring double-quoted spans
 /// (the `CommandLineToArgvW` rule this crate needs: argv elements with spaces
-/// arrive quoted, e.g. `"C:\Program Files\vb\qemu-system-x86_64.exe"`). Pure
-/// — unit-tested on every platform (C-15).
+/// arrive quoted, e.g. `"C:\Program Files\vb\qemu-system-x86_64.exe"`).
+/// Backslash runs are literal EXCEPT immediately before a `"`: `2n`
+/// backslashes collapse to `n` and the quote toggles the quoted span,
+/// `2n+1` collapse to `n` plus one literal `"` (R2-M11 — WMI hands back the
+/// raw command line, so an argv element containing a quoted string arrives
+/// with `\"` escapes that a naive split shreds). Pure — unit-tested on every
+/// platform (C-15).
 #[cfg(any(test, windows))]
 fn split_win_command_line(cmd: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut started = false;
+    let mut backslashes = 0usize;
+    let flush_backslashes = |cur: &mut String, n: &mut usize| {
+        if *n > 0 {
+            cur.push_str(&"\\".repeat(*n));
+            *n = 0;
+        }
+    };
     for ch in cmd.chars() {
         match ch {
-            '"' => in_quotes = !in_quotes,
+            '\\' => backslashes += 1,
+            '"' => {
+                // Half the run is literal; an odd run escapes the quote,
+                // an even one toggles the quoted span (the trailing quote
+                // of a path like `C:\dir\"` is the even case).
+                cur.push_str(&"\\".repeat(backslashes / 2));
+                if backslashes % 2 == 1 {
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                backslashes = 0;
+                started = true;
+            }
             c if c.is_whitespace() && !in_quotes => {
+                flush_backslashes(&mut cur, &mut backslashes);
                 if started {
                     tokens.push(std::mem::take(&mut cur));
                     started = false;
                 }
             }
             c => {
+                flush_backslashes(&mut cur, &mut backslashes);
                 cur.push(c);
                 started = true;
             }
         }
     }
+    flush_backslashes(&mut cur, &mut backslashes);
     if started {
         tokens.push(cur);
     }
@@ -387,9 +431,66 @@ impl FsRegistryStore {
         match std::fs::remove_dir_all(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StoreError::Io(format!("{path:?}: {e}"))),
+            // R2-M10 (M-17 gap): Windows `remove_dir_all` fails with
+            // `PermissionDenied` on read-only files — and a crashed base
+            // import leaves exactly those (`.tmp-<pid>-*` staging trees
+            // written read-only by `vb-bin`'s `set_read_only`), so `vb
+            // doctor` could not reap them. Clear the attribute tree-wide
+            // and retry once (mirrors `vb-bin/src/base.rs`
+            // `remove_dir_all_force`); on POSIX unlink consults the
+            // directory's write bit, not the file's, so the first attempt
+            // already succeeds and the retry never runs.
+            Err(_first) => {
+                clear_read_only_tree(path);
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(StoreError::Io(format!("{path:?}: {e}"))),
+                }
+            }
         }
     }
+}
+
+/// Walk `root` and clear the read-only attribute on every entry under it
+/// (the root itself is not touched), best-effort: unreadable members and
+/// attribute failures are skipped so the caller's retry always runs
+/// (R2-M10; ported from `vb-bin/src/base.rs::clear_read_only_tree`). The
+/// attribute write is `cfg(windows)`-gated: on Unix `set_readonly(false)`
+/// rewrites the mode (ORs write bits back in) — a surprising side effect
+/// for entries POSIX can already delete (same rationale as clippy's
+/// `permissions_set_readonly_false`, allowed here: on Windows clearing
+/// FILE_ATTRIBUTE_READONLY is the desired primitive).
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_read_only_tree(root: &Path) -> usize {
+    let mut visited = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // Unreadable or not a directory: leave it to `remove_dir_all`.
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            let path = entry.path();
+            // symlink_metadata: never follow symlinks (`remove_dir_all`
+            // does not either), so a symlinked directory cannot loop.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            #[cfg(windows)]
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    visited
 }
 
 /// `process.kill(pid, 0)` without libc (C-15): Linux `/proc/<pid>` exists;
@@ -399,6 +500,19 @@ fn pid_alive(pid: i64) -> bool {
     pid_liveness(pid).unwrap_or(false)
 }
 
+/// The POSIX `kill` tool with its locale pinned (R2-M09): the EPERM/ESRCH
+/// classifiers below match the fixed English errno(3) strings, so every
+/// `kill` call must run under `LC_ALL=C` — a localized macOS/BSD stderr
+/// would otherwise misread EPERM ("exists, other user") as "already dead"
+/// or a real ESRCH as a signal failure. Pinned by
+/// `tests::kill_command_pins_lc_all_c`.
+#[cfg(not(windows))]
+fn kill_command() -> Command {
+    let mut cmd = Command::new("kill");
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
 /// macOS/BSD `kill -0 <pid>` liveness: exit 0 = alive; EPERM ("Operation not
 /// permitted") = the pid exists but belongs to another user = alive; ESRCH
 /// ("No such process") = dead. (C-15: macOS had no probe — `pid_alive`
@@ -406,7 +520,7 @@ fn pid_alive(pid: i64) -> bool {
 /// live `.tmp-<pid>-*` staging dirs and reconcile never saw the orphan.)
 #[cfg(all(unix, not(target_os = "linux")))]
 fn kill_zero_alive(pid: i64) -> bool {
-    match Command::new("kill").args(["-0", &pid.to_string()]).output() {
+    match kill_command().args(["-0", &pid.to_string()]).output() {
         Ok(out) if out.status.success() => true,
         Ok(out) => is_eperm_text(&out.stderr),
         Err(_) => false,
@@ -502,7 +616,7 @@ fn signal(pid: i64, sig: &str) -> Result<(), StoreError> {
     let out = {
         // util-linux/procps `kill` need the signal spelled with a leading
         // dash (`kill -TERM <pid>`); the bare name is rejected.
-        Command::new("kill")
+        kill_command()
             .args([format!("-{sig}"), pid.to_string()])
             .output()
     };
@@ -1087,7 +1201,7 @@ mod tests {
 
     #[test]
     fn ps_output_parser_filters_qemu_rows() {
-        // macOS/BSD `ps -axo pid=,uid=,command=` sample: right-aligned
+        // macOS/BSD `ps -axwwo pid=,uid=,command=` sample: right-aligned
         // numeric columns, a kernel row, a foreign-user GUI row and one QEMU
         // row. Only the QEMU row survives the oracle's argv match.
         let text = "    1     0 /sbin/launchd\n\
@@ -1105,6 +1219,18 @@ mod tests {
         );
     }
 
+    /// R2-H11: darwin/BSD `ps` must carry `-ww` — a single `w` (or none)
+    /// truncates `command=` when piped (79 columns), cutting off the
+    /// `-blockdev ...,filename=<vm_dir>/overlay.qcow2` tail `find_owner`
+    /// matches, so real orphans would never be reaped. The constant is
+    /// darwin-gated; this test executes on macOS CI.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn darwin_ps_args_use_unlimited_width() {
+        assert_eq!(PS_ARGS[0], "-axwwo", "ps must not truncate command= (R2-H11)");
+        assert_eq!(PS_ARGS[1], "pid=,uid=,command=");
+    }
+
     #[test]
     fn win_command_line_tokenizer_handles_quoted_spans() {
         // WMI command lines quote argv elements containing spaces; the
@@ -1118,6 +1244,27 @@ mod tests {
         // Unquoted spans split on whitespace; empty/blank input → no tokens.
         assert!(split_win_command_line("   ").is_empty());
         assert!(split_win_command_line("").is_empty());
+    }
+
+    #[test]
+    fn win_command_line_tokenizer_honours_backslash_runs() {
+        // R2-M11: `CommandLineToArgvW` backslash rules. A `\"` after a path
+        // (e.g. a `-fw_cfg name=...,value=...` arg quoting a name with a
+        // space) must yield ONE token containing a literal quote, not two
+        // shredded tokens.
+        let toks = split_win_command_line(r#"-fw_cfg name=\"str\",value=x y"#);
+        assert_eq!(toks, vec![r#"-fw_cfg"#, r#"name="str",value=x"#, "y"]);
+        // 2n backslashes before a quote: n literal, quote closes the span.
+        let toks = split_win_command_line(r#""C:\dir\\" tail"#);
+        assert_eq!(toks, vec![r"C:\dir\", "tail"]);
+        // Backslashes not before a quote stay literal, including a trailing
+        // run at end of token.
+        let toks = split_win_command_line(r"C:\a\\b c:\\");
+        assert_eq!(toks, vec![r"C:\a\\b", r"c:\\"]);
+        // Odd run mid-token: `a\\\"b` → `a\"b` (one literal backslash +
+        // literal quote, span NOT toggled — the following text is unquoted).
+        let toks = split_win_command_line(r#"a\\\"b c"#);
+        assert_eq!(toks, vec![r#"a\"b"#, "c"]);
     }
 
     #[test]
@@ -1364,7 +1511,18 @@ mod tests {
     fn walker_finds_a_live_qemu_named_process() {
         // A copy of /bin/sleep named like QEMU: the walker keys on argv,
         // exactly like the oracle.
-        let dir = std::env::temp_dir().join(format!("vb-proc-walk-{}", std::process::id()));
+        // R2-M11 flake hardening (1): unique per-run dir — a fixed
+        // `<pid>` name collides with a leftover dir from a killed run
+        // (stale binary → ETXTBSY churn) and with sibling test binaries
+        // sharing pid values across parallel CI jobs' namespaces.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vb-proc-walk-{}-{nonce:x}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("qemu-system-fake");
         std::fs::copy("/bin/sleep", &fake).unwrap();
@@ -1386,15 +1544,72 @@ mod tests {
             }
         }
         let mut child = child.expect("spawn retried within budget");
-        let procs = enumerate_qemu();
-        let found = procs.iter().find(|p| p.pid == i64::from(child.id()));
-        assert!(found.is_some(), "walker missed pid {}", child.id());
-        let p = found.unwrap();
+        // R2-M11 flake hardening (2): `spawn()` returns after fork — the
+        // child's exec of the fake lands microseconds later, and until then
+        // `/proc/<pid>/cmdline` still carries the TEST binary's argv (no
+        // qemu args), so a single walk can legitimately miss the process
+        // under parallel load. Poll briefly; on final failure dump what the
+        // walker saw (diagnostic — a persistent miss still fails hard).
+        let mut procs = Vec::new();
+        let mut found = None;
+        for _ in 0..50 {
+            procs = enumerate_qemu();
+            if let Some(p) = procs.iter().find(|p| p.pid == i64::from(child.id())) {
+                found = Some(p.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Reap first so a failing assert cannot leak the fake process or dir.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = found.unwrap_or_else(|| {
+            let seen: Vec<(i64, &str)> =
+                procs.iter().map(|p| (p.pid, p.cmdline.as_str())).collect();
+            panic!(
+                "walker missed pid {} after the exec settle window; \
+                 walker saw {} rows: {seen:?}",
+                child.id(),
+                procs.len()
+            )
+        });
         assert_eq!(p.args[0], fake.display().to_string());
         assert!(p.cmdline.contains("qemu-system-fake"));
         assert!(p.uid.is_some());
-        let _ = child.kill();
-        let _ = child.wait();
+    }
+
+    /// R2-M09: the EPERM/ESRCH classifiers match fixed English errno(3)
+    /// strings, so every `kill` call must pin `LC_ALL=C` — a localized
+    /// macOS/BSD stderr would misread EPERM ("exists, other user") as
+    /// "already dead". Runs on Linux and macOS CI.
+    #[cfg(not(windows))]
+    #[test]
+    fn kill_command_pins_lc_all_c() {
+        let pinned = kill_command()
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new("LC_ALL") && v == Some(std::ffi::OsStr::new("C")));
+        assert!(pinned, "kill_command must pin LC_ALL=C (R2-M09)");
+    }
+
+    /// R2-M10: the read-only clear walk must reach every nested entry
+    /// (the Windows retry in `remove_path` depends on the walk being
+    /// complete; the attribute write itself is `cfg(windows)`, the walk
+    /// is the platform-independent part under test here). Ported from
+    /// `vb-bin/src/base.rs`'s twin test.
+    #[test]
+    fn clear_read_only_tree_visits_every_nested_entry() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("vb-fs-roclear-{}-{nonce:x}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/ro.qcow2"), b"x").unwrap();
+        std::fs::write(dir.join("a/b/c.img"), b"y").unwrap();
+        assert_eq!(clear_read_only_tree(&dir), 4, "two files + two subdirs");
+        // Missing root: best-effort, no panic, nothing visited.
+        assert_eq!(clear_read_only_tree(&dir.join("nope")), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
