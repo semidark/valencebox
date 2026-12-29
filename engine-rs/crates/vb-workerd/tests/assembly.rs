@@ -48,13 +48,18 @@ struct Dirs {
 impl Dirs {
     fn new(tag: &str) -> Dirs {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        // macOS hosted runners report a ~49-char temp root
+        // (`/var/folders/<x>/<h>/T/`) and the chardev/forward sockets live at
+        // `<root>/runtime/<name>.sock`; a unix socket path past SUN_LEN (104
+        // on mac) fails to bind ("path must be shorter than SUN_LEN"). The
+        // pre-fix root `vbwd-<pid>-<tag>-<n>-<nanos>` (microsecond nanos
+        // term) pushed the mac `serial.sock` path past 104 on this hosted
+        // runner (windows run 52412055714 mac leg). Short root, same pattern
+        // as `tests/attach.rs`: `wba-<pid>-<n>-<tag>` keeps the longest
+        // socket path ≤ ~92 bytes there.
         let root = std::env::temp_dir().join(format!(
-            "vbwd-{}-{tag}-{n}-{}",
+            "wba-{}-{n}-{tag}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
         ));
         std::fs::create_dir_all(&root).expect("root");
         Dirs { root }

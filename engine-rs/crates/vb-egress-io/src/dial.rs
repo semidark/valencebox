@@ -541,12 +541,20 @@ mod tests {
         // ~250 ms — inside a 450 ms budget. An index-times-delay stagger
         // would slot the third at 500 ms, skip it under the 450 ms budget,
         // and report only 2 attempts.
-        let refused = {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = l.local_addr().unwrap().port();
-            drop(l); // closed port → instant ECONNREFUSED
-            SocketAddr::from(([127, 0, 0, 1], port))
-        };
+        // First address must refuse INSTANTLY so the second attempt starts
+        // immediately and the third becomes due at its REBASED slot (~250 ms).
+        // A dropped TCP listener is NOT reliable for that on win32: the
+        // just-closed loopback port can linger in a state where the next SYN
+        // is black-holed (timed out, not RST) for the whole budget, so the
+        // rebase never fires and the third is never attempted (hosted windows
+        // run 52412055714: "tried 2 addresses", first "timed out after
+        // 449 ms"). Reserve the port with a UDP socket that STAYS BOUND for
+        // the whole dial: a TCP connect to a UDP-only port RSTs (instant
+        // ECONNREFUSED) reliably on both platforms, and nothing can steal the
+        // reserved port meanwhile.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let refused = SocketAddr::from(([127, 0, 0, 1], port));
         let b = SocketAddr::from(([192, 0, 2, 2], 80));
         let c = SocketAddr::from(([192, 0, 2, 3], 80));
         let started = std::time::Instant::now();
