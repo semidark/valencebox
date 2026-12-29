@@ -617,6 +617,32 @@ fn rebuild_base_verify_failure_leaves_tree_intact() {
     );
 }
 
+#[test]
+fn rebuild_refuses_base_missing_a_staged_file() {
+    // R2-M12 regression: the old rebuild gate (`verify_base_image`) only
+    // probed root.qcow2 + the manifest — a base missing vmlinuz.bin or
+    // initramfs.bin passed and the rebuild destroyed the disks against a
+    // broken base. Rebuild must use the store's full H-30 attestation
+    // (every staged file present + manifest self-attestation).
+    let fx = Fix::new("verify-partial");
+    fx.install_fake_qemu_img();
+    fx.synth_base(BASE_BYTES_V1);
+    let hash = fx.import();
+    let ws = fx.root.join("ws").display().to_string();
+    fx.vm("demo", &hash, &ws);
+    // Manifest and root.qcow2 intact; kernel gone (the partial-import shape
+    // the weak gate waved through).
+    std::fs::remove_file(fx.bases_dir().join(&hash).join("vmlinuz.bin")).unwrap();
+    let out = run_with(&fx.env(), &NoopSpawn, &["rebuild", "demo", "--yes"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stderr.contains("cannot rebuild: "), "stderr: {out:?}");
+    assert_eq!(
+        std::fs::read(fx.vm_dir("demo").join("overlay.qcow2")).unwrap(),
+        b"old-overlay-bytes",
+        "refusal must precede any destruction"
+    );
+}
+
 // ---- M6-R1 sync gate (the workspace disk is discarded) ----
 
 #[test]

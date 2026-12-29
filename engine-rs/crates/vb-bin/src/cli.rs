@@ -1091,9 +1091,16 @@ impl VmCommand for Cli<'_> {
         // Windows user profiles) would otherwise truncate the value at the
         // first space. The arg rides argv (no shell), so ssh-level quoting is
         // the only layer; embedded quotes are backslash-escaped for its
-        // parser.
+        // parser. R2-M12: `%` is doubled — ssh applies its percent-token
+        // expansion to `UserKnownHostsFile` values, so a state dir like
+        // `C:\Users\100%\vb` would otherwise lose the `%` (or eat the next
+        // char as a token); `%%` is ssh's escape for a literal `%`.
         let known_hosts = self.paths.state_dir().join("known_hosts");
-        let kh_value = known_hosts.display().to_string().replace('"', "\\\"");
+        let kh_value = known_hosts
+            .display()
+            .to_string()
+            .replace('%', "%%")
+            .replace('"', "\\\"");
         let mut ssh_args: Vec<String> = vec![
             "-o".to_string(),
             format!("ProxyCommand={proxy}"),

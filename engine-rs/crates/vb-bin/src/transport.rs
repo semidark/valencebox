@@ -19,11 +19,10 @@
 //! mid-session socket errors, a recorded residual deviation.
 //!
 //! The `worker.sock` control connector lives in [`crate::mux_transport`]
-//! (mux-framed, the production protocol). The earlier bare-NDJSON
+//! (mux-framed, the production protocol): POSIX on the socket file, win32
+//! on the worker's scoped named pipe. The earlier bare-NDJSON
 //! `UnixConnector` was retired once the CLI test fake moved onto the real
 //! `vb-rpc-io` control server, so nothing speaks unframed NDJSON anymore.
-//! The win32 CONTROL transport (the `worker.sock` win32 branch of `sock.ts`)
-//! is still unported; only this forward bridge is win32-ready here.
 
 use std::io::{Read, Write};
 #[cfg(unix)]

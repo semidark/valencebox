@@ -74,7 +74,13 @@ pub fn rebuild_vm(spec: &RebuildSpec<'_>, store: &dyn RegistryStore) -> Result<V
         Err(_) => spec.meta.base_hash.clone(),
     };
     // Full attestation before anything is destroyed (`cannot rebuild: …`).
-    crate::base::verify_base_image(spec.bases_dir, &target_base_hash)
+    // R2-M12: the old call (`verify_base_image`) only gated `root.qcow2`
+    // + manifest — a base missing kernel/initramfs passed and the rebuild
+    // destroyed the VM's disks against a broken base. Use the store's
+    // H-30 gate (every staged file present, regular and readable, plus
+    // manifest self-attestation), the same check `vb start` applies.
+    store
+        .base_image_ok(&target_base_hash)
         .map_err(|reason| format!("cannot rebuild: {reason}"))?;
 
     let generation = create::new_generation();

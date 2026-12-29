@@ -625,7 +625,8 @@ fn signal(pid: i64, sig: &str) -> Result<(), StoreError> {
         return Ok(());
     }
     // Already-exited race (M-20): when the target can be PROVEN gone
-    // (`pid_liveness == Some(false)`, Linux `/proc`), the ESRCH is success.
+    // (`pid_liveness == Some(false)` — Linux `/proc`, macOS/BSD `kill -0`
+    // ESRCH, win32 `tasklist` since C-15), the failed signal is success.
     if pid_liveness(pid) == Some(false) {
         return Ok(());
     }
