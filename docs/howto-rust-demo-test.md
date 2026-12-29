@@ -130,8 +130,11 @@ grep -c "stats unavailable" ~/.local/share/valencebox/runtime/demo/worker.log  #
 ## 6. Known expectations (not bugs)
 
 - **Windows:** Smart App Control may block unsigned self-built QEMU
-  (documented release blocker); the balloon controller **Holds** there (no
-  host-pressure source — by design, follow-up banked).
+  (documented release blocker). The balloon controller has a host-pressure
+  source there too (C-17 landed: WMI `Win32_OperatingSystem`
+  free/total-physical-memory via PowerShell — `CimMemoryPressure`), so it
+  adjusts under host pressure like the other OSes; it holds fail-closed only
+  when the probe itself fails (no PowerShell/WMI).
 - **macOS:** no darwin QEMU is committed — build natively via
   `bash scripts/build-qemu.sh` (brew deps). Boot-verified 2026-12-29 on
   Apple Silicon — see §8.
