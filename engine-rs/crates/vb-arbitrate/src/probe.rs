@@ -74,6 +74,14 @@ pub static DEFAULT_HOST_PROBE: SystemProbe = SystemProbe;
 
 impl HostProbe for SystemProbe {
     fn free_bytes(&self, at_path: &Path) -> u64 {
+        // R2-H12 (C-16 residual): absolutize first. A relative `--state-dir`
+        // breaks every leg otherwise: win32 `drive_letter_from_display`
+        // yields None for a bare relative name, and POSIX
+        // `nearest_existing_ancestor` walks a single-component nonexistent
+        // relative path's `parent()` straight to `""` (exists() == false),
+        // so the walk dies before finding the CWD's filesystem.
+        let at_path = std::path::absolute(at_path).unwrap_or_else(|_| at_path.to_path_buf());
+        let at_path = at_path.as_path();
         #[cfg(windows)]
         {
             windows_free_bytes(at_path)
@@ -101,29 +109,52 @@ impl HostProbe for SystemProbe {
     }
 }
 
-/// `df -kP <path>` → the `Available` column (1024-byte blocks) × 1024.
+/// `df -kP -- <path>` → the `Available` column (1024-byte blocks) × 1024,
+/// parsed by [`parse_df_available_kb`].
 ///
 /// POSIX `-P` guarantees one data line per filesystem with the columns
-/// `Filesystem 1024-blocks Used Available Capacity Mounted-on`; `Available` is
-/// the 4th field. Any failure (missing `df`, unreadable path, unparsable
-/// output) yields `0` so the caller fails closed.
+/// `Filesystem 1024-blocks Used Available Capacity% Mounted-on`. R2-H12
+/// (C-16 residual): `LC_ALL=C` pins the English tool output, `--` ends
+/// option parsing so a path beginning with `-` (or a macOS automount
+/// entry) cannot be misparsed, and the column is located relative to the
+/// `Capacity%` token rather than by fixed index — macOS SMB/automount
+/// `Filesystem` fields can contain spaces, which shift the early columns.
+/// Any failure (missing `df`, unreadable path, unparsable output) yields
+/// `0` so the caller fails closed.
 #[cfg(not(windows))]
 fn df_available_bytes(path: &Path) -> u64 {
-    let out = match Command::new("df").arg("-kP").arg(path).output() {
+    let out = match Command::new("df")
+        .env("LC_ALL", "C")
+        .args(["-kP", "--"])
+        .arg(path)
+        .output()
+    {
         Ok(out) if out.status.success() => out,
         _ => return 0,
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // `-P` prints a header line then exactly one data line; take the last.
-    let avail_kb: u64 = stdout
-        .lines()
-        .last()
-        .unwrap_or("")
-        .split_whitespace()
-        .nth(3)
-        .and_then(|field| field.parse().ok())
-        .unwrap_or(0);
-    avail_kb.saturating_mul(1024)
+    parse_df_available_kb(&String::from_utf8_lossy(&out.stdout)).saturating_mul(1024)
+}
+
+/// Parse `df -kP` stdout: the last non-empty line's `Available` column —
+/// the cell immediately before the `Capacity%` cell (the mount point may
+/// contain spaces, shifting the early cells; the capacity cell is the
+/// first token ending in `%`). Pure — compiled and unit-tested on every
+/// platform (C-16 / R2-H12).
+#[cfg(any(test, not(windows)))]
+fn parse_df_available_kb(stdout: &str) -> u64 {
+    let Some(data) = stdout.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return 0;
+    };
+    let mut prev: Option<&str> = None;
+    for token in data.split_whitespace() {
+        if token.ends_with('%') {
+            // `Available` is the cell before the capacity cell. When a
+            // filesystem reports it as `-` (unavailable), fail closed.
+            return prev.and_then(|t| t.parse().ok()).unwrap_or(0);
+        }
+        prev = Some(token);
+    }
+    0
 }
 
 /// Total RAM in MiB: Linux `/proc/meminfo` `MemTotal` (kB), else macOS/BSD
@@ -194,21 +225,20 @@ fn drive_letter_from_display(display: &str) -> Option<String> {
 /// win32 free bytes (C-16): WMI `Win32_LogicalDisk.FreeSpace` (bytes) for the
 /// drive the path lives on — the std-only stand-in for `GetDiskFreeSpaceExW`
 /// (direct FFI would need `unsafe`, which this workspace forbids; the CIM
-/// tool probe is the engine's established pattern). The script uses only a
-/// single-quoted literal with the drive letter spliced in — the letter is
-/// validated `[A-Za-z]` by [`drive_letter_from_display`], so no quoting can
-/// escape. Any failure (no drive, no PowerShell, no instance) yields `0` →
-/// the free-disk check fails closed.
+/// tool probe is the engine's established pattern). R2-H12: the drive is
+/// selected with a WMI `-Filter` (server-side) instead of enumerating every
+/// `Win32_LogicalDisk` instance — offline SMB/network mappings make that
+/// enumeration stall (each dead mapping blocks on a reconnect timeout).
+/// The filter string splices only the drive letter, validated `[A-Za-z]` by
+/// [`drive_letter_from_display`], so no quoting can escape. Any failure (no
+/// drive, no PowerShell, no instance) yields `0` → the free-disk check
+/// fails closed.
 #[cfg(windows)]
 fn windows_free_bytes(at_path: &Path) -> u64 {
     let Some(letter) = drive_letter_from_display(&at_path.display().to_string()) else {
         return 0;
     };
-    let script = format!(
-        "Get-CimInstance Win32_LogicalDisk | Where-Object {{ $_.DeviceID -eq '{}:' }} \
-         | Select-Object -ExpandProperty FreeSpace",
-        letter
-    );
+    let script = windows_free_space_script(&letter);
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
     hide_console(&mut cmd);
@@ -222,6 +252,16 @@ fn windows_free_bytes(at_path: &Path) -> u64 {
         .trim()
         .parse::<u64>()
         .unwrap_or(0)
+}
+
+/// The PowerShell one-liner behind [`windows_free_bytes`], split out so the
+/// `-Filter` shape is pinned by a test on every platform (R2-H12).
+#[cfg(any(test, windows))]
+fn windows_free_space_script(letter: &str) -> String {
+    format!(
+        "Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{letter}:'\" \
+         | Select-Object -ExpandProperty FreeSpace"
+    )
 }
 
 /// win32 total RAM in MiB (C-16): WMI `Win32_OperatingSystem.TotalVisibleMemorySize`
@@ -290,5 +330,50 @@ mod tests {
         assert_eq!(drive_letter_from_display("/home/x"), None);
         assert_eq!(drive_letter_from_display(""), None);
         assert_eq!(drive_letter_from_display(r"1:\x"), None, "digit is not a drive");
+    }
+
+    #[test]
+    fn df_parser_locates_available_via_capacity_column() {
+        // R2-H12: plain GNU shape — Available is the token before `67%`
+        // (the parser returns the raw 1024-block count; the caller scales).
+        let plain = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n\
+                     /dev/sda1      40000000 25000000  12345000      67% /\n";
+        assert_eq!(parse_df_available_kb(plain), 12345000);
+        // macOS SMB/automount: the Filesystem field contains spaces, which
+        // shifts a fixed-index parse; the Capacity-relative parse is stable.
+        let spaced = "Filesystem          1024-blocks     Used  Available Capacity Mounted on\n\
+                      //user@host/my share  999999999 888888888  42424242      42% /Volumes/my share\n";
+        assert_eq!(parse_df_available_kb(spaced), 42424242);
+        // Garbage / empty → 0 (fail closed).
+        assert_eq!(parse_df_available_kb(""), 0);
+        assert_eq!(parse_df_available_kb("df: nope\n"), 0);
+    }
+
+    #[test]
+    fn free_bytes_accepts_relative_state_dir() {
+        // R2-H12 regression: a relative `--state-dir` whose tail does not
+        // exist yet (the fresh-install shape) must still report the CWD's
+        // filesystem — before the absolutize fix this walked parent() to
+        // `""`, failed the anchor walk, and returned 0 → exit 3.
+        let free = DEFAULT_HOST_PROBE.free_bytes(std::path::Path::new(
+            "vb-arb-relative-missing-dir",
+        ));
+        assert!(free > 0, "relative missing path must resolve to the CWD fs");
+    }
+
+    #[test]
+    fn windows_free_space_script_pushes_wmi_filter() {
+        // R2-H12: the drive must be selected server-side with `-Filter` —
+        // enumerating all Win32_LogicalDisk instances stalls on offline
+        // SMB/network mappings (each dead mapping blocks on reconnect).
+        let script = windows_free_space_script("C");
+        assert!(
+            script.contains(r#"-Filter "DeviceID='C:'""#),
+            "script must push the DeviceID filter into WMI: {script}"
+        );
+        assert!(
+            !script.contains("Where-Object"),
+            "no client-side enumeration: {script}"
+        );
     }
 }
