@@ -24,6 +24,17 @@ use std::time::Duration;
 
 use vb_registry::store::{QemuProcess, RegistryStore, StoreError, TmpRoot};
 
+/// win32 `CREATE_NO_WINDOW`: the worker is spawned detached (no console), so
+/// every console-subsystem child it spawns (powershell/tasklist/taskkill
+/// probes) allocates a new visible console window unless this flag is set
+/// (std-only twin of the oracle's `windowsHide: true`; same rationale as
+/// `vb-workerd`'s constant of the same name).
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    cmd.creation_flags(0x0800_0000);
+}
+
 /// Oracle `killWorker` deadlines (`registry.ts:1007-1014`): SIGTERM budget,
 /// poll cadence and the post-SIGKILL grace.
 const KILL_TERM_BUDGET: Duration = Duration::from_secs(15);
@@ -193,10 +204,10 @@ fn enumerate_qemu() -> Vec<QemuProcess> {
     const SCRIPT: &str = "Get-CimInstance Win32_Process \
         | Where-Object { $_.Name -like 'qemu-system-*' -and $_.CommandLine } \
         | ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }";
-    let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
-    else {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    hide_console(&mut cmd);
+    let Ok(out) = cmd.output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -418,10 +429,10 @@ fn kill_zero_alive(pid: i64) -> bool {
 /// `taskkill` in [`signal`]).
 #[cfg(windows)]
 fn tasklist_alive(pid: i64) -> bool {
-    match Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-    {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
+    hide_console(&mut cmd);
+    match cmd.output() {
         Ok(out) => tasklist_row_matches(&String::from_utf8_lossy(&out.stdout), pid),
         Err(_) => false,
     }
@@ -482,9 +493,10 @@ fn signal(pid: i64, sig: &str) -> Result<(), StoreError> {
     let out = {
         // `/T` kills the whole process tree (M-20): a worker's QEMU child
         // must not survive the worker as an orphaned process.
-        Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output()
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        hide_console(&mut cmd);
+        cmd.output()
     };
     #[cfg(not(windows))]
     let out = {

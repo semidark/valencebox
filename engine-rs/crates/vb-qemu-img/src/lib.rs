@@ -297,9 +297,15 @@ impl QemuImg {
             // allowlist below — C-12).
             .env_clear();
         #[cfg(windows)]
-        // C-12: preserve the minimal Windows system-env allowlist + a scoped
-        // staged-qemu-img PATH so the MSYS2/QEMU runtime DLLs resolve.
-        apply_windows_env(&mut cmd, &self.binary);
+        {
+            // C-12: preserve the minimal Windows system-env allowlist + a scoped
+            // staged-qemu-img PATH so the MSYS2/QEMU runtime DLLs resolve.
+            apply_windows_env(&mut cmd, &self.binary);
+            // CREATE_NO_WINDOW: qemu-img.exe is console-subsystem; the
+            // detached, console-less worker would otherwise flash a console
+            // window per call during boot (std-only windowsHide twin).
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -149,10 +149,17 @@ impl HostPressure for CimMemoryPressure {
     fn sample(&self) -> Option<HostSample> {
         const SCRIPT: &str = "$os = Get-CimInstance Win32_OperatingSystem; \
              '{0} {1}' -f $os.FreePhysicalMemory, $os.TotalVisibleMemorySize";
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+        // powershell.exe is console-subsystem: without CREATE_NO_WINDOW this
+        // poll (every balloon cycle) flashed a console window from the
+        // detached, console-less worker.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().ok()?;
         if !out.status.success() {
             return None;
         }

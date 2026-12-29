@@ -23,6 +23,16 @@
 use std::path::Path;
 use std::process::Command;
 
+/// win32 `CREATE_NO_WINDOW`: suppress the console window a console-subsystem
+/// child would allocate when spawned by the detached, console-less worker
+/// (std-only twin of the oracle's `windowsHide: true`; same rationale as
+/// `vb-workerd`'s constant of the same name). Only win32 spawn sites call it.
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    cmd.creation_flags(0x0800_0000);
+}
+
 /// The two host reads the arbitration performs, behind one injectable seam so
 /// tests (and future platforms) supply their own numbers — exactly the TS
 /// `HostProbe` contract.
@@ -199,10 +209,10 @@ fn windows_free_bytes(at_path: &Path) -> u64 {
          | Select-Object -ExpandProperty FreeSpace",
         letter
     );
-    let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-    else {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    hide_console(&mut cmd);
+    let Ok(out) = cmd.output() else {
         return 0;
     };
     if !out.status.success() {
@@ -224,10 +234,10 @@ fn windows_free_bytes(at_path: &Path) -> u64 {
 fn windows_total_mem_mb() -> i64 {
     const SCRIPT: &str = "Get-CimInstance Win32_OperatingSystem \
                           | Select-Object -ExpandProperty TotalVisibleMemorySize";
-    let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
-    else {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    hide_console(&mut cmd);
+    let Ok(out) = cmd.output() else {
         return 0;
     };
     if !out.status.success() {
