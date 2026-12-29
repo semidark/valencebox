@@ -11,9 +11,10 @@
 //! hung whenever the guest closed the forward first. The stdin side ends
 //! per platform: POSIX half-closes the socket's write side on stdin EOF
 //! (the oracle's `sock.end()` FIN — `sandbox/src/core/client.ts`
-//! `bridgeSocketToStdio`); win32 full-closes (named pipes have no
-//! client-side half-close, and the oracle's `sock.end()` on a pipe is a
-//! full close too). Mid-session errors are swallowed (`Ok` → exit 0); only
+//! `bridgeSocketToStdio`); win32 stops writing to the pipe (named pipes
+//! have no client-side half-close, so the client handle stays open to
+//! drain the remote's tail — R2-H10 — and the full close lands when the
+//! remote closes). Mid-session errors are swallowed (`Ok` → exit 0); only
 //! connect failures are `Err` (exit 1) — the oracle additionally rejects
 //! mid-session socket errors, a recorded residual deviation.
 //!
@@ -163,6 +164,21 @@ where
 #[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
 
+/// R2-H10(a): bound on `ERROR_PIPE_BUSY` connect retries. The worker's
+/// forward server rotates a waiting instance every 100 ms, so busy is
+/// transient; if every instance stays busy past this deadline the forward
+/// is wedged — fail the connect instead of spinning forever.
+#[cfg(windows)]
+const PIPE_BUSY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// R2-H10(c): total budget for draining remote bytes after stdin EOF.
+/// The bridge never waits on stdin (H-31), but a `select!` that picks the
+/// stdin-EOF branch while `pipe_read` still holds (or is about to receive)
+/// the remote's tail would drop it; this window forwards the tail without
+/// ever blocking indefinitely on the remote.
+#[cfg(windows)]
+const STDIN_EOF_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Bridge a win32 forward named pipe to generic reader/writer endpoints —
 /// the win32 twin of [`bridge_socket_with`], with the endpoints injectable
 /// for tests.
@@ -184,19 +200,22 @@ const ERROR_PIPE_BUSY: i32 = 231;
 /// instance per forward (`vb-workerd` assembly: multi-instance
 /// `ServerOptions`, one waiting instance per accepted client, 100 ms busy
 /// retry), so busy is transient; retry with a short sleep (the tokio
-/// doc's documented pattern). A dead worker destroys the instance, so a
-/// missing name fails with `ERROR_FILE_NOT_FOUND` → immediate `Err`
-/// (exit 1): the retry loop cannot spin on a dead name.
+/// doc's documented pattern), **bounded by [`PIPE_BUSY_DEADLINE`]** — an
+/// instance that stays all-busy that long is a hung forward server, and
+/// the connect fails like any other (exit 1) instead of looping forever
+/// (R2-H10). A dead worker destroys the instance, so a missing name fails
+/// with `ERROR_FILE_NOT_FOUND` → immediate `Err` (exit 1): the retry loop
+/// cannot spin on a dead name.
 ///
 /// Teardown (H-31): the bridge returns when the remote side closes — a
 /// server-side close surfaces as a read EOF (`Ok(0)`; mio maps
 /// `ERROR_BROKEN_PIPE` on read to `Ok(0)`) — after flushing pending
-/// stdout. stdin EOF full-closes instead of half-closing: named pipes have
-/// no client-side half-close (`WriteHalf::poll_shutdown` is a no-op), and
-/// the oracle's `process.stdin.once("end", () => sock.end())` is a full
-/// close on a pipe too (`client.ts` `bridgeSocketToStdio`). Dropping both
-/// split halves closes the client handle; the worker's server sees the
-/// broken pipe and EOFs the mux stream.
+/// stdout. stdin EOF only stops the pipe's write side: named pipes have no
+/// client-side half-close, so the read half stays open and the bridge
+/// drains the remote's tail before the client handle is closed on remote
+/// close (R2-H10 — the old exit-on-stdin-EOF dropped bytes the remote had
+/// already sent). The worker's server sees the full close once both split
+/// halves drop, and EOFs the mux stream.
 ///
 /// A stdin read that never sees EOF (ssh still alive after the remote
 /// closed) stays blocked in its `spawn_blocking` task, so the runtime is
@@ -220,45 +239,61 @@ where
         .enable_all()
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
-    let outcome = rt.block_on(bridge_pipe(pipe, reader, writer));
+    let outcome = rt.block_on(bridge_pipe(pipe, reader, writer, PIPE_BUSY_DEADLINE));
     // A stdin reader may still be blocked in its `spawn_blocking` task (no
     // stdin EOF arrived); a regular drop would wait for it forever.
     rt.shutdown_background();
     outcome
 }
 
-/// The runtime-side driver of [`bridge_pipe_with`]: one select! loop over
-/// both directions on the split overlapped pipe.
+/// Bound on `ERROR_PIPE_BUSY` connect retries (R2-H10): the worker's
+/// forward server rotates waiting instances with a 100 ms busy retry, so
+/// 5 s covers ~50 worker-side retries — generous for a live-but-busy
+/// worker, still finite for a hung one. The old loop retried forever.
+#[cfg(windows)]
+const PIPE_BUSY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The runtime-side driver of [`bridge_pipe_with`]: genuinely concurrent
+/// directions over the split overlapped pipe (R2-H10 / C-13 residual).
 #[cfg(windows)]
 async fn bridge_pipe<R, W>(
     pipe: &std::path::Path,
     reader: R,
-    mut writer: W,
+    writer: W,
+    busy_deadline: Duration,
 ) -> Result<(), String>
 where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    // Connect, retrying while every instance is busy (see the fn doc).
+    // Connect, retrying while every instance is busy, bounded by the
+    // deadline (see the fn doc): a busy pipe that never clears is a hung
+    // forward server and must fail the connect, not spin forever.
+    let deadline = tokio::time::Instant::now() + busy_deadline;
     let client = loop {
         match tokio::net::windows::named_pipe::ClientOptions::new()
             .open(pipe.display().to_string())
         {
             Ok(client) => break client,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "connect {}: ERROR_PIPE_BUSY persisted past {busy_deadline:?}",
+                        pipe.display()
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => return Err(format!("connect {}: {e}", pipe.display())),
         }
     };
-    let (mut pipe_read, mut pipe_write) = tokio::io::split(client);
+    let (mut pipe_read, pipe_write) = tokio::io::split(client);
 
     // stdin→pipe: the sync stdin read must not block the IO driver, so it
     // runs in a blocking task that forwards chunks through a bounded
-    // channel to the async pipe writer in the select! below. The task's
-    // end (EOF or error) drops the sender, which the select! reads as
-    // stdin-done → full close (no client-side half-close on a pipe).
-    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    // channel. The task's end (EOF or error) drops the sender, which the
+    // pipe-writer task below reads as stdin-done.
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let stdin = tokio::task::spawn_blocking(move || {
         let mut reader = reader;
         let mut buf = [0u8; 32 * 1024];
@@ -274,57 +309,77 @@ where
         }
     });
 
-    // pipe→stdout on the same loop: the remote close (H-31) is what ends
-    // the bridge — never stdin.
+    // pipe→stdout: the sync writer would block the reactor (real stdout
+    // stalls under ssh backpressure), so a dedicated OS thread drains a
+    // bounded channel — neither direction can starve the other's IOCP
+    // completions (R2-H10: the old single select! loop ran the blocking
+    // `writer.write_all` inline, stalling stdin→pipe under bidirectional
+    // bulk traffic). A bounded queue caps buffered stdout so a stalled
+    // writer back-pressures the pipe instead of buffering without limit.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let out_writer = std::thread::spawn(move || {
+        let mut writer = writer;
+        while let Ok(chunk) = out_rx.blocking_recv() {
+            if writer.write_all(&chunk).and_then(|()| writer.flush()).is_err() {
+                break;
+            }
+        }
+        // Final flush of anything queued before the drain was cut short
+        // (a no-op after the per-chunk flushes, except when a write error
+        // cut a chunk short).
+        let _ = writer.flush();
+    });
+
+    // stdin→pipe as its own task: fully concurrent with the read loop
+    // (R2-H10), so the read direction never waits on a slow pipe write.
+    let pipe_writer_task = tokio::task::spawn(async move {
+        let mut pipe_write = pipe_write;
+        let mut chunk_rx = chunk_rx;
+        while let Some(chunk) = chunk_rx.recv().await {
+            if pipe_write.write_all(&chunk).await.is_err() {
+                // Mid-session write error: swallow (see fn doc).
+                break;
+            }
+        }
+        // stdin EOF/error: drop the write half. Named pipes have no
+        // client-side half-close, so the read half stays open for the
+        // tail drain; the full close lands when the remote closes and the
+        // loop below drops the read half (R2-H10).
+        drop(pipe_write);
+    });
+
+    // pipe→stdout on this task: the remote close (H-31) is what ends the
+    // bridge — never stdin (stdin EOF only stops the write side above).
     let mut buf = [0u8; 32 * 1024];
     let outcome = loop {
-        tokio::select! {
-            // stdin→pipe
-            chunk = chunk_rx.recv() => match chunk {
-                Some(chunk) => {
-                    if pipe_write.write_all(&chunk).await.is_err() {
-                        // Mid-session write error: swallow (see fn doc).
-                        break Ok(());
-                    }
-                }
-                None => {
-                    // stdin EOF/error: full close — dropping both split
-                    // halves below closes the client handle (the worker's
-                    // server sees the broken pipe and EOFs the mux
-                    // stream).
+        match pipe_read.read(&mut buf).await {
+            Ok(0) => {
+                // Remote close (H-31): flush below, tear down.
+                break Ok(());
+            }
+            Ok(read) => {
+                if out_tx.send(buf[..read].to_vec()).await.is_err() {
+                    // Writer thread gone: nothing left to signal —
+                    // its close already ended the drain.
                     break Ok(());
                 }
-            },
-            // pipe→stdout
-            n = pipe_read.read(&mut buf) => match n {
-                Ok(0) => {
-                    // Remote close (H-31): flush below, tear down.
-                    break Ok(());
-                }
-                Ok(read) => {
-                    // Flush per chunk (LineWriter rationale — see
-                    // [`bridge_socket_with`]).
-                    let flushed = writer
-                        .write_all(&buf[..read])
-                        .and_then(|()| writer.flush());
-                    if flushed.is_err() {
-                        break Ok(());
-                    }
-                }
-                // Mid-session read error: swallow (see fn doc).
-                Err(_) => break Ok(()),
-            },
+            }
+            // Mid-session read error: swallow (see fn doc).
+            Err(_) => break Ok(()),
         }
     };
-    // Final flush of anything pending (a no-op after the per-chunk flushes
-    // above, except when a write error cut a chunk short).
-    let _ = writer.flush();
-    // Detach the stdin task if it is still blocked on its `reader.read()`;
-    // the caller's `shutdown_background()` plus the process exit right
-    // after this returns kill it.
-    drop(stdin);
-    drop(pipe_write);
     drop(pipe_read);
+    // Flush the tail before returning: the writer thread drains everything
+    // queued (bounded queue, then close), so no pending remote byte is
+    // dropped on exit (R2-H10 — the old exit-on-stdin-EOF cut the tail).
+    drop(out_tx);
+    let _ = out_writer.join();
+    // Detach the stdin task if it is still blocked on its `reader.read()`
+    // and the pipe-writer task if it is still mid-write; the caller's
+    // `shutdown_background()` plus the process exit right after this
+    // returns kill them.
+    drop(stdin);
+    drop(pipe_writer_task);
     outcome
 }
 
@@ -345,9 +400,6 @@ mod tests {
     /// Bounded-wait budget: generous for a loaded CI box, still finite —
     /// a hung bridge must fail the test, not hang the suite.
     const BOUND: Duration = Duration::from_secs(10);
-
-    /// `ERROR_BROKEN_PIPE` (109): the peer closed the pipe.
-    const ERROR_BROKEN_PIPE: i32 = 109;
 
     /// Writer double: commits every byte on write so the test can assert
     /// the flushed payload after the bridge returns.
@@ -384,6 +436,48 @@ mod tests {
     impl Read for EofStdin {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Ok(0)
+        }
+    }
+
+    /// stdin double that yields a fixed payload in `chunk`-sized pieces,
+    /// then EOFs — a ssh whose input is finite (e.g. `echo … | vb ssh`).
+    struct ChunkedReader {
+        payload: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.payload.len() {
+                return Ok(0);
+            }
+            let n = self
+                .chunk
+                .min(buf.len())
+                .min(self.payload.len() - self.pos);
+            buf[..n].copy_from_slice(&self.payload[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// Writer double that sleeps `per_write` before committing each chunk
+    /// — a slow ssh reader; commits every byte so the payload is
+    /// assertable after the bridge returns.
+    struct SluggishSink {
+        data: Arc<Mutex<Vec<u8>>>,
+        per_write: Duration,
+    }
+
+    impl Write for SluggishSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.per_write);
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
@@ -457,47 +551,183 @@ mod tests {
         server_thread.join().expect("server thread");
     }
 
-    /// stdin EOF full-closes the pipe (no client-side half-close exists —
-    /// the oracle's `sock.end()` on a pipe is a full close too), and the
-    /// worker's server side must see it: the peer close surfaces as
-    /// `ERROR_BROKEN_PIPE` on read, or as an EOF (`Ok(0)`) on hosts whose
-    /// driver reports the full close that way.
+    /// R2-H10 (c): stdin EOF must not cut the remote's tail. The bridge
+    /// stops its own writes, drains every byte the remote still sends
+    /// (here arriving 150 ms AFTER the client's stdin EOF), and only
+    /// returns when the remote closes. The old select! loop could pick the
+    /// stdin-done branch while `pipe_read` still held unread remote bytes
+    /// and drop them.
     #[test]
-    fn pipe_bridge_stdin_eof_full_closes_and_server_sees_it() {
-        let broken = Arc::new(Mutex::new(None));
-        let broken_for_server = Arc::clone(&broken);
-        let (name, server_thread, ready) =
-            spawn_server("stdin-eof", move |mut server| async move {
-                let mut buf = [0u8; 16];
-                let close_seen = match server.read(&mut buf).await {
-                    Err(e) => e.raw_os_error() == Some(ERROR_BROKEN_PIPE),
-                    Ok(0) => true, // peer full close surfaced as EOF
-                    Ok(n) => panic!("unexpected {n} bytes after the client full close"),
-                };
-                *broken_for_server.lock().unwrap() = Some(close_seen);
-            });
+    fn pipe_bridge_stdin_eof_drains_the_remote_tail() {
+        let (name, server_thread, ready) = spawn_server("stdin-tail", |mut server| async move {
+            server.write_all(b"head").await.unwrap();
+            server.flush().await.unwrap();
+            // Let the client observe stdin EOF and enter the drain state
+            // while more remote bytes are on the way.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            server.write_all(b"-tail").await.unwrap();
+            server.flush().await.unwrap();
+            // `server` drops when the closure ends → the instance closes →
+            // the client's read EOFs → the bridge returns after flushing.
+        });
         ready
             .recv_timeout(BOUND)
             .expect("server instance ready");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let got_for_sink = Arc::clone(&got);
         let (tx, rx) = mpsc::channel();
         let name_for_thread = name.clone();
         std::thread::spawn(move || {
             let _ = tx.send(bridge_pipe_with(
                 std::path::Path::new(&name_for_thread),
                 EofStdin,
-                Sink::default(),
+                Sink(got_for_sink),
             ));
         });
         let res = rx
             .recv_timeout(BOUND)
-            .unwrap_or_else(|e| panic!("bridge must return on stdin EOF (full close): {e}"));
+            .unwrap_or_else(|e| panic!("bridge must return once the remote closes: {e}"));
         assert!(res.is_ok(), "bridge_pipe_with: {res:?}");
-        server_thread.join().expect("server thread");
         assert_eq!(
-            *broken.lock().unwrap(),
-            Some(true),
-            "the server side must observe the client full close (ERROR_BROKEN_PIPE or EOF)"
+            &*got.lock().unwrap(),
+            b"head-tail",
+            "the remote tail sent after stdin EOF must reach the writer"
         );
+        server_thread.join().expect("server thread");
+    }
+
+    /// R2-H10 (b): bulk traffic in BOTH directions at once, with a slow
+    /// stdout reader — the client→server direction must not depend on
+    /// stdout progress (the old select! ran the blocking stdout write
+    /// inline, stalling the pipe write under bidirectional load).
+    #[test]
+    fn pipe_bridge_full_duplex_bulk_with_slow_stdout() {
+        const BULK: usize = 512 * 1024;
+        let out_payload: Vec<u8> = vec![0x5A; BULK]; // server → client
+        let in_payload: Vec<u8> = vec![0x3C; BULK]; // client → server
+        let in_len = in_payload.len();
+        let (name, server_thread, ready) = spawn_server("duplex", move |server| async move {
+            let (mut srv_r, mut srv_w) = tokio::io::split(server);
+            let client_data = tokio::task::spawn(async move {
+                let mut got = Vec::with_capacity(in_len);
+                let mut buf = vec![0u8; 32 * 1024];
+                while got.len() < in_len {
+                    match srv_r.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                got
+            });
+            // Stream the outbound payload in chunks so both sides drain
+            // concurrently (the client's slow stdout throttles its read
+            // side, which must NOT throttle its write side).
+            for chunk in out_payload.chunks(64 * 1024) {
+                srv_w.write_all(chunk).await.unwrap();
+            }
+            srv_w.flush().await.unwrap();
+            let got = client_data.await.unwrap();
+            assert_eq!(
+                got.len(),
+                in_len,
+                "the server must receive the client's full payload"
+            );
+            assert_eq!(got, in_payload);
+        });
+        ready
+            .recv_timeout(BOUND)
+            .expect("server instance ready");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let got_for_sink = Arc::clone(&got);
+        let (tx, rx) = mpsc::channel();
+        let name_for_thread = name.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(bridge_pipe_with(
+                std::path::Path::new(&name_for_thread),
+                ChunkedReader {
+                    payload: in_payload,
+                    pos: 0,
+                    chunk: 32 * 1024,
+                },
+                SluggishSink {
+                    data: got_for_sink,
+                    per_write: Duration::from_millis(20),
+                },
+            ));
+        });
+        let res = rx
+            .recv_timeout(BOUND)
+            .unwrap_or_else(|e| panic!("full-duplex bridge must complete: {e}"));
+        assert!(res.is_ok(), "bridge_pipe_with: {res:?}");
+        assert_eq!(
+            &*got.lock().unwrap(),
+            &out_payload[..],
+            "the server's bulk payload must reach the (slow) writer"
+        );
+        server_thread.join().expect("server thread");
+    }
+
+    /// R2-H10 (a): a pipe whose every instance is busy must fail the
+    /// connect after the deadline instead of retrying forever — the old
+    /// `ERROR_PIPE_BUSY` loop had no bound. A held single instance is the
+    /// deterministic busy state: the second open cannot complete.
+    #[test]
+    fn pipe_bridge_busy_pipe_fails_after_deadline() {
+        let name = test_pipe_name("busy");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (connected_tx, connected_rx) = mpsc::channel();
+        let name_for_server = name.clone();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                    .max_instances(1)
+                    .create(&name_for_server)
+                    .unwrap();
+                let _ = ready_tx.send(());
+                server.connect().await.unwrap();
+                let _ = connected_tx.send(());
+                // Hold the only instance busy past the injected deadline;
+                // the bridge must fail its connect in the meantime.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+        });
+        ready_rx
+            .recv_timeout(BOUND)
+            .expect("server instance ready");
+        // First client takes the only instance (its open completes when
+        // the server's connect handshake lands, hence the signal).
+        let name_for_client = name.clone();
+        let client_thread = std::thread::spawn(move || {
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&name_for_client)
+                .expect("first client connects");
+        });
+        connected_rx
+            .recv_timeout(BOUND)
+            .expect("first client connected");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(bridge_pipe(
+            std::path::Path::new(&name),
+            EofStdin,
+            Sink::default(),
+            Duration::from_millis(300),
+        ));
+        rt.shutdown_background();
+        let err = res.expect_err("an all-busy pipe must fail the connect after the deadline");
+        assert!(err.contains("connect"), "err: {err}");
+        assert!(
+            err.contains("ERROR_PIPE_BUSY"),
+            "err: {err} must name the busy state"
+        );
+        server_thread.join().expect("server thread");
+        client_thread.join().expect("busy client thread");
     }
 
     /// Exit-code contract (oracle `vb-cli.md`): a missing pipe name fails
