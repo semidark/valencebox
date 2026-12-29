@@ -29,6 +29,11 @@ use vb_egress::secrets::{sanitize_response_headers, PlaceholderViolation, Stream
 use vb_proxy::dial::DialTarget;
 use vb_proxy::EgressProxyService;
 
+/// M-02: bound on ONE request-body read/write in the plain-forward driver
+/// (the body may legitimately trickle, so per-operation, not whole-body; a
+/// STALLED guest or origin still releases the session).
+const BODY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 use crate::config::ProxyConfig;
 use crate::mitm::{
     chunk_frame, render_response, ChunkedBodyParser, ChunkedError, ResponseHead, Unshift,
@@ -235,9 +240,11 @@ where
             let mut buf = vec![0u8; cfg.copy_chunk];
             while remaining > 0 {
                 let want = std::cmp::min(remaining, buf.len() as u64) as usize;
-                let n = client
-                    .read(&mut buf[..want])
+                // M-02: a stalled guest body read must not hold this session
+                // (and its admission slot + the shutdown grace) forever.
+                let n = tokio::time::timeout(BODY_IO_TIMEOUT, client.read(&mut buf[..want]))
                     .await
+                    .map_err(|_| ForwardError::bad_gateway("client body read timed out"))?
                     .map_err(|e| ForwardError::bad_gateway(format!("client body read failed: {e}")))?;
                 if n == 0 {
                     return Err(ForwardError::bad_gateway(
@@ -248,9 +255,11 @@ where
                     let mut svc = service.lock().await;
                     svc.push_client_bytes(id, &buf[..n]);
                 }
-                upstream
-                    .write_all(&buf[..n])
+                // M-02: an origin that stops draining the upload must not
+                // hold this session forever either.
+                tokio::time::timeout(BODY_IO_TIMEOUT, upstream.write_all(&buf[..n]))
                     .await
+                    .map_err(|_| ForwardError::bad_gateway("upstream body write timed out"))?
                     .map_err(|e| ForwardError::bad_gateway(format!("upstream body write failed: {e}")))?;
                 remaining -= n as u64;
             }
@@ -341,9 +350,11 @@ async fn write_pending_frame(
     if !pending.is_empty() {
         let frame = chunk_frame(pending);
         pending.clear();
-        upstream
-            .write_all(&frame)
+        // M-02: an origin that stops draining the upload must not hold the
+        // session (or the shutdown grace) forever.
+        tokio::time::timeout(BODY_IO_TIMEOUT, upstream.write_all(&frame))
             .await
+            .map_err(|_| ForwardError::bad_gateway("upstream body write timed out"))?
             .map_err(|e| ForwardError::bad_gateway(format!("upstream closed during the request body: {e}")))?;
     }
     Ok(())
@@ -379,18 +390,28 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
         // head-over-read body bytes (`rest`) seed the parser.
         let mut parser = ChunkedBodyParser::new(rest);
         loop {
-            let window = match parser.next_payload(client_read, buf.len()).await {
-                Ok(Some(w)) => w,
-                Ok(None) => break,
-                Err(ChunkedError::Malformed(msg)) => {
+            // M-02: a stalled guest body read must not hold this session
+            // (and its admission slot + the shutdown grace) forever.
+            let window = match tokio::time::timeout(
+                BODY_IO_TIMEOUT,
+                parser.next_payload(client_read, buf.len()),
+            )
+            .await
+            {
+                Ok(Ok(Some(w))) => w,
+                Ok(Ok(None)) => break,
+                Ok(Err(ChunkedError::Malformed(msg))) => {
                     return Err(ForwardError::not_implemented(format!(
                         "malformed chunked request body: {msg}"
                     )));
                 }
-                Err(ChunkedError::Eof) => {
+                Ok(Err(ChunkedError::Eof)) => {
                     return Err(ForwardError::bad_gateway(
                         "client closed before the request body completed",
                     ));
+                }
+                Err(_) => {
+                    return Err(ForwardError::bad_gateway("client body read timed out"));
                 }
             };
             {
@@ -416,9 +437,15 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
         let mut client = Unshift::new(rest, client_read);
         while remaining > 0 {
             let want = std::cmp::min(remaining, buf.len() as u64) as usize;
-            let n = match client.read(&mut buf[..want]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            // M-02: a stalled guest body read must not hold this session
+            // (and its admission slot + the shutdown grace) forever.
+            let n = match tokio::time::timeout(BODY_IO_TIMEOUT, client.read(&mut buf[..want])).await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => n,
+                Err(_) => {
+                    return Err(ForwardError::bad_gateway("client body read timed out"));
+                }
             };
             remaining -= n as u64;
             {

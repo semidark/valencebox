@@ -880,6 +880,61 @@ fn content_length_violation_in_multi_chunk_body_is_403_not_502() {
     server.shutdown();
 }
 
+// ---- M-02 ---- ------------------------------------------------------------
+
+/// R2-M02: the transparent plain-HTTP head read carries ONE whole-head
+/// deadline. A client dripping one byte per read (every read inside the old
+/// per-read 15 s window) must still be closed at the whole-head bound; the
+/// session (and its admission slot) cannot be held open indefinitely by a
+/// trickling peer.
+#[test]
+fn transparent_trickling_client_closed_by_whole_head_deadline() {
+    let (origin, _) = spawn_counting_echo();
+    let server = ProxyServer::start(base_cfg()).unwrap();
+    let mut c = inject(&server, &format!("tproxy:127.0.0.1:{origin}"));
+    // Read probes must not block for inject()'s 5 s default: 2 s keeps each
+    // probe tight while still well under the drip interval.
+    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    // Enough for the peek to dispatch plain HTTP ("GET " + "/" prefix),
+    // never a complete head.
+    write_all(&c, b"GET /x HTT");
+
+    let start = std::time::Instant::now();
+    let mut closed = false;
+    while start.elapsed() < Duration::from_secs(30) && !closed {
+        thread::sleep(Duration::from_secs(5));
+        // Keep the head "alive" (never completing it). A write error just
+        // means the server already closed on us.
+        if c.write_all(b"P").is_err() {
+            closed = true;
+            break;
+        }
+        // A closed socket answers the next read immediately (a local read
+        // timeout only means the server is STILL waiting for head bytes).
+        let mut tmp = [0u8; 16];
+        match c.read(&mut tmp) {
+            Ok(0) => closed = true,
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => closed = true,
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(closed, "trickling head never released the session");
+    assert!(
+        elapsed >= Duration::from_secs(12),
+        "closed too early ({elapsed:?}) — before the whole-head deadline"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "closed too late ({elapsed:?}) — whole-head deadline missed"
+    );
+    server.shutdown();
+}
+
 // ---- H-01 ---- -------------------------------------------------------------
 
 /// R2-H01: duplicate `Host:` headers are malformed (RFC 7230 §5.4) and must

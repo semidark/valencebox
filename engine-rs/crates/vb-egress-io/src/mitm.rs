@@ -70,6 +70,10 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on reading a decrypted request head / upstream response head
 /// (fail-closed; slow peers never hold a session past this).
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// M-02: bound on ONE guest request-body read (the body may legitimately
+/// trickle for minutes, so per-read, not whole-body — a STALLED guest
+/// still releases the session, and a stopping server aborts the wait).
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Leaf generation outcome (delivered through the one-shot slot).
 pub(crate) type LeafResult = Result<LeafMaterial, String>;
@@ -1029,10 +1033,19 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
         // guest chunk boundaries are not preserved upstream.
         let mut parser = ChunkedBodyParser::new(req.rest.clone());
         loop {
-            let window = match parser.next_payload(&mut tls, buf.len()).await {
-                Ok(Some(w)) => w,
-                Ok(None) => break,
-                Err(ChunkedError::Malformed(msg)) => {
+            // M-02: every body read races the per-read bound AND proxy
+            // shutdown (a stalled guest or a stopping server releases this
+            // session instead of holding the shutdown grace).
+            let window = match wait_or_stopped(
+                shared,
+                BODY_READ_TIMEOUT,
+                parser.next_payload(&mut tls, buf.len()),
+            )
+            .await
+            {
+                Wait::Value(Ok(Some(w))) => w,
+                Wait::Value(Ok(None)) => break,
+                Wait::Value(Err(ChunkedError::Malformed(msg))) => {
                     return mitm_abort(
                         &mut tls,
                         shared,
@@ -1043,7 +1056,7 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                     )
                     .await;
                 }
-                Err(ChunkedError::Eof) => {
+                Wait::Value(Err(ChunkedError::Eof)) => {
                     // Client ended before the terminating 0-chunk: abort
                     // upstream (mirrors the Content-Length close case).
                     return mitm_abort(
@@ -1053,6 +1066,19 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                         502,
                         "Bad Gateway",
                         "Bad Gateway: client closed before the request body completed\n",
+                    )
+                    .await;
+                }
+                Wait::Timeout | Wait::Stopped => {
+                    // M-02: the guest stalled mid-body or the server is
+                    // stopping — never spin on a dead reader.
+                    return mitm_abort(
+                        &mut tls,
+                        shared,
+                        id,
+                        502,
+                        "Bad Gateway",
+                        "Bad Gateway: request body read timed out\n",
                     )
                     .await;
                 }
@@ -1096,9 +1122,23 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                 prefix_used += take;
                 take
             } else {
-                match tls.read(&mut buf[..want]).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
+                // M-02: one bounded read racing shutdown (see the chunked
+                // path above).
+                match wait_or_stopped(shared, BODY_READ_TIMEOUT, tls.read(&mut buf[..want])).await
+                {
+                    Wait::Value(Ok(0)) | Wait::Value(Err(_)) => break,
+                    Wait::Value(Ok(n)) => n,
+                    Wait::Timeout | Wait::Stopped => {
+                        return mitm_abort(
+                            &mut tls,
+                            shared,
+                            id,
+                            502,
+                            "Bad Gateway",
+                            "Bad Gateway: request body read timed out\n",
+                        )
+                        .await;
+                    }
                 }
             };
             remaining -= n as u64;

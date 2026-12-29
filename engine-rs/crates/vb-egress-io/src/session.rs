@@ -1011,6 +1011,12 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                 _ => unreachable!("Forward dispatch only follows a Bytes peek"),
             };
             let mut tmp = [0u8; 8192];
+            // M-02: ONE whole-head budget — the deadline is computed once,
+            // and every continuation read races the REMAINING time against
+            // proxy shutdown. The pre-fix per-read 15 s timeout let a
+            // trickling client drip one byte per read and hold the session
+            // (and its admission slot) open indefinitely.
+            let deadline = tokio::time::Instant::now() + HEAD_READ_TIMEOUT;
             let head = loop {
                 if let Some((h, _)) = parse_head(&acc) {
                     break h;
@@ -1020,13 +1026,14 @@ pub(crate) async fn run_transparent(shared: Rc<Shared>, socket: TcpStream, host:
                     svc.client_closed(id, CloseCause::Error);
                     return;
                 }
-                match tokio::time::timeout(HEAD_READ_TIMEOUT, rr.read(&mut tmp)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match wait_or_stopped(&shared, remaining, rr.read(&mut tmp)).await {
+                    Wait::Value(Ok(0)) | Wait::Value(Err(_)) | Wait::Timeout | Wait::Stopped => {
                         let mut svc = shared.service.lock().await;
                         svc.client_closed(id, CloseCause::End);
                         return;
                     }
-                    Ok(Ok(n)) => acc.extend_from_slice(&tmp[..n]),
+                    Wait::Value(Ok(n)) => acc.extend_from_slice(&tmp[..n]),
                 }
             };
             // H-01: RFC 7230 §5.4 — a duplicate `Host:` is malformed before
