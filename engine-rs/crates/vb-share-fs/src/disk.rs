@@ -356,11 +356,19 @@ impl DiskStore {
                 Ok(meta) if meta.is_symlink() || is_reparse_point(&meta) => {
                     // Unlink the link itself, never follow it (C-04): a
                     // Windows directory junction is a dir-kind reparse point
-                    // and needs `remove_dir` (RemoveDirectory removes the
-                    // junction, not the target) — `read_dir` on it would
-                    // have walked INTO the target and deleted its contents.
+                    // and needs a link-unlink — `read_dir` on it would have
+                    // walked INTO the target and deleted its contents.
                     if meta.is_dir() {
-                        std::fs::remove_dir(&path).map_err(|_| StoreError::Forbidden)?;
+                        // `remove_dir_all` on a top-level reparse point
+                        // unlinks the LINK (std's documented symlink safety:
+                        // FILE_FLAG_OPEN_REPARSE_POINT + FileDispositionInfo),
+                        // it does NOT recurse into the target. Plain
+                        // `remove_dir` can resolve through the link and, on
+                        // Windows, refuse a non-empty TARGET with
+                        // ERROR_DIR_NOT_EMPTY — the hosted windows run
+                        // 52447088915 hit exactly that (the fixture's
+                        // junction target holds secret.txt).
+                        std::fs::remove_dir_all(&path).map_err(|_| StoreError::Forbidden)?;
                     } else {
                         remove_file_lenient(&path)?;
                     }
@@ -1648,7 +1656,18 @@ mod tests {
         symlink_dir(outside.path(), tmp.path().join("dir").join("j")).expect("junction inside");
         store
             .delete(&sp(&["dir"]))
-            .unwrap_or_else(|e| panic!("delete dir with junction litter failed: {e:?}"));
+            .unwrap_or_else(|e| {
+                // Report the leftover fs state so a wrong removal theory is
+                // identifiable from the panic alone: which of link/target
+                // survived tells whether remove_dir_all unlinked the link.
+                let state = format!(
+                    "dir_exists={} j_exists={} target_has_secret={}",
+                    tmp.path().join("dir").exists(),
+                    tmp.path().join("dir").join("j").exists(),
+                    outside.path().join("secret.txt").exists(),
+                );
+                panic!("delete dir with junction litter failed: {e:?} ({state})");
+            });
         assert_eq!(store.kind(&sp(&["dir"])), None);
         assert_eq!(
             std::fs::read(outside.path().join("secret.txt")).expect("read"),
