@@ -448,11 +448,15 @@ fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
 ///
 /// - directory symlink (`FileTypeExt::is_symlink_dir`): `remove_dir` —
 ///   RemoveDirectoryW unlinks the link itself, target contents irrelevant;
-/// - directory junction / mount point (`is_dir()` true, not a symlink tag):
-///   `remove_dir_all` — a bare `remove_dir` can resolve THROUGH the link and
-///   refuse a NON-EMPTY target with `ERROR_DIR_NOT_EMPTY` (hosted windows
-///   run `52447088915`); `remove_dir_all` unlinks the top-level reparse
-///   point without recursing into it (std's documented symlink safety);
+/// - directory junction / mount point and every other dir-kind reparse point
+///   (`is_dir()` true, not a symlink tag): `remove_dir` — RemoveDirectoryW
+///   unlinks the reparse point directly regardless of the target's
+///   contents, and fails closed on a real NON-EMPTY directory (H13/C-04).
+///   The previous `remove_dir_all` here was a misdiagnosis predating
+///   `1f3b5bd` (dir links misrouted to `remove_file`): `remove_dir_all` is
+///   a RECURSIVE delete, so any dir-kind reparse point that is not a plain
+///   link — OneDrive Cloud Files placeholder, ProjFS root, WSL dir — would
+///   have its TARGET contents deleted;
 /// - file-kind links: `remove_file` (DeleteFileW / unlink).
 ///
 /// Off Windows a symlink's `is_dir()` is likewise false, so every link goes
@@ -471,13 +475,13 @@ fn remove_link(meta: &Metadata, host: &Path) -> Result<(), StoreError> {
         }
     }
     if meta.is_dir() {
-        // Directory junction / mount point (dir-kind reparse, not a symlink
-        // tag): `remove_dir_all` — a bare `remove_dir` can resolve THROUGH
-        // the link and refuse a NON-EMPTY target with ERROR_DIR_NOT_EMPTY
-        // (hosted windows run `52447088915`); `remove_dir_all` unlinks the
-        // top-level reparse point without recursing into it (std's
-        // documented symlink safety).
-        std::fs::remove_dir_all(host).map_err(|_| StoreError::Forbidden)
+        // Directory junction / mount point or any other dir-kind reparse
+        // point (not a symlink tag): `remove_dir` — RemoveDirectoryW
+        // unlinks the reparse point itself without ever enumerating the
+        // target, so a NON-EMPTY target is no obstacle (H13). Never
+        // `remove_dir_all`: it recurses, and a non-link reparse dir (cloud
+        // placeholder / ProjFS) would lose its real contents (C-04).
+        std::fs::remove_dir(host).map_err(|_| StoreError::Forbidden)
     } else {
         remove_file_lenient(host)
     }
@@ -1709,6 +1713,115 @@ mod tests {
             std::fs::read(outside.path().join("secret.txt")).expect("read"),
             b"keep",
             "the delete must not follow the junction"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_real_ntfs_junction_is_unlinked_not_recursed() {
+        // H13 (C-04): a REAL NTFS junction (`IO_REPARSE_TAG_MOUNT_POINT`,
+        // created via `cmd /C mklink /J` — no admin / Developer Mode
+        // needed) pointing at a NON-EMPTY target outside the root. The old
+        // remove_link ran `remove_dir_all` on it (recursive delete — the
+        // target's files were the next thing to go); the store must instead
+        // unlink the junction itself and never touch the target.
+        let tmp = TempDir::new("junction-real");
+        let outside = TempDir::new("junction-target");
+        std::fs::write(outside.path().join("secret.txt"), b"keep").expect("seed");
+        std::fs::create_dir(outside.path().join("sub")).expect("seed sub");
+        std::fs::write(outside.path().join("sub").join("deep.txt"), b"deep")
+            .expect("seed deep");
+
+        let mkjunction = |link: &Path| -> bool {
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &outside.path().to_string_lossy(),
+                ])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        };
+        if !mkjunction(&tmp.path().join("jlink")) {
+            // No cmd/mklink on this runner — skip cleanly (the hosted
+            // Windows CI executes this test for real).
+            return;
+        }
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        // The junction is classified as a link (C-04): stat reports it,
+        // reads through it are refused, and DELETE refuses the link itself.
+        assert_eq!(store.kind(&sp(&["jlink"])), Some(EntryKind::Symlink));
+        assert_eq!(
+            store.kind(&sp(&["jlink", "secret.txt"])),
+            Some(EntryKind::Symlink)
+        );
+        assert_eq!(
+            store.read(&sp(&["jlink", "secret.txt"])),
+            Err(StoreError::Symlink)
+        );
+        assert_eq!(store.delete(&sp(&["jlink"])), Err(StoreError::Symlink));
+        assert!(outside.path().join("secret.txt").exists());
+
+        // A DELETE of a parent collection unlinks the junction as a LINK
+        // (remove_dir on the reparse point), never walking into the target.
+        store.mkcol(&sp(&["holder"])).expect("mkcol");
+        assert!(mkjunction(&tmp.path().join("holder").join("j")));
+        store
+            .delete(&sp(&["holder"]))
+            .unwrap_or_else(|e| panic!("delete holder with junction failed: {e:?}"));
+        assert_eq!(store.kind(&sp(&["holder"])), None);
+        assert!(!tmp.path().join("holder").join("j").exists());
+        assert!(
+            outside.path().join("secret.txt").exists()
+                && outside.path().join("sub").join("deep.txt").exists(),
+            "the junction target tree must be untouched"
+        );
+
+        // remove_tree on the junction path itself: the link is unlinked
+        // even though the target is non-empty (RemoveDirectoryW never
+        // enumerates the target), and the target survives.
+        store.remove_tree(&tmp.path().join("jlink")).expect("unlink bare junction");
+        assert!(!tmp.path().join("jlink").exists());
+        assert!(outside.path().join("secret.txt").exists());
+        assert!(outside.path().join("sub").join("deep.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_unlinks_dir_symlink_without_touching_target() {
+        // H13 POSIX twin: a symlink to a NON-EMPTY directory outside the
+        // root is unlinked as a LINK by remove_tree (unlink(2) on the
+        // symlink itself); the target tree must survive untouched.
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("junction-unix-twin");
+        let outside = TempDir::new("junction-target-unix");
+        std::fs::write(outside.path().join("secret.txt"), b"keep").expect("seed");
+        std::fs::create_dir(outside.path().join("sub")).expect("seed sub");
+        std::fs::write(outside.path().join("sub").join("deep.txt"), b"deep")
+            .expect("seed deep");
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.mkcol(&sp(&["holder"])).expect("mkcol");
+        symlink(
+            outside.path(),
+            tmp.path().join("holder").join("j"),
+        )
+        .expect("symlink");
+
+        store
+            .delete(&sp(&["holder"]))
+            .unwrap_or_else(|e| panic!("delete holder with dir-symlink failed: {e:?}"));
+        assert_eq!(store.kind(&sp(&["holder"])), None);
+        assert!(!tmp.path().join("holder").join("j").exists());
+        assert!(
+            outside.path().join("secret.txt").exists()
+                && outside.path().join("sub").join("deep.txt").exists(),
+            "the symlink target tree must be untouched"
         );
     }
 
