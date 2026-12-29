@@ -11,13 +11,14 @@ your host, and reaches the network only through a policy you control. Not a
 container, not an emulated toy: a real VM on your real hardware, doing real
 work.
 
-> **Engine status (2026-12):** the engine is now **native Rust** — the `vb`
+> **Engine status (2026-12):** the engine is **native Rust** — the `vb`
 > CLI (`vb-bin`) and the per-VM worker (`vb-workerd`) built from
-> [`engine-rs/`](engine-rs/), no Node runtime involved. Releases ship both
-> the native binary archives (`valencebox-<tag>-<platform>-rust.tar.gz`) and
-> the Electron-era v0.1.x directory packages described below. The TypeScript
-> engine under `sandbox/` is a frozen reference implementation. The Node 24
-> requirement below applies **only** to the v0.1.x Electron packages.
+> [`engine-rs/`](engine-rs/), no Node runtime involved. The TypeScript
+> engine under `sandbox/` is a frozen reference implementation. Releases
+> ship **self-contained native bundles** (one archive per platform: `vb`,
+> `vb-workerd`, the staged QEMU build and the guest images together — zero
+> flags, no install), replacing the Electron-era v0.1.x directory packages
+> described below, which were retired at v0.2.0.
 
 ## Why ValenceBox is cool
 
@@ -62,28 +63,24 @@ Grab the archive for your OS from the
 [**releases page**](https://github.com/semidark/valencebox/releases)
 (v0.1.1+, one archive per platform, each with a `SHA256SUMS.txt`):
 
-| OS | Archive | Extract |
+| OS | Archive | Contents |
 |---|---|---|
-| Linux (x64) | `valencebox-<tag>-linux-x64.tar.gz` | `tar xzf …` |
-| Windows (x64) | `valencebox-<tag>-win-x64.zip` | Explorer or `tar -xf` |
-| macOS (arm64) | `valencebox-<tag>-mac-arm64.tar.gz` | `tar xzf …` |
+| Linux (x64) | `valencebox-<tag>-linux-x64.tar.gz` | `vb` + `vb-workerd` + staged QEMU + guest images |
+| Windows (x64) | `valencebox-<tag>-win-x64.zip` | `vb.exe` + `vb-workerd.exe` + staged QEMU + guest images |
+| macOS (arm64) | `valencebox-<tag>-mac-arm64.tar.gz` | `vb` + `vb-workerd` + staged QEMU + guest images |
 
-Each release additionally carries `valencebox-<tag>-<platform>-rust.tar.gz`
-— the native `vb-bin` + `vb-workerd` binaries. They need the staged QEMU and
-guest images beside them (`resources/` and `images/` next to the binaries,
-or `VALENCEBOX_RESOURCES_ROOT` / `VALENCEBOX_IMAGES_ROOT`); the easiest fully
-staged native install today is `bash scripts/setup.sh --install` from a
-checkout (see Building from source).
+Extract anywhere — **no flags, no PATH work, no Node**: `vb` finds its
+`resources/` and `images/` siblings automatically (and `vb ssh`'s
+`vm-debug` key ships inside the bundle). The v0.1.x Electron-era packages
+also shipped a `valencebox-<tag>-<platform>-rust.tar.gz` binary tarball;
+v0.2.0+ folds those binaries into the self-contained bundle and retires the
+desktop app entirely.
 
-Requirements: **system Node.js 24 LTS** (see below). Packages don't install
-`vb` on your PATH — point a shell alias at the bundled CLI:
+Launch the CLI straight from the archive:
 
 ```sh
-# Linux
-alias vb='node linux-unpacked/resources/app/dist/cli/vb.js'
-# macOS
-alias vb='node mac-arm64/ValenceBox.app/Contents/Resources/app/dist/cli/vb.js'
-# Windows: node win-unpacked\resources\app\dist\cli\vb.js
+# Linux/macOS: ./vb    or symlink into ~/.local/bin:  ln -s "$PWD/vb" ~/.local/bin/
+# Windows:     .\vb.exe   (put the extracted folder on your PATH if you like)
 ```
 
 Then the whole workflow is four commands:
@@ -95,22 +92,23 @@ vb ssh web                            # you're in — it's a real Ubuntu VM
 vb stop web                           # graceful stop; disk state persists
 ```
 
-An optional Electron app (`ValenceBox.app` / `ValenceBox.exe`) offers the
-same VM lifecycle with a serial console. Full CLI reference — verbs, exit
-codes, SSH recipes, state layout — in
-[`sandbox/docs/vb-cli.md`](sandbox/docs/vb-cli.md); configuration
-(`workspaceDir`, egress policy, port forwards, …) in
-[`sandbox/docs/CONFIG.md`](sandbox/docs/CONFIG.md).
+**No desktop app ships with v0.2.0+** — all supported platforms use the
+`vb ssh` / `vb attach` flows over the mux tunnel (the guest has no NIC).
+Full CLI reference — verbs, exit codes, SSH recipes, state layout — in
+[`docs/release-pipeline.md`](docs/release-pipeline.md) and the frozen oracle
+docs under `sandbox/docs/vb-cli.md`; configuration (`workspaceDir`, egress
+policy, port forwards, …) in `sandbox/docs/CONFIG.md`.
 
 ## Requirements
 
-- **Node.js 24 LTS** — required by the v0.1.x Electron-era packages only:
-  those packages deliberately bundle no Node runtime, and the TS engine
-  refuses anything other than Node 24 (`engine-strict`). The native Rust
-  archives need no Node at all.
-- **macOS:** the app is ad-hoc signed only (not notarized), so clear
+- **No Node.js, no Electron, no install** — the v0.2.0+ bundles are pure
+  native binaries (`vb` + `vb-workerd`) plus staged QEMU and guest images.
+  (The retired v0.1.x Electron packages needed system Node 24 LTS; the TS
+  oracle still refuses anything other than Node 24 if you build it from
+  source.)
+- **macOS:** the bundle is ad-hoc signed only (not notarized), so clear
   Gatekeeper quarantine on first run:
-  `xattr -dr com.apple.quarantine mac-arm64`.
+  `xattr -dr com.apple.quarantine valencebox-<tag>-mac-arm64`.
 - **Windows:** if Smart App Control is On, it blocks the unsigned bundled
   QEMU binary — Smart App Control must be off (or signing added later).
 
@@ -126,9 +124,11 @@ details in [`docs/release-pipeline.md`](docs/release-pipeline.md)):
 | Windows x64 | `valencebox-<tag>-win-x64.zip` | **Not Authenticode-signed** | Smart App Control, when On, blocks the unsigned QEMU; needs SAC off for now |
 | macOS arm64 | `valencebox-<tag>-mac-arm64.tar.gz` | **Ad-hoc signed only, not notarized** | Remove the quarantine attribute manually (see Requirements) |
 
-There are no installers, no auto-updates, and no bundled Node. Also: packaged
-`vb ssh` **refuses by design** until release credential provisioning lands —
-debug keys are dev-only and never shipped.
+There are no installers, no auto-updates, and no bundled Node. `vb ssh` works
+out of the box: the per-build `vm-debug` SSH keypair ships in the bundle's
+`images/` — deliberate, because the guest has no NIC and the mux tunnel is the
+only ingress. It is a debug/test credential (the guest cannot reach the
+network by construction), not a production secret.
 
 ## Honest limits
 
