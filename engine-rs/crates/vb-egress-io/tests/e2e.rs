@@ -823,6 +823,63 @@ fn forbidden_host_chars_fail_closed_before_dial() {
     server.shutdown();
 }
 
+/// M-01: a `PlaceholderViolation` detected mid-stream on a MULTI-chunk
+/// Content-Length body must answer `403 Forbidden`, not be masked by the
+/// "client ended before body completed" 502 (the violation leaves
+/// `remaining > 0` — the pre-fix code checked the leftover-bytes path
+/// first).
+#[test]
+fn content_length_violation_in_multi_chunk_body_is_403_not_502() {
+    let (origin, _) = spawn_counting_echo();
+    let secret = ResolvedSecret {
+        env: "TOKEN".to_string(),
+        value: "sekret-value".to_string(),
+        placeholder: "PSBX-TOKEN".to_string(),
+        hosts: vec!["evil.example".to_string()], // NOT 127.0.0.1 → violation
+    };
+    let mut cfg = base_cfg();
+    cfg.secrets = vec![secret];
+    let server = ProxyServer::start(cfg).unwrap();
+
+    let mut c = client_to(server.local_addr());
+    // Declared length exceeds the bytes we send before the response arrives:
+    // the violating read (containing the placeholder) never completes the
+    // body, so `remaining > 0` holds when the rewriter trips.
+    let declared = 9000usize;
+    let mut first = format!(
+        "POST http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nProxy-Authorization: {AUTH}\r\nContent-Length: {declared}\r\n\r\n"
+    )
+    .into_bytes();
+    first.extend_from_slice(&[b'A'; 4096]);
+    write_all(&c, &first);
+    thread::sleep(Duration::from_millis(50));
+    write_all(&c, &[b'A'; 4096]);
+    thread::sleep(Duration::from_millis(50));
+    // Third segment: placeholder appears with ~780 declared bytes still
+    // outstanding — the rewriter trips on this push with remaining > 0.
+    let mut third = b"AAAA".repeat(25);
+    third.extend_from_slice(b"PSBX-TOKEN");
+    write_all(&c, &third);
+    thread::sleep(Duration::from_millis(150));
+
+    // Read the full response (the 403 closes the connection): head + body
+    // in one buffer (`read_head` would discard over-read body bytes).
+    let mut resp = String::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        match c.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => resp.push_str(&String::from_utf8_lossy(&tmp[..n])),
+        }
+    }
+    assert!(resp.starts_with("HTTP/1.1 403"), "violation must be 403, got: {resp}");
+    assert!(
+        resp.contains("secret placeholder(s) not authorized"),
+        "403 body must name the violation, got: {resp}"
+    );
+    server.shutdown();
+}
+
 // ---- H-01 ---- -------------------------------------------------------------
 
 /// R2-H01: duplicate `Host:` headers are malformed (RFC 7230 §5.4) and must

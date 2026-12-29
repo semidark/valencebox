@@ -1128,6 +1128,23 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
                 pending.clear();
             }
         }
+        // M-01: the placeholder-violation check runs BEFORE the
+        // incomplete-body 502 — a multi-chunk Content-Length body that
+        // trips the rewriter must answer 403, not be masked by the
+        // leftover-bytes error (the violating push leaves `remaining > 0`).
+        // The upstream connection is dropped without its terminating chunk
+        // (abort), so no partial body is trusted by the origin.
+        if let Some(violation) = violation {
+            return mitm_abort(
+                &mut tls,
+                shared,
+                id,
+                403,
+                "Forbidden",
+                &format!("Forbidden: {violation}\n"),
+            )
+            .await;
+        }
         if remaining > 0 {
             // Client ended before the declared body completed: abort upstream.
             return mitm_abort(
@@ -1142,8 +1159,7 @@ pub(crate) async fn run_mitm(shared: &Rc<Shared>, id: SessionId, handoff: MitmHa
         }
     }
     if let Some(violation) = violation {
-        // The upstream connection is dropped without its terminating
-        // chunk (abort), so no partial body is trusted by the origin.
+        // Chunked-guest path: the violation was recorded mid de-chunking.
         return mitm_abort(&mut tls, shared, id, 403, "Forbidden", &format!("Forbidden: {violation}\n")).await;
     }
     if has_body {

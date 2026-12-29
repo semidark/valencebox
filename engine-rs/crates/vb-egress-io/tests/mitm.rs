@@ -559,6 +559,60 @@ async fn mitm_roundtrip_rewrites_headers_and_streamed_body() {
     server.shutdown();
 }
 
+/// M-01: a mid-stream placeholder violation on a multi-chunk
+/// Content-Length body over MITM must answer 403, not the leftover-body 502
+/// (the violating push leaves `remaining > 0`, which the pre-fix code
+/// checked first).
+#[tokio::test(flavor = "multi_thread")]
+async fn mitm_content_length_violation_in_multi_chunk_body_is_403_not_502() {
+    let dir = scratch("m01-violation");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let (ca_key, _, ca_pem) = test_ca();
+    let ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+
+    let up = spawn_tls_origin(&ca_key);
+    let ca_dir = dir.join("mitm-ca");
+    let mut cfg = mitm_cfg(&ca_dir, &ca_file, vec!["127.0.0.1".to_string()]);
+    // The route secret (127.0.0.1) makes the CONNECT interceptable; the
+    // VIOLATOR secret is scoped elsewhere, so ITS placeholder in a body to
+    // 127.0.0.1 is a violation (33-char placeholder shape, distinct value).
+    cfg.secrets = vec![
+        secret("OPENAI_KEY", "127.0.0.1"),
+        ResolvedSecret {
+            env: "VIOLATOR".to_string(),
+            value: "vk-other-secret".to_string(),
+            placeholder: "psbx-sec-bbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            hosts: vec!["api.internal".to_string()],
+        },
+    ];
+    let server = ProxyServer::start(cfg).unwrap();
+    let mut tls = connect_and_tls(&server, &up).await;
+
+    let declared = 9000usize;
+    let mut head = format!(
+        "POST /v1/chat HTTP/1.1\r\nhost: 127.0.0.1:{}\r\ncontent-length: {declared}\r\n\r\n",
+        up.port
+    )
+    .into_bytes();
+    head.extend_from_slice(&[b'A'; 4096]);
+    tls.write_all(&head).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tls.write_all(&[b'A'; 4096]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The placeholder lands with the declared body still outstanding.
+    let mut third = b"AAAA".repeat(25);
+    third.extend_from_slice(b"psbx-sec-bbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); // VIOLATOR placeholder
+    tls.write_all(&third).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let rhead = tokio::time::timeout(Duration::from_secs(10), tls.read_head())
+        .await
+        .expect("403 timeout");
+    assert!(rhead.starts_with("HTTP/1.1 403"), "violation must be 403, got: {rhead}");
+    server.shutdown();
+}
+
 #[test]
 fn non_secret_host_stays_a_blind_tunnel() {
     let dir = scratch("blind");

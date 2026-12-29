@@ -189,7 +189,7 @@ where
         let svc = service.lock().await;
         svc.rewrite_headers(&headers, &policy_host)
     }
-    .map_err(|v| ForwardError::forbidden(format!("placeholder violation: {v:?}")))?;
+    .map_err(|v| ForwardError::forbidden(format!("placeholder violation: {v}")))?;
 
     // 2. The upstream proxy's `Proxy-Authorization` is appended AFTER the
     //    rewrite gate (C-10): `rewrite_headers` strips proxy headers, so
@@ -436,6 +436,15 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
                 write_pending_frame(&mut pending, upstream).await?;
             }
         }
+        // M-01: the placeholder-violation check runs BEFORE the
+        // incomplete-body 502 — a multi-chunk Content-Length body that
+        // trips the rewriter must answer 403, not be masked by the
+        // leftover-bytes error (the violating push leaves `remaining > 0`).
+        // The upstream connection is dropped without its terminating chunk
+        // (abort), so no partial body is trusted by the origin.
+        if let Some(violation) = violation {
+            return Err(ForwardError::forbidden(format!("Forbidden: {violation}")));
+        }
         if remaining > 0 {
             // Client ended before the declared body completed: abort upstream.
             return Err(ForwardError::bad_gateway(
@@ -444,9 +453,8 @@ async fn send_rewritten_body<R: AsyncRead + Unpin>(
         }
     }
     if let Some(violation) = violation {
-        // The upstream connection is dropped without its terminating
-        // chunk (abort), so no partial body is trusted by the origin.
-        return Err(ForwardError::forbidden(format!("Forbidden: {violation:?}")));
+        // Chunked-guest path: the violation was recorded mid de-chunking.
+        return Err(ForwardError::forbidden(format!("Forbidden: {violation}")));
     }
     rewriter.finish(&mut pending);
     write_pending_frame(&mut pending, upstream).await?;
