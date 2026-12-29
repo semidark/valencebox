@@ -1,0 +1,43 @@
+# vb-arbitrate — host arbitration (design item 25): the byte-faithful Rust port
+# of the TS oracle `sandbox/src/core/arbitration.ts`.
+#
+# The hazards of N VMs are host-global, so these checks run before create/start
+# (in the starting worker under the per-VM lock, and in `vb create`/`vb start`
+# before spawn):
+#   1. workspace uniqueness on CANONICAL paths (equal + NESTED rejected);
+#   2. free-disk floor (10 GiB + per-VM overlay growth reserve) -> refusal exit 3;
+#   3. memory overcommit -> ACCEPTED with a warning;
+#   4. workspaceDir allowlist/confirmation gate (fails closed on non-TTY).
+#
+# Dependencies (path only; zero third-party crates pulled directly):
+#   - vb-model   — the JSON value model (reads memMb/balloonFloorMb out of a
+#                  VM's opaque meta.json `spec` payload).
+#   - vb-registry — the directory-as-truth registry: `Registry::list()` supplies
+#                  each VM's meta.json (workspaceDir + spec) and derived state,
+#                  exactly what the uniqueness + committed-memory checks read.
+#   - vb-qemu-img — the `qemu-img info` wrapper behind `overlay_actual_bytes`
+#                  (the growth reserve's ACTUAL size; the TS oracle reads
+#                  `Registry.imageInfo()["actual-size"]`). Its async `info`
+#                  pulls tokio transitively; this crate adds no tokio itself and
+#                  only exposes an `async fn` the caller awaits in its runtime.
+#   - vb-cli     — the shared exit-code contract (ExitCode::DiskFloor = 3,
+#                  WorkspaceConflict = 4) so refusals carry the `vb` codes.
+#   - vb-paths   — the injected `Paths` (state dir + platform) the oracle reads.
+
+[package]
+name = "vb-arbitrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox host arbitration (design item 25): canonical workspace uniqueness, free-disk floor refusal, memory-overcommit warning, and the fail-closed confirmation gate. Port of arbitration.ts."
+
+[dependencies]
+vb-model = { path = "../vb-model" }
+vb-registry = { path = "../vb-registry" }
+vb-qemu-img = { path = "../vb-qemu-img" }
+vb-cli = { path = "../vb-cli" }
+vb-paths = { path = "../vb-paths" }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+# vb-mux — transport-independent mux protocol codec + flow/liveness state
+# machine (mirrors sandbox/src/core/mux-channel.ts and
+# sandbox/docs/mux-protocol.md).
+#
+# Zero third-party dependencies; no I/O, no async runtime — time is injected
+# via explicit ticks so liveness behavior is deterministic in tests.
+[package]
+name = "vb-mux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

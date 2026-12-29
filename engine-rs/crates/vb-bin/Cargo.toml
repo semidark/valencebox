@@ -1,0 +1,60 @@
+# vb-bin — the real `vb` CLI executable: the I/O adapter that turns the pure
+# vb-cli decisions into actual behavior.
+#
+# This is the work item vb-cli's `dispatch::VmCommand` trait was written for:
+# a binary that parses argv through `vb-cli`, resolves host locations through
+# `vb-paths` (flag > env > platform default), enumerates the registry through
+# a real-fs adapter over `vb-registry`'s `RegistryStore` trait, talks to live
+# workers through the mux-framed `Connector` implementing `vb-client`'s trait
+# (the production `worker.sock` protocol), and launches the native workerd behind
+# the `vb-client` `Spawn` trait so tests inject a fake (no QEMU, no workerd
+# spawn in tests).
+#
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table; it inherits
+# `version.workspace = true` and `[lints] workspace = true` (RS-07) from the
+# root manifest and shares its lockfile.
+#
+# Third-party surface (RS-11): tokio `=1.55.0` (pinned exactly, same pin as
+# vb-qemu-img) — `vb create` drives the async vb-qemu-img adapter through a
+# short-lived current-thread runtime (`rt`/`time`), the mux-framed
+# worker.sock connector runs its per-connection pump on one (`net`/`io-util`/
+# `sync`), and the win32 `__sshbridge` forward bridge (C-13: overlapped
+# named pipes, `select!` over both directions) runs on a current-thread
+# runtime with the `macros` feature for `tokio::select!`. Everything else
+# is std (Unix sockets, process spawn, threads); vb-client's
+# Connector/Spawn/Clock traits stay synchronous.
+# The dev-dependencies exist only for the test suite: vb-workerd so the tests
+# can cross-check the built worker argv against the workerd's own argv
+# parser, and vb-rpc-io so the fake worker can serve the production
+# mux-framed control protocol. Neither depends on vb-bin, so there is no cycle.
+[package]
+name = "vb-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox `vb` CLI executable: real registry/worker-socket/worker-spawn adapter implementing the vb-cli VmCommand intent model."
+
+[dependencies]
+tokio = { version = "=1.55.0", features = ["rt", "time", "net", "io-util", "sync", "macros"] }
+vb-arbitrate = { path = "../vb-arbitrate" }
+vb-cli = { path = "../vb-cli" }
+vb-client = { path = "../vb-client" }
+vb-hash = { path = "../vb-hash" }
+vb-mux = { path = "../vb-mux" }
+vb-qemu-img = { path = "../vb-qemu-img" }
+vb-registry = { path = "../vb-registry" }
+vb-registry-fs = { path = "../vb-registry-fs" }
+vb-paths = { path = "../vb-paths" }
+vb-config = { path = "../vb-config" }
+vb-rpc = { path = "../vb-rpc" }
+vb-model = { path = "../vb-model" }
+vb-transform = { path = "../vb-transform" }
+
+[dev-dependencies]
+vb-workerd = { path = "../vb-workerd" }
+vb-rpc-io = { path = "../vb-rpc-io" }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+# vb-model — M1 "Model and wire DTOs" responsibility group (ARCHITECTURE.md §3).
+#
+# Pure layer per ARCHITECTURE.md §3: must NOT depend on filesystem, environment,
+# process spawning, GUI, or an async runtime. Enforced at compile time by making
+# this a #![no_std] (alloc-only) crate: std (and therefore std::fs, std::env,
+# std::process, std::thread, std::net, std::os) is unavailable here. This is the
+# real dependency boundary the plan requires, not a documentation preference.
+#
+# One direct dependency: alloc (for owned String/Vec). No third-party crates.
+[package]
+name = "vb-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://valencebox.invalid/rewrite/corpus-record.schema.json",
+  "title": "M0 corpus record",
+  "description": "One value-bearing record an M0 capture run must produce from the TS oracle to pin a load-bearing contract surface. Records use captures derived from source/test files; unresolved digest/serialization values are marked and never invented.",
+  "type": "object",
+  "required": [
+    "group",
+    "recordId",
+    "contractIds",
+    "oracleSource",
+    "scenario",
+    "expected",
+    "invariants",
+    "nondeterminism"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "group": {
+      "type": "string",
+      "description": "Corpus group slug (§3 of ../m0-corpus.md), e.g. \"config\", \"hash\", \"rpc\"."
+    },
+    "recordId": {
+      "type": "string",
+      "description": "Stable unique id within the corpus: kebab-case `<group>-<scenario-slug>`."
+    },
+    "contractIds": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Load-bearing contract IDs this record pins (contracts.md §2, PLAN.md §3), e.g. [\"CFG-01\",\"CFG-02\"]."
+    },
+    "oracleSource": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "lines"],
+        "properties": {
+          "path": { "type": "string", "description": "sandbox/src or sandbox/test file that pins the value" },
+          "lines": { "type": "string", "description": "Line span or symbol, e.g. \"175-189\", \"configGenerationOf\"" }
+        }
+      }
+    },
+    "scenario": {
+      "type": "object",
+      "required": ["title", "input"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string" },
+        "input": {
+          "type": "object",
+          "description": "Concrete inputs (config JSON, frame bytes, matchers, etc.) for which the oracle value is captured."
+        }
+      }
+    },
+    "expected": {
+      "type": ["null", "string", "object", "array", "number", "boolean"],
+      "description": "The value-bearing expectation. `null` when it must be captured from the TS oracle during the authorized capture run (see unresolvedUntilCapture). Arrays/objects preserve order."
+    },
+    "invariants": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Non-numeric/structural invariants the Rust boundary must preserve; derived from source, not invented."
+    },
+    "nondeterminism": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["field", "normalization"],
+        "properties": {
+          "field": { "type": "string" },
+          "normalization": { "type": "string", "description": "Approved normalization, e.g. \"masked\", \"zeroed\", \"recomputed\", \"not captured\"" }
+        }
+      },
+      "description": "Approved nondeterminism (timestamps/PIDs/nonces/cert bytes) and its normalization. Never normalize away field presence, error codes, ordering, or hash inputs."
+    },
+    "unresolvedUntilCapture": {
+      "type": "string",
+      "description": "Exact procedure for the authorized capture run when `expected` cannot be derived from source alone; null if expected is source-derivable."
+    },
+    "assertKind": {
+      "enum": ["byte-exact", "normalized", "order-sensitive", "shape", "rejection"],
+      "description": "How the Rust boundary must compare (default shape)."
+    },
+    "disposition": {
+      "type": "object",
+      "description": "Optional disposition (contracts.md §3) this record operationalizes.",
+      "properties": {
+        "id": { "type": "string" },
+        "runs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "notes": { "type": "string" }
+  }
+}

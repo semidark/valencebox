@@ -58,7 +58,7 @@ Per-platform recipes (each OS builds its own binary natively, no cross-compile):
 
 Each recipe stages `qemu-system-*`, `qemu-img`, the firmware blobs and a
 `MANIFEST.json` (version, tarball sha256, target list, binary hashes) under
-`sandbox/resources/qemu/<platform>/`. The app logs the binary version at boot
+`stage/resources/qemu/<platform>/`. The app logs the binary version at boot
 and cross-checks it against that manifest.
 
 What the Darwin recipe does:
@@ -71,10 +71,10 @@ What the Darwin recipe does:
   obsoleted in 27.0), and PVG is unused by ValenceBox's headless Linux guests
   (see `docs/spike-strict-portability/RESULTS-macos.md` F-M2)
 - Builds and stages `qemu-system-x86_64`, `qemu-system-aarch64` and `qemu-img`
-  under `sandbox/resources/qemu/darwin/`, using `sysctl -n hw.logicalcpu` jobs
-- Bundles runtime dylibs into `sandbox/resources/qemu/darwin/lib/`, rewriting
+  under `stage/resources/qemu/darwin/`, using `sysctl -n hw.logicalcpu` jobs
+- Bundles runtime dylibs into `stage/resources/qemu/darwin/lib/`, rewriting
   binary references to `@executable_path/lib/` and dylib dependencies to `@loader_path/`
-- Ad-hoc signs the outputs, applying `hvf-entitlement.plist` to the aarch64 binary
+- Ad-hoc signs the outputs, applying `scripts/hvf-entitlement.plist` to the aarch64 binary
 - Copies the script's selected firmware blobs into `pc-bios/`
 
 Enabling HVF in a build does not make the app select x86 HVF; the macOS
@@ -84,11 +84,11 @@ on the machine, cache and downloads.
 Verify:
 
 ```sh
-ls -lh sandbox/resources/qemu/darwin/qemu-system-x86_64 sandbox/resources/qemu/darwin/qemu-system-aarch64 sandbox/resources/qemu/darwin/qemu-img
-otool -L sandbox/resources/qemu/darwin/qemu-system-x86_64
-otool -L sandbox/resources/qemu/darwin/qemu-system-aarch64
-otool -L sandbox/resources/qemu/darwin/qemu-img
-codesign -d --entitlements :- sandbox/resources/qemu/darwin/qemu-system-aarch64
+ls -lh stage/resources/qemu/darwin/qemu-system-x86_64 stage/resources/qemu/darwin/qemu-system-aarch64 stage/resources/qemu/darwin/qemu-img
+otool -L stage/resources/qemu/darwin/qemu-system-x86_64
+otool -L stage/resources/qemu/darwin/qemu-system-aarch64
+otool -L stage/resources/qemu/darwin/qemu-img
+codesign -d --entitlements :- stage/resources/qemu/darwin/qemu-system-aarch64
 ```
 
 The `otool` output should show `@executable_path/lib/` references, not
@@ -109,15 +109,16 @@ relocation test.
 
 ### 3. Build the guest images
 
+From the repo root:
+
 ```sh
-cd sandbox
-npm run images:all
+bash scripts/build-guest.sh --arch amd64 && bash scripts/build-guest.sh --arch arm64
 ```
 
-`images:all` builds **amd64 then arm64**. In contrast, `npm run images` builds
-**only the host architecture** (ARM on Apple Silicon); it does not build both.
-For a single explicit target, use `npm run images -- --arch amd64` or
-`npm run images -- --arch arm64`.
+Running both arches builds **amd64 then arm64**. A single
+`bash scripts/build-guest.sh` builds **only the host architecture** (ARM on
+Apple Silicon); it does not build both. For a single explicit target, use
+`bash scripts/build-guest.sh --arch amd64` or `--arch arm64`.
 
 What happens for each target:
 - Builds Ubuntu 24.04 from `guest/Dockerfile` (`sandbox-guest` for amd64,
@@ -127,7 +128,7 @@ What happens for each target:
 - Creates an **unformatted** workspace qcow2 (default 10 GiB, configurable with
   `WORKSPACE_MB`); guest `mount-share.service` formats it as ext4 on first boot
 - Prefers the bundled Darwin `qemu-img` from step 2, otherwise uses `$PATH`
-- Generates `images/vm-debug` SSH keys if absent and embeds the public key
+- Generates `stage/images/vm-debug` SSH keys if absent and embeds the public key
 
 x86 outputs are `root.qcow2`, `workspace.qcow2`, `vmlinuz.bin`, `initramfs.bin`.
 ARM outputs use `-arm64`: `root-arm64.qcow2`, `workspace-arm64.qcow2`,
@@ -141,12 +142,13 @@ is not confined to the clone.
 Verify:
 
 ```sh
-ls -lh images/*.qcow2 images/vmlinuz*.bin images/initramfs*.bin
+ls -lh stage/images/*.qcow2 stage/images/vmlinuz*.bin stage/images/initramfs*.bin
 ```
 
 ### 4. Install npm deps and build TypeScript
 
 ```sh
+cd sandbox
 npm install
 npm run build
 ```
@@ -278,7 +280,7 @@ mapping gap is not a verified boot path; see `qemu.md` for fallback caveats.
 ## Cleaning up
 
 Stop the app before removing generated outputs. QEMU build caches live under
-repo-root `build/qemu/`; staged binaries and guest images live in `sandbox/`.
+repo-root `build/qemu/`; staged binaries and guest images live in `stage/`.
 The guest builder also uses `/tmp/sandbox-rootfs*` scratch paths and Docker
 images/containers. App runtime state (config, logs and optional MITM CA) lives
 in Electron's `userData` directory, not solely in the clone.
@@ -295,9 +297,9 @@ docker rmi sandbox-guest sandbox-guest-arm64
 |---|---|
 | `QEMU binary not found at .../resources/qemu/<platform>/...` | No staged QEMU build; run the platform build from step 2 (there is no system-QEMU fallback) |
 | `otool` shows Homebrew runtime dependencies | Dylib bundling failed in step 2; rebuild QEMU (a dylib's own identity path is not a runtime dependency) |
-| QEMU crashes with "no suitable firmware" | Missing `pc-bios/` files in `resources/qemu/darwin/` |
+| QEMU crashes with "no suitable firmware" | Missing `pc-bios/` files in `stage/resources/qemu/darwin/` |
 | `qemu-img` not found | Bundled `qemu-img` missing and none on `$PATH` |
-| Missing x86 images after `npm run images` on Apple Silicon | That command builds ARM only; use `images:all` or `images -- --arch amd64` for the current boot test |
+| Missing x86 images after `bash scripts/build-guest.sh` on Apple Silicon | That command builds ARM only; run it with `--arch amd64` (or both arches) for the current boot test |
 | App unexpectedly selects x86-64 | Check explicit `guest` config and staged aarch64 binary/root image; HVF absence alone does not change architecture |
 | ARM HVF startup fails | Check the binary's HVF entitlement and host support; force `accel: "tcg"` in app config for ARM TCG (test `ACCEL` does not configure the app) |
 | Docker filesystem creation fails | Ensure Docker/Buildx works for the selected Linux architecture; the builder also invokes an amd64 cleanup container |

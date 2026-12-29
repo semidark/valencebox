@@ -1,0 +1,1 @@
+{"egress":{"policy":"denylist","denyHosts":["bad.example"]}}

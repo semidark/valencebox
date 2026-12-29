@@ -1,0 +1,1 @@
+{"egress":{"policy":"allowlist","allowHosts":["a.com","b.com"]}}

@@ -1,0 +1,32 @@
+{
+  "group": "hash",
+  "recordId": "hash-c4-undefined-null",
+  "contractIds": ["CD-05"],
+  "oracleSource": [
+    { "path": "sandbox/src/core/spec.ts", "lines": "175-189 (configGenerationOf stable: undefined omitted, null retained)" }
+  ],
+  "scenario": {
+    "title": "undefined object field omitted / null retained in config-generation serialization",
+    "input": {
+      "hostConfig": {
+        "schemaVersion": 1,
+        "accel": "auto",
+        "defaultMemMb": 4096,
+        "defaultSmp": 2,
+        "stopGraceMs": 120000,
+        "balloonFloorMb": 512,
+        "egress": { "policy": "none", "extensionField": null, "omittedField": null }
+      }
+    }
+  },
+  "invariants": [
+    "undefined object value is omitted from the stable serialization (configGenerationOf sorts keys and drops undefined)",
+    "null object value is RETAINED (lenientlyJson: null !== undefined)",
+    "config-generation id is first 12 hex chars of sha256(UTF-8 of JSON.stringify(stable(host)))",
+    "array order is preserved; the whole egress object is retained"
+  ],
+  "nondeterminism": [],
+  "unresolvedUntilCapture": "Capture under Node 24: call configGenerationOf on the hostConfig above; record (a) the exact JSON.stringify(stable(host)) serialized string and (b) the 12-hex digest. Also capture the serialized bytes for the undefined-vs-null distinction. Do not assume Rust map ordering reproduces V8 JSON.stringify enumeration.",
+  "assertKind": "byte-exact",
+  "notes": "Spec-only template: expected digest is null until the authorized TS capture run produces it. The invariant list above is source-derived."
+}

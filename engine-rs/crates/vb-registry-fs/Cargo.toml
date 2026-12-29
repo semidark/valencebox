@@ -1,0 +1,36 @@
+# vb-registry-fs — the real-filesystem `RegistryStore` adapter for the pure
+# `vb-registry` decision layer (the production seam that crate documents as a
+# gap). Shared by every host-side binary (`vb-bin` verbs and the `vb-workerd`
+# worker's arbitration pass) so enumeration, meta reads and liveness probes
+# behave identically across clients.
+#
+# std-only host adapter (C-15, docs/REVIEW-2026-12-28-pre-merge.md): pid
+# liveness via the platform probe (Linux `/proc`, macOS/BSD `kill -0`
+# ESRCH-vs-EPERM, win32 `tasklist`), signals via the platform `kill`/
+# `taskkill` tools, worker liveness via the POSIX socket connect / win32
+# scoped named-pipe open, QEMU enumeration via `/proc` / `ps -axo` / WMI
+# `Win32_Process`, overlay checks via the staged `qemu-img` (never `$PATH`).
+# One path dependency: `vb-hash` (SHA-256) for the win32 ADDR-01 pipe-scope
+# derivation — already resolved in the workspace, no new third-party surface.
+
+[package]
+name = "vb-registry-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Real-filesystem RegistryStore adapter for vb-registry (state-dir enumeration, pid/socket liveness, atomic last-exit writes)"
+
+[dependencies]
+vb-model = { path = "../vb-model" }
+vb-registry = { path = "../vb-registry" }
+# C-15: the win32 worker control pipe is `\\.\pipe\valencebox-<scope16>-worker`
+# with `<scope16>` = first 16 hex chars of SHA-256 of the lowercased runtime
+# dir (ADDR-01, oracle `sock.ts`). The registry's liveness probe re-derives
+# that name from its own runtime root; `vb-hash` is the workspace's shared
+# digest implementation (path dep, already resolved — no new third-party
+# surface in this crate).
+vb-hash = { path = "../vb-hash" }
+
+[lints]
+workspace = true

@@ -1,0 +1,52 @@
+{
+  "group": "hash",
+  "recordId": "hash-b4-manifest-independent",
+  "contractIds": [
+    "HASH-B4"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/registry.ts",
+      "lines": "81-93 (computeBaseHash reads only the 3 base files)"
+    }
+  ],
+  "scenario": {
+    "title": "base-manifest.json content (even reordered files maps) is not an input to computeBaseHash",
+    "input": {
+      "fileSet": {
+        "root.qcow2": "ROOT-X86-BYTES\n",
+        "vmlinuz.bin": "VMLINUZ-X86\n",
+        "initramfs.bin": "INITRD-X86\n"
+      },
+      "manifest": {
+        "version": "1.0.0",
+        "files": "reordered per-file map"
+      }
+    }
+  },
+  "expected": {
+    "withoutManifest": {
+      "digest64": "73f88ba9e4c8ad72fe5e6b2a789ef571267973c6c709432be5c78137a5a4dfd1",
+      "files": {
+        "root.qcow2": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    },
+    "withManifest": {
+      "digest64": "73f88ba9e4c8ad72fe5e6b2a789ef571267973c6c709432be5c78137a5a4dfd1",
+      "files": {
+        "root.qcow2": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    }
+  },
+  "invariants": [
+    "computeBaseHash reads only root.qcow2, vmlinuz.bin, initramfs.bin",
+    "manifest presence/content does not change the base digest"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

@@ -1,0 +1,25 @@
+# vb-share — transport-independent WebDAV/share request policy & codec.
+#
+# Pure layer per ARCHITECTURE.md §3 ("Codec/protocol" + the policy half of
+# "Worker services → share"): parses HTTP/1.1 requests from arbitrary byte
+# streams (TCP today, mux-injected streams tomorrow — the codec never sees a
+# socket), enforces the share authentication/path/method policy derived from
+# `sandbox/src/core/http-share.ts` + the nephele stack it configures, and
+# classifies requests for the future native WebDAV service. No server, no
+# filesystem backend, no TLS: those are later milestones (M4) and are
+# deliberately absent here.
+#
+# One direct dependency: vb-model (path, for the tolerant fw_cfg share-config
+# JSON reader). No third-party crates.
+[package]
+name = "vb-share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vb-model = { path = "../vb-model" }

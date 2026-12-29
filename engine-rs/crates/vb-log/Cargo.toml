@@ -1,0 +1,24 @@
+# vb-log — bounded log/redaction policy model (ARCHITECTURE.md §5, §6).
+#
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so building/testing here
+# resolves the engine-rs workspace and shares its lockfile. It declares its
+# own version and inherits `[lints] workspace = true` from the root manifest.
+#
+# Zero third-party dependencies (RS-11): severity levels, entries,
+# redaction rules, bounded ring admission and rotation decisions are all
+# expressible with core/alloc only. No fs, no clock, no process: timestamps
+# are injected by callers, so every rule below is deterministic and
+# unit-testable.
+[package]
+name = "vb-log"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic bounded log/redaction policy model: severity levels, redaction rules (nonce hygiene), ring-buffer admission/eviction and rotation decision rules. Pure: no fs, no clock."
+
+[lints]
+workspace = true
+
+[dependencies]

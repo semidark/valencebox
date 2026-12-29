@@ -21,9 +21,16 @@
 #   standard runners have no KVM/VMX. See the runbook for the manual gates.
 # - All three packages ship UNSIGNED today (mac ad-hoc only, win unsigned —
 #   spike F9/SAC open, mac not notarized). See CODE_SIGNING.md.
+# - Each package leg also builds the native Rust engine binaries (`vb-bin`,
+#   `vb-workerd`, C-19c) with the same MSRV pin as the ci.yml Rust job and
+#   uploads them as `valencebox-<tag>-<platform>-rust.tar.gz` release assets.
+#   Fail-closed: a missing binary fails the leg, and the publish job's
+#   `ls valencebox-*` refuses an incomplete asset set.
 # - Working directories are explicit per step: npm scripts and the P0
-#   validators run from sandbox/; scripts/build-qemu.sh resolves its own repo
-#   root, so invoking it via the npm scripts (cwd sandbox/) is correct.
+#   validators run from sandbox/; the build scripts (scripts/build-qemu.sh,
+#   scripts/build-guest.sh) run from the repo root and stage into stage/.
+#   The frozen P0 packaging validators read sandbox/ inputs, so each leg
+#   copies its stage/ QEMU tree into sandbox/resources/qemu before packaging.
 
 name: Release
 
@@ -56,37 +63,29 @@ jobs:
   # ---------------------------------------------------------------- images --
   # Builds BOTH guest arch sets on Linux (amd64 native docker, arm64 via
   # buildx + QEMU emulation registered by build-guest.sh). Spike risk noted
-  # in the runbook: arm64-on-x64 emulation is verified on x64 Linux (titan)
-  # and Apple Silicon locally, not yet on a runner — same mechanism.
+  # in the runbook: arm64-on-x64 emulation is verified on x64 Linux and
+  # Apple Silicon locally, not yet on a runner — same mechanism.
   images:
     name: Guest images (amd64 + arm64)
     runs-on: ubuntu-24.04 # pinned: guest builds target ubuntu:24.04; ubuntu-latest already moved on
     timeout-minutes: 240
-    defaults:
-      run:
-        working-directory: sandbox
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: sandbox/package-lock.json
-      - name: Install
-        run: npm ci
       - name: Build guest images (both arches)
-        run: npm run images:all
+        # npm-free build flow: plain POSIX sh + Docker (stage/images/ output).
+        run: bash scripts/build-guest.sh --arch amd64 && bash scripts/build-guest.sh --arch arm64
       - name: Pack allowlisted image set
         # Explicit allowlist — workspace*.qcow2 and vm-debug* SSH keys are
         # dev-only and must never leave this job (they are gitignored and
         # never packaged; the tar fails closed if an allowlisted file is gone).
-        # NOTE: on Linux runners all images/* outputs are root-owned (container
-        # runs as root on the bind mount) — do NOT chmod them here: a non-owner
-        # cannot chmod, and every earlier 0600 root-owned kernel failed the tar
-        # with EACCES (fail-closed). Readability is instead guaranteed by
-        # build-guest.sh writing outputs world-readable (install -m 0644).
+        # NOTE: on Linux runners all stage/images/* outputs are root-owned
+        # (container runs as root on the bind mount) — do NOT chmod them here:
+        # a non-owner cannot chmod, and every earlier 0600 root-owned kernel
+        # failed the tar with EACCES (fail-closed). Readability is instead
+        # guaranteed by build-guest.sh writing outputs world-readable
+        # (install -m 0644).
         run: >
-          tar czf ../guest-images.tar.gz -C images
+          tar czf guest-images.tar.gz -C stage/images
           root.qcow2 root-arm64.qcow2
           vmlinuz.bin vmlinuz-arm64.bin
           initramfs.bin initramfs-arm64.bin
@@ -129,7 +128,14 @@ jobs:
           mkdir -p images
           tar xzf ../images-dl/guest-images.tar.gz -C images
       - name: Build QEMU (native linux via docker)
-        run: npm run build:qemu
+        working-directory: .
+        run: bash scripts/build-qemu.sh
+      - name: Stage QEMU into packaging inputs
+        # The frozen P0 validators (scripts/check-package-assets.js) read the
+        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
+        run: |
+          mkdir -p resources/qemu
+          cp -r ../stage/resources/qemu/linux resources/qemu/
       - name: Build app
         run: npm run build
       - name: Validate staged inputs (fail-closed)
@@ -150,6 +156,31 @@ jobs:
         with:
           name: package-linux-x64
           path: sandbox/release/valencebox-*-linux-x64.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+      # ---- Rust engine binaries (C-19c): the release ships the native vb
+      # CLI + worker beside the Electron package. MSRV pin mirrors the ci.yml
+      # Rust job; the explicit test -f lines fail the leg closed if cargo
+      # produced no binaries (publish's `ls valencebox-*` is the second net).
+      - name: Rust toolchain (MSRV pin)
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Build Rust binaries
+        working-directory: engine-rs
+        run: cargo build --release -p vb-bin -p vb-workerd
+      - name: Archive Rust binaries
+        working-directory: .
+        run: |
+          test -f engine-rs/target/release/vb-bin
+          test -f engine-rs/target/release/vb-workerd
+          mkdir -p rust-bin
+          cp engine-rs/target/release/vb-bin engine-rs/target/release/vb-workerd rust-bin/
+          tar czf "valencebox-${RELEASE_TAG}-linux-x64-rust.tar.gz" -C rust-bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-linux-x64
+          path: valencebox-*-linux-x64-rust.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -199,7 +230,15 @@ jobs:
           New-Item -ItemType Directory -Force images | Out-Null
           tar -xzf ..\images-dl\guest-images.tar.gz -C images
       - name: Build QEMU (native win32 via MSYS2 UCRT64)
-        run: npm run build:qemu:win
+        working-directory: .
+        run: pwsh scripts/build-qemu.ps1
+      - name: Stage QEMU into packaging inputs
+        # The frozen P0 validators (scripts/check-package-assets.js) read the
+        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force resources\qemu | Out-Null
+          Copy-Item -Recurse ..\stage\resources\qemu\win32 resources\qemu\win32
       - name: Build app
         run: npm run build
       - name: Validate staged inputs (fail-closed)
@@ -232,6 +271,30 @@ jobs:
         with:
           name: package-win-x64
           path: sandbox/release/valencebox-*-win-x64-transport.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+      # ---- Rust engine binaries (C-19c): see the linux-x64 leg for the
+      # rationale. Copy-Item throws on a missing source, so the archive step
+      # is fail-closed the same way the explicit `test -f` is on unix.
+      - name: Rust toolchain (MSRV pin)
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Build Rust binaries
+        working-directory: engine-rs
+        run: cargo build --release -p vb-bin -p vb-workerd
+      - name: Archive Rust binaries
+        working-directory: .
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force rust-bin | Out-Null
+          Copy-Item engine-rs\target\release\vb-bin.exe rust-bin\
+          Copy-Item engine-rs\target\release\vb-workerd.exe rust-bin\
+          tar -czf "valencebox-$env:RELEASE_TAG-win-x64-rust.tar.gz" -C rust-bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-win-x64
+          path: valencebox-*-win-x64-rust.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -269,7 +332,14 @@ jobs:
           mkdir -p images
           tar xzf ../images-dl/guest-images.tar.gz -C images
       - name: Build QEMU (native darwin; brew deps auto-installed by the script)
-        run: npm run build:qemu
+        working-directory: .
+        run: bash scripts/build-qemu.sh
+      - name: Stage QEMU into packaging inputs
+        # The frozen P0 validators (scripts/check-package-assets.js) read the
+        # sandbox/ tree, so the freshly built stage/ QEMU is copied in.
+        run: |
+          mkdir -p resources/qemu
+          cp -r ../stage/resources/qemu/darwin resources/qemu/
       - name: Build app
         run: npm run build
       - name: Validate staged inputs (fail-closed)
@@ -290,6 +360,28 @@ jobs:
         with:
           name: package-mac-arm64
           path: sandbox/release/valencebox-*-mac-arm64.tar.gz
+          archive: false
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+      # ---- Rust engine binaries (C-19c): see the linux-x64 leg.
+      - name: Rust toolchain (MSRV pin)
+        uses: dtolnay/rust-toolchain@1.93.1
+      - name: Build Rust binaries
+        working-directory: engine-rs
+        run: cargo build --release -p vb-bin -p vb-workerd
+      - name: Archive Rust binaries
+        working-directory: .
+        run: |
+          test -f engine-rs/target/release/vb-bin
+          test -f engine-rs/target/release/vb-workerd
+          mkdir -p rust-bin
+          cp engine-rs/target/release/vb-bin engine-rs/target/release/vb-workerd rust-bin/
+          tar czf "valencebox-${RELEASE_TAG}-mac-arm64-rust.tar.gz" -C rust-bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-mac-arm64
+          path: valencebox-*-mac-arm64-rust.tar.gz
           archive: false
           compression-level: 0
           retention-days: 1
@@ -324,7 +416,17 @@ jobs:
       - name: Compute SHA256SUMS
         run: |
           cd dist
-          ls valencebox-*          # fails closed if a package is missing
+          # M17.3: explicit fail-closed checks for every expected archive.
+          # An `ls valencebox-*` glob happily hashes a PARTIAL set, so a
+          # missing leg artifact would publish an incomplete release; the
+          # six names below are exactly the legs' outputs after the win
+          # transport unwrap above.
+          test -f "valencebox-${RELEASE_TAG}-linux-x64.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-linux-x64-rust.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-win-x64.zip"
+          test -f "valencebox-${RELEASE_TAG}-win-x64-rust.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-mac-arm64-rust.tar.gz"
           sha256sum valencebox-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       # P1/SignPath hook (see CODE_SIGNING.md): once the SignPath Foundation
@@ -332,7 +434,7 @@ jobs:
       # win-x64 leg, before archiving — ordering is mandatory:
       #   package:dir -> SignPath sign pass over release/win-unpacked
       #   (ValenceBox.exe + staged QEMU binaries/DLLs) -> regenerate
-      #   sandbox/resources/qemu/win32/MANIFEST.json to match the signed
+      #   stage/resources/qemu/win32/MANIFEST.json to match the signed
       #   binaries -> re-run package:verify -> archive + upload.
       # Signing changes file hashes, so MANIFEST.json must be regenerated
       # after signing and before verify/archive, or the fail-closed

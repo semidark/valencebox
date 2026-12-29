@@ -1,6 +1,35 @@
 # AGENTS.md
 
+## Product doctrine (2026-12-25): Rust is the product; TS is a frozen oracle
+
+Decided, not proposed — see `docs/rewrite/oracle-freeze-build-decoupling.md`
+(workstream A). Agents working on this repo must follow it:
+
+- **Product = Rust:** `engine-rs/` (crates + workers) + the `vb` CLI + the
+  staged QEMU/images assets. All new product work happens there.
+- **`sandbox/` = frozen TS oracle reference** (Electron app, TS engine,
+  golden fixtures): read-only. **Never modify anything under `sandbox/**`,
+  never port features to/from it**, and cite it **only** as a behavioral
+  reference for what the old implementation did.
+- **New features are Rust-only.** Parity obligations apply only to verbs
+  historically shipped in TS and recorded in
+  `engine-rs/review/PARITY-MATRIX-2026-12-24.md` — a historical record of
+  the TS-parity work, not a backlog. Post-oracle features are intentionally
+  NOT implemented in TS.
+- **Deletion of `sandbox/` is a later milestone**, gated on the build
+  decoupling (workstream B, branch `phase/build-decouple`): the `## Bootstrap`
+  section below will be rewritten there to the TS-free build flow. Until then
+  `sandbox/` stays, untouched.
+- **First Rust-only feature:** the Option B balloon controller
+  (`docs/designs/host-memory-overcommit-ballooning.md` §Option B) —
+  worker-embedded policy in Rust, no TS counterpart, by product decision.
+
 ## Active: QEMU-backed VM (`-machine microvm`, `pc`, or `virt`)
+
+> **Annotation (2026-12-28):** the `sandbox/src/...` paths cited in this and
+> the following "Current architecture" section are frozen TS oracle
+> references; `engine-rs/` (see `engine-rs/README.md`) is the product
+> implementation of this architecture.
 
 The product runs **QEMU** (`qemu-system-x86_64` or `qemu-system-aarch64` as a
 bundled host subprocess, 64-bit guest). Current source and `sandbox/package.json`
@@ -26,9 +55,11 @@ This describes selection logic, not verified boots or guaranteed runtime fallbac
 
 ## Repo shape
 
-- **Product** is entirely in `sandbox/` (TypeScript/Electron). Root has no
-  manifests; `cd sandbox` for all dev work.
-- QEMU is a **built, bundled binary** under `sandbox/resources/qemu/<platform>/`.
+- **Product** is `engine-rs/` (Rust crates + workers) plus the `vb` CLI;
+  dev work happens there with cargo. `sandbox/` is the frozen TS oracle
+  (Electron app + golden fixtures): read-only reference, never built or run
+  (doctrine above).
+- QEMU is a **built, bundled binary** under `stage/resources/qemu/<platform>/`.
   Each OS builds its own natively (no cross-compile): `scripts/build-qemu.sh`
   (Linux via Docker, macOS native) and `scripts/build-qemu.ps1` (Windows via
   MSYS2). Version is pinned in `scripts/qemu.version`, tarball hashes in
@@ -57,7 +88,7 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
   UDP, no ICMP. The only guest↔host path is a framed, multiplexed
   **virtio-serial tunnel** (`-device virtserialport,name=mux`, protocol in
   `sandbox/docs/mux-protocol.md`, implementation `sandbox/src/core/mux-channel.ts`
-  + `sandbox/guest/guest-mux/`). All guest egress is forced through
+  + `guest/guest-mux/`). All guest egress is forced through
   `EgressProxy` (injected streams); the WebDAV share and TCP port forwards
   also ride the tunnel. The proxy always binds `127.0.0.1`; there is no
   configurable bind host and no platform fallback.
@@ -85,21 +116,41 @@ Full detail in `sandbox/docs/qemu.md`. In brief:
 - **win32 release blocker (spike F9):** Smart App Control blocks unsigned
   self-built QEMU on launch (reproduced). A win32 release needs Authenticode
   signing of the whole staged `resources/qemu/win32/` tree or a documented
-  SAC-off requirement. See `RESULTS-windows.md`.
+  SAC-off requirement. See `docs/spike-strict-portability/RESULTS-windows.md`.
 
 ## Bootstrap
 
+Product = `engine-rs/` + the `vb` CLI; bash + cargo only, no Node. `sandbox/`
+is the frozen TS oracle — never build or run it (doctrine:
+`docs/rewrite/oracle-freeze-build-decoupling.md`).
+
 ```sh
-# from the repo root
-bash scripts/build-qemu.sh      # QEMU for this platform (mandatory; Windows: scripts\build-qemu.ps1)
-cd sandbox
-npm install
-npm run images:all              # build both x86-64 and arm64 assets (Docker)
-npm run build
-npm start
+# from the repo root — the standard setup/update (builds + installs `vb`):
+bash scripts/setup.sh --install     # build QEMU + guest images + release
+                                    # binaries, then symlink ~/.local/bin/vb
+                                    # (asks before long builds; --yes to auto-accept)
+# Windows (PowerShell 7, native flow — NOT Git Bash/WSL):
+pwsh scripts/setup.ps1 -Install     # same phases; -Yes/-Fast/-Help mirror
+                                    # setup.sh's --yes/--fast/--help
+# manual equivalent (when you want the pieces separately):
+bash scripts/build-qemu.sh          # QEMU for this platform → stage/resources/qemu/<platform>/
+                                    # (mandatory; Windows: pwsh scripts/build-qemu.ps1)
+bash scripts/build-guest.sh         # guest images → stage/images/ (Docker)
+                                    # both arches: --arch amd64 && --arch arm64
+cd engine-rs
+cargo build --release               # vb + vb-workerd in target/release/
+
+# `vb` comes from the setup.sh launcher (stage/bin/vb): baked-in staged roots,
+# debug-fallback, respects VALENCEBOX_* env overrides (engine: flag > env —
+# `vb-bin/src/paths.rs` resolves global flag, then env, then default).
+vb create demo && vb start demo
+vb ssh demo                         # vm-debug key lives in stage/images/
 ```
 
 ## Build
+
+Frozen TS oracle — never build this; the Rust product builds with
+`cargo build --release` in `engine-rs/` (see Bootstrap).
 
 - `npm run build` = `tsc -p .` → `node scripts/copy-renderer.js`
   - TS is `strict`, CommonJS target
@@ -131,6 +182,8 @@ npm start
   `npm run start:no-sandbox` instead of `npm start` (adds `--no-sandbox`).
 
 ## Testing
+
+Frozen TS oracle suites — the native gate set lives in `engine-rs/gates/`.
 
 - Umbrella `npm test` runs `test:typecheck` and the fast suites (`test:unit`,
   `test:egress`, `test:share`, `test:cli`, `test:package`); VM-dependent suites
@@ -177,8 +230,8 @@ bridge:
 vb ssh <vm-id>
 # or with a plain ssh client:
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -i sandbox/images/vm-debug \
-    -o ProxyCommand='node sandbox/dist/cli/vb.js __sshbridge <vm-id> ssh' root@<vm-id>
+    -i stage/images/vm-debug \
+    -o ProxyCommand='vb __sshbridge <vm-id> ssh' root@<vm-id>
 ```
 
 - **Socket inversion (design item 28, now the only path):** each named forward
@@ -238,7 +291,7 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   and davfs2 only refreshes a dir's cached mtime on opendir/lookup — without the
   heartbeat, a host file created after unison's last full scan is invisible to the
   guest forever (see `docs/manual-inspection-checklist.md` §7.5).
-- Workspace disk sizing via `WORKSPACE_MB=<n> npm run images`.
+- Workspace disk sizing via `WORKSPACE_MB=<n> bash scripts/build-guest.sh`.
 
 ## Egress config (sandbox.config.json)
 
@@ -256,9 +309,17 @@ only by the Electron shell.
   skips host filtering (including deny rules). Authentication and nonempty
   `allowPorts` checks still apply; `allowAll` bypasses host filtering only.
 - Configuration must be strict JSON. The annotated `jsonc` example below is
-  explanatory: remove comments before saving it. Loading is **fail-closed**:
-  invalid JSON, unknown keys, or dropped knobs abort startup with a clear
-  error (they are never silently discarded).
+  explanatory: remove comments before saving it. Loading is **fail-closed** in a
+  defined scope: invalid JSON, a non-object document, a non-object `egress` block
+  or a non-array `portForwards` abort startup with the file path (and JSON
+  position) in the message; the dropped knobs `egress.listenPort`,
+  `egress.listenHost` and `egress.enforce` are rejected with removal messages; and
+  `protocol: "udp"` port forwards are rejected. Unknown keys are **not**
+  blanket-rejected: top-level unknown keys are ignored (by the TS loader and by
+  the Rust port alike), the native Rust runtime additionally rejects any
+  unrecognized key inside the `egress` object when the worker starts (stricter
+  than the TS oracle, which ignores it), and unrecognized keys inside a
+  `portForwards` entry are simply not read.
   This placeholder-free example enables host policy without provisioning secrets:
 
   ```jsonc
@@ -325,10 +386,13 @@ only by the Electron shell.
   TLS verification and upstream secret echo limitations
   are documented in `sandbox/HARDENING.md`; do not promise the guest can never
   recover a secret.
-- Other config knobs per `docs/qemu.md`: `accel`, `workspaceDir`, `memMb`,
+- Other config knobs per `sandbox/docs/qemu.md`: `accel`, `workspaceDir`, `memMb`,
   `smp`, `balloonFloorMb`, `portForwards`.
 
 ## Egress proxy files
+
+Frozen TS oracle file map — the Rust implementation lives in
+`engine-rs/crates/vb-egress*` (policy) and `vb-egress-io` (proxy I/O).
 
 - `sandbox/src/core/egress-proxy.ts` — proxy server, policy checks, placeholder
   rewriting, MITM CA/leaf helpers, stream injection, upstream chaining.
@@ -361,10 +425,10 @@ only by the Electron shell.
 - `sandbox/src/core/port-forwards.ts` — per-VM forward Unix sockets bridged
   over mux streams (socket inversion; the legacy host-TCP listener was deleted
   with the P3 repoint).
-- `sandbox/guest/guest-mux/` — the guest-side Rust daemon (static musl, zero
+- `guest/guest-mux/` — the guest-side Rust daemon (static musl, zero
   crates; built by a `rust:1-alpine` stage in `guest/Dockerfile`), runs as
   `valencebox-mux.service`.
-- `sandbox/guest/usr/local/libexec/mount-share.sh` — guest boot script that
+- `guest/usr/local/libexec/mount-share.sh` — guest boot script that
   reads the cmdline and `fw_cfg`, writes `/etc/profile.d/valencebox-proxy.sh`,
   installs MITM CA cert, and mounts `/workspace` (the share and proxy are
   reached at the `127.0.0.1` mux relays; the legacy `10.0.2.2` branch was
@@ -390,6 +454,8 @@ only by the Electron shell.
 - `sandbox/HARDENING.md` — implementation evidence, limitations and follow-ups (not an audit).
 
 ## Key docs
+
+Oracle-era docs under `sandbox/` unless noted (frozen reference).
 
 - **`sandbox/docs/qemu.md` — current implementation summary plus historical rewrite plan.**
 - `sandbox/docs/vb-cli.md` — `vb` CLI: verbs, exit-code contract, state layout, socket trust, SSH recipes, stop semantics.

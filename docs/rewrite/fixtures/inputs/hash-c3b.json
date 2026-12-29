@@ -1,0 +1,1 @@
+{"egress":{"policy":"allowlist","allowHosts":["pypi.org"],"vendorTunable":true}}

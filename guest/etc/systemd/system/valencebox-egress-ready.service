@@ -1,0 +1,36 @@
+# Bounded proof that the egress path is actually usable (Fake-DNS answers,
+# relay listeners accept, host proxy answers 407 to an unauthenticated
+# explicit request) — see usr/local/libexec/valencebox-egress-ready.sh.
+# cloud-init.service pulls this in (Wants+After) so bootcmd, packages and
+# user scripts never race the tunnel.
+#
+# Ordering (no cycle): local-fs.target -> {valencebox-egress, valencebox-mux}
+# -> this unit -> cloud-init.service -> sysinit.target -> ... The mux unit
+# carries DefaultDependencies=no precisely so it can start before
+# sysinit.target; ordering After it here would otherwise close a cycle
+# through cloud-init.service (Before=sysinit.target). The bounded retries in
+# the script (script-internal 90 s, TimeoutStartSec above it) absorb mux
+# restart backoff while the virtio port settles.
+#
+# cloud-init proceeds even if this unit fails (Wants=, not Requires=): a
+# broken probe must not brick provisioning entirely, and the failure is
+# visible via `systemctl --failed` and the journal.
+[Unit]
+Description=ValenceBox egress readiness proof (bounded)
+DefaultDependencies=no
+Requires=valencebox-egress.service
+After=valencebox-egress.service
+Wants=valencebox-mux.service
+After=valencebox-mux.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Script bounds itself to 90 s; this outer bound only fires if the script
+# itself hangs, so its own diagnostics win. (Service key — in [Unit] systemd
+# would ignore it and the 90 s manager default would race the script.)
+TimeoutStartSec=150
+ExecStart=/usr/local/libexec/valencebox-egress-ready.sh
+
+[Install]
+WantedBy=multi-user.target

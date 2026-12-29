@@ -340,7 +340,8 @@ Built binary (`resources/qemu/linux/qemu-system-x86_64`):
 
 Recorded x86-64 TCG boot command, not the complete current app invocation.
 This manual observation is specific to that environment, not a cross-platform
-validation:
+validation (paths are as staged then; the staged tree moved to `stage/`
+2026-12-25, see `docs/rewrite/oracle-freeze-build-decoupling.md`):
 
 ```
 ./sandbox/resources/qemu/linux/qemu-system-x86_64 \
@@ -560,9 +561,10 @@ Since auth is handled via Basic + token, configure `/etc/davfs2/davfs2.conf`:
 - [x] systemd serial-getty root autologin on `ttyS0` (x86) and `ttyAMA0` (ARM)
 - [x] Rewrite `scripts/build-guest.sh`: root qcow2 + kernel/initramfs + empty workspace qcow2; honor `WORKSPACE_MB`
 
-**Current build targets:** `npm run images` builds only the host architecture;
-`npm run images -- --arch amd64` or `--arch arm64` selects one explicitly.
-`npm run images:all` builds both. x86 files are unsuffixed; ARM files use
+**Current build targets:** `bash scripts/build-guest.sh` (repo root) builds
+only the host architecture; `bash scripts/build-guest.sh --arch amd64` or
+`--arch arm64` selects one explicitly. Running it once per arch builds both.
+Output lands in `stage/images/`. x86 files are unsuffixed; ARM files use
 `-arm64` (`root-arm64.qcow2`, `workspace-arm64.qcow2`, `vmlinuz-arm64.bin`,
 `initramfs-arm64.bin`). The workspace starts unformatted and is made ext4 on
 first guest boot. See `build-from-source.md` for the Apple Silicon commands.

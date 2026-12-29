@@ -1,0 +1,35 @@
+{
+  "group": "hash",
+  "recordId": "hash-c5-int-index",
+  "contractIds": [
+    "HASH-C5"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (stable sort + JSON.stringify integer-index hoist)"
+    }
+  ],
+  "scenario": {
+    "title": "integer-index object keys (9,10) enumerate before non-index keys (02) regardless of UTF-16 sort",
+    "input": {
+      "egress.ext": {
+        "9": 10,
+        "10": 20,
+        "02": 30
+      }
+    }
+  },
+  "expected": {
+    "digest10": "d3daf07d2ddc",
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"ext\":{\"9\":10,\"10\":20,\"02\":30},\"policy\":\"none\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+  },
+  "invariants": [
+    "effective order = [canonical array-index keys ascending] ++ [remaining keys in UTF-16 default sort order]",
+    "serialized shows \"9\":10,\"10\":20,\"02\":30 in that order",
+    "a plain lexical sort (02,10,9) is NOT emitted"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

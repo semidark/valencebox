@@ -1,0 +1,37 @@
+{
+  "group": "hash",
+  "recordId": "hash-c4-undefined-null",
+  "contractIds": [
+    "CD-05"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (stable: if (val !== undefined) out[k] = stable(val))"
+    }
+  ],
+  "scenario": {
+    "title": "object member undefined is omitted, null is retained, in config-generation serialization",
+    "input": {
+      "constructed": "HostConfig with egress { policy:'none', x:undefined } vs { policy:'none', x:null } (construct-only, not reachable from strict JSON)"
+    }
+  },
+  "expected": {
+    "undefinedMember": {
+      "digest10": "76236921dc2f",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"policy\":\"none\"},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    },
+    "nullMember": {
+      "digest10": "4bf4fc7d769a",
+      "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"policy\":\"none\",\"x\":null},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+    }
+  },
+  "invariants": [
+    "undefined object value never appears in the serialization",
+    "null object value is retained and serializes as null",
+    "null !== undefined in the stable() guard"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

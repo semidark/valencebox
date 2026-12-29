@@ -1,0 +1,117 @@
+# ValenceBox Rust core — engine-rs workspace (PLAN.md M1..M6).
+#
+# This is a deliberate, minimal dependency scaffold. Selection was made by the
+# separately authorized, official-doc-verified spike (ARCHITECTURE.md §8,
+# docs/rewrite/spike-dependencies.md), and the third-party surface stays
+# small: `tokio = "=1.55.0"` (feature-minimal) in the I/O adapter crates,
+# `sha2 = "0.10"` in vb-hash for the SHA-256 digest both TS oracles use, and
+# the four pinned TLS/X.509 crates below, used ONLY by vb-egress-io's MITM
+# layer (RS-11: pure crates remain dependency-free).
+#
+# Static configuration is deliberately small per PLAN.md M1 ("actual compiler
+# and lint configuration" that can actually be run and proven):
+#   - `unsafe_code = "forbid"` (RS-07) is enforced HERE at workspace level via
+#     [workspace.lints]; members opt in with `[lints] workspace = true` (37 do;
+#     vb-egress and vb-hash declare the same forbid locally). Most members also
+#     re-declare `#![forbid(unsafe_code)]` at crate level, but the workspace
+#     lint is the gate. One documented exception: vb-qemu-proc declares the lint
+#     locally as `warn` so its single kill(2) FFI wrapper (src/signal.rs) is the
+#     audit surface (rationale in that crate's Cargo.toml and src/lib.rs).
+#   - `rust-version` pins the MSRV to the verified 1.93.1 toolchain.
+# No clippy::pedantic / CI / advisory / license gate is configured here because
+# none of those can be run and proven in this session; enabling unrun checks
+# would be unverifiable config (RUST-STANDARDS.md §6).
+[workspace]
+resolver = "2"
+members = [
+    "crates/vb-model",
+    "crates/vb-transform",
+    "crates/vb-hash",
+    "crates/vb-qmp",
+    "crates/vb-egress",
+    "crates/vb-share",
+    "crates/vb-mux",
+    "crates/vb-rpc",
+    "crates/vb-worker",
+    "crates/vb-qemu",
+    "crates/vb-cli",
+    "crates/vb-forwards",
+    "crates/vb-registry",
+    "crates/vb-config",
+    "crates/vb-client",
+    "crates/vb-sync",
+    "crates/vb-proxy",
+    "crates/vb-accept",
+    "crates/vb-paths",
+    "crates/vb-qmpclient",
+    "crates/vb-log",
+    "crates/vb-sharefs",
+    "crates/vb-serial",
+    "crates/vb-share-http",
+    "crates/vb-qmp-io",
+    "crates/vb-share-fs",
+    "crates/vb-webdav",
+    "crates/vb-qemu-img",
+    "crates/vb-bin",
+    "crates/vb-egress-io",
+    "crates/vb-mux-io",
+    "crates/vb-workerd",
+    "crates/vb-serial-io",
+    "crates/vb-qemu-proc",
+    "crates/vb-mux-svc",
+    "crates/vb-workerd-testkit",
+    "crates/vb-rpc-io",
+    "crates/vb-accept-run",
+    "crates/vb-arbitrate",
+    "crates/vb-registry-fs",
+    "crates/vb-balloon",
+]
+
+[workspace.package]
+# Intentional pre-release version pin (M-36; owner decision 2026-12-29):
+# stays 0.0.0 until the first Rust release tag — do NOT bump it in feature
+# PRs; the release-packaging review owns the first real version.
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+# Matches the repo LICENSE (AGPL-3.0-only); the old UNLICENSED placeholder
+# contradicted it (M-36).
+license = "AGPL-3.0-only"
+
+# Workspace-level static lint enforcement. Members opt in via `[lints]
+# workspace = true`. Rust error-level attribution of `unsafe_code` is the
+# canonical RS-07 host-crate gate.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# TLS + X.509 dependency pins (RS-11 justification, spike-dependencies.md
+# §6/§9/§11). Exactly these five, used ONLY in the I/O layer
+# (vb-egress-io/src/certs.rs + src/mitm.rs); pure crates stay
+# dependency-free:
+#   - rustls "=0.23.49" (default features: aws_lc_rs crypto + std) and
+#     tokio-rustls "=0.26.6": the TLS 1.2/1.3 server/client codecs for MITM
+#     interception (client→proxy) and upstream re-encryption (proxy→origin).
+#   - rcgen "=0.14.12" with `pem` + `aws_lc_rs` only: X.509 CA + leaf
+#     generation parity with the pure-Node oracle (crypto/selfsigned path).
+#     The aws-lc-rs backend is REQUIRED: the ring backend cannot generate
+#     RSA keys at all (`KeyPairAlgorithmUnavailable`/`KeyGenerationUnavailable`
+#     verified in the 0.14.12 sources), and the oracle's CA/leafs are RSA-2048.
+#   - rustls-pemfile "=2.2.0": PEM block parsing for the persisted CA/leaf
+#     files and the system trust bundle.
+#   - rustls-native-certs "=0.8.5" (C-14): OS-native upstream trust for the
+#     MITM re-encryption path — SSL_CERT_FILE/SSL_CERT_DIR override, the
+#     platform store otherwise (Unix: openssl-probe-discovered bundles;
+#     macOS: Keychain trust settings across User/Admin/System; Windows:
+#     current-user ROOT store via schannel). Constraint check against the
+#     workspace rules: MSRV 1.71 (<= the 1.93.1 pin), license Apache-2.0 OR
+#     ISC OR MIT, and its own sources are unsafe-free — RS-07's forbid
+#     scopes THIS crate's code ("not a claim that dependencies contain no
+#     unsafe code"); the platform FFI stays inside the vetted
+#     schannel/security-framework-sys wrappers, the same dependency class
+#     as the aws-lc-sys C backend already under rustls.
+[workspace.dependencies]
+rustls = "=0.23.49"
+tokio-rustls = "=0.26.6"
+rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
+rustls-pemfile = "=2.2.0"
+rustls-native-certs = "=0.8.5"

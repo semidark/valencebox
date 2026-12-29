@@ -444,7 +444,11 @@ export class QemuProcess extends EventEmitter {
     // host-side listeners bridged over the mux channel.
     args.push("-nic", "none");
     args.push("-device", rngDev);
-    args.push("-device", `virtio-balloon${suffix}`);
+    // Free page reporting (design: docs/designs/host-memory-overcommit-ballooning.md):
+    // the guest hands QEMU the pages it no longer uses, QEMU discards them, and
+    // the host RSS of an idle VM shrinks without any controller. Guest MemTotal
+    // is unchanged (the guest never gives up memory it needs → no OOM mode).
+    args.push("-device", `virtio-balloon${suffix},free-page-reporting=on`);
 
     // PTY channel via virtio-serial / virtserialport
     if (ptyTransport) {

@@ -1,0 +1,21 @@
+# vb-balloon — the pure policy core of the Option B host auto-balloon
+# controller (docs/designs/host-memory-overcommit-ballooning.md §Option B,
+# "Shared contract").
+#
+# Zero IO and zero dependencies (std only): the worker (vb-workerd) owns all
+# sampling (host pressure from /proc/meminfo, guest stats via QMP) and calls
+# [`next_target`] once per poll cycle with fresh samples. The policy is
+# deterministic and total: it never panics, never inflates blind (a missing
+# sample means Hold), and every outcome honors `floor <= target <= mem_mb`
+# plus the per-cycle step cap.
+
+[package]
+name = "vb-balloon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox host auto-balloon policy (Option B): pure, deterministic balloon target policy (hold/deflate/reclaim with hysteresis band, step limits, guest reserve). No IO."
+
+[lints]
+workspace = true

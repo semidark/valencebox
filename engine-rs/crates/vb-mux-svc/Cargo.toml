@@ -1,0 +1,46 @@
+# vb-mux-svc — host-side mux service router: routes guest-initiated mux
+# streams to the host services (egress proxy injection, share injection,
+# shutdown notification, per-forward pass-through).
+#
+# Glue layer between the vb-mux state machine and the service crates
+# (vb-egress-io, vb-share-http); the TS oracle is `wireMux()` in
+# `sandbox/src/core/vm-instance.ts` and the target names in
+# `guest/guest-mux/src/main.rs` + `sandbox/docs/mux-protocol.md`.
+#
+# Workspace member: this directory is listed in engine-rs/Cargo.toml `members`
+# and declares NO standalone `[workspace]` table, so `cargo build`/`cargo test`
+# here resolve the engine-rs workspace and share its lockfile.
+#
+# Dependencies (RUST-STANDARDS.md RS-11; tokio pinned =1.55.0 per the spike
+# floor, feature-minimal with default-features = false):
+#   - vb-mux (path) — the mux state machine this router drives (host role);
+#     framing, credit and liveness stay there, this crate only routes streams.
+#   - vb-egress-io (path) — the proxy server whose injection seams adopted
+#     streams consume (`inject_transparent` + the explicit-proxy listener).
+#   - tokio: rt (spawn + #[tokio::test]), net (Unix/Tcp), io-util
+#     (AsyncRead/Write pumps), sync (bounded mpsc + Notify, RS-05), time
+#     (liveness ticks, test timeouts), macros (select!/join!/pin!).
+# Dev-dependencies (H-40: pruned out of [dependencies] — the library only
+# passes the share listener address through and never names the crate):
+#   - vb-share-http (path) — the real share server the integration tests
+#     bridge `share` streams into (tests/bridge.rs).
+#   Tests hand-roll disposable Unix socket paths in the process-scoped
+#   temp dir (same pattern as vb-mux-io's tests).
+[package]
+name = "vb-mux-svc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Host-side mux service router: routes guest-initiated mux streams (proxy/tproxy/share/shutdown/fwd) to vb-egress-io and vb-share-http with bounded, per-stream-isolated pumps."
+
+[dependencies]
+vb-mux = { path = "../vb-mux" }
+vb-egress-io = { path = "../vb-egress-io" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[dev-dependencies]
+vb-share-http = { path = "../vb-share-http" }
+
+[lints]
+workspace = true

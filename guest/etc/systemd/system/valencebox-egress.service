@@ -1,0 +1,25 @@
+# Base egress preparation (split out of mount-share.service): transparent
+# proxy plumbing (Fake-DNS resolv.conf, loopback default route, netfilter
+# OUTPUT redirects), MITM CA install, and the generated proxy/secret profile
+# files. Deliberately independent of the workspace disk so a slow or failing
+# workspace can never delay egress.
+#
+# DefaultDependencies=no: this unit must complete BEFORE sysinit.target
+# (cloud-init.service orders Before=sysinit.target and After= the readiness
+# unit that Requires this one), so it must not inherit the default
+# After=sysinit.target — that would be an ordering cycle systemd breaks by
+# deleting jobs. local-fs is the only real prerequisite (rw root for /etc
+# writes, /usr/lib/modules for iptables' kernel modules).
+[Unit]
+Description=ValenceBox egress preparation (DNS/routes/redirects/CA/profile)
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/valencebox-egress.sh
+
+[Install]
+WantedBy=multi-user.target

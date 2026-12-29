@@ -1,0 +1,54 @@
+{
+  "group": "hash",
+  "recordId": "hash-b1-arch-domain",
+  "contractIds": [
+    "HASH-B1"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/registry.ts",
+      "lines": "47-93 (archSuffix, baseFiles, computeBaseHash)"
+    }
+  ],
+  "scenario": {
+    "title": "same file bytes under arch=x86_64 vs aarch64 produce different 64-hex digests (valencebox-base-v1\\n<arch>\\n domain prefix)",
+    "input": {
+      "files": {
+        "root.qcow2": "ROOT-X86-BYTES\n",
+        "vmlinuz.bin": "VMLINUZ-X86\n",
+        "initramfs.bin": "INITRD-X86\n"
+      },
+      "aarch64SourceNames": [
+        "root-arm64.qcow2",
+        "vmlinuz-arm64.bin",
+        "initramfs-arm64.bin"
+      ]
+    }
+  },
+  "expected": {
+    "x86_64": {
+      "digest64": "73f88ba9e4c8ad72fe5e6b2a789ef571267973c6c709432be5c78137a5a4dfd1",
+      "files": {
+        "root.qcow2": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    },
+    "aarch64": {
+      "digest64": "1213f233b300a19b7f3233bd79f720bf9d0fe57a1d060f5e4d0edd24aae3e14c",
+      "files": {
+        "root.qcow2": "b69df2f68d0369cadbc5367bc2493c7f23a73707f06a115da38bd8332a45818a",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    }
+  },
+  "invariants": [
+    "domain prefix valencebox-base-v1\\n<arch>\\n",
+    "aarch64 sources root-arm64.qcow2 etc. normalize to root.qcow2 dst",
+    "emission order fixed root.qcow2, vmlinuz.bin, initramfs.bin as <dst>\\n<hash>\\n"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

@@ -1,0 +1,29 @@
+{
+  "group": "hash",
+  "recordId": "hash-c12-numeric-reachability",
+  "contractIds": [],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/spec.ts",
+      "lines": "175-189 (nonfinite -> null; -0 -> 0; 1e21 -> 1e+21)"
+    }
+  ],
+  "scenario": {
+    "title": "nonfinite and signed-zero formatting probes (JSON.parse('-0') and JSON.parse('1e999') -> Infinity are reachable from crafted JSON text)",
+    "input": {
+      "constructed": "egress { inf: JSON.parse('1e999'), negzero: JSON.parse('-0'), zero: 0, exp: 1e21, tiny: 1e-7 }"
+    }
+  },
+  "expected": {
+    "digest10": "63d880a494eb",
+    "serializedUtf8": "{\"balloonFloorMb\":512,\"defaultMemMb\":4096,\"defaultSmp\":2,\"egress\":{\"exp\":1e+21,\"inf\":null,\"negzero\":0,\"tiny\":1e-7,\"zero\":0},\"schemaVersion\":1,\"stopGraceMs\":120000}"
+  },
+  "invariants": [
+    "JSON.parse('1e999') === Infinity in V8; stringify renders nonfinite as null",
+    "JSON.parse('-0') preserves -0; stringify renders it as 0",
+    "1e21 renders as 1e+21; 1e-7 as 1e-7"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture. Reachability RESOLVED by this capture: crafted JSON text JSON.parse can produce Infinity and -0, so a Rust serializer must handle nonfinite (as null) and -0 (as 0) even for file-loaded config."
+}

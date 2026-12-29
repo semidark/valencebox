@@ -1,0 +1,1 @@
+{"zzz":123,"egress":{"policy":"denylist","denyHosts":["bad.example"]}}

@@ -1,0 +1,53 @@
+{
+  "group": "hash",
+  "recordId": "hash-b5-empty-files",
+  "contractIds": [
+    "HASH-B5"
+  ],
+  "oracleSource": [
+    {
+      "path": "sandbox/src/core/registry.ts",
+      "lines": "61-93 (streaming sha256 handles 0-length reads; fixed 3-file set required)"
+    }
+  ],
+  "scenario": {
+    "title": "empty files hash as sha256 of zero bytes; all-empty and mixed sets produce stable digests",
+    "input": {
+      "allEmpty": {
+        "root.qcow2": "",
+        "vmlinuz.bin": "",
+        "initramfs.bin": ""
+      },
+      "mixed": {
+        "root.qcow2": "",
+        "vmlinuz.bin": "VMLINUZ-X86\\n",
+        "initramfs.bin": "INITRD-X86\\n"
+      }
+    }
+  },
+  "expected": {
+    "allEmpty": {
+      "digest64": "91c8795c234b65fa15eade72e23b43c54448b1f619fbe03c5e6c05d2b91ea48f",
+      "files": {
+        "root.qcow2": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "vmlinuz.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "initramfs.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "mixed": {
+      "digest64": "cb7671b6813c8ea3e2d9ebc86e8368131a461aa24c5e3dc441c2187b95b9d361",
+      "files": {
+        "root.qcow2": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "vmlinuz.bin": "ea4af1b71bf427735b1b1c1c7854b866912e09ffbda5f23c813619e3218a2360",
+        "initramfs.bin": "7d27da4e496231a0b244d864ba049cd51bb6566c5032865c59d6898236903055"
+      }
+    }
+  },
+  "invariants": [
+    "sha256 of empty input is e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "missing file => computeBaseHash throws 'base source missing: <path>' (all three files always required)"
+  ],
+  "nondeterminism": [],
+  "assertKind": "byte-exact",
+  "notes": "captured 2026-12-22T20:58:25.323Z by M0 capture run under node v24.13.1 at git b069f1f3aa42b3179278b1134f46866e27181486; self-checked: sha256(JSON.stringify(stable(host))) === configGenerationOf(host) for every config fixture."
+}

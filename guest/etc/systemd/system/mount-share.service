@@ -1,0 +1,30 @@
+# Format workspace disk if needed, mount /workspace, write WebDAV secrets.
+# mount-share.sh manages /workspace lifecycle deterministically (formats only
+# if blkid finds no filesystem, then mounts explicitly). workspace-sync.service
+# depends on mount-share.service, not a systemd-fstab mount unit, eliminating
+# a race where an unformatted first-boot disk would cause workspace.mount to
+# fail permanently.
+# Egress preparation was split out to valencebox-egress.service; ordering
+# after it keeps boot order deterministic (disk work never blocks egress,
+# and the davfs secrets land after the tunnel-side plumbing exists).
+[Unit]
+Description=Mount workspace disk and prepare WebDAV share
+DefaultDependencies=no
+After=dev-vdb.device valencebox-egress.service
+Requires=dev-vdb.device
+Before=workspace-sync.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# No ExecStop: /workspace is a rebuildable cache of the canonical host dir,
+# and the final flush (shutdown-flush.service, ordered after this unit) has
+# already run by the time this stops. Leaving the ext4 mount attached until
+# the kernel tears it down at poweroff loses nothing (reviewer's verdict:
+# the old `ExecStop=umount /workspace` was dead code — the mount is tracked
+# via /proc/self/mountinfo and handled by umount.target at shutdown), and
+# removing it eliminates a stop-time umount that could race the flush.
+ExecStart=/usr/local/libexec/mount-share.sh
+
+[Install]
+WantedBy=multi-user.target

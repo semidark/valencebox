@@ -86,7 +86,7 @@ testCase("full x86_64 TCG", buildOpts(pFull, {
   assert(args[appendIdx + 1].includes("valencebox.proxy_port=3128"), "guest proxy relay port on cmdline");
   assert(args[appendIdx + 1].includes("valencebox.proxy_token=abc123def456"), "proxy_token on cmdline");
   assert(args[appendIdx + 1].includes("valencebox.share_port=8081"), "guest share relay port on cmdline");
-  assert(args.some(a => a === "virtio-balloon-pci"), "virtio-balloon-pci for pc");
+  assert(args.some(a => a === "virtio-balloon-pci,free-page-reporting=on"), "virtio-balloon-pci + free-page-reporting for pc");
   const cpuIdx = args.indexOf("-cpu");
   assert(cpuIdx !== -1 && args[cpuIdx + 1] === "max", "cpu = max under TCG");
 });
@@ -149,7 +149,7 @@ testCase("microvm x86_64 TCG", buildOpts(pFull, {
   const microSuffix = "-device";
   assert(args.some(a => a.startsWith(`virtio-blk${microSuffix}`)), "virtio-blk-device for microvm");
   assert(args.some(a => a.startsWith(`virtio-rng${microSuffix}`)), "virtio-rng-device for microvm");
-  assert(args.some(a => a.startsWith(`virtio-balloon${microSuffix}`)), "virtio-balloon-device for microvm");
+  assert(args.some(a => a === "virtio-balloon-device,free-page-reporting=on"), "virtio-balloon-device + free-page-reporting for microvm");
   assert(args.some(a => a === "virtio-serial-device"), "virtio-serial-device for microvm");
 });
 
@@ -190,7 +190,7 @@ testCase("aarch64 virt HVF", buildOpts(pa, {
   assert(args[appendIdx + 1].includes("console=ttyAMA0"), "ARM serial console");
   assert(!args[appendIdx + 1].includes("reboot=t"), "no reboot=t for virt");
   assert(args.some(a => a.startsWith("virtio-blk-pci")), "virtio-blk-pci for virt");
-  assert(args.some(a => a.startsWith("virtio-balloon-pci")), "virtio-balloon-pci for virt");
+  assert(args.some(a => a === "virtio-balloon-pci,free-page-reporting=on"), "virtio-balloon-pci + free-page-reporting for virt");
   assert(args.some(a => a === "virtio-serial-pci"), "virtio-serial-pci for virt");
 }, "hvf");
 

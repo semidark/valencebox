@@ -1,0 +1,86 @@
+# vb-workerd — the native per-VM detached worker (worker-main.ts equivalent).
+#
+# Assembly crate: it owns no policy of its own. Every decision comes from the
+# pure crates (vb-worker typestates, vb-registry, vb-config, vb-qemu,
+# vb-egress, vb-share*, vb-forwards, vb-serial, vb-log); every byte plane
+# rides the integrated I/O adapters (vb-mux-io, vb-qmp-io, vb-egress-io,
+# vb-share-http, vb-qemu-proc, vb-mux-svc). The blueprint is
+# docs/rewrite/worker-entry-design.md; section numbers in module docs refer
+# to that document.
+#
+# This crate is a workspace member from day one (coordinator-owned assembly).
+
+[package]
+name = "vb-workerd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ValenceBox native per-VM worker: lock, refusal gates, service assembly and RPC surface (worker-main.ts replacement)"
+
+[dependencies]
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+# H-18 (docs/REVIEW-2026-12-28-pre-merge.md): the POSIX stale-socket probe +
+# unlink + bind must run under a process-held exclusive lock (flock) so two
+# workers racing after a crash cannot both reap the same stale socket and
+# launch dual QEMU against one overlay.qcow2. `flock(2)` is not in std, and
+# calling it directly needs `unsafe` — which `unsafe_code = "forbid"`
+# (workspace lint, RS-07) forbids here. `fs2` is a minimal, safe wrapper that
+# exposes exactly `File::try_lock_exclusive()` == `flock(fd, LOCK_EX|LOCK_NB)`.
+#   * pin `=0.4.3` — the last release; matches the workspace's exact-pin style
+#     (tokio `=1.55.0`). The flock wrapper is ~40 lines of stable FFI that has
+#     not changed since 2019 (flock(2) is frozen ABI), so the crate's archived
+#     status carries no correctness risk for this one primitive.
+#   * license MIT OR Apache-2.0 — permissive, compatible with the workspace.
+#   * MSRV: fs2 declares no `rust-version`; it builds on the pinned 1.93.1
+#     toolchain (verified by `cargo build`). Its only unix dep is `libc`,
+#     already vendored in Cargo.lock (vb-qemu-proc), so the footprint is one
+#     crate. `fd-lock` was rejected: 4.x exposes only a self-referential
+#     `RwLock`/guard (awkward to hold for a process lifetime) and pulls `rustix`.
+fs2 = "=0.4.3"
+# C-11 (docs/REVIEW-2026-12-28-pre-merge.md): the worker nonce/seed drew
+# entropy from `/dev/urandom`, which does not exist on win32 — vb-workerd
+# exited(1) at startup before its lock. `getrandom` is the standard safe
+# OS-CSPRNG path (Linux getrandom(2)/dev-urandom, macOS arc4random_buf,
+# Windows 10+ ProcessPrng). This crate stays `unsafe_code = "forbid"` (RS-07):
+# the FFI lives entirely inside the dependency (RS-07's own scope note).
+#   * pin `=0.4.4` — already resolved in Cargo.lock (a jobserver dep), so the
+#     direct edge adds no new package and no new transitive surface;
+#     rust-version 1.85 ≤ the workspace MSRV 1.93.1; MIT OR Apache-2.0.
+#   * default features only (`fill` needs none of `std`/`sys_rng`/`wasm_js`).
+getrandom = "=0.4.4"
+vb-model = { path = "../vb-model" }
+vb-hash = { path = "../vb-hash" }
+vb-cli = { path = "../vb-cli" }
+vb-rpc = { path = "../vb-rpc" }
+vb-worker = { path = "../vb-worker" }
+vb-registry = { path = "../vb-registry" }
+vb-registry-fs = { path = "../vb-registry-fs" }
+vb-arbitrate = { path = "../vb-arbitrate" }
+vb-config = { path = "../vb-config" }
+vb-paths = { path = "../vb-paths" }
+vb-qemu = { path = "../vb-qemu" }
+vb-qemu-img = { path = "../vb-qemu-img" }
+vb-qemu-proc = { path = "../vb-qemu-proc" }
+vb-qmp-io = { path = "../vb-qmp-io" }
+vb-rpc-io = { path = "../vb-rpc-io" }
+vb-transform = { path = "../vb-transform" }
+vb-mux = { path = "../vb-mux" }
+vb-mux-svc = { path = "../vb-mux-svc" }
+vb-egress = { path = "../vb-egress" }
+vb-egress-io = { path = "../vb-egress-io" }
+vb-share = { path = "../vb-share" }
+vb-share-fs = { path = "../vb-share-fs" }
+vb-share-http = { path = "../vb-share-http" }
+vb-forwards = { path = "../vb-forwards" }
+vb-serial = { path = "../vb-serial" }
+vb-serial-io = { path = "../vb-serial-io" }
+# Option B balloon controller (design §Option B; pure policy consumed, never
+# reimplemented — vb-balloon owns all policy, vb-config the config block).
+vb-balloon = { path = "../vb-balloon" }
+
+[dev-dependencies]
+vb-workerd-testkit = { path = "../vb-workerd-testkit" }
+
+[lints]
+workspace = true
