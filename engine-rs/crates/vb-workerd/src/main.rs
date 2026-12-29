@@ -129,6 +129,13 @@ async fn run(args: WorkerArgs) -> ! {
 
     // ---- §4 RPC surface ----
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    // First-wins stop latch, shared with `WorkerCore` (R2-M06/C-07):
+    // created up-front so `vm.stop` can request it synchronously inside
+    // the RPC handler — the old stop-over-command path depended on the
+    // forwarder below running before the child-exit watch, which
+    // misclassified an intentional stop as `Failed/qemu-exit` when QEMU
+    // exited first.
+    let stop = std::sync::Arc::new(StopSignal::default());
     let core = std::sync::Arc::new(WorkerCore::new(
         vm_dir.clone(),
         assembly.child_slot(),
@@ -137,6 +144,7 @@ async fn run(args: WorkerArgs) -> ! {
         assembly.serial_fanout(),
         assembly.serial_input(),
         cmd_tx,
+        std::sync::Arc::clone(&stop),
         setup.egress,
         assembly.condition_sink(),
         assembly.mux_streams(),
@@ -223,7 +231,6 @@ async fn run(args: WorkerArgs) -> ! {
     // the boot wait and the running wait share a seam; the assembly's `&mut`
     // is only touched once the start future is gone (the oracle serializes
     // start/stop through its internal promises too).
-    let stop = std::sync::Arc::new(StopSignal::default());
     {
         let stop = std::sync::Arc::clone(&stop);
         // M-07: the signal path needs the `vm.stop` RPC handler's

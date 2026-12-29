@@ -4,8 +4,11 @@
 //! stop-in-progress, milestones) plus shared handles the assembly exposes
 //! through its slots (child, mux bridge, serial hub). The method registry
 //! is synchronous by contract (`vb-rpc` handles one line per request), so
-//! `vm.stop` mirrors the oracle exactly: mark `stopInProgress`, hand the
-//! stop to the main task over [`WorkerCmd`], answer `"stopping"` at once.
+//! `vm.stop` mirrors the oracle exactly: mark `stopInProgress`, request the
+//! shared stop latch synchronously (R2-M06/C-07 — never via the `cmd_rx`
+//! forwarder alone: a QEMU exit racing its delivery classified an
+//! intentional stop as `Failed/qemu-exit`), queue the [`WorkerCmd::Stop`]
+//! for the main task as well, and answer `"stopping"` at once.
 //!
 //! Stream targets mirror the oracle's `onStream`:
 //! - `attach`: single-attach serial bridge (second concurrent client is
@@ -37,6 +40,7 @@ use vb_transform::state::{derive_state, StateInputs};
 use crate::assembly::{Milestones, StreamCountGuard};
 use crate::child::ChildHandle;
 use crate::conditions::ConditionSink;
+use crate::lifecycle::StopSignal;
 
 /// Commands from the RPC surface to the main task (which owns the
 /// assembly's `&mut`). `vm.stop` never blocks the connection: the main
@@ -142,6 +146,12 @@ pub struct WorkerCore {
     serial_tx: broadcast::Sender<Vec<u8>>,
     serial_in: mpsc::Sender<Vec<u8>>,
     cmd_tx: mpsc::UnboundedSender<WorkerCmd>,
+    /// Shared stop latch (R2-M06/C-07): `vm.stop` requests it synchronously
+    /// inside the RPC handler, right after `mark_stopping()`, so an
+    /// intentional stop can never be misclassified as a runtime QEMU exit
+    /// (the stop-over-`WorkerCmd` path depended on the main task's
+    /// forwarder running before the child-exit watch).
+    stop: Arc<StopSignal>,
     egress: EgressSummary,
 }
 
@@ -201,6 +211,7 @@ impl WorkerCore {
         serial_tx: broadcast::Sender<Vec<u8>>,
         serial_in: mpsc::Sender<Vec<u8>>,
         cmd_tx: mpsc::UnboundedSender<WorkerCmd>,
+        stop: Arc<StopSignal>,
         egress: EgressSummary,
         conditions: Arc<ConditionSink>,
         mux_streams: Arc<AtomicUsize>,
@@ -223,6 +234,7 @@ impl WorkerCore {
             serial_tx,
             serial_in,
             cmd_tx,
+            stop,
             egress,
         }
     }
@@ -249,8 +261,13 @@ impl WorkerCore {
         self.stop_in_progress.store(true, Ordering::SeqCst);
     }
 
-    /// Hand the stop to the main task.
+    /// Hand the stop to the main task. The shared latch is requested
+    /// synchronously first (R2-M06/C-07): `vm.stop` must not depend on the
+    /// forwarder — a QEMU exit racing its `cmd_rx` delivery classified an
+    /// intentional stop as `Failed/qemu-exit`. The command is still queued
+    /// so the main task's forwarder observes the request too (idempotent).
     pub fn request_stop(&self) {
+        self.stop.request();
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
     }
 
@@ -705,6 +722,7 @@ mod tests {
     use super::{EgressSummary, WorkerCmd, WorkerCore};
     use crate::child::ChildHandle;
     use crate::conditions::ConditionSink;
+    use crate::lifecycle::StopSignal;
 
     const ATTACH: &str = "attach";
     const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -724,6 +742,14 @@ mod tests {
     /// optionally one forwarded byte), and an unheld `serial_in` receiver
     /// the caller may use to drain bridge output.
     fn test_core() -> (Arc<WorkerCore>, mpsc::Receiver<Vec<u8>>) {
+        test_core_with_stop(Arc::new(StopSignal::default()))
+    }
+
+    /// [`test_core`] with an externally visible stop latch (R2-M06
+    /// regression: `vm.stop` must set it synchronously).
+    fn test_core_with_stop(
+        stop: Arc<StopSignal>,
+    ) -> (Arc<WorkerCore>, mpsc::Receiver<Vec<u8>>) {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
         let (_hello_tx, hello_rx) = watch::channel(false);
         let (serial_tx, _serial_fanout) = broadcast::channel(64);
@@ -736,6 +762,7 @@ mod tests {
             serial_tx,
             serial_in,
             cmd_tx,
+            stop,
             EgressSummary {
                 policy: vb_model::domain::EgressPolicy::None,
                 allow_count: 0,
@@ -747,6 +774,47 @@ mod tests {
             Arc::new(Mutex::new(None)),
         ));
         (core, serial_out)
+    }
+
+    /// R2-M06 (C-07) regression: `vm.stop` must request the shared stop
+    /// latch synchronously inside the RPC handler, right after marking
+    /// the stopping phase. The pre-fix path only queued a
+    /// `WorkerCmd::Stop` for the main task's forwarder — a QEMU exit
+    /// racing that delivery classified an intentional stop as
+    /// `Failed/qemu-exit`. Here the reply frame dropping from the server
+    /// is all the interleaving there is: by the time the client sees the
+    /// response, the latch must be set and a parked waiter (the main
+    /// task's `stop.wait()` in the child-exit select) must resolve
+    /// immediately.
+    #[tokio::test]
+    async fn vm_stop_requests_the_stop_signal_synchronously() {
+        let stop = Arc::new(StopSignal::default());
+        let (core, _serial_out) = test_core_with_stop(Arc::clone(&stop));
+        let (path, _handle) = spawn_server(&core);
+
+        let mut client = TestClient::connect(&path);
+        assert!(matches!(client.hello().get("ok"), Some(Value::Bool(true))));
+        let response = client.rpc_call("vm.stop", None);
+        assert!(matches!(response.get("ok"), Some(Value::Bool(true))));
+        assert_eq!(
+            response.get("result"),
+            Some(&Value::Str("stopping".to_string()))
+        );
+        assert!(
+            stop.requested(),
+            "vm.stop must set the stop latch by the time the RPC replies (C-07) — \
+             pre-fix it only queued a worker command for the forwarder"
+        );
+        // The main task's stop wait resolves at once — no forwarder
+        // hand-off stands between the RPC and the running-exit select.
+        tokio::time::timeout(Duration::from_millis(200), stop.wait())
+            .await
+            .expect("stop.wait() must resolve immediately after vm.stop");
+        let get = core.vm_get();
+        assert!(
+            get.get("status").unwrap().get("stopInProgress").unwrap().as_bool().unwrap(),
+            "a racing vm.get must observe stopInProgress right after vm.stop"
+        );
     }
 
     /// The §4 RPC-surface wiring mirroring `vb-workerd/src/main.rs`:
@@ -873,6 +941,23 @@ mod tests {
 
         fn expect_open_ok(&mut self, id: u32) {
             self.wait_for(|f| f.frame_type == FrameType::OpenOk.value() && f.stream_id == id);
+        }
+
+        /// One synchronous method call over a fresh `rpc` stream (response
+        /// decoded from the first `Data` frame before the stream is reset).
+        fn rpc_call(&mut self, method: &str, params: Option<&Value>) -> Value {
+            let id = self.alloc_id();
+            self.send(Frame::new(FrameType::Open.value(), id, b"rpc".to_vec()));
+            let mut line = RpcRequest::encode(f64::from(id), method, params, None);
+            line.push('\n');
+            self.send(Frame::new(FrameType::Data.value(), id, line.into_bytes()));
+            self.send(Frame::control(FrameType::Fin.value(), id));
+            let frame =
+                self.wait_for(|f| f.frame_type == FrameType::Data.value() && f.stream_id == id);
+            let payload = String::from_utf8_lossy(&frame.payload).into_owned();
+            let response = json::parse(payload.trim()).expect("response json");
+            self.send(Frame::control(FrameType::Reset.value(), id));
+            response
         }
 
         fn expect_open_fail(&mut self, id: u32) -> String {

@@ -742,6 +742,7 @@ async fn mark_stopping_flips_vm_get_to_stopping_immediately() {
         .expect("boot ok");
 
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let stop = Arc::new(StopSignal::default());
     let core = WorkerCore::new(
         dirs.vm(),
         asm.child_slot(),
@@ -750,6 +751,7 @@ async fn mark_stopping_flips_vm_get_to_stopping_immediately() {
         asm.serial_fanout(),
         asm.serial_input(),
         cmd_tx,
+        Arc::clone(&stop),
         egress_summary,
         asm.condition_sink(),
         asm.mux_streams(),
@@ -1047,6 +1049,7 @@ async fn vm_get_reports_conditions_egress_stats_and_self_stats() {
         .expect("boot ok");
 
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let stop = Arc::new(StopSignal::default());
     let core = WorkerCore::new(
         dirs.vm(),
         asm.child_slot(),
@@ -1055,6 +1058,7 @@ async fn vm_get_reports_conditions_egress_stats_and_self_stats() {
         asm.serial_fanout(),
         asm.serial_input(),
         cmd_tx,
+        Arc::clone(&stop),
         egress_summary,
         asm.condition_sink(),
         asm.mux_streams(),
