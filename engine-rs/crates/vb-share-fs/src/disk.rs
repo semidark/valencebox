@@ -47,19 +47,20 @@
 //! - **Unix:** `(dev, ino)` from [`std::os::unix::fs::MetadataExt`] over
 //!   `symlink_metadata` — hardlink aliases and (on a case-insensitive
 //!   volume) case-only spellings of a name resolve to the same entry.
-//! - **Windows:** documented weaker fallback — a case-folded comparison of
-//!   the two segment lists. Real NTFS identity needs
-//!   `GetFileInformationByHandle` (volume serial + file index), whose std
-//!   accessors (`MetadataExt::volume_serial_number`/`file_index`) are
-//!   nightly-only, and `windows-sys` calls are `unsafe` — impossible under
-//!   this crate's `#![forbid(unsafe_code)]` (RS-07). NTFS is case-insensitive
-//!   by default, so fold-equality *is* same-entry there and every
-//!   C-03 aliasing hazard is still caught; on a case-sensitive volume the
-//!   fold comparison may wrongly report "same entry", which makes the
-//!   rename fail cleanly (the source and destination are distinct) instead
-//!   of deleting anything. A real Windows identity implementation needs a
-//!   narrowly scoped approved FFI crate (RS-07 boundary) or std
-//!   stabilization.
+//! - **Windows:** canonical-path identity (H15/C-03) — both host paths are
+//!   resolved with [`std::fs::canonicalize`] (Win32
+//!   `GetFinalPathNameByHandle`), which reports the STORED on-disk name, so
+//!   case-only spellings of one name on default case-INsensitive NTFS
+//!   canonicalize to the same path (same entry), while a case-SENSITIVE
+//!   directory (WSL / `fsutil`) keeps distinct files distinct. The previous
+//!   existence-blind case-fold comparison wrongly folded distinct files
+//!   together on case-sensitive volumes, bypassed `Overwrite: F` (412) and
+//!   let `MOVEFILE_REPLACE_EXISTING` silently destroy the destination.
+//!   `GetFileInformationByHandle` (volume serial + file index) would be the
+//!   other option, but its std accessors
+//!   (`MetadataExt::volume_serial_number`/`file_index`) are nightly-only and
+//!   `windows-sys` calls are `unsafe` — impossible under this crate's
+//!   `#![forbid(unsafe_code)]` (RS-07).
 //!
 //! `move_path` never **pre-deletes** the destination (the old
 //! delete-then-rename opened a data-loss window and destroyed the source of
@@ -785,12 +786,11 @@ impl ShareStore for DiskStore {
     ///   and (on a case-insensitive volume) case-only spellings of a name
     ///   resolve together. A missing path can never be the same entry as
     ///   anything (the service asks about not-yet-existing destinations).
-    /// - **Windows:** the documented weaker fallback — case-folded segment
-    ///   comparison (see the module docs: real NTFS identity needs unsafe
-    ///   FFI, forbidden here). On default case-insensitive NTFS the fold
-    ///   comparison *is* same-entry; on a case-sensitive volume a false
-    ///   positive makes the rename fail cleanly instead of deleting
-    ///   anything.
+    /// - **Windows:** canonical-path identity via [`std::fs::canonicalize`]
+    ///   (see the module docs, H15/C-03): stored-name casing resolves
+    ///   case-only spellings on case-INsensitive NTFS and keeps distinct
+    ///   files distinct on case-sensitive directories. A link on either side
+    ///   reports `false` (the caller's stat-walk surfaces the refusal).
     fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
         #[cfg(unix)]
         {
@@ -810,13 +810,36 @@ impl ShareStore for DiskStore {
         }
         #[cfg(windows)]
         {
-            let fold = |path: &StorePath| -> Vec<String> {
-                path.segments()
-                    .iter()
-                    .map(|segment| segment.to_lowercase())
-                    .collect()
-            };
-            Ok(fold(from) == fold(to))
+            let host_from = self.host_path(from)?;
+            let host_to = self.host_path(to)?;
+            // Fail closed on link kinds on either side: report "distinct"
+            // and let the caller's stat-walk surface StoreError::Symlink
+            // (canonicalize would resolve THROUGH the link).
+            for host in [&host_from, &host_to] {
+                if std::fs::symlink_metadata(host)
+                    .is_ok_and(|meta| meta.is_symlink() || is_reparse_point(&meta))
+                {
+                    return Ok(false);
+                }
+            }
+            // H15/C-03: real NTFS identity without unsafe FFI — the
+            // canonical path (GetFinalPathNameByHandle) reports the STORED
+            // on-disk name, so case-only spellings of one name on default
+            // case-INsensitive NTFS canonicalize identically (same entry),
+            // while a case-SENSITIVE directory (WSL / fsutil) keeps two
+            // distinct files distinct. The old existence-blind fold
+            // comparison folded them together, bypassed `Overwrite: F`
+            // (412) and let MOVEFILE_REPLACE_EXISTING silently destroy the
+            // distinct destination file.
+            match (
+                std::fs::canonicalize(&host_from),
+                std::fs::canonicalize(&host_to),
+            ) {
+                (Ok(a), Ok(b)) => Ok(a == b),
+                // Either side absent → distinct entries (a missing path has
+                // no identity to collide with).
+                _ => Ok(false),
+            }
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -1862,6 +1885,135 @@ mod tests {
                 && outside.path().join("sub").join("deep.txt").exists(),
             "the symlink target tree must be untouched"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_case_variant_is_distinct_and_overwrite_f_refuses() {
+        // H15 POSIX twin: on a case-sensitive fs "/foo.txt" and "/Foo.txt"
+        // are distinct files — same_entry must say false (never fold), and
+        // a MOVE with `Overwrite: F` onto the existing case variant is a
+        // 412 with BOTH files intact (the old Windows fold logic would have
+        // called them "same entry" and silently replaced the destination).
+        use vb_share::method::WebDavMethod;
+        use vb_share::path::normalize_target;
+        use vb_sharefs::{PropfindDepth, RequestHeaders, ShareFs};
+
+        let tmp = TempDir::new("case-distinct");
+        std::fs::write(tmp.path().join("foo.txt"), b"lower").expect("seed");
+        std::fs::write(tmp.path().join("Foo.txt"), b"UPPER").expect("seed");
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
+            Ok(false)
+        );
+
+        let mut fs = ShareFs::new(DiskStore::new(tmp.path().to_path_buf()));
+        let np = |s: &str| normalize_target(s).expect("valid target");
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/foo.txt"),
+            PropfindDepth::Zero,
+            None,
+            RequestHeaders {
+                destination: Some("/Foo.txt"),
+                overwrite: Some("F"),
+            },
+        );
+        assert_eq!(outcome.status, 412, "distinct destination must 412");
+        assert_eq!(fs.store().read(&sp(&["foo.txt"])).unwrap(), b"lower");
+        assert_eq!(fs.store().read(&sp(&["Foo.txt"])).unwrap(), b"UPPER");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_entry_uses_canonical_path_identity() {
+        // H15/C-03: on default (case-INsensitive) NTFS the two spellings
+        // are ONE file — canonical paths match, so same_entry is true and a
+        // case-only MOVE is a plain rename (never a replace of a "distinct"
+        // file). Distinct files and missing paths are false.
+        let tmp = TempDir::new("identity-win");
+        std::fs::write(tmp.path().join("foo.txt"), b"x").expect("seed");
+        std::fs::write(tmp.path().join("other.txt"), b"y").expect("seed");
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
+            Ok(true),
+            "case-only spelling on case-insensitive NTFS is the same entry"
+        );
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["other.txt"])),
+            Ok(false)
+        );
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["missing.txt"])),
+            Ok(false)
+        );
+        // Case-only rename lands as a rename (204 path, no data loss).
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store
+            .move_path(&sp(&["foo.txt"]), &sp(&["FOO.TXT"]))
+            .expect("case-only rename");
+        assert_eq!(store.read(&sp(&["Foo.txt"])).unwrap(), b"x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_entry_on_case_sensitive_directory() {
+        // H15 regression (best-effort on CI): on a directory with the NTFS
+        // per-directory case-sensitive flag set (`fsutil`, needs
+        // privilege — skip when unavailable, e.g. WSL mounts), "/foo.txt"
+        // and "/Foo.txt" are DISTINCT files. The old existence-blind fold
+        // said "same entry", skipped the Overwrite:F refusal and let
+        // MOVEFILE_REPLACE_EXISTING destroy /Foo.txt. The canonical-path
+        // identity must say false and the MOVE must 412 with both files.
+        let tmp = TempDir::new("identity-win-cs");
+        let enable = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "fsutil",
+                "file",
+                "setCaseSensitiveInfo",
+                &tmp.path().to_string_lossy(),
+                "enable",
+            ])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !enable {
+            return; // no privilege / unsupported fs — skip cleanly
+        }
+        std::fs::write(tmp.path().join("foo.txt"), b"lower").expect("seed");
+        std::fs::write(tmp.path().join("Foo.txt"), b"UPPER").expect("seed");
+        if std::fs::read(tmp.path().join("foo.txt")).unwrap_or_default() != b"lower" {
+            return; // flag did not take effect on this volume — skip
+        }
+
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
+            Ok(false),
+            "distinct files in a case-sensitive directory are NOT the same entry"
+        );
+
+        use vb_share::method::WebDavMethod;
+        use vb_share::path::normalize_target;
+        use vb_sharefs::{PropfindDepth, RequestHeaders, ShareFs};
+        let mut fs = ShareFs::new(DiskStore::new(tmp.path().to_path_buf()));
+        let np = |s: &str| normalize_target(s).expect("valid target");
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/foo.txt"),
+            PropfindDepth::Zero,
+            None,
+            RequestHeaders {
+                destination: Some("/Foo.txt"),
+                overwrite: Some("F"),
+            },
+        );
+        assert_eq!(outcome.status, 412, "distinct destination must 412");
+        assert_eq!(fs.store().read(&sp(&["foo.txt"])).unwrap(), b"lower");
+        assert_eq!(fs.store().read(&sp(&["Foo.txt"])).unwrap(), b"UPPER");
     }
 
     #[cfg(windows)]
