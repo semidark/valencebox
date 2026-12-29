@@ -1902,6 +1902,21 @@ mod tests {
         let tmp = TempDir::new("case-distinct");
         std::fs::write(tmp.path().join("foo.txt"), b"lower").expect("seed");
         std::fs::write(tmp.path().join("Foo.txt"), b"UPPER").expect("seed");
+        // macOS skip-probe (mirrors the Windows `fsutil` best-effort twin):
+        // default APFS on GH macOS runners is case-INsensitive, so the two
+        // spellings are ONE file — the "distinct case variants" premise
+        // cannot be constructed there and the identity check below would
+        // correctly return true. Probe with the same (dev, ino) identity
+        // `same_entry` uses and skip when the volume aliases the names.
+        let (Ok(alpha), Ok(beta)) = (
+            std::fs::symlink_metadata(tmp.path().join("foo.txt")),
+            std::fs::symlink_metadata(tmp.path().join("Foo.txt")),
+        ) else {
+            panic!("probe metadata missing");
+        };
+        if alpha.dev() == beta.dev() && alpha.ino() == beta.ino() {
+            return; // case-insensitive volume — skip cleanly
+        }
         let store = DiskStore::new(tmp.path().to_path_buf());
         assert_eq!(
             store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
