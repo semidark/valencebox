@@ -47,19 +47,20 @@
 //! - **Unix:** `(dev, ino)` from [`std::os::unix::fs::MetadataExt`] over
 //!   `symlink_metadata` — hardlink aliases and (on a case-insensitive
 //!   volume) case-only spellings of a name resolve to the same entry.
-//! - **Windows:** documented weaker fallback — a case-folded comparison of
-//!   the two segment lists. Real NTFS identity needs
-//!   `GetFileInformationByHandle` (volume serial + file index), whose std
-//!   accessors (`MetadataExt::volume_serial_number`/`file_index`) are
-//!   nightly-only, and `windows-sys` calls are `unsafe` — impossible under
-//!   this crate's `#![forbid(unsafe_code)]` (RS-07). NTFS is case-insensitive
-//!   by default, so fold-equality *is* same-entry there and every
-//!   C-03 aliasing hazard is still caught; on a case-sensitive volume the
-//!   fold comparison may wrongly report "same entry", which makes the
-//!   rename fail cleanly (the source and destination are distinct) instead
-//!   of deleting anything. A real Windows identity implementation needs a
-//!   narrowly scoped approved FFI crate (RS-07 boundary) or std
-//!   stabilization.
+//! - **Windows:** canonical-path identity (H15/C-03) — both host paths are
+//!   resolved with [`std::fs::canonicalize`] (Win32
+//!   `GetFinalPathNameByHandle`), which reports the STORED on-disk name, so
+//!   case-only spellings of one name on default case-INsensitive NTFS
+//!   canonicalize to the same path (same entry), while a case-SENSITIVE
+//!   directory (WSL / `fsutil`) keeps distinct files distinct. The previous
+//!   existence-blind case-fold comparison wrongly folded distinct files
+//!   together on case-sensitive volumes, bypassed `Overwrite: F` (412) and
+//!   let `MOVEFILE_REPLACE_EXISTING` silently destroy the destination.
+//!   `GetFileInformationByHandle` (volume serial + file index) would be the
+//!   other option, but its std accessors
+//!   (`MetadataExt::volume_serial_number`/`file_index`) are nightly-only and
+//!   `windows-sys` calls are `unsafe` — impossible under this crate's
+//!   `#![forbid(unsafe_code)]` (RS-07).
 //!
 //! `move_path` never **pre-deletes** the destination (the old
 //! delete-then-rename opened a data-loss window and destroyed the source of
@@ -430,7 +431,17 @@ fn mtime_secs(meta: &Metadata) -> Option<u64> {
 }
 
 /// `remove_file` tolerating an already-gone target (races during recursion).
+/// Windows additionally clears a read-only attribute first (H14/M-26):
+/// `DeleteFileW` refuses a read-only file with `AccessDenied`, so a WebDAV
+/// DELETE of a read-only file (or a tree containing one) would otherwise
+/// 403. The clear is best-effort here — a link-kind entry is refused by the
+/// (now link-safe) clear and `remove_file` below still unlinks the link
+/// itself; any real failure surfaces through `remove_file`.
 fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
+    #[cfg(windows)]
+    {
+        let _ = clear_readonly_if_present(host);
+    }
     match std::fs::remove_file(host) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -448,11 +459,15 @@ fn remove_file_lenient(host: &Path) -> Result<(), StoreError> {
 ///
 /// - directory symlink (`FileTypeExt::is_symlink_dir`): `remove_dir` —
 ///   RemoveDirectoryW unlinks the link itself, target contents irrelevant;
-/// - directory junction / mount point (`is_dir()` true, not a symlink tag):
-///   `remove_dir_all` — a bare `remove_dir` can resolve THROUGH the link and
-///   refuse a NON-EMPTY target with `ERROR_DIR_NOT_EMPTY` (hosted windows
-///   run `52447088915`); `remove_dir_all` unlinks the top-level reparse
-///   point without recursing into it (std's documented symlink safety);
+/// - directory junction / mount point and every other dir-kind reparse point
+///   (`is_dir()` true, not a symlink tag): `remove_dir` — RemoveDirectoryW
+///   unlinks the reparse point directly regardless of the target's
+///   contents, and fails closed on a real NON-EMPTY directory (H13/C-04).
+///   The previous `remove_dir_all` here was a misdiagnosis predating
+///   `1f3b5bd` (dir links misrouted to `remove_file`): `remove_dir_all` is
+///   a RECURSIVE delete, so any dir-kind reparse point that is not a plain
+///   link — OneDrive Cloud Files placeholder, ProjFS root, WSL dir — would
+///   have its TARGET contents deleted;
 /// - file-kind links: `remove_file` (DeleteFileW / unlink).
 ///
 /// Off Windows a symlink's `is_dir()` is likewise false, so every link goes
@@ -471,13 +486,13 @@ fn remove_link(meta: &Metadata, host: &Path) -> Result<(), StoreError> {
         }
     }
     if meta.is_dir() {
-        // Directory junction / mount point (dir-kind reparse, not a symlink
-        // tag): `remove_dir_all` — a bare `remove_dir` can resolve THROUGH
-        // the link and refuse a NON-EMPTY target with ERROR_DIR_NOT_EMPTY
-        // (hosted windows run `52447088915`); `remove_dir_all` unlinks the
-        // top-level reparse point without recursing into it (std's
-        // documented symlink safety).
-        std::fs::remove_dir_all(host).map_err(|_| StoreError::Forbidden)
+        // Directory junction / mount point or any other dir-kind reparse
+        // point (not a symlink tag): `remove_dir` — RemoveDirectoryW
+        // unlinks the reparse point itself without ever enumerating the
+        // target, so a NON-EMPTY target is no obstacle (H13). Never
+        // `remove_dir_all`: it recurses, and a non-link reparse dir (cloud
+        // placeholder / ProjFS) would lose its real contents (C-04).
+        std::fs::remove_dir(host).map_err(|_| StoreError::Forbidden)
     } else {
         remove_file_lenient(host)
     }
@@ -509,7 +524,14 @@ fn is_reparse_point(meta: &Metadata) -> bool {
 /// is only ever consulted behind the `cfg!(windows)` short-circuit in
 /// [`DiskStore::host_path`], so it never refuses a legal unix name.
 fn is_windows_reserved_name(segment: &str) -> bool {
-    let base = segment.split('.').next().unwrap_or("");
+    // H14: Win32 strips trailing spaces from the base name before matching
+    // device names, so "CON .txt" resolves to CON — trim them here too
+    // (a segment ending in ' ' is already refused separately by host_path).
+    let base = segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     let upper = base.to_ascii_uppercase();
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (upper.len() == 4
@@ -518,25 +540,41 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             && upper.as_bytes()[3] != b'0')
 }
 
-/// Windows: clear a destination file's read-only attribute so the rename
-/// (atomic replace) can land (M-26; deviation from the oracle's
+/// Windows: clear a file's read-only attribute so a delete or rename
+/// (atomic replace) can land (M-26/H14; deviation from the oracle's
 /// `fsp.rename`, which fails over a read-only target). Off Windows a
-/// file's read-only mode does not block rename-over — no-op. Clippy's
-/// `permissions_set_readonly_false` is allowed: its rationale is
+/// file's read-only mode does not block rename-over or unlink — no-op.
+/// Clippy's `permissions_set_readonly_false` is allowed: its rationale is
 /// unix-only (mode rewritten world-writable), while here — `cfg(windows)`
 /// — clearing FILE_ATTRIBUTE_READONLY is exactly the desired Windows
 /// primitive (hosted windows clippy run `52464963419`).
+///
+/// H14: the attribute probe uses [`std::fs::symlink_metadata`], never
+/// [`std::fs::metadata`] — the latter FOLLOWS symlinks and reparse points,
+/// so a link inside the root could have its (outside) target's read-only
+/// attribute flipped, violating the module's never-follow contract. A
+/// link-kind target is refused with [`StoreError::Symlink`] (callers that
+/// legitimately unlink links ignore the error; the delete paths have
+/// already classified the entry via `stat_walk`).
 #[cfg(windows)]
 #[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_if_present(host: &Path) -> Result<(), StoreError> {
-    match std::fs::metadata(host) {
-        Ok(meta) if meta.permissions().readonly() => {
-            let mut permissions = meta.permissions();
-            permissions.set_readonly(false);
-            std::fs::set_permissions(host, permissions).map_err(|_| StoreError::Forbidden)
-        }
-        _ => Ok(()),
+    let meta = match std::fs::symlink_metadata(host) {
+        Ok(meta) => meta,
+        // Vanished between the caller's stat and here (concurrent host-side
+        // mutation): nothing to clear, the caller's delete/rename reports it.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(StoreError::Forbidden),
+    };
+    if meta.is_symlink() || is_reparse_point(&meta) {
+        return Err(StoreError::Symlink);
     }
+    if meta.permissions().readonly() {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(host, permissions).map_err(|_| StoreError::Forbidden)?;
+    }
+    Ok(())
 }
 
 /// Map a `rename(2)` failure onto the `StoreError` taxonomy (shared by the
@@ -654,11 +692,18 @@ impl ShareStore for DiskStore {
             // braces); ancestor symlinks already stopped the walk at the link.
             Some(EntryKind::Symlink) => Err(StoreError::Symlink),
             Some(EntryKind::Collection) => self.remove_tree(&host),
-            Some(EntryKind::File) => match std::fs::remove_file(&host) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Err(StoreError::NotFound),
-                Err(_) => Err(StoreError::Forbidden),
-            },
+            Some(EntryKind::File) => {
+                // H14/M-26: Windows `DeleteFileW` refuses a read-only file
+                // (AccessDenied → 403); clear the attribute first. The
+                // entry is already classified as a real file by stat_walk.
+                #[cfg(windows)]
+                clear_readonly_if_present(&host)?;
+                match std::fs::remove_file(&host) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Err(StoreError::NotFound),
+                    Err(_) => Err(StoreError::Forbidden),
+                }
+            }
         }
     }
 
@@ -741,12 +786,11 @@ impl ShareStore for DiskStore {
     ///   and (on a case-insensitive volume) case-only spellings of a name
     ///   resolve together. A missing path can never be the same entry as
     ///   anything (the service asks about not-yet-existing destinations).
-    /// - **Windows:** the documented weaker fallback — case-folded segment
-    ///   comparison (see the module docs: real NTFS identity needs unsafe
-    ///   FFI, forbidden here). On default case-insensitive NTFS the fold
-    ///   comparison *is* same-entry; on a case-sensitive volume a false
-    ///   positive makes the rename fail cleanly instead of deleting
-    ///   anything.
+    /// - **Windows:** canonical-path identity via [`std::fs::canonicalize`]
+    ///   (see the module docs, H15/C-03): stored-name casing resolves
+    ///   case-only spellings on case-INsensitive NTFS and keeps distinct
+    ///   files distinct on case-sensitive directories. A link on either side
+    ///   reports `false` (the caller's stat-walk surfaces the refusal).
     fn same_entry(&self, from: &StorePath, to: &StorePath) -> Result<bool, StoreError> {
         #[cfg(unix)]
         {
@@ -766,17 +810,39 @@ impl ShareStore for DiskStore {
         }
         #[cfg(windows)]
         {
-            let fold = |path: &StorePath| -> Vec<String> {
-                path.segments()
-                    .iter()
-                    .map(|segment| segment.to_lowercase())
-                    .collect()
-            };
-            Ok(fold(from) == fold(to))
+            let host_from = self.host_path(from)?;
+            let host_to = self.host_path(to)?;
+            // Fail closed on link kinds on either side: report "distinct"
+            // and let the caller's stat-walk surface StoreError::Symlink
+            // (canonicalize would resolve THROUGH the link).
+            for host in [&host_from, &host_to] {
+                if std::fs::symlink_metadata(host)
+                    .is_ok_and(|meta| meta.is_symlink() || is_reparse_point(&meta))
+                {
+                    return Ok(false);
+                }
+            }
+            // H15/C-03: real NTFS identity without unsafe FFI — the
+            // canonical path (GetFinalPathNameByHandle) reports the STORED
+            // on-disk name, so case-only spellings of one name on default
+            // case-INsensitive NTFS canonicalize identically (same entry),
+            // while a case-SENSITIVE directory (WSL / fsutil) keeps two
+            // distinct files distinct. The old existence-blind fold
+            // comparison folded them together, bypassed `Overwrite: F`
+            // (412) and let MOVEFILE_REPLACE_EXISTING silently destroy the
+            // distinct destination file.
+            match (
+                std::fs::canonicalize(&host_from),
+                std::fs::canonicalize(&host_to),
+            ) {
+                (Ok(a), Ok(b)) => Ok(a == b),
+                // Either side absent → distinct entries (a missing path has
+                // no identity to collide with).
+                _ => Ok(false),
+            }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (host_from, host_to);
             Ok(from == to)
         }
     }
@@ -1714,6 +1780,244 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_real_ntfs_junction_is_unlinked_not_recursed() {
+        // H13 (C-04): a REAL NTFS junction (`IO_REPARSE_TAG_MOUNT_POINT`,
+        // created via `cmd /C mklink /J` — no admin / Developer Mode
+        // needed) pointing at a NON-EMPTY target outside the root. The old
+        // remove_link ran `remove_dir_all` on it (recursive delete — the
+        // target's files were the next thing to go); the store must instead
+        // unlink the junction itself and never touch the target.
+        let tmp = TempDir::new("junction-real");
+        let outside = TempDir::new("junction-target");
+        std::fs::write(outside.path().join("secret.txt"), b"keep").expect("seed");
+        std::fs::create_dir(outside.path().join("sub")).expect("seed sub");
+        std::fs::write(outside.path().join("sub").join("deep.txt"), b"deep")
+            .expect("seed deep");
+
+        let mkjunction = |link: &Path| -> bool {
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &outside.path().to_string_lossy(),
+                ])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        };
+        if !mkjunction(&tmp.path().join("jlink")) {
+            // No cmd/mklink on this runner — skip cleanly (the hosted
+            // Windows CI executes this test for real).
+            return;
+        }
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        // The junction is classified as a link (C-04): stat reports it,
+        // reads through it are refused, and DELETE refuses the link itself.
+        assert_eq!(store.kind(&sp(&["jlink"])), Some(EntryKind::Symlink));
+        assert_eq!(
+            store.kind(&sp(&["jlink", "secret.txt"])),
+            Some(EntryKind::Symlink)
+        );
+        assert_eq!(
+            store.read(&sp(&["jlink", "secret.txt"])),
+            Err(StoreError::Symlink)
+        );
+        assert_eq!(store.delete(&sp(&["jlink"])), Err(StoreError::Symlink));
+        assert!(outside.path().join("secret.txt").exists());
+
+        // A DELETE of a parent collection unlinks the junction as a LINK
+        // (remove_dir on the reparse point), never walking into the target.
+        store.mkcol(&sp(&["holder"])).expect("mkcol");
+        assert!(mkjunction(&tmp.path().join("holder").join("j")));
+        store
+            .delete(&sp(&["holder"]))
+            .unwrap_or_else(|e| panic!("delete holder with junction failed: {e:?}"));
+        assert_eq!(store.kind(&sp(&["holder"])), None);
+        assert!(!tmp.path().join("holder").join("j").exists());
+        assert!(
+            outside.path().join("secret.txt").exists()
+                && outside.path().join("sub").join("deep.txt").exists(),
+            "the junction target tree must be untouched"
+        );
+
+        // remove_tree on the junction path itself: the link is unlinked
+        // even though the target is non-empty (RemoveDirectoryW never
+        // enumerates the target), and the target survives.
+        store.remove_tree(&tmp.path().join("jlink")).expect("unlink bare junction");
+        assert!(!tmp.path().join("jlink").exists());
+        assert!(outside.path().join("secret.txt").exists());
+        assert!(outside.path().join("sub").join("deep.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_unlinks_dir_symlink_without_touching_target() {
+        // H13 POSIX twin: a symlink to a NON-EMPTY directory outside the
+        // root is unlinked as a LINK by remove_tree (unlink(2) on the
+        // symlink itself); the target tree must survive untouched.
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("junction-unix-twin");
+        let outside = TempDir::new("junction-target-unix");
+        std::fs::write(outside.path().join("secret.txt"), b"keep").expect("seed");
+        std::fs::create_dir(outside.path().join("sub")).expect("seed sub");
+        std::fs::write(outside.path().join("sub").join("deep.txt"), b"deep")
+            .expect("seed deep");
+
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.mkcol(&sp(&["holder"])).expect("mkcol");
+        symlink(
+            outside.path(),
+            tmp.path().join("holder").join("j"),
+        )
+        .expect("symlink");
+
+        store
+            .delete(&sp(&["holder"]))
+            .unwrap_or_else(|e| panic!("delete holder with dir-symlink failed: {e:?}"));
+        assert_eq!(store.kind(&sp(&["holder"])), None);
+        assert!(!tmp.path().join("holder").join("j").exists());
+        assert!(
+            outside.path().join("secret.txt").exists()
+                && outside.path().join("sub").join("deep.txt").exists(),
+            "the symlink target tree must be untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_case_variant_is_distinct_and_overwrite_f_refuses() {
+        // H15 POSIX twin: on a case-sensitive fs "/foo.txt" and "/Foo.txt"
+        // are distinct files — same_entry must say false (never fold), and
+        // a MOVE with `Overwrite: F` onto the existing case variant is a
+        // 412 with BOTH files intact (the old Windows fold logic would have
+        // called them "same entry" and silently replaced the destination).
+        use vb_share::method::WebDavMethod;
+        use vb_share::path::normalize_target;
+        use vb_sharefs::{PropfindDepth, RequestHeaders, ShareFs};
+
+        let tmp = TempDir::new("case-distinct");
+        std::fs::write(tmp.path().join("foo.txt"), b"lower").expect("seed");
+        std::fs::write(tmp.path().join("Foo.txt"), b"UPPER").expect("seed");
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
+            Ok(false)
+        );
+
+        let mut fs = ShareFs::new(DiskStore::new(tmp.path().to_path_buf()));
+        let np = |s: &str| normalize_target(s).expect("valid target");
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/foo.txt"),
+            PropfindDepth::Zero,
+            None,
+            RequestHeaders {
+                destination: Some("/Foo.txt"),
+                overwrite: Some("F"),
+            },
+        );
+        assert_eq!(outcome.status, 412, "distinct destination must 412");
+        assert_eq!(fs.store().read(&sp(&["foo.txt"])).unwrap(), b"lower");
+        assert_eq!(fs.store().read(&sp(&["Foo.txt"])).unwrap(), b"UPPER");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_entry_uses_canonical_path_identity() {
+        // H15/C-03: on default (case-INsensitive) NTFS the two spellings
+        // are ONE file — canonical paths match, so same_entry is true and a
+        // case-only MOVE is a plain rename (never a replace of a "distinct"
+        // file). Distinct files and missing paths are false.
+        let tmp = TempDir::new("identity-win");
+        std::fs::write(tmp.path().join("foo.txt"), b"x").expect("seed");
+        std::fs::write(tmp.path().join("other.txt"), b"y").expect("seed");
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
+            Ok(true),
+            "case-only spelling on case-insensitive NTFS is the same entry"
+        );
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["other.txt"])),
+            Ok(false)
+        );
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["missing.txt"])),
+            Ok(false)
+        );
+        // Case-only rename lands as a rename (204 path, no data loss).
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store
+            .move_path(&sp(&["foo.txt"]), &sp(&["FOO.TXT"]))
+            .expect("case-only rename");
+        assert_eq!(store.read(&sp(&["Foo.txt"])).unwrap(), b"x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_entry_on_case_sensitive_directory() {
+        // H15 regression (best-effort on CI): on a directory with the NTFS
+        // per-directory case-sensitive flag set (`fsutil`, needs
+        // privilege — skip when unavailable, e.g. WSL mounts), "/foo.txt"
+        // and "/Foo.txt" are DISTINCT files. The old existence-blind fold
+        // said "same entry", skipped the Overwrite:F refusal and let
+        // MOVEFILE_REPLACE_EXISTING destroy /Foo.txt. The canonical-path
+        // identity must say false and the MOVE must 412 with both files.
+        let tmp = TempDir::new("identity-win-cs");
+        let enable = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "fsutil",
+                "file",
+                "setCaseSensitiveInfo",
+                &tmp.path().to_string_lossy(),
+                "enable",
+            ])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !enable {
+            return; // no privilege / unsupported fs — skip cleanly
+        }
+        std::fs::write(tmp.path().join("foo.txt"), b"lower").expect("seed");
+        std::fs::write(tmp.path().join("Foo.txt"), b"UPPER").expect("seed");
+        if std::fs::read(tmp.path().join("foo.txt")).unwrap_or_default() != b"lower" {
+            return; // flag did not take effect on this volume — skip
+        }
+
+        let store = DiskStore::new(tmp.path().to_path_buf());
+        assert_eq!(
+            store.same_entry(&sp(&["foo.txt"]), &sp(&["Foo.txt"])),
+            Ok(false),
+            "distinct files in a case-sensitive directory are NOT the same entry"
+        );
+
+        use vb_share::method::WebDavMethod;
+        use vb_share::path::normalize_target;
+        use vb_sharefs::{PropfindDepth, RequestHeaders, ShareFs};
+        let mut fs = ShareFs::new(DiskStore::new(tmp.path().to_path_buf()));
+        let np = |s: &str| normalize_target(s).expect("valid target");
+        let outcome = fs.handle(
+            &WebDavMethod::Move,
+            &np("/foo.txt"),
+            PropfindDepth::Zero,
+            None,
+            RequestHeaders {
+                destination: Some("/Foo.txt"),
+                overwrite: Some("F"),
+            },
+        );
+        assert_eq!(outcome.status, 412, "distinct destination must 412");
+        assert_eq!(fs.store().read(&sp(&["foo.txt"])).unwrap(), b"lower");
+        assert_eq!(fs.store().read(&sp(&["Foo.txt"])).unwrap(), b"UPPER");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_host_path_refuses_ads_reserved_names_and_trailing_traps() {
         // M-26: names the Win32 layer would quietly mutate or alias —
         // ADS colons, trailing dot/space (stripped on creation), reserved
@@ -1727,6 +2031,7 @@ mod tests {
             "trailing ",    // Win32 strips the space
             "CON",
             "CON.txt",
+            "CON .txt", // H14: Win32 strips the space before device matching
             "con.log",
             "PRN",
             "prn.x",
@@ -1760,6 +2065,91 @@ mod tests {
             store.list(&StorePath::root()),
             Ok(vec![sp(&[".meta"]), sp(&["conman.txt"]), sp(&["normal.txt"])])
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_files_are_deletable_directly_and_in_a_tree() {
+        // H14/M-26: DELETE of a read-only FILE returned 403 because neither
+        // `DiskStore::delete` nor `remove_tree`'s file removal cleared
+        // FILE_ATTRIBUTE_READONLY (DeleteFileW refuses read-only files).
+        // Both paths must now clear it first.
+        let tmp = TempDir::new("readonly-delete");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        let set_readonly = |path: &Path| {
+            let mut permissions = std::fs::metadata(path).expect("meta").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).expect("set readonly");
+        };
+
+        store.write_file(&sp(&["locked.txt"]), b"x").expect("seed");
+        set_readonly(&tmp.path().join("locked.txt"));
+        assert_eq!(store.delete(&sp(&["locked.txt"])), Ok(()));
+        assert_eq!(store.kind(&sp(&["locked.txt"])), None);
+
+        store.mkcol(&sp(&["tree"])).expect("mkcol");
+        store.write_file(&sp(&["tree", "a.txt"]), b"a").expect("seed");
+        store.mkcol(&sp(&["tree", "sub"])).expect("mkcol");
+        store.write_file(&sp(&["tree", "sub", "b.txt"]), b"b").expect("seed");
+        set_readonly(&tmp.path().join("tree").join("a.txt"));
+        set_readonly(&tmp.path().join("tree").join("sub").join("b.txt"));
+        assert_eq!(store.delete(&sp(&["tree"])), Ok(()));
+        assert_eq!(store.kind(&sp(&["tree"])), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_clear_readonly_never_follows_links() {
+        // H14: the old clear probed with `std::fs::metadata` (FOLLOWS links),
+        // so a link inside the root could have its outside target's
+        // read-only attribute flipped. The link-safe clear refuses link
+        // kinds with StoreError::Symlink and leaves the target untouched.
+        use std::os::windows::fs::symlink_file;
+
+        let tmp = TempDir::new("readonly-link");
+        let outside = TempDir::new("readonly-link-target");
+        let target = outside.path().join("secret.txt");
+        std::fs::write(&target, b"keep").expect("seed");
+        let mut permissions = std::fs::metadata(&target).expect("meta").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).expect("set readonly");
+        if symlink_file(&target, tmp.path().join("link.txt")).is_err() {
+            return; // needs privileges / Developer Mode — skip cleanly
+        }
+
+        assert_eq!(
+            clear_readonly_if_present(&tmp.path().join("link.txt")),
+            Err(StoreError::Symlink)
+        );
+        assert!(
+            std::fs::metadata(&target).expect("meta").permissions().readonly(),
+            "the target's read-only attribute must be untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_readonly_files_are_deletable_directly_and_in_a_tree() {
+        // H14 POSIX twin: the read-only bit is a directory-permission
+        // question on unix — DELETE of a mode-0444 file (alone and inside a
+        // tree) succeeds; the clear hook is a no-op and must not change
+        // that.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new("readonly-delete-unix");
+        let mut store = DiskStore::new(tmp.path().to_path_buf());
+        store.write_file(&sp(&["locked.txt"]), b"x").expect("seed");
+        store.mkcol(&sp(&["tree"])).expect("mkcol");
+        store.write_file(&sp(&["tree", "a.txt"]), b"a").expect("seed");
+        std::fs::set_permissions(tmp.path().join("locked.txt"), std::fs::Permissions::from_mode(0o444))
+            .expect("chmod");
+        std::fs::set_permissions(tmp.path().join("tree").join("a.txt"), std::fs::Permissions::from_mode(0o444))
+            .expect("chmod");
+
+        assert_eq!(store.delete(&sp(&["locked.txt"])), Ok(()));
+        assert_eq!(store.delete(&sp(&["tree"])), Ok(()));
+        assert_eq!(store.kind(&sp(&["locked.txt"])), None);
+        assert_eq!(store.kind(&sp(&["tree"])), None);
     }
 
     #[cfg(windows)]
