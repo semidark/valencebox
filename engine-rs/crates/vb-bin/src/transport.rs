@@ -738,11 +738,20 @@ mod tests {
             .expect("server instance ready");
         // First client takes the only instance (its open completes when
         // the server's connect handshake lands, hence the signal).
+        // `ClientOptions::open` registers the handle with the reactor
+        // (PollEvented), so it must run in a Tokio runtime context — the
+        // same current-thread runtime the server thread builds.
         let name_for_client = name.clone();
         let client_thread = std::thread::spawn(move || {
-            tokio::net::windows::named_pipe::ClientOptions::new()
-                .open(&name_for_client)
-                .expect("first client connects");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                tokio::net::windows::named_pipe::ClientOptions::new()
+                    .open(&name_for_client)
+                    .expect("first client connects");
+            });
         });
         connected_rx
             .recv_timeout(BOUND)
