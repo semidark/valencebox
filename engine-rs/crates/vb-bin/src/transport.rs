@@ -421,7 +421,7 @@ mod tests {
     //! compile and run on a Windows host (they are the reason
     //! `bridge_pipe_with` is overlapped: a synchronous client handle
     //! serializes reads and writes on the instance's FILE_OBJECT lock).
-    use super::bridge_pipe_with;
+    use super::{bridge_pipe, bridge_pipe_with};
     use std::io::{Read, Write};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
@@ -638,6 +638,12 @@ mod tests {
         let out_payload: Vec<u8> = vec![0x5A; BULK]; // server → client
         let in_payload: Vec<u8> = vec![0x3C; BULK]; // client → server
         let in_len = in_payload.len();
+        // The async-move server future captures both payloads by move, but
+        // the client thread (payload: in_payload below) and the final assert
+        // (&out_payload[..]) need the originals afterward — give the future
+        // its own copies (512 KiB each; test fixture only).
+        let srv_out_payload = out_payload.clone();
+        let srv_in_payload = in_payload.clone();
         let (name, server_thread, ready) = spawn_server("duplex", move |server| async move {
             let (mut srv_r, mut srv_w) = tokio::io::split(server);
             let client_data = tokio::task::spawn(async move {
@@ -654,7 +660,7 @@ mod tests {
             // Stream the outbound payload in chunks so both sides drain
             // concurrently (the client's slow stdout throttles its read
             // side, which must NOT throttle its write side).
-            for chunk in out_payload.chunks(64 * 1024) {
+            for chunk in srv_out_payload.chunks(64 * 1024) {
                 srv_w.write_all(chunk).await.unwrap();
             }
             srv_w.flush().await.unwrap();
@@ -664,7 +670,7 @@ mod tests {
                 in_len,
                 "the server must receive the client's full payload"
             );
-            assert_eq!(got, in_payload);
+            assert_eq!(got, srv_in_payload);
         });
         ready
             .recv_timeout(BOUND)
