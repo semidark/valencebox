@@ -63,8 +63,8 @@ jobs:
   # ---------------------------------------------------------------- images --
   # Builds BOTH guest arch sets on Linux (amd64 native docker, arm64 via
   # buildx + QEMU emulation registered by build-guest.sh). Spike risk noted
-  # in the runbook: arm64-on-x64 emulation is verified on x64 Linux (titan)
-  # and Apple Silicon locally, not yet on a runner — same mechanism.
+  # in the runbook: arm64-on-x64 emulation is verified on x64 Linux and
+  # Apple Silicon locally, not yet on a runner — same mechanism.
   images:
     name: Guest images (amd64 + arm64)
     runs-on: ubuntu-24.04 # pinned: guest builds target ubuntu:24.04; ubuntu-latest already moved on
@@ -416,7 +416,17 @@ jobs:
       - name: Compute SHA256SUMS
         run: |
           cd dist
-          ls valencebox-*          # fails closed if a package is missing
+          # M17.3: explicit fail-closed checks for every expected archive.
+          # An `ls valencebox-*` glob happily hashes a PARTIAL set, so a
+          # missing leg artifact would publish an incomplete release; the
+          # six names below are exactly the legs' outputs after the win
+          # transport unwrap above.
+          test -f "valencebox-${RELEASE_TAG}-linux-x64.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-linux-x64-rust.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-win-x64.zip"
+          test -f "valencebox-${RELEASE_TAG}-win-x64-rust.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-mac-arm64.tar.gz"
+          test -f "valencebox-${RELEASE_TAG}-mac-arm64-rust.tar.gz"
           sha256sum valencebox-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       # P1/SignPath hook (see CODE_SIGNING.md): once the SignPath Foundation
