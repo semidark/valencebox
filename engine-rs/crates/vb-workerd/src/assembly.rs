@@ -1662,13 +1662,17 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         .to_string_lossy()
         .into_owned();
     let (tmp, mut file) = create_temp(dir, &name, mode)?;
-    let outcome = (|| {
+    let flushed = (|| -> io::Result<()> {
         use std::io::Write as _;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        rename_over(&tmp, path)
+        file.sync_all()
     })();
+    // R2-H08: close the temp handle BEFORE the rename — on Windows an open
+    // handle on `tmp` makes `rename` fail with ERROR_SHARING_VIOLATION.
+    // (Dropping also happens on the error path, so the `remove_file` below
+    // can unlink the temp.)
     drop(file);
+    let outcome = flushed.and_then(|()| rename_over(&tmp, path));
     if outcome.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -2095,6 +2099,27 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         #[cfg(unix)]
         assert_eq!(file_mode(&path), 0o600, "overwritten private file must stay 0600");
+        no_temp_leftovers(&dir);
+    }
+
+    /// R2-H08 regression (Windows-only; compiles on every platform):
+    /// `atomic_write` must close the temp handle BEFORE the rename.
+    /// Windows refuses to rename a file that still has an open handle
+    /// (ERROR_SHARING_VIOLATION), so the pre-fix ordering made every
+    /// `atomic_write` fail on win32 and leave the temp unremovable.
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_closes_temp_handle_before_rename() {
+        let dir = atomic_scratch("h08-rename");
+        let path = dir.join("secret.json");
+        atomic_write(&path, b"{\"a\":1}\n", 0o600).expect(
+            "atomic write must succeed (temp handle must be closed before rename)",
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("target readable").as_slice(),
+            b"{\"a\":1}\n",
+            "target must contain the full payload"
+        );
         no_temp_leftovers(&dir);
     }
 
